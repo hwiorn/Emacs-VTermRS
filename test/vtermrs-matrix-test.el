@@ -644,5 +644,51 @@ must return nil safely instead of throwing wrong-type-argument listp."
   (should-not (vtermrs--server-cell-to-face [1 2]))
   (should-not (vtermrs--server-cell-to-face '((f . "bad") (b . 99) (a . "bad-attrs")))))
 
+;;; ============================================================
+;;; Matrix 18: Server Rendering (Vector Rows, Newline Invariant, Cursor Non-Mutation)
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-server-rendering-vector-rows-newline-and-cursor-no-mutate ()
+  "Matrix: server renderer must handle legacy vector-of-vectors full frames,
+sanitize CR/LF inside cells, ignore malformed non-list cells/diffs/events,
+and never mutate buffer text when positioning cursor past EOL."
+  ;; 1. vtermrs--server-render-row: sanitize CR/LF and skip non-alist cells
+  (let ((rendered (vtermrs--server-render-row
+                   (vector '((c . "A")) '((c . "x\ny\rz")) "malformed-cell" '((c . "B"))))))
+    (should-not (string-match-p "[\r\n]" rendered))
+    (should (string-prefix-p "A" rendered))
+    (should (string-suffix-p "B" rendered)))
+
+  ;; 2. Legacy vector-of-vectors full-frame format in both normal mode & copy-mode
+  (with-temp-buffer
+    (setq vtermrs--server-mode t
+          vtermrs-copy-mode nil
+          vtermrs--server-row-cache (make-hash-table :test 'eql))
+    (let ((legacy-frame
+           `((rows . ,(vector (vector '((c . "A")) '((c . "B")))
+                              (vector '((c . "C")))))
+             (cursor_row . 999)
+             (cursor_col . 20)
+             (cursor_visible . t)
+             (num_rows . 2)
+             (num_cols . 20)
+             (events . ,(vector "malformed-event")))))
+      ;; Copy-mode deferral must not crash on vector row
+      (setq vtermrs-copy-mode t)
+      (vtermrs--server-render-frame legacy-frame (vector "malformed-event"))
+      (should (= (length vtermrs--server-deferred-frames) 1))
+      ;; Normal rendering must render cleanly AND out-of-bounds cursor_row=999 must NOT pad last line
+      (setq vtermrs-copy-mode nil)
+      (vtermrs--server-render-frame legacy-frame (vector "malformed-event"))
+      (should (equal (buffer-string) "AB\nC"))
+      ;; Malformed diff entry (non-list) must not crash
+      (vtermrs--server-render-frame
+       `((full . :json-false)
+         (rows . ,(vector "malformed-diff-row"))
+         (num_rows . 2)
+         (num_cols . 20))
+       nil)
+      (should (equal (buffer-string) "AB\nC")))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here

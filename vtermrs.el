@@ -2779,7 +2779,7 @@ continuation cells and normalizing empty cell strings to space."
           (unless (= width 0)
             (let* ((raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
                    (char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
-                             raw-char
+                             (replace-regexp-in-string "[\r\n]" " " raw-char)
                            " "))
                    (face (vtermrs--server-cell-to-face cell)))
               (when (and current-chars (not (equal face current-face)))
@@ -2824,8 +2824,12 @@ for replay on exit while still applying non-buffer-mutating metadata."
       (if vtermrs-copy-mode
           (progn
             (when (or (eq is-full-frame t)
-                      (and (vectorp rows) (> (length rows) 0)
-                           (not (cdr (assoc 'i (aref rows 0))))))
+                      (and (not (eq is-full-frame :json-false))
+                           (vectorp rows) (> (length rows) 0)
+                           (let ((first-row (aref rows 0)))
+                             (or (vectorp first-row)
+                                 (and (listp first-row)
+                                      (not (cdr (assoc 'i first-row))))))))
               (setq vtermrs--server-deferred-frames nil))
             (push frame vtermrs--server-deferred-frames))
         (let* ((selected-win (let ((w (selected-window)))
@@ -2840,15 +2844,21 @@ for replay on exit while still applying non-buffer-mutating metadata."
         (unless vtermrs--server-row-cache
           (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
         (if (or (eq is-full-frame t)
-                (and (vectorp rows) (> (length rows) 0)
-                     (not (cdr (assoc 'i (aref rows 0))))))
+                (and (not (eq is-full-frame :json-false))
+                     (vectorp rows) (> (length rows) 0)
+                     (let ((first-row (aref rows 0)))
+                       (or (vectorp first-row)
+                           (and (listp first-row)
+                                (not (cdr (assoc 'i first-row))))))))
             (progn
               (clrhash vtermrs--server-row-cache)
               (erase-buffer)
               (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
                   (let* ((row-data (if (vectorp rows) (aref rows i) (nth i rows)))
-                         (cells (or (cdr (assoc 'c row-data)) row-data))
+                         (cells (if (listp row-data)
+                                    (or (cdr (assoc 'c row-data)) row-data)
+                                  row-data))
                          (rendered (vtermrs--server-render-row cells)))
                     (puthash i rendered vtermrs--server-row-cache)
                     (insert rendered)
@@ -2888,28 +2898,29 @@ for replay on exit while still applying non-buffer-mutating metadata."
                       (delete-region trim-start (point-max)))))))
             (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
               (dolist (row-data rows-list)
-                (let* ((row-idx (cdr (assoc 'i row-data)))
-                       (cells (cdr (assoc 'c row-data)))
-                       (rendered (vtermrs--server-render-row cells)))
-                  (when (and (integerp row-idx) (>= row-idx 0) (< row-idx total-rows))
-                    (puthash row-idx rendered vtermrs--server-row-cache)
-                    (save-excursion
-                      (goto-char (point-min))
-                      (let ((rem (forward-line row-idx)))
-                        (when (> rem 0)
-                          (goto-char (point-max))
-                          (insert (make-string rem ?\n))))
-                      (let ((line-start (point))
-                            (line-end (line-end-position)))
-                        (delete-region line-start line-end)
-                        (insert rendered)))))))))
+                (when (listp row-data)
+                  (let* ((row-idx (cdr (assoc 'i row-data)))
+                         (cells (cdr (assoc 'c row-data)))
+                         (rendered (vtermrs--server-render-row cells)))
+                    (when (and (integerp row-idx) (>= row-idx 0) (< row-idx total-rows))
+                      (puthash row-idx rendered vtermrs--server-row-cache)
+                      (save-excursion
+                        (goto-char (point-min))
+                        (let ((rem (forward-line row-idx)))
+                          (when (> rem 0)
+                            (goto-char (point-max))
+                            (insert (make-string rem ?\n))))
+                        (let ((line-start (point))
+                              (line-end (line-end-position)))
+                          (delete-region line-start line-end)
+                          (insert rendered))))))))))
           (cond
            ((and visible-p
                  (integerp cursor-row) (integerp cursor-col)
                  (>= cursor-row 0) (>= cursor-col 0))
             (goto-char (point-min))
-            (forward-line cursor-row)
-            (move-to-column cursor-col t)
+            (when (= (forward-line cursor-row) 0)
+              (move-to-column cursor-col t))
             (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom))
            ((and has-cv (not visible-p))
             ;; Cursor hidden (e.g. htop in server mode): park at point-min so
@@ -2920,19 +2931,20 @@ for replay on exit while still applying non-buffer-mutating metadata."
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))
-        (let ((event-type (cdr (assoc 'event_type event))))
-          (pcase event-type
-            ("Bell"
-             (unless rang-bell
-               (setq rang-bell t)
-               (when vtermrs-enable-bell
-                 (ding))))
-            ("TitleChanged"
-             (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
-            ("DirectoryChanged"
-             (vtermrs--handle-directory-changed (cdr (assoc 'path event))))
-            ("ClipboardSet"
-             (vtermrs--handle-clipboard-set 'clipboard (cdr (assoc 'data event))))))))))
+        (when (listp event)
+          (let ((event-type (cdr (assoc 'event_type event))))
+            (pcase event-type
+              ("Bell"
+               (unless rang-bell
+                 (setq rang-bell t)
+                 (when vtermrs-enable-bell
+                   (ding))))
+              ("TitleChanged"
+               (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
+              ("DirectoryChanged"
+               (vtermrs--handle-directory-changed (cdr (assoc 'path event))))
+              ("ClipboardSet"
+               (vtermrs--handle-clipboard-set 'clipboard (cdr (assoc 'data event)))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.

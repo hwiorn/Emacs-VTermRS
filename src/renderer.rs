@@ -2114,17 +2114,26 @@ impl BatchRenderer {
                 content.push(' ');
                 char_pos += 1;
             } else if cell.char_count == 1 {
-                content.push(if cell.chars[0] == '\0' { ' ' } else { cell.chars[0] });
+                let ch = match cell.chars[0] {
+                    '\0' | '\n' | '\r' => ' ',
+                    c => c,
+                };
+                content.push(ch);
                 char_pos += 1;
             } else {
                 let count = (cell.char_count as usize).min(cell.chars.len());
+                let start_char_pos = char_pos;
                 for ch in cell.chars[..count]
                     .iter()
                     .copied()
-                    .filter(|&c| c != '\0')
+                    .filter(|&c| c != '\0' && c != '\n' && c != '\r')
                     .nfc()
                 {
                     content.push(ch);
+                    char_pos += 1;
+                }
+                if char_pos == start_char_pos {
+                    content.push(' ');
                     char_pos += 1;
                 }
             }
@@ -2488,8 +2497,10 @@ impl BatchRenderer {
                                 } else {
                                     val.into_lisp(env)?
                                 };
-                                ul_props.push(env.intern(":color")?);
-                                ul_props.push(color_val);
+                                if color_val.is_not_nil() {
+                                    ul_props.push(env.intern(":color")?);
+                                    ul_props.push(color_val);
+                                }
                                 j += 2;
                                 if next_tok.ends_with(')') {
                                     break;
@@ -2513,6 +2524,9 @@ impl BatchRenderer {
                         if !ul_props.is_empty() {
                             props.push(env.intern(":underline")?);
                             props.push(env.call("list", &ul_props)?);
+                        } else {
+                            props.push(env.intern(":underline")?);
+                            props.push(env.intern("t")?);
                         }
                         i = j;
                     } else {

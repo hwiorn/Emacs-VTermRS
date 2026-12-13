@@ -413,3 +413,43 @@ fn matrix_sixel_hls_color_model_and_autoselect() {
         "DEC Sixel HLS #2;1;120;50;100 must decode to pure red and auto-select color 2"
     );
 }
+
+#[test]
+fn matrix_renderer_newline_cr_sanitization_and_multiline_invariance() {
+    use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
+    use crate::renderer::BatchRenderer;
+
+    // 1. Single-char cell with '\n' or '\r' must be sanitized to space (never split a row into 2 buffer lines)
+    let row = vec![
+        Cell::new('A'),
+        Cell::new('\n'),
+        Cell::new('\r'),
+        Cell::new('B'),
+    ];
+    let hash = BatchRenderer::render_cells_to_hash_static(&row);
+    assert!(
+        !hash.content.contains('\n') && !hash.content.contains('\r'),
+        "RowHash.content must never contain raw newline or CR: {:?}",
+        hash.content
+    );
+    assert_eq!(hash.content, "A  B");
+
+    // 2. Multi-char cell containing embedded '\n' or '\r' must also strip/sanitize them
+    let multi = Cell {
+        chars: ['e', '\u{0301}', '\n', '\r', '\0', '\0'],
+        char_count: 4,
+        width: 1,
+        fg: Color::Default,
+        bg: Color::Default,
+        attrs: CellAttrs::empty(),
+        underline_style: UnderlineStyle::None,
+        underline_color: None,
+    };
+    let multi_hash = BatchRenderer::render_cells_to_hash_static(&[multi, Cell::new('Z')]);
+    assert!(
+        !multi_hash.content.contains('\n') && !multi_hash.content.contains('\r'),
+        "Multi-char cell must never emit raw newline or CR: {:?}",
+        multi_hash.content
+    );
+    assert_eq!(multi_hash.content, "éZ");
+}
