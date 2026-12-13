@@ -7458,5 +7458,64 @@ resets flags to 0, and RIS (ESC c) resets Kitty keyboard flags to 0."
         (vtermrs--write-input term "\033c")
         (should (= (vtermrs--get-kitty-keyboard-flags term) 0))))))
 
+;;; 347. Server Cell SGR 8 (Hidden/Conceal) + SGR 7 (Reverse) Never Leaks Visible Text
+(ert-deftest vtermrs-ref-server-cell-hidden-plus-reverse-stays-concealed ()
+  "Ref test: Combining SGR 8 (hidden) and SGR 7 (reverse) must never emit :inverse-video t
+and must always match :foreground to the rendered :background."
+  ;; Default colors + hidden + reverse -> no :inverse-video, fg == bg
+  (let ((f1 (vtermrs--server-cell-to-face '((a . ((H . t) (R . t)))))))
+    (should-not (plist-get f1 :inverse-video))
+    (should (equal (plist-get f1 :foreground) (plist-get f1 :background))))
+  ;; Explicit fg + bg + hidden + reverse -> swapped bg is old fg, fg == bg, no :inverse-video
+  (let ((f2 (vtermrs--server-cell-to-face
+             '((f . ((t . "R") (r . 255) (g . 0) (b . 0)))
+               (b . ((t . "R") (r . 0) (g . 0) (b . 255)))
+               (a . ((H . t) (R . t)))))))
+    (should-not (plist-get f2 :inverse-video))
+    (should (equal (plist-get f2 :background) "#ff0000"))
+    (should (equal (plist-get f2 :foreground) "#ff0000"))))
+
+;;; 348. Server Row Render: NUL Character Sanitized to Space (No ^@ Column Drift)
+(ert-deftest vtermrs-ref-server-render-row-nul-sanitized ()
+  "Ref test: NUL bytes in server row cells are sanitized to spaces."
+  (let ((rendered (vtermrs--server-render-row
+                   '[((c . "A") (w . 1))
+                     ((c . "\0") (w . 1))
+                     ((c . "B") (w . 1))])))
+    (should (equal rendered "A B"))))
+
+;;; 349. Server Render Frame: Negative Dims, Huge Cursor Col Clamped & External Overlays Preserved
+(ert-deftest vtermrs-ref-server-render-frame-negative-dims-huge-cursor-and-ext-overlay ()
+  "Ref test: Negative nr/nc do not error, huge cursor_col is clamped to nc,
+and row trimming preserves external non-vtermrs overlays."
+  (with-temp-buffer
+    (let ((vtermrs-copy-mode nil)
+          (vtermrs--server-row-cache nil))
+      ;; 1. Negative nr/nc must not signal wrong-type-argument wholenump
+      (vtermrs--server-render-frame
+       '((full . :json-false) (nr . -5) (nc . -10)
+         (cv . t) (cr . 0) (cc . 50000)
+         (r . [((i . 0) (c . [((c . "X"))]))]))
+       nil)
+      (should (< (buffer-size) 200))
+
+      ;; 2. Full 3-row frame then shrink to 1 row: external overlay survives & huge cc clamped to nc=10
+      (vtermrs--server-render-frame
+       '((full . t) (nr . 3) (nc . 10)
+         (cv . t) (cr . 0) (cc . 50000)
+         (r . [((i . 0) (c . [((c . "A"))]))
+               ((i . 1) (c . [((c . "B"))]))
+               ((i . 2) (c . [((c . "C"))]))]))
+       nil)
+      (should (<= (current-column) 10))
+      (let ((ext-ov (make-overlay (point-min) (point-max))))
+        (overlay-put ext-ov 'my-external-marker t)
+        (vtermrs--server-render-frame
+         '((full . :json-false) (nr . 1) (nc . 10)
+           (cv . t) (cr . 0) (cc . 0)
+           (r . [((i . 0) (c . [((c . "Z"))]))]))
+         nil)
+        (should (overlay-buffer ext-ov))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

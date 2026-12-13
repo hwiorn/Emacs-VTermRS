@@ -2761,28 +2761,44 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
       (push '(:underline t) face-props))
     (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
-    (when (eq (or (cdr (assoc 'H attrs)) (cdr (assoc 'hidden attrs))) t)
-      ;; SGR 8 (conceal): match foreground to cell background (or default bg)
-      (let* ((bg-entry (cl-find-if (lambda (p) (eq (car p) :background)) face-props))
-             (conceal-color (or (cadr bg-entry) (vtermrs--default-bg-color))))
-        (setq face-props
-              (cl-remove-if (lambda (p) (eq (car p) :foreground)) face-props))
-        (when conceal-color
-          (push (list :foreground conceal-color) face-props))))
-    (when (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)
-      (let ((has-fg (cl-some (lambda (p) (eq (car p) :foreground)) face-props))
-            (has-bg (cl-some (lambda (p) (eq (car p) :background)) face-props)))
-        (if (and has-fg has-bg)
-            (let ((new-props nil))
-              (dolist (prop face-props)
+    (let ((is-hidden (eq (or (cdr (assoc 'H attrs)) (cdr (assoc 'hidden attrs))) t))
+          (is-reverse (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)))
+      (when is-reverse
+        (let ((has-fg (cl-some (lambda (p) (eq (car p) :foreground)) face-props))
+              (has-bg (cl-some (lambda (p) (eq (car p) :background)) face-props)))
+          (if (and has-fg has-bg)
+              (let ((new-props nil))
+                (dolist (prop face-props)
+                  (cond
+                   ((eq (car prop) :foreground)
+                    (push (cons :background (cdr prop)) new-props))
+                   ((eq (car prop) :background)
+                    (push (cons :foreground (cdr prop)) new-props))
+                   (t (push prop new-props))))
+                (setq face-props new-props))
+            (unless is-hidden
+              (push '(:inverse-video t) face-props)))))
+      (when is-hidden
+        ;; SGR 8 (conceal): match foreground to the effective rendered background
+        ;; so concealed text stays invisible even when combined with SGR 7 (reverse).
+        (let* ((bg-entry (cl-find-if (lambda (p) (eq (car p) :background)) face-props))
+               (fg-entry (cl-find-if (lambda (p) (eq (car p) :foreground)) face-props))
+               (conceal-color
                 (cond
-                 ((eq (car prop) :foreground)
-                  (push (cons :background (cdr prop)) new-props))
-                 ((eq (car prop) :background)
-                  (push (cons :foreground (cdr prop)) new-props))
-                 (t (push prop new-props))))
-              (setq face-props new-props))
-          (push '(:inverse-video t) face-props))))
+                 ((cadr bg-entry) (cadr bg-entry))
+                 (is-reverse
+                  (or (cadr fg-entry)
+                      (let ((dfg (face-foreground 'default nil t)))
+                        (and (stringp dfg) (not (string-prefix-p "unspecified" dfg)) dfg))
+                      (vtermrs--default-bg-color)))
+                 (t (vtermrs--default-bg-color)))))
+          (setq face-props
+                (cl-remove-if (lambda (p) (memq (car p) '(:foreground :inverse-video)))
+                              face-props))
+          (when conceal-color
+            (when (and is-reverse (not bg-entry))
+              (push (list :background conceal-color) face-props))
+            (push (list :foreground conceal-color) face-props)))))
       (apply #'append face-props))))
 
 (defun vtermrs--server-render-row (row-cells)
@@ -2803,7 +2819,7 @@ continuation cells and normalizing empty cell strings to space."
           (unless (= width 0)
             (let* ((raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
                    (char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
-                             (replace-regexp-in-string "[\r\n]" " " raw-char)
+                             (replace-regexp-in-string "[\r\n\0]" " " raw-char)
                            " "))
                    (face (vtermrs--server-cell-to-face cell)))
               (when (and current-chars (not (equal face current-face)))
@@ -2888,20 +2904,21 @@ for replay on exit while still applying non-buffer-mutating metadata."
                     (insert rendered)
                     (when (< i (1- total-rows))
                       (insert "\n"))))))
-          (let ((total-rows (or num-rows 24)))
+          (let ((total-rows (max 0 (min 500 (if (integerp num-rows) num-rows 24))))
+                (safe-cols (max 0 (min 1000 (if (integerp num-cols) num-cols 80)))))
             (cond
              ((= (hash-table-count vtermrs--server-row-cache) 0)
               (erase-buffer)
               (dotimes (i total-rows)
-                (puthash i (make-string (or num-cols 80) ?\s) vtermrs--server-row-cache)
-                (insert (make-string (or num-cols 80) ?\s))
+                (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
+                (insert (make-string safe-cols ?\s))
                 (when (< i (1- total-rows))
                   (insert "\n"))))
              ;; Recover full screen from cache if buffer was externally erased
              ((= (point-min) (point-max))
               (dotimes (i total-rows)
                 (insert (or (gethash i vtermrs--server-row-cache)
-                            (make-string (or num-cols 80) ?\s)))
+                            (make-string safe-cols ?\s)))
                 (when (< i (1- total-rows))
                   (insert "\n")))))
             ;; Trim ghost rows & stale cache keys when terminal height shrinks
@@ -2918,7 +2935,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                 (when (and (> total-rows 0) (= (forward-line (1- total-rows)) 0))
                   (let ((trim-start (line-end-position)))
                     (when (< trim-start (point-max))
-                      (remove-overlays trim-start (point-max))
+                      (remove-overlays trim-start (point-max) 'vtermrs t)
                       (delete-region trim-start (point-max)))))))
             (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
               (dolist (row-data rows-list)
@@ -2942,10 +2959,11 @@ for replay on exit while still applying non-buffer-mutating metadata."
            ((and visible-p
                  (integerp cursor-row) (integerp cursor-col)
                  (>= cursor-row 0) (>= cursor-col 0))
-            (goto-char (point-min))
-            (when (= (forward-line cursor-row) 0)
-              (move-to-column cursor-col t))
-            (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom))
+            (let ((max-col (max 0 (min 1000 (if (integerp num-cols) num-cols 1000)))))
+              (goto-char (point-min))
+              (when (= (forward-line cursor-row) 0)
+                (move-to-column (min cursor-col max-col) t))
+              (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))
            ((and has-cv (not visible-p))
             ;; Cursor hidden (e.g. htop in server mode): park at point-min so
             ;; full-frame/diff updates never drift point or bounce smooth cursors.

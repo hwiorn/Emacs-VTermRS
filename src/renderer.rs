@@ -975,7 +975,10 @@ impl BatchRenderer {
         let frame = self.prerender_frame(backend);
 
         env.call("erase-buffer", [])?;
-        env.call("remove-overlays", [])?;
+        let nil = env.intern("nil")?;
+        let t_sym = env.intern("t")?;
+        let vtermrs_sym = env.intern("vtermrs")?;
+        env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
         env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
 
         // prerender_frame emits 0-based character offsets; convert directly to
@@ -2204,7 +2207,7 @@ impl BatchRenderer {
             text.push_str(&row_hash.content);
             pos += row_hash.content.chars().count();
 
-            if row_idx < rows as usize - 1 {
+            if row_idx + 1 < row_hashes.len() {
                 text.push('\n');
                 pos += 1;
             }
@@ -2221,15 +2224,20 @@ impl BatchRenderer {
 
     pub fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32) -> RowHash {
         let cols = backend.get_cols();
-        let row_cells = if row >= 0 {
-            let batch = backend.get_screen_rows_batch(row as u16, row as u16 + 1);
+        let row_cells = if let Ok(row_u16) = u16::try_from(row) {
+            let end_u16 = row_u16.saturating_add(1);
+            let batch = if end_u16 > row_u16 {
+                backend.get_screen_rows_batch(row_u16, end_u16)
+            } else {
+                Vec::new()
+            };
             if batch.is_empty() {
                 vec![Cell::new(' '); cols as usize]
             } else {
                 batch[0].clone()
             }
         } else {
-            backend.get_screen_line(row as u16)
+            vec![Cell::new(' '); cols as usize]
         };
         self.render_cells_to_hash(&row_cells)
     }
@@ -2244,7 +2252,7 @@ impl BatchRenderer {
         let end_row = damage.end_row.min(rows) as i32;
 
         if self.prev_rows.len() != rows as usize {
-            self.prev_rows.resize(rows as usize, None);
+            self.prev_rows = vec![None; rows as usize];
         }
 
         if end_row <= start_row {
@@ -2267,7 +2275,11 @@ impl BatchRenderer {
         // Sequential: filter changed rows and update cache
         let mut changed_rows = Vec::new();
         for (row, new_hash) in new_hashes {
-            let needs_update = match &self.prev_rows[row as usize] {
+            let row_idx = match usize::try_from(row) {
+                Ok(i) if i < self.prev_rows.len() => i,
+                _ => continue,
+            };
+            let needs_update = match &self.prev_rows[row_idx] {
                 Some(prev) => {
                     prev.hash != new_hash.hash
                         || prev.content != new_hash.content
@@ -2278,7 +2290,7 @@ impl BatchRenderer {
 
             if needs_update {
                 changed_rows.push((row, new_hash.clone()));
-                self.prev_rows[row as usize] = Some(new_hash);
+                self.prev_rows[row_idx] = Some(new_hash);
             }
         }
 
@@ -3605,5 +3617,143 @@ mod empty_cell_tests {
         assert_eq!(norm, "한RED");
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].0, out[0].1), (1, 4));
+    }
+
+    struct StubBackend {
+        rows: u16,
+        cols: u16,
+        screen: Vec<Vec<Cell>>,
+    }
+
+    impl VtBackend for StubBackend {
+        fn new(rows: u16, cols: u16) -> emacs::Result<Self> {
+            Ok(Self {
+                rows,
+                cols,
+                screen: Vec::new(),
+            })
+        }
+        fn process_input(&mut self, _bytes: &[u8]) -> emacs::Result<()> {
+            Ok(())
+        }
+        fn resize(&mut self, rows: u16, cols: u16) -> emacs::Result<()> {
+            self.rows = rows;
+            self.cols = cols;
+            Ok(())
+        }
+        fn get_rows(&self) -> u16 {
+            self.rows
+        }
+        fn get_cols(&self) -> u16 {
+            self.cols
+        }
+        fn get_cursor(&self) -> crate::backend::CursorPos {
+            crate::backend::CursorPos { row: 0, col: 0 }
+        }
+        fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+            self.screen
+                .get(row as usize)
+                .and_then(|r| r.get(col as usize))
+                .cloned()
+                .unwrap_or_else(|| Cell::new(' '))
+        }
+        fn get_screen_line(&self, row: u16) -> Vec<Cell> {
+            self.screen
+                .get(row as usize)
+                .cloned()
+                .unwrap_or_else(|| vec![Cell::new(' '); self.cols as usize])
+        }
+        fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+            let s = start_row as usize;
+            let e = (end_row as usize).min(self.screen.len());
+            if s >= e {
+                Vec::new()
+            } else {
+                self.screen[s..e].to_vec()
+            }
+        }
+        fn is_screen_eol(&self, _row: u16, col: u16) -> bool {
+            col >= self.cols
+        }
+        fn get_damage(&self) -> DamageRegion {
+            DamageRegion {
+                start_row: 0,
+                end_row: self.rows,
+                is_full_redraw: false,
+            }
+        }
+        fn clear_damage(&mut self) {}
+        fn get_title(&self) -> Option<String> {
+            None
+        }
+        fn get_directory(&self) -> Option<String> {
+            None
+        }
+        fn keyboard_unichar(&mut self, _c: char, _modifiers: crate::backend::Modifiers) {}
+        fn keyboard_key(
+            &mut self,
+            _key: crate::backend::TermKey,
+            _modifiers: crate::backend::Modifiers,
+        ) {
+        }
+        fn keyboard_start_paste(&mut self) {}
+        fn keyboard_end_paste(&mut self) {}
+        fn output_read(&mut self, _buf: &mut [u8]) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn test_prerender_zero_rows_negative_row_and_height_change_invalidation() {
+        let mut renderer = BatchRenderer::new();
+
+        // 1. rows == 0 must not panic with subtraction underflow in prerender_frame
+        let zero_backend = StubBackend {
+            rows: 0,
+            cols: 10,
+            screen: Vec::new(),
+        };
+        let frame = renderer.prerender_frame(&zero_backend);
+        assert_eq!(frame.text, "");
+        assert!(frame.spans.is_empty());
+
+        // 2. render_row_to_hash with negative row or u16::MAX/i32::MAX must not wrap/panic
+        let neg_hash = renderer.render_row_to_hash(&zero_backend, -1);
+        assert_eq!(neg_hash.content, "");
+        let max_hash = renderer.render_row_to_hash(&zero_backend, i32::MAX);
+        assert_eq!(max_hash.content, "");
+
+        // 3. prerender_diff clears stale prev_rows on height change so identical content re-emits
+        let row_a: Vec<Cell> = "AAA".chars().map(Cell::new).collect();
+        let b2 = StubBackend {
+            rows: 2,
+            cols: 3,
+            screen: vec![row_a.clone(), row_a.clone()],
+        };
+        let dmg2 = DamageRegion {
+            start_row: 0,
+            end_row: 2,
+            is_full_redraw: false,
+        };
+        let first = renderer.prerender_diff(&b2, &dmg2);
+        assert_eq!(first.len(), 2);
+
+        // Shrink to 1 row: prev_rows must be invalidated so row 0 is re-emitted
+        let b1 = StubBackend {
+            rows: 1,
+            cols: 3,
+            screen: vec![row_a],
+        };
+        let dmg1 = DamageRegion {
+            start_row: 0,
+            end_row: 1,
+            is_full_redraw: false,
+        };
+        let after_shrink = renderer.prerender_diff(&b1, &dmg1);
+        assert_eq!(
+            after_shrink.len(),
+            1,
+            "prerender_diff must clear stale prev_rows when height changes"
+        );
     }
 }
