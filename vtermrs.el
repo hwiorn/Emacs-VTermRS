@@ -2998,6 +2998,9 @@ DATA can be a string or a list of bytes."
   (vtermrs--cancel-render-timer)
   (vtermrs--teardown-virtual-scrollback)
   (vtermrs--cleanup-temp-images)
+  (when (stringp vtermrs--saved-cursor-color)
+    (ignore-errors (set-cursor-color vtermrs--saved-cursor-color))
+    (setq vtermrs--saved-cursor-color nil))
   
   ;; Always close any live server socket connection to prevent FD/thread leaks
   (when (and vtermrs--server-process (process-live-p vtermrs--server-process))

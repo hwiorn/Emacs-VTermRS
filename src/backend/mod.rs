@@ -432,7 +432,13 @@ pub(crate) fn encode_xterm_key(
             }
         }
         TermKey::Backspace => {
-            if mods.contains(Modifiers::ALT) {
+            if mods.contains(Modifiers::CTRL) {
+                if mods.contains(Modifiers::ALT) {
+                    b"\x1b\x08".to_vec()
+                } else {
+                    b"\x08".to_vec()
+                }
+            } else if mods.contains(Modifiers::ALT) {
                 b"\x1b\x7f".to_vec()
             } else {
                 b"\x7f".to_vec()
@@ -509,7 +515,7 @@ pub(crate) fn encode_unichar(c: char, mods: Modifiers) -> Vec<u8> {
             '\\' => Some(0x1c),
             ']' => Some(0x1d),
             '^' => Some(0x1e),
-            '_' => Some(0x1f),
+            '_' | '/' => Some(0x1f),
             '?' => Some(0x7f),
             _ => None,
         };

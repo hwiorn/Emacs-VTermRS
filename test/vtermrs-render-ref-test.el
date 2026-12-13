@@ -7136,5 +7136,86 @@ when fg is omitted, matching Direct mode."
         (should-not vtermrs--saved-cursor-color)
         (should (equal (nreverse applied-colors) '("#FF00AA" "#ABCDEF")))))))
 
+;;; 331. Char-Diff Multi-Byte (Korean/Emoji) Insert Preserves Following Span Alignment
+(ert-deftest vtermrs-ref-char-diff-multibyte-insert-span-alignment ()
+  "Ref test: char-diff incremental Korean/emoji insertion adjusts span offsets by char count
+(not UTF-8 byte length) so following colored overlays stay aligned."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input term "A \033[38;2;255;0;0mRED\033[0m")
+        (vtermrs--redraw-char-diff term)
+        ;; Overwrite row 1 with Korean + emoji prefix before the same colored RED token
+        (vtermrs--write-input term "\033[1;1H한글🚀 \033[38;2;255;0;0mRED\033[0m")
+        (vtermrs--redraw-char-diff term)
+        (goto-char (point-min))
+        (should (search-forward "RED" nil t))
+        (let* ((pos (match-beginning 0))
+               (ov-faces (delq nil (mapcar (lambda (ov) (overlay-get ov 'face))
+                                           (overlays-at pos)))))
+          (should (cl-some (lambda (f) (equal (plist-get f :foreground) "#FF0000"))
+                           ov-faces)))))))
+
+;;; 332. Row-Diff Cursor Padding Invalidation Clears Stale Spaces When Cursor Leaves Row
+(ert-deftest vtermrs-ref-row-diff-cursor-padding-hash-invalidation ()
+  "Ref test: adjust_cursor invalidates prev_rows hash when padding trailing spaces so
+row-diff strips stale spaces once the cursor moves away."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        ;; Put text on row 1, place cursor at col 10 (beyond "HI" -> padded with spaces)
+        (vtermrs--write-input term "HI\033[1;11H")
+        (vtermrs--redraw-diff term)
+        (goto-char (point-min))
+        (should (>= (- (line-end-position) (line-beginning-position)) 10))
+        ;; Move cursor to row 2 and force a full-damage refresh on row 1
+        (vtermrs--write-input term "\033[2;1HROW2")
+        (vtermrs--write-input term "\033[1;1HHI\033[2;5H")
+        (vtermrs--redraw-diff term)
+        (goto-char (point-min))
+        (should (equal (buffer-substring-no-properties (line-beginning-position) (line-end-position))
+                       "HI"))))))
+
+;;; 333. Key Encoding: Ctrl+Backspace (\x08), Ctrl+Alt+Backspace (\x1b\x08), and Ctrl+/ (\x1f)
+(ert-deftest vtermrs-ref-key-encoding-ctrl-backspace-and-ctrl-slash ()
+  "Ref test: wezterm, alacritty, and ghostty encode Ctrl+Backspace as BS (\\x08),
+Ctrl+Alt+Backspace as ESC+BS (\\x1b\\x08), and Ctrl+/ as US (\\x1f)."
+  (dolist (b '(wezterm alacritty ghostty))
+    (when (memq b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+                (captured nil))
+            (cl-letf (((symbol-function 'vtermrs--flush-output)
+                       (lambda (s) (setq captured s))))
+              ;; Ctrl+/ -> 0x1f across all three
+              (setq captured nil)
+              (vtermrs--update term "/" nil nil t)
+              (should (equal captured "\x1f"))
+              ;; Ctrl+Backspace and Ctrl+Alt+Backspace on xterm-encoded backends (wezterm/alacritty)
+              (when (memq b '(wezterm alacritty))
+                (setq captured nil)
+                (vtermrs--update term "<backspace>" nil nil t)
+                (should (equal captured "\x08"))
+                (setq captured nil)
+                (vtermrs--update term "<backspace>" nil t t)
+                (should (equal captured "\033\x08"))))))))))
+
+;;; 334. Cleanup Restores Original Frame Cursor Color Saved by OSC 12
+(ert-deftest vtermrs-ref-cleanup-restores-osc12-cursor-color ()
+  "Ref test: vtermrs--cleanup restores vtermrs--saved-cursor-color when a buffer is killed."
+  (let ((applied-colors nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'frame-parameter)
+                 (lambda (_frame param)
+                   (if (eq param 'cursor-color) "#112233" nil)))
+                ((symbol-function 'set-cursor-color)
+                 (lambda (c) (push c applied-colors))))
+        (vtermrs--handle-color-changed 'cursor nil "#EE4455")
+        (should (equal vtermrs--saved-cursor-color "#112233"))
+        (vtermrs--cleanup)
+        (should-not vtermrs--saved-cursor-color)
+        (should (equal (nreverse applied-colors) '("#EE4455" "#112233")))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

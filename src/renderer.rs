@@ -943,24 +943,52 @@ impl BatchRenderer {
             }
 
             let normalized = if line_text.is_ascii() {
-                line_text
+                line_text.clone()
             } else {
                 line_text.nfc().collect()
             };
             let max_chars = normalized.chars().count();
-            for (s, e, fg, bg, attrs, ul_style, ul_color) in line_spans {
-                let cs = s.min(max_chars);
-                let ce = e.min(max_chars);
-                if ce > cs {
-                    all_spans.push((
-                        block_char_offset + cs,
-                        block_char_offset + ce,
-                        fg,
-                        bg,
-                        attrs,
-                        ul_style,
-                        ul_color,
-                    ));
+            if line_text == normalized {
+                for (s, e, fg, bg, attrs, ul_style, ul_color) in line_spans {
+                    let cs = s.min(max_chars);
+                    let ce = e.min(max_chars);
+                    if ce > cs {
+                        all_spans.push((
+                            block_char_offset + cs,
+                            block_char_offset + ce,
+                            fg,
+                            bg,
+                            attrs,
+                            ul_style,
+                            ul_color,
+                        ));
+                    }
+                }
+            } else {
+                // Map pre-NFC char indices to exact post-NFC char indices so colored
+                // spans after decomposed Hangul Jamo / combining marks stay aligned.
+                let orig_char_to_byte: Vec<usize> = line_text
+                    .char_indices()
+                    .map(|(b, _)| b)
+                    .chain(std::iter::once(line_text.len()))
+                    .collect();
+                let orig_chars = orig_char_to_byte.len().saturating_sub(1);
+                for (s, e, fg, bg, attrs, ul_style, ul_color) in line_spans {
+                    let sb = orig_char_to_byte[s.min(orig_chars)];
+                    let eb = orig_char_to_byte[e.min(orig_chars)];
+                    let cs = line_text[..sb].nfc().count().min(max_chars);
+                    let ce = line_text[..eb].nfc().count().min(max_chars);
+                    if ce > cs {
+                        all_spans.push((
+                            block_char_offset + cs,
+                            block_char_offset + ce,
+                            fg,
+                            bg,
+                            attrs,
+                            ul_style,
+                            ul_color,
+                        ));
+                    }
                 }
             }
             block.push_str(&normalized);
@@ -1582,6 +1610,9 @@ impl BatchRenderer {
                     env.call("insert", [pad_str.as_str().into_lisp(env)?])?;
                     if let Some(Some(prev)) = self.prev_rows.get_mut(cursor.row as usize) {
                         prev.content.push_str(&pad_str);
+                        // Invalidate cached hash so row-diff reconciles the padded
+                        // trailing spaces once the cursor moves away from this row.
+                        prev.hash ^= 0x9E37_79B9_7F4A_7C15;
                     }
                 }
                 let target_pos = line_start + char_offset as i64;
@@ -2655,7 +2686,7 @@ impl BatchRenderer {
                 }
                 TextOp::Insert { offset, text } => {
                     if pos >= *offset {
-                        adjusted += text.len() as isize;
+                        adjusted += text.chars().count() as isize;
                     }
                 }
             }
@@ -3552,5 +3583,36 @@ mod empty_cell_tests {
             "Face should contain red color: {}",
             face
         );
+    }
+
+    #[test]
+    fn test_adjust_position_after_text_ops_multibyte_char_count() {
+        let ops = vec![TextOp::Insert {
+            offset: 1,
+            text: "한글🚀".to_string(), // 10 UTF-8 bytes, 3 chars
+        }];
+        assert_eq!(BatchRenderer::adjust_position_after_text_ops(0, &ops), 0);
+        assert_eq!(BatchRenderer::adjust_position_after_text_ops(1, &ops), 4);
+        assert_eq!(BatchRenderer::adjust_position_after_text_ops(5, &ops), 8);
+    }
+
+    #[test]
+    fn test_build_rows_block_text_and_spans_nfd_hangul_alignment() {
+        // Decomposed Hangul Jamo for '한' (U+1112 U+1161 U+11AB) split across 3 cells,
+        // followed by colored "OK".
+        let mut cells = Vec::new();
+        for ch in ['\u{1112}', '\u{1161}', '\u{11AB}'] {
+            cells.push(Cell::new(ch));
+        }
+        for ch in ['O', 'K'] {
+            let mut c = Cell::new(ch);
+            c.fg = Color::Rgb(0, 255, 0);
+            cells.push(c);
+        }
+        let (text, spans) = BatchRenderer::build_rows_block_text_and_spans(&[cells], 10, false);
+        assert_eq!(text, "한OK");
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].0, spans[0].1), (1, 3));
+        assert_eq!(spans[0].2, Color::Rgb(0, 255, 0));
     }
 }

@@ -828,7 +828,7 @@ mod imp {
                     '\\' => Some(0x1c),
                     ']' => Some(0x1d),
                     '^' => Some(0x1e),
-                    '_' => Some(0x1f),
+                    '_' | '/' => Some(0x1f),
                     '?' => Some(0x7f),
                     _ => None,
                 };
