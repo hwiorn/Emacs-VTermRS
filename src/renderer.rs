@@ -834,27 +834,7 @@ impl BatchRenderer {
                 last_ul_color = cell.underline_color.clone();
                 first_cell = false;
 
-                if cell.char_count == 0 {
-                    line_text.push(' ');
-                    char_pos += 1;
-                } else if cell.char_count == 1 {
-                    let ch = cell.chars[0];
-                    if ch != '\0' {
-                        line_text.push(ch);
-                        char_pos += 1;
-                    }
-                } else {
-                    let count = (cell.char_count as usize).min(cell.chars.len());
-                    for ch in cell.chars[..count]
-                        .iter()
-                        .copied()
-                        .filter(|&c| c != '\0')
-                        .nfc()
-                    {
-                        line_text.push(ch);
-                        char_pos += 1;
-                    }
-                }
+                char_pos += Self::append_cell_chars(cell, &mut line_text);
                 col += 1;
             }
             if char_pos > span_start
@@ -1098,34 +1078,9 @@ impl BatchRenderer {
                 last_ul_color = cell.underline_color.clone();
                 first_cell = false;
 
-                if cell.char_count == 0 {
-                    text.push(' ');
-                    char_pos += 1;
-                } else if cell.char_count == 1 {
-                    let ch = if cell.chars[0] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[0]
-                    };
-                    text.push(ch);
-                    char_pos += 1;
-                } else {
-                    cell_buf.clear();
-                    for i in 0..cell.char_count as usize {
-                        let ch = if cell.chars[i] == '\0' {
-                            ' '
-                        } else {
-                            cell.chars[i]
-                        };
-                        cell_buf.push(ch);
-                    }
-                    for nfc_ch in cell_buf.nfc() {
-                        text.push(nfc_ch);
-                        char_pos += 1;
-                    }
-                }
+                char_pos += Self::append_cell_chars(cell, &mut text);
 
-                col += cell.width as usize;
+                col += cell.width.max(1) as usize;
             }
 
             if char_pos > span_start {
@@ -1642,36 +1597,15 @@ impl BatchRenderer {
             last_ul_color = cell.underline_color.clone();
             first_cell = false;
 
-            if cell.char_count == 0 {
-                text.push(' ');
-                char_pos += 1;
-            } else if cell.char_count == 1 {
-                let ch = cell.chars[0];
-                if ch != '\0' {
-                    text.push(ch);
-                    char_pos += 1;
+            let added = Self::append_cell_chars(cell, &mut text);
+            char_pos += added;
+            if cell.char_count > 0 {
+                let first = cell.chars[0];
+                if first != '\0' && first != '\n' && first != '\r' {
                     use unicode_width::UnicodeWidthChar;
-                    if ch.width().unwrap_or(1) > 1 {
+                    if first.width().unwrap_or(1) > 1 {
                         skip_next = true;
                     }
-                }
-            } else {
-                cell_buf.clear();
-                for i in 0..cell.char_count as usize {
-                    let ch = cell.chars[i];
-                    if ch != '\0' {
-                        cell_buf.push(ch);
-                        if i == 0 {
-                            use unicode_width::UnicodeWidthChar;
-                            if ch.width().unwrap_or(1) > 1 {
-                                skip_next = true;
-                            }
-                        }
-                    }
-                }
-                for nfc_ch in cell_buf.nfc() {
-                    text.push(nfc_ch);
-                    char_pos += 1;
                 }
             }
 
@@ -2055,6 +1989,41 @@ impl BatchRenderer {
         xxhash_rust::xxh3::xxh3_64(s.as_bytes())
     }
 
+    /// Append a cell's sanitized, NFC-normalized characters to `out`, returning
+    /// the number of `char`s appended (always >= 1 so column alignment and the
+    /// 1-line-per-row invariant are never broken by NUL/CR/LF or corrupt char_count).
+    fn append_cell_chars(cell: &Cell, out: &mut String) -> usize {
+        if cell.char_count == 0 {
+            out.push(' ');
+            1
+        } else if cell.char_count == 1 {
+            let ch = match cell.chars[0] {
+                '\0' | '\n' | '\r' => ' ',
+                c => c,
+            };
+            out.push(ch);
+            1
+        } else {
+            let count = (cell.char_count as usize).min(cell.chars.len());
+            let mut added = 0usize;
+            for ch in cell.chars[..count]
+                .iter()
+                .copied()
+                .filter(|&c| c != '\0' && c != '\n' && c != '\r')
+                .nfc()
+            {
+                out.push(ch);
+                added += 1;
+            }
+            if added == 0 {
+                out.push(' ');
+                1
+            } else {
+                added
+            }
+        }
+    }
+
     pub fn render_cells_to_hash(&self, cells: &[Cell]) -> RowHash {
         Self::render_cells_to_hash_static(cells)
     }
@@ -2110,33 +2079,7 @@ impl BatchRenderer {
             last_underline_color = cell.underline_color.clone();
             first_cell = false;
 
-            if cell.char_count == 0 {
-                content.push(' ');
-                char_pos += 1;
-            } else if cell.char_count == 1 {
-                let ch = match cell.chars[0] {
-                    '\0' | '\n' | '\r' => ' ',
-                    c => c,
-                };
-                content.push(ch);
-                char_pos += 1;
-            } else {
-                let count = (cell.char_count as usize).min(cell.chars.len());
-                let start_char_pos = char_pos;
-                for ch in cell.chars[..count]
-                    .iter()
-                    .copied()
-                    .filter(|&c| c != '\0' && c != '\n' && c != '\r')
-                    .nfc()
-                {
-                    content.push(ch);
-                    char_pos += 1;
-                }
-                if char_pos == start_char_pos {
-                    content.push(' ');
-                    char_pos += 1;
-                }
-            }
+            char_pos += Self::append_cell_chars(cell, &mut content);
 
             let step = if is_jamo {
                 1

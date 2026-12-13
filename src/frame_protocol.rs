@@ -12,6 +12,7 @@ pub struct BinaryCellAttrs {
     pub blink: bool,
     pub reverse: bool,
     pub strikethrough: bool,
+    pub hidden: bool,
 }
 
 impl From<CellAttrs> for BinaryCellAttrs {
@@ -24,6 +25,7 @@ impl From<CellAttrs> for BinaryCellAttrs {
             blink: attrs.contains(CellAttrs::BLINK),
             reverse: attrs.contains(CellAttrs::REVERSE),
             strikethrough: attrs.contains(CellAttrs::STRIKE),
+            hidden: attrs.contains(CellAttrs::CONCEAL),
         }
     }
 }
@@ -58,8 +60,12 @@ pub struct BinaryCell {
 
 impl From<Cell> for BinaryCell {
     fn from(cell: Cell) -> Self {
+        let ch = match cell.char() {
+            '\0' | '\n' | '\r' => ' ',
+            c => c,
+        };
         Self {
-            char_code: cell.char() as u32,
+            char_code: ch as u32,
             fg: cell.fg.into(),
             bg: cell.bg.into(),
             attrs: cell.attrs.into(),

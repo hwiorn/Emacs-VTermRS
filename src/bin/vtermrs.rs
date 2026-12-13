@@ -313,19 +313,19 @@ impl From<Cell> for SerializableCell {
         let text = if cell.char_count == 0 {
             " ".to_string()
         } else if cell.char_count == 1 {
-            let ch = cell.chars[0];
-            if ch == '\0' {
-                " ".to_string()
-            } else {
-                ch.to_string()
+            match cell.chars[0] {
+                '\0' | '\n' | '\r' => " ".to_string(),
+                ch => ch.to_string(),
             }
         } else {
-            cell.chars[..cell.char_count as usize]
+            let count = (cell.char_count as usize).min(cell.chars.len());
+            let s: String = cell.chars[..count]
                 .iter()
                 .copied()
-                .filter(|&c| c != '\0')
+                .filter(|&c| c != '\0' && c != '\n' && c != '\r')
                 .nfc()
-                .collect()
+                .collect();
+            if s.is_empty() { " ".to_string() } else { s }
         };
         Self {
             char: text,
@@ -374,7 +374,8 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
             | ((cell.attrs.blink as u8) << 3)
             | ((cell.attrs.reverse as u8) << 4)
             | ((cell.attrs.strikethrough as u8) << 5)
-            | ((cell.attrs.dim as u8) << 6);
+            | ((cell.attrs.dim as u8) << 6)
+            | ((cell.attrs.hidden as u8) << 7);
         buf.push(attrs_byte);
     }
     xxh3_64(&buf)
@@ -415,7 +416,8 @@ fn hash_binary_row(cells: &[BinaryCell]) -> u64 {
             | ((cell.attrs.blink as u8) << 3)
             | ((cell.attrs.reverse as u8) << 4)
             | ((cell.attrs.strikethrough as u8) << 5)
-            | ((cell.attrs.dim as u8) << 6);
+            | ((cell.attrs.dim as u8) << 6)
+            | ((cell.attrs.hidden as u8) << 7);
         buf.push(attrs_byte);
     }
     xxh3_64(&buf)
@@ -2211,5 +2213,44 @@ mod tests {
         cache.set(99, 777);
         cache.clear_all();
         assert_eq!(cache.get(0), 0);
+    }
+
+    #[test]
+    fn test_server_hash_row_conceal_and_cell_sanitization() {
+        // 1. Toggling SGR 8 CONCEAL (hidden) MUST change both JSON & binary row hashes
+        let mut plain_cell = Cell::new('S');
+        let mut hidden_cell = Cell::new('S');
+        hidden_cell.attrs = CellAttrs::CONCEAL;
+
+        let s_plain = SerializableCell::from(plain_cell.clone());
+        let s_hidden = SerializableCell::from(hidden_cell.clone());
+        assert_ne!(
+            hash_row(&[s_plain]),
+            hash_row(&[s_hidden]),
+            "hash_row must include hidden (CONCEAL) bit so diff frames are not skipped"
+        );
+        let b_plain = BinaryCell::from(plain_cell.clone());
+        let b_hidden = BinaryCell::from(hidden_cell.clone());
+        assert_ne!(
+            hash_binary_row(&[b_plain]),
+            hash_binary_row(&[b_hidden]),
+            "hash_binary_row must include hidden (CONCEAL) bit"
+        );
+
+        // 2. SerializableCell::from must clamp char_count > 6 and sanitize CR/LF to space
+        let mut oob_cell = Cell::new('A');
+        oob_cell.chars = ['A', '\n', '\r', 'B', '\0', '\0'];
+        oob_cell.char_count = 99;
+        let s_oob = SerializableCell::from(oob_cell);
+        assert!(
+            !s_oob.char.contains('\n') && !s_oob.char.contains('\r'),
+            "SerializableCell must sanitize CR/LF: {:?}",
+            s_oob.char
+        );
+        assert_eq!(s_oob.char, "AB");
+
+        plain_cell.chars[0] = '\n';
+        let s_nl = SerializableCell::from(plain_cell);
+        assert_eq!(s_nl.char, " ");
     }
 }

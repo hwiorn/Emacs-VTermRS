@@ -453,3 +453,36 @@ fn matrix_renderer_newline_cr_sanitization_and_multiline_invariance() {
     );
     assert_eq!(multi_hash.content, "éZ");
 }
+
+#[test]
+fn matrix_renderer_cell_char_count_oob_and_zero_width_jamo_no_hang() {
+    use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
+    use crate::renderer::BatchRenderer;
+
+    // 1. Corrupt char_count = 99 (> 6) must never panic in append_cell_chars / render_cells_to_hash_static
+    let oob_cell = Cell {
+        chars: ['A', '\n', '\r', 'B', '\0', '\0'],
+        char_count: 99,
+        width: 1,
+        fg: Color::Default,
+        bg: Color::Default,
+        attrs: CellAttrs::empty(),
+        underline_style: UnderlineStyle::None,
+        underline_color: None,
+    };
+    // 2. Hangul Jamo cell with width == 0 must advance cleanly without hanging
+    let jamo_zero_w = Cell {
+        chars: ['\u{1100}', '\0', '\0', '\0', '\0', '\0'],
+        char_count: 1,
+        width: 0,
+        fg: Color::Default,
+        bg: Color::Default,
+        attrs: CellAttrs::empty(),
+        underline_style: UnderlineStyle::None,
+        underline_color: None,
+    };
+    let hash = BatchRenderer::render_cells_to_hash_static(&[oob_cell, jamo_zero_w, Cell::new('Z')]);
+    assert!(!hash.content.contains('\n') && !hash.content.contains('\r'));
+    assert!(hash.content.starts_with("AB"));
+    assert!(hash.content.ends_with('Z'));
+}
