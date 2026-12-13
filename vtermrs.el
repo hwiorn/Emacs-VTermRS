@@ -1220,7 +1220,8 @@ points stationary unless `vtermrs--scroll-to-bottom-pending' was requested."
             (pcase vtermrs-render-method
               ('normal (vtermrs--redraw vtermrs--term))
               ('row-diff (vtermrs--redraw-diff vtermrs--term))
-              ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+              ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
+              (_ (vtermrs--redraw vtermrs--term))))
       ;; Sync windows to live cursor point (preserving intentionally scrolled-up
       ;; selected viewports unless keyboard input requested scrolling to bottom).
       (unless (eq render-result 'sync-pending)

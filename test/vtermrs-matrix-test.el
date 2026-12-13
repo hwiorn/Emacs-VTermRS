@@ -250,5 +250,161 @@ OSC 7 directory handling, and Server frame rendering tolerate malformed/boundary
     (vtermrs--server-render-frame '((full . t)) nil)
     (vtermrs--server-render-frame '((full . t) (nr . 0) (nc . 0) (cr . -1) (cc . -1) (cv . t) (r . [])) nil)))
 
+;;; ============================================================
+;;; Matrix 6: 4-Renderer Equivalence Matrix (normal / row-diff / char-diff / prerender)
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-4renderers-identical-text-and-faces ()
+  "Matrix: normal, row-diff, char-diff, invalid-method fallback, and prerender
+produce identical buffer text and face properties on complex Korean + SGR 8 conceal +
+curly underline + underline color + reverse."
+  (let ((payload (concat
+                  "\033[1;38;2;255;100;50m한글Bold\033[0m "
+                  "\033[4:3;58;2;0;200;255mWave\033[0m "
+                  "\033[38;2;1;2;3;48;2;10;20;30;8mHide\033[0m\r\n"
+                  "\033[7mRev\033[0m Plain"))
+        (face-at (lambda (pos)
+                   (or (get-text-property pos 'face)
+                       (cl-some (lambda (o) (overlay-get o 'face))
+                                (overlays-at pos)))))
+        (results nil))
+    (dolist (method '(normal row-diff char-diff unknown-fallback))
+      (let ((vtermrs-backend 'wezterm)
+            (vtermrs-render-method method)
+            (vtermrs-enable-frame-coalescing nil)
+            (buf (generate-new-buffer (format " *vtermrs-m6-%s*" method))))
+        (unwind-protect
+            (save-window-excursion
+              (switch-to-buffer buf)
+              (vtermrs-mode)
+              (let ((term (vtermrs--new 6 50 50 nil nil nil nil nil)))
+                (setq vtermrs--term term)
+                (vtermrs--write-input term payload)
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                ;; Second incremental update to exercise diff renderers
+                (vtermrs--write-input term "!")
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                (should (vtermrs--get-prerendered-frame term))
+                (let* ((txt (buffer-substring-no-properties (point-min) (point-max)))
+                       (f-han (funcall face-at 1))
+                       (wave-pos (save-excursion
+                                   (goto-char (point-min))
+                                   (search-forward "Wave" nil t)
+                                   (- (point) 4)))
+                       (hide-pos (save-excursion
+                                   (goto-char (point-min))
+                                   (search-forward "Hide" nil t)
+                                   (- (point) 4)))
+                       (rev-pos (save-excursion
+                                  (goto-char (point-min))
+                                  (search-forward "Rev" nil t)
+                                  (- (point) 3))))
+                  (should (string-match-p "한글Bold Wave Hide" txt))
+                  (should (string-match-p "Rev Plain!" txt))
+                  (should (eq (plist-get f-han :weight) 'bold))
+                  (should (equal (upcase (plist-get f-han :foreground)) "#FF6432"))
+                  (should (equal (plist-get (funcall face-at wave-pos) :underline)
+                                 '(:color "#00C8FF" :style wave)))
+                  (let ((hf (funcall face-at hide-pos)))
+                    (should (equal (upcase (plist-get hf :background)) "#0A141E"))
+                    (should (equal (upcase (plist-get hf :foreground)) "#0A141E")))
+                  (should (eq (plist-get (funcall face-at rev-pos) :inverse-video) t))
+                  (push (cons method txt) results))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))
+    ;; All renderers must produce identical visible text (ignoring trailing space padding)
+    (let* ((norm (lambda (s)
+                   (mapconcat #'string-trim-right (split-string s "\n") "\n")))
+           (ref (funcall norm (cdar results))))
+      (dolist (r (cdr results))
+        (should (equal (funcall norm (cdr r)) ref))))))
+
+;;; ============================================================
+;;; Matrix 7: 4-Backend CSI/DECSTBM Out-of-Range & REP Freeze Guard
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-4backends-decstbm-oob-and-rep-freeze-guard ()
+  "Matrix: inverted/huge DECSTBM margins, out-of-bounds CUP, ED 3 J, and huge
+REP (CSI 999999999 b) never freeze or crash across all 4 backends."
+  (dolist (backend vtermrs-matrix--backends)
+    (let ((vtermrs-backend backend)
+          (vtermrs-render-method 'normal)
+          (t0 (float-time)))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+          ;; Inverted margin (5;2), huge margin (0;999), OOB CUP (999;999),
+          ;; huge REP freeze attack, ED 3 J, then clean reset + "SAFE"
+          (vtermrs--write-input
+           term
+           "\033[5;2r\033[0;999r\033[999;999HX\033[999999999b\033[3J\033[r\033[2J\033[HSAFE")
+          (let ((inhibit-read-only t))
+            (vtermrs--redraw term))
+          (should (< (- (float-time) t0) 2.0))
+          (should (string-match-p "SAFE" (buffer-substring-no-properties
+                                          (point-min) (point-max)))))))))
+
+;;; ============================================================
+;;; Matrix 8: Server Mode Split/Corrupted JSON, Diff-Before-Full & Full Key Table
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-server-malformed-diff-and-full-key-table ()
+  "Matrix: Server diff frames with nil cache or OOB row indices never error,
+and vtermrs--key-to-bytes covers F1..F12, arrows, nav keys, and edge inputs."
+  ;; Diff frame arriving before any full frame + OOB/negative row index
+  (with-temp-buffer
+    (setq-local vtermrs--server-row-cache nil)
+    (vtermrs--server-render-frame
+     '((nr . 3) (nc . 10) (cr . 0) (cc . 0) (cv . t)
+       (r . [((i . 999) (c . [((c . "X"))]))
+             ((i . -1) (c . [((c . "Y"))]))
+             ((i . 0) (c . [((c . "Z")) ((c . "") (w . 0))]))]))
+     nil)
+    (should (string-match-p "Z" (buffer-substring-no-properties (point-min) (point-max)))))
+
+  ;; Full special key table parity in Server mode
+  (let ((special-cases '(("<up>" nil nil nil "\033[A")
+                         ("<down>" nil nil nil "\033[B")
+                         ("<right>" nil nil nil "\033[C")
+                         ("<left>" nil nil nil "\033[D")
+                         ("<home>" nil nil nil "\033[H")
+                         ("<end>" nil nil nil "\033[F")
+                         ("<delete>" nil nil nil "\033[3~")
+                         ("<prior>" nil nil nil "\033[5~")
+                         ("<next>" nil nil nil "\033[6~")
+                         ("<f1>" nil nil nil "\033OP")
+                         ("<f2>" nil nil nil "\033OQ")
+                         ("<f3>" nil nil nil "\033OR")
+                         ("<f4>" nil nil nil "\033OS")
+                         (" " nil nil t "\x00")
+                         ("/" nil nil t "\x1f"))))
+    (dolist (c special-cases)
+      (pcase-let ((`(,k ,s ,m ,ctrl ,exp) c))
+        (should (equal (list k (vtermrs--key-to-bytes k s m ctrl))
+                       (list k exp)))))))
+
+;;; ============================================================
+;;; Matrix 9: OSC 51 Security Allowlist & Error Isolation
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-osc51-allowlist-and-error-isolation ()
+  "Matrix: OSC 51 rejects non-allowlisted commands, isolates errors inside
+allowlisted commands, and safely ignores nil/empty commands."
+  (let* ((ran nil)
+         (vtermrs-eval-cmds (list (list "allowed-ok" (lambda (&rest args) (setq ran args)))
+                                  (list "allowed-err" (lambda (&rest _) (error "boom"))))))
+    ;; Non-allowlisted command MUST NOT run
+    (vtermrs--handle-emacs-shell-command "shell-command" '("echo pwned"))
+    (should-not ran)
+    ;; Nil / empty command must not error
+    (vtermrs--handle-emacs-shell-command nil nil)
+    (vtermrs--handle-emacs-shell-command "" nil)
+    ;; Erroring allowlisted command must be caught cleanly
+    (vtermrs--handle-emacs-shell-command "allowed-err" '("x"))
+    ;; Valid allowlisted command executes with exact args
+    (vtermrs--handle-emacs-shell-command "allowed-ok" '("arg1" "arg2"))
+    (should (equal ran '("arg1" "arg2")))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here

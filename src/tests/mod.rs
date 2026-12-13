@@ -7,4 +7,5 @@ mod protocol_matrix;
 mod renderer_integration;
 mod renderer_scrollback;
 mod scrollback_consistency;
+mod scrollback_renderer_matrix;
 mod unicode_backend;
