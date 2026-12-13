@@ -1031,7 +1031,6 @@ impl BatchRenderer {
         let all_rows = backend.get_screen_rows_batch(0, rows as u16);
 
         let mut char_pos = 0usize;
-        let mut cell_buf = String::with_capacity(16);
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
             let mut col = 0usize;
             let mut span_start = char_pos;
@@ -1463,8 +1462,7 @@ impl BatchRenderer {
             let target_col = (cursor.col as usize).min(row_cells.len());
             let mut char_offset = 0usize;
             let mut col = 0usize;
-            let mut cell_buf = String::with_capacity(16);
-            while col < target_col {
+                while col < target_col {
                 let cell = &row_cells[col];
                 if cell.width == 0 {
                     col += 1;
@@ -1473,14 +1471,14 @@ impl BatchRenderer {
                 if cell.char_count <= 1 {
                     char_offset += 1;
                 } else {
-                    cell_buf.clear();
-                    for i in 0..cell.char_count as usize {
-                        let ch = cell.chars[i];
-                        if ch != '\0' {
-                            cell_buf.push(ch);
-                        }
-                    }
-                    char_offset += cell_buf.nfc().count();
+                    let count = (cell.char_count as usize).min(cell.chars.len());
+                    let nfc_len = cell.chars[..count]
+                        .iter()
+                        .copied()
+                        .filter(|&c| c != '\0' && c != '\n' && c != '\r')
+                        .nfc()
+                        .count();
+                    char_offset += nfc_len.max(1);
                 }
                 col += (cell.width as usize).max(1);
             }
@@ -1546,7 +1544,6 @@ impl BatchRenderer {
         let mut last_ul_style = row_cells[0].underline_style;
         let mut last_ul_color = row_cells[0].underline_color.clone();
         let mut first_cell = true;
-        let mut cell_buf = String::with_capacity(16);
 
         let mut skip_next = false;
         while col < row_cells.len() && col < cols as usize {
@@ -2802,8 +2799,14 @@ impl BatchRenderer {
             let linenr = self.row_to_linenr(row);
             self.goto_line_incremental(env, &mut current_line, linenr)?;
             let line_start: i64 = env.call("point", [])?.into_rust()?;
-            if is_cache_miss {
-                let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+            let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+            let actual_line_len = (line_end - line_start).max(0) as usize;
+            let expected_prev_len = self.prev_rows[row as usize]
+                .as_ref()
+                .map(|p| p.content.chars().count());
+            let needs_line_resync = is_cache_miss || expected_prev_len != Some(actual_line_len);
+
+            if needs_line_resync {
                 if line_end > line_start {
                     env.call(
                         "remove-overlays",
@@ -2819,29 +2822,33 @@ impl BatchRenderer {
                         [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
                     )?;
                 }
-            }
+                if !new_hash.content.is_empty() {
+                    env.call("goto-char", [line_start.into_lisp(env)?])?;
+                    env.call("insert", [new_hash.content.as_str().into_lisp(env)?])?;
+                }
+            } else {
+                let mut offset_adjustment: isize = 0;
 
-            let mut offset_adjustment: isize = 0;
-
-            for op in &char_diff.text_ops {
-                match op {
-                    TextOp::Delete { start, end } => {
-                        let adj_start = (*start as isize + offset_adjustment).max(0) as i64;
-                        let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
-                        let del_start = line_start + adj_start;
-                        let del_end = line_start + adj_end;
-                        env.call(
-                            "delete-region",
-                            [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
-                        )?;
-                        offset_adjustment -= (end - start) as isize;
-                    }
-                    TextOp::Insert { offset, text } => {
-                        let adj_offset = (*offset as isize + offset_adjustment).max(0) as i64;
-                        let insert_pos = line_start + adj_offset;
-                        env.call("goto-char", [insert_pos.into_lisp(env)?])?;
-                        env.call("insert", [text.as_str().into_lisp(env)?])?;
-                        offset_adjustment += text.chars().count() as isize;
+                for op in &char_diff.text_ops {
+                    match op {
+                        TextOp::Delete { start, end } => {
+                            let adj_start = (*start as isize + offset_adjustment).max(0) as i64;
+                            let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
+                            let del_start = line_start + adj_start;
+                            let del_end = line_start + adj_end;
+                            env.call(
+                                "delete-region",
+                                [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
+                            )?;
+                            offset_adjustment -= (end - start) as isize;
+                        }
+                        TextOp::Insert { offset, text } => {
+                            let adj_offset = (*offset as isize + offset_adjustment).max(0) as i64;
+                            let insert_pos = line_start + adj_offset;
+                            env.call("goto-char", [insert_pos.into_lisp(env)?])?;
+                            env.call("insert", [text.as_str().into_lisp(env)?])?;
+                            offset_adjustment += text.chars().count() as isize;
+                        }
                     }
                 }
             }
@@ -2865,16 +2872,18 @@ impl BatchRenderer {
             )?;
             for (start, end, face) in &new_hash.spans {
                 if !face.is_empty() && end > start {
-                    let span_start = line_start + *start as i64;
-                    let span_end = line_start + *end as i64;
-                    let face_val = self.parse_face_string(env, face)?;
-                    if face_val.is_not_nil() {
-                        let overlay = env.call(
-                            "make-overlay",
-                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                        )?;
-                        env.call("overlay-put", [overlay, face_sym, face_val])?;
-                        env.call("overlay-put", [overlay, vtermrs_sym, true.into_lisp(env)?])?;
+                    let span_start = (line_start + *start as i64).min(new_line_end);
+                    let span_end = (line_start + *end as i64).min(new_line_end);
+                    if span_end > span_start {
+                        let face_val = self.parse_face_string(env, face)?;
+                        if face_val.is_not_nil() {
+                            let overlay = env.call(
+                                "make-overlay",
+                                [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                            )?;
+                            env.call("overlay-put", [overlay, face_sym, face_val])?;
+                            env.call("overlay-put", [overlay, vtermrs_sym, true.into_lisp(env)?])?;
+                        }
                     }
                 }
             }

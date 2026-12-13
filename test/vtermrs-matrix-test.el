@@ -690,5 +690,28 @@ and never mutate buffer text when positioning cursor past EOL."
        nil)
       (should (equal (buffer-string) "AB\nC")))))
 
+;;; ============================================================
+;;; Matrix 19: Char-Diff Buffer Desync Must Never Delete Across Newline
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-char-diff-desync-never-eats-next-row-newline ()
+  "Matrix: when a buffer line length desyncs from char-diff's prev_rows cache,
+char-diff must safely resync that line instead of deleting across the newline
+and corrupting the next terminal row."
+  (with-temp-buffer
+    (let ((term (vtermrs--new 4 20 100 nil nil nil nil nil)))
+      (vtermrs--write-input term "AAAAAAAAAA\r\nBBBBBBBBBB")
+      (vtermrs--redraw-char-diff term)
+      ;; Simulate external shortening of row 0 ("AAAAAAAAAA" -> "AA")
+      (let ((inhibit-read-only t))
+        (goto-char (point-min))
+        (delete-region (+ (point-min) 2) (line-end-position)))
+      ;; Now rewrite row 0 with shorter text and run char-diff
+      (vtermrs--write-input term "\x1b[1;1H\x1b[KNEW0")
+      (vtermrs--redraw-char-diff term)
+      (let ((lines (split-string (buffer-string) "\n")))
+        (should (equal (string-trim-right (nth 0 lines)) "NEW0"))
+        (should (equal (string-trim-right (nth 1 lines)) "BBBBBBBBBB"))))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here
