@@ -1474,12 +1474,13 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
 
 (defun vtermrs-send-string (string)
   "Send STRING to the terminal."
-  (when vtermrs-scroll-to-bottom-on-input
-    (vtermrs--scroll-to-bottom))
-  (if (bound-and-true-p vtermrs--server-mode)
-      (vtermrs--server-send-input string)
-    (when (vtermrs--process-live-p)
-      (process-send-string vtermrs--process string))))
+  (when (stringp string)
+    (when vtermrs-scroll-to-bottom-on-input
+      (vtermrs--scroll-to-bottom))
+    (if (bound-and-true-p vtermrs--server-mode)
+        (vtermrs--server-send-input string)
+      (when (vtermrs--process-live-p)
+        (process-send-string vtermrs--process string)))))
 
 (defun vtermrs-send-return ()
   "Send return key."
@@ -1689,21 +1690,24 @@ With prefix ARG, also clear the scrollback buffer."
   (vtermrs-send-key "l" nil nil t))
 
 (defun vtermrs-yank ()
-  "Yank text into the terminal (supports both Direct and Server modes)."
+  "Yank text into the terminal (supports both Direct and Server modes).
+Neutralizes embedded bracketed-paste escape sequences (`ESC[200~'/`ESC[201~')
+before sending to prevent paste-escape injection."
   (interactive)
   (let ((text (condition-case nil (current-kill 0 t) (error nil))))
-    (when text
-      (cond
-       ((bound-and-true-p vtermrs--server-mode)
-        (when vtermrs-scroll-to-bottom-on-input
-          (vtermrs--scroll-to-bottom))
-        (vtermrs--server-send-input text))
-       (vtermrs--term
-        (vtermrs-send-key "<start_paste>")
-        (let ((output (vtermrs--send-string vtermrs--term text)))
-          (when (and output (stringp output) (vtermrs--process-live-p))
-            (process-send-string vtermrs--process output)))
-        (vtermrs-send-key "<end_paste>"))))))
+    (when (stringp text)
+      (let ((safe-text (replace-regexp-in-string "\e\\[20[01]~" "" text)))
+        (cond
+         ((bound-and-true-p vtermrs--server-mode)
+          (when vtermrs-scroll-to-bottom-on-input
+            (vtermrs--scroll-to-bottom))
+          (vtermrs--server-send-input safe-text))
+         (vtermrs--term
+          (vtermrs-send-key "<start_paste>")
+          (let ((output (vtermrs--send-string vtermrs--term safe-text)))
+            (when (and output (stringp output) (vtermrs--process-live-p))
+              (process-send-string vtermrs--process output)))
+          (vtermrs-send-key "<end_paste>")))))))
 
 (defvar vtermrs-copy-mode-map
   (let ((map (make-sparse-keymap)))
@@ -3533,7 +3537,7 @@ This clears the screen and moves its content to scrollback history."
 (defun vtermrs--handle-unscroll (lines)
   "Handle CSI n +T - restore LINES from scrollback to screen.
 This is the reverse of move-screen-to-scrollback."
-  (when (and vtermrs--term (> lines 0))
+  (when (and vtermrs--term (integerp lines) (> lines 0))
     (vtermrs--invalidate)))
 
 (defun vtermrs--handle-clipboard-set (selection data)
@@ -3564,11 +3568,15 @@ Sends the clipboard content back to the terminal."
                            ('clipboard (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
                            ('primary (gui-get-selection 'PRIMARY 'UTF8_STRING)))))
                      (car kill-ring)))
-           (response (when data
-                       (vtermrs--encode-clipboard-response
-                        vtermrs--term
-                        (symbol-name selection)
-                        (if (stringp data) data (format "%s" data))))))
+            (sel-name (cond
+                       ((symbolp selection) (symbol-name selection))
+                       ((stringp selection) selection)
+                       (t "c")))
+            (response (when data
+                        (vtermrs--encode-clipboard-response
+                         vtermrs--term
+                         sel-name
+                         (if (stringp data) data (format "%s" data))))))
       (when response
         (process-send-string vtermrs--process response)))))
 
@@ -3637,9 +3645,12 @@ TRAMP remote prefix on `default-directory'."
   (vtermrs--handle-window-title-changed title))
 
 (defun vtermrs--handle-badge-changed (badge)
-  "Handle badge change to BADGE."
-  (when badge
-    (setq mode-line-process (format " [%s]" badge))))
+  "Handle badge change to BADGE with sanitization against mode-line injection."
+  (when (stringp badge)
+    (let* ((clean (replace-regexp-in-string "[\0-\x1f\x7f]" "" badge))
+           (capped (if (> (length clean) 80) (substring clean 0 80) clean))
+           (escaped (replace-regexp-in-string "%" "%%" capped t t)))
+      (setq mode-line-process (format " [%s]" escaped)))))
 
 (defun vtermrs--handle-user-var-changed (name value)
   "Handle user variable change: NAME = VALUE."
@@ -4068,17 +4079,23 @@ SOURCE-DATA is base64 data, file path, shm name, or error reason,
 WIDTH and HEIGHT are dimensions, ID is image id."
   (when vtermrs-enable-inline-images
     (cond
-     ((string= source-type "rejected")
+     ((equal source-type "rejected")
       (message "vtermrs: Kitty image rejected: %s" source-data))
      (t
       (let* ((data (pcase source-type
-                     ("inline" (condition-case nil
-                                   (base64-decode-string source-data)
-                                 (error nil)))
+                     ("inline" (when (stringp source-data)
+                                 (condition-case nil
+                                     (base64-decode-string source-data)
+                                   (error nil))))
                      (_ nil)))
-             (file-path (when (string= source-type "file") source-data))
-             (max-w (or width (window-body-width nil t)))
-             (max-h (or height (/ (window-body-height nil t) 2)))
+             (file-path (when (and (equal source-type "file") (stringp source-data))
+                          source-data))
+             (max-w (if (and (integerp width) (> width 0))
+                        width
+                      (window-body-width nil t)))
+             (max-h (if (and (integerp height) (> height 0))
+                        height
+                      (/ (window-body-height nil t) 2)))
              (table (vtermrs--ensure-kitty-images)))
         (pcase action
           ("Transmit"
@@ -4086,7 +4103,8 @@ WIDTH and HEIGHT are dimensions, ID is image id."
             (data (puthash (or id 0) (cons 'data data) table))
             (file-path (puthash (or id 0) (cons 'file file-path) table))))
           ("TransmitAndDisplay"
-           (vtermrs--kitty-display-image data file-path max-w max-h id t))
+           (when (or data file-path)
+             (vtermrs--kitty-display-image data file-path max-w max-h id t)))
           ("Display"
            (let ((stored (gethash (or id 0) table)))
              (when stored
@@ -4097,15 +4115,17 @@ WIDTH and HEIGHT are dimensions, ID is image id."
           ("Delete"
            (let* ((stored (gethash (or id 0) table))
                   (path (when (and (consp stored) (eq (car stored) 'file))
-                          (cdr stored))))
-             (when (and (stringp path)
-                        (not (string-match-p "\0" path))
-                        (file-exists-p path)
-                        (string-prefix-p (temporary-file-directory) path))
-               (ignore-errors (delete-file path)))
+                          (cdr stored)))
+                  (tmp-root (file-name-as-directory
+                             (expand-file-name (temporary-file-directory))))
+                  (expanded (when (and (stringp path) (not (string-match-p "\0" path)))
+                              (expand-file-name path))))
+             (when (and expanded
+                        (file-exists-p expanded)
+                        (string-prefix-p tmp-root expanded))
+               (ignore-errors (delete-file expanded)))
              (remhash (or id 0) table)))
-          (_
-           (vtermrs--kitty-display-image data file-path max-w max-h id nil))))))))
+          (_ nil)))))))
 
 (defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p)
   "Display a Kitty image with DATA or FILE-PATH.
@@ -4199,7 +4219,8 @@ If STORE-P is non-nil, store the image data in the hash table."
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."
   (interactive "e")
-  (let* ((modifiers (event-modifiers event))
+  (when (consp event)
+    (let* ((modifiers (event-modifiers event))
          (is-drag (memq 'drag modifiers))
          (pos (if (and is-drag (consp (event-end event)))
                   (event-end event)
@@ -4231,7 +4252,7 @@ If STORE-P is non-nil, store the image data in the hash table."
            ((memq 'down modifiers)
             (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl))
            (t
-            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl))))))))
+            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl)))))))))
 
 (defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl)
   "Stream live Drag (1002/1003) events via `track-mouse' until button release."

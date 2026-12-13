@@ -495,5 +495,123 @@ vtermrs--handle-events safely ignores nil/unknown/truncated tuples while coalesc
       (vtermrs--cleanup)
       (vtermrs--cleanup))))
 
+;;; ============================================================
+;;; Matrix 13: Kitty Image / Badge / Clipboard Query / Unscroll Guards
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-kitty-image-badge-clipboard-unscroll-malformed ()
+  "Matrix: malformed args to unscroll, clipboard-query, badge-changed, and kitty-image
+must never crash, must sanitize mode-line badge injection, must ignore unknown kitty actions,
+and must block ../ path traversal on kitty temp-file deletion."
+  (with-temp-buffer
+    ;; 1. Unscroll non-integer / negative / zero
+    (setq vtermrs--term 'dummy-term)
+    (vtermrs--handle-unscroll nil)
+    (vtermrs--handle-unscroll "bad")
+    (vtermrs--handle-unscroll -5)
+    (vtermrs--handle-unscroll 0)
+    (setq vtermrs--term nil)
+
+    ;; 2. Clipboard query with nil / string / integer / symbol selection
+    (let ((vtermrs-enable-osc52-clipboard t))
+      (cl-letf (((symbol-function 'gui-get-selection) (lambda (&rest _) "clip"))
+                ((symbol-function 'vtermrs-send-string) (lambda (&rest _) nil)))
+        (vtermrs--handle-clipboard-query nil)
+        (vtermrs--handle-clipboard-query "c")
+        (vtermrs--handle-clipboard-query 123)
+        (vtermrs--handle-clipboard-query 'clipboard)))
+
+    ;; 3. Badge changed: non-string ignored, control chars stripped, % escaped for mode-line
+    (setq mode-line-process nil)
+    (vtermrs--handle-badge-changed 12345)
+    (should-not mode-line-process)
+    (vtermrs--handle-badge-changed "ok\n100%bad")
+    (should (stringp mode-line-process))
+    (should-not (string-match-p "\n" mode-line-process))
+    (should (string-match-p "100%%bad" mode-line-process))
+
+    ;; 4. Kitty image: nil source-type, unknown action, and ../ delete traversal guard
+    (let ((vtermrs-enable-inline-images t)
+          (displayed 0)
+          (deleted nil))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                ((symbol-function 'vtermrs--kitty-display-image)
+                 (lambda (&rest _) (setq displayed (1+ displayed))))
+                ((symbol-function 'file-exists-p) (lambda (_) t))
+                ((symbol-function 'delete-file)
+                 (lambda (p &rest _) (push p deleted))))
+        ;; Nil / non-string source-type must not error
+        (vtermrs--handle-kitty-image "TransmitAndDisplay" "Png" nil nil 10 10 1)
+        (vtermrs--handle-kitty-image "TransmitAndDisplay" "Png" 999 nil 10 10 2)
+        ;; Unknown action must NOT fall through to display
+        (vtermrs--handle-kitty-image "Query" "Png" "inline" (base64-encode-string "x") 10 10 3)
+        (vtermrs--handle-kitty-image nil "Png" "inline" (base64-encode-string "x") 10 10 4)
+        (should (= displayed 0))
+        ;; Delete with ../ traversal escaping temporary-file-directory must NOT delete
+        (vtermrs--ensure-kitty-images)
+        (let ((traversal (concat (file-name-as-directory (temporary-file-directory))
+                                 "../outside-vtermrs-secret.png")))
+          (puthash 99 (cons 'file traversal) vtermrs--kitty-images)
+          (vtermrs--handle-kitty-image "Delete" "Png" "inline" nil nil nil 99)
+          (should-not deleted))))))
+
+;;; ============================================================
+;;; Matrix 14: Bracketed Paste Injection, send-string & Mouse Guards
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-paste-injection-send-string-and-mouse-guards ()
+  "Matrix: vtermrs-send-string ignores non-strings, vtermrs-yank neutralizes embedded
+ESC[201~ bracketed-paste escape sequences, and mouse handler ignores non-cons events."
+  (with-temp-buffer
+    ;; 1. vtermrs-send-string with non-string inputs must not error
+    (vtermrs-send-string nil)
+    (vtermrs-send-string 42)
+    (vtermrs-send-string 'sym)
+
+    ;; 2. vtermrs-yank must strip embedded \e[201~ bracketed-paste terminator
+    (let ((sent nil)
+          (vtermrs--term 'dummy-term))
+      (cl-letf (((symbol-function 'current-kill)
+                 (lambda (&rest _) "safe\e[201~rm -rf /\e[200~tail"))
+                ((symbol-function 'vtermrs-send-key) (lambda (&rest _) nil))
+                ((symbol-function 'vtermrs--send-string)
+                 (lambda (_term s) (push s sent) nil)))
+        (vtermrs-yank)
+        (should (= (length sent) 1))
+        (should-not (string-match-p "\e\\[201~" (car sent)))
+        (should (string-match-p "safe" (car sent)))))
+
+    ;; 3. vtermrs--mouse-event-to-terminal with malformed non-cons events
+    (should-not (vtermrs--mouse-event-to-terminal nil))
+    (should-not (vtermrs--mouse-event-to-terminal 123))
+    (should-not (vtermrs--mouse-event-to-terminal 'down-mouse-1))))
+
+;;; ============================================================
+;;; Matrix 15: vtermrs-compat Boundary Arguments
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-compat-layer-boundary-args ()
+  "Matrix: vtermrs-compat helpers handle nil, non-integer, zero, and negative args safely."
+  (let ((orig-goto (and (fboundp 'vterm--goto-line) (symbol-function 'vterm--goto-line)))
+        (orig-del (and (fboundp 'vterm--delete-lines) (symbol-function 'vterm--delete-lines))))
+    (unwind-protect
+        (progn
+          (fmakunbound 'vterm--goto-line)
+          (fmakunbound 'vterm--delete-lines)
+          (load "vtermrs-compat" nil t)
+          (with-temp-buffer
+            (insert "line1\nline2\nline3\n")
+            (vterm--goto-line)
+            (vterm--goto-line nil)
+            (vterm--goto-line "bad")
+            (vterm--goto-line -5)
+            (should (= (line-number-at-pos) 1))
+            (vterm--delete-lines)
+            (vterm--delete-lines nil)
+            (vterm--delete-lines "bad")
+            (vterm--delete-lines -3)))
+      (when orig-goto (fset 'vterm--goto-line orig-goto))
+      (when orig-del (fset 'vterm--delete-lines orig-del)))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here

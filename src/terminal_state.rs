@@ -50,12 +50,13 @@ impl TerminalState {
 
     pub fn get_cell(&self, row: i32, col: u16) -> Cell {
         if row < 0 {
-            let sb_index = (-row - 1) as usize;
+            let sb_index = (-1i64 - row as i64) as usize;
             self.scrollback
-                .get(sb_index)
-                .and_then(|line| line.cells.get(col as usize))
-                .cloned()
+                .get_line(sb_index)
+                .and_then(|line| line.cells.get(col as usize).cloned())
                 .unwrap_or_else(Self::empty_cell)
+        } else if row >= self.rows as i32 {
+            Self::empty_cell()
         } else {
             self.backend.get_screen_cell(row as u16, col)
         }
@@ -63,11 +64,13 @@ impl TerminalState {
 
     pub fn get_line(&self, row: i32) -> Vec<Cell> {
         if row < 0 {
-            let sb_index = (-row - 1) as usize;
+            let sb_index = (-1i64 - row as i64) as usize;
             self.scrollback
-                .get(sb_index)
-                .map(|line| line.cells.clone())
+                .get_line(sb_index)
+                .map(|line| line.cells)
                 .unwrap_or_else(|| vec![Self::empty_cell(); self.cols as usize])
+        } else if row >= self.rows as i32 {
+            vec![Self::empty_cell(); self.cols as usize]
         } else {
             (0..self.cols)
                 .map(|col| self.backend.get_screen_cell(row as u16, col))
@@ -135,8 +138,8 @@ impl TerminalState {
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.backend.resize(rows, cols)?;
-        self.rows = rows;
-        self.cols = cols;
+        self.rows = self.backend.get_rows();
+        self.cols = self.backend.get_cols();
         Ok(())
     }
 
@@ -162,7 +165,7 @@ impl TerminalState {
 
     pub fn is_eol(&self, row: i32, col: u16) -> bool {
         if row < 0 {
-            let sb_index = (-row - 1) as usize;
+            let sb_index = (-1i64 - row as i64) as usize;
             if let Some(line) = self.scrollback.get_line(sb_index) {
                 for c in col as usize..line.cells.len() {
                     let ch = line.cells[c].char();
@@ -171,6 +174,8 @@ impl TerminalState {
                     }
                 }
             }
+            true
+        } else if row >= self.rows as i32 {
             true
         } else {
             self.backend.is_screen_eol(row as u16, col)

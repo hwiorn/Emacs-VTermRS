@@ -194,3 +194,89 @@ fn matrix_image_storage_limits_and_oversized_rejection() {
     assert_eq!(storage.count(), 0);
     assert_eq!(storage.total_size(), 0);
 }
+
+#[test]
+fn matrix_sixel_overflow_palette_autoselect_and_dcs_can_sub_abort() {
+    let ch = create_event_channel();
+    let mut ic = OscInterceptor::new();
+    ic.set_event_sender(ch.sender());
+
+    // 1. Sixel color definition with huge RGB (> u32::MAX / 255) must not overflow/panic
+    let huge_sixel = b"\x1bPq#0;2;999999999;999999999;999999999~\x1b\\";
+    let _ = ic.process(huge_sixel);
+    let _ = ch.drain();
+
+    // 2. Sixel `#1;2;100;0;0~` defines color 1 (pure red) AND must select color 1 per DEC spec
+    let red_sixel = b"\x1bPq\"1;1;2;6#1;2;100;0;0~\x1b\\";
+    let _ = ic.process(red_sixel);
+    let events = ch.drain();
+    let img = events
+        .iter()
+        .find_map(|e| match e {
+            TermEvent::SixelImage(img) => Some(img.clone()),
+            _ => None,
+        })
+        .expect("valid sixel should emit SixelImage event");
+    assert!(img.data.len() >= 3);
+    assert_eq!(
+        &img.data[0..3],
+        &[255, 0, 0],
+        "#1;2;100;0;0 must auto-select color 1 so pixel is red (255,0,0)"
+    );
+
+    // 3. DCS entry/param aborted by CAN (0x18) and SUB (0x1A) must return to Ground cleanly
+    let out1 = ic.process(b"\x1bP\x18AFTER_CAN");
+    assert_eq!(out1, b"AFTER_CAN", "CAN in DCS entry must abort back to Ground");
+
+    let out2 = ic.process(b"\x1bP0;1\x1aAFTER_SUB");
+    assert_eq!(out2, b"AFTER_SUB", "SUB in DCS param must abort back to Ground");
+}
+
+#[test]
+fn matrix_terminal_state_extreme_row_indices_and_cold_scrollback() {
+    use crate::backend::VtBackend;
+    use crate::terminal_state::TerminalState;
+
+    #[cfg(feature = "backend-libvtermrs")]
+    let backend: Box<dyn crate::backend::VtBackend> =
+        Box::new(crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).expect("backend"));
+    #[cfg(all(not(feature = "backend-libvtermrs"), feature = "backend-wezterm"))]
+    let backend: Box<dyn crate::backend::VtBackend> =
+        Box::new(crate::backend::wezterm::WeztermBackend::new(4, 20).expect("backend"));
+
+    let mut state = TerminalState::new(backend, 2500);
+    state.process_input(b"HELLO").expect("input");
+
+    // 1. i32::MIN must never panic with integer overflow
+    assert_eq!(state.get_cell(i32::MIN, 0).char(), ' ');
+    assert_eq!(state.get_line(i32::MIN).len(), 20);
+    assert!(state.is_eol(i32::MIN, 0));
+
+    // 2. row == 65536 (u16::MAX + 1) must NOT wrap to row 0 and return 'H'
+    assert_eq!(
+        state.get_cell(65536, 0).char(),
+        ' ',
+        "row 65536 must not truncate to u16 0"
+    );
+    assert_eq!(state.get_line(65536)[0].char(), ' ');
+    assert!(state.is_eol(65536, 0));
+
+    // 3. Cold zstd scrollback tier (> 2000 lines) must be readable via get_cell & get_line
+    for i in 0..2050usize {
+        state.push_scrollback_line(make_styled_line(i));
+    }
+    // Oldest line (index 2049, tag 0 -> starts with '한') is in the cold zstd tier
+    let oldest_row = -(2050i32);
+    let cell = state.get_cell(oldest_row, 0);
+    assert_eq!(
+        cell.char(),
+        '한',
+        "TerminalState::get_cell must read cold zstd scrollback tier"
+    );
+    let line = state.get_line(oldest_row);
+    assert_eq!(
+        line[0].char(),
+        '한',
+        "TerminalState::get_line must read cold zstd scrollback tier"
+    );
+}

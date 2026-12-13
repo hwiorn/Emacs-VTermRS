@@ -3036,20 +3036,32 @@ impl OscInterceptor {
     }
 
     fn handle_dcs_entry(&mut self, byte: u8) {
-        if byte == 0x1B {
-            self.state = ParserState::DcsEscape;
-        } else if byte == 0x9C {
-            self.handle_dcs_complete();
-            self.state = ParserState::Ground;
-        } else {
-            self.dcs_payload.push(byte);
-            self.state = ParserState::DcsParam;
+        match byte {
+            0x1B => self.state = ParserState::DcsEscape,
+            0x18 | 0x1A => {
+                // ECMA-48 CAN/SUB immediately aborts an in-progress DCS sequence
+                self.dcs_payload.clear();
+                self.state = ParserState::Ground;
+            }
+            0x9C => {
+                self.handle_dcs_complete();
+                self.state = ParserState::Ground;
+            }
+            _ => {
+                self.dcs_payload.push(byte);
+                self.state = ParserState::DcsParam;
+            }
         }
     }
 
     fn handle_dcs_param(&mut self, byte: u8) {
         match byte {
             0x1B => self.state = ParserState::DcsEscape,
+            0x18 | 0x1A => {
+                // ECMA-48 CAN/SUB immediately aborts an in-progress DCS sequence
+                self.dcs_payload.clear();
+                self.state = ParserState::Ground;
+            }
             0x9C => {
                 self.handle_dcs_complete();
                 self.state = ParserState::Ground;
@@ -3230,10 +3242,11 @@ impl OscInterceptor {
                             }
                         }
                         if params[0] == 2 && color_num < 256 {
-                            let r = (params[1] * 255 / 100).min(255) as u8;
-                            let g = (params[2] * 255 / 100).min(255) as u8;
-                            let b = (params[3] * 255 / 100).min(255) as u8;
+                            let r = (params[1].min(100) * 255 / 100) as u8;
+                            let g = (params[2].min(100) * 255 / 100) as u8;
+                            let b = (params[3].min(100) * 255 / 100) as u8;
                             palette[color_num as usize] = (r, g, b);
+                            current_color = color_num as usize;
                         }
                     } else {
                         current_color = (color_num as usize).min(255);
