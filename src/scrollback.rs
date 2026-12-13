@@ -176,6 +176,9 @@ pub(crate) fn convert_vterm_attrs(
     if a.strike() {
         attrs |= CellAttrs::STRIKE;
     }
+    if a.conceal() {
+        attrs |= CellAttrs::CONCEAL;
+    }
     attrs
 }
 

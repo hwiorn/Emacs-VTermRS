@@ -938,6 +938,8 @@ Format: \"vtermrs-<uuid>\".")
   "Active Emacs theme's 16-color ANSI palette vector, synced by `vtermrs--sync-theme-palette'.")
 
 (defvar vtermrs--custom-palette)
+(defvar vtermrs--saved-cursor-color)
+(defvar vtermrs-enable-inline-images)
 
 (defun vtermrs--get-color (index &optional args)
   "Get color string for INDEX (0..255).
@@ -3485,13 +3487,16 @@ The function receives the URL as its argument.")
           vtermrs--color-stack)))
 
 (defun vtermrs--handle-color-stack-pop (count)
-  "Pop COUNT saved palette snapshots from `vtermrs--color-stack'."
+  "Pop COUNT saved palette snapshots from `vtermrs--color-stack'.
+Restores `nil' when the saved snapshot had no custom OSC 4 overrides."
   (let ((n (max 1 (if (integerp count) count 1)))
+        (did-pop nil)
         (popped nil))
     (dotimes (_ n)
       (when vtermrs--color-stack
-        (setq popped (pop vtermrs--color-stack))))
-    (when (vectorp popped)
+        (setq popped (pop vtermrs--color-stack))
+        (setq did-pop t)))
+    (when did-pop
       (setq vtermrs--custom-palette popped))))
 
 (defun vtermrs--handle-sixel-image (width height ppm-b64)

@@ -1053,6 +1053,15 @@ impl OscInterceptor {
             }
         }
         self.sync_output = false;
+        if self.kitty_keyboard_flags.to_bits() != 0 || !self.kitty_keyboard_stack.is_empty() {
+            self.kitty_keyboard_flags = KittyKeyboardFlags::default();
+            self.kitty_keyboard_stack.clear();
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::KittyKeyboardPop(
+                    self.kitty_keyboard_flags.clone(),
+                ));
+            }
+        }
     }
 
     fn handle_unscroll(&mut self) {
@@ -1118,9 +1127,13 @@ impl OscInterceptor {
     }
 
     fn handle_kitty_keyboard_push(&mut self) {
+        const MAX_KITTY_KEYBOARD_STACK: usize = 64;
         let flags = self.csi_params.first().copied().unwrap_or(0);
         let mode = self.csi_params.get(1).copied().unwrap_or(1);
 
+        if self.kitty_keyboard_stack.len() >= MAX_KITTY_KEYBOARD_STACK {
+            self.kitty_keyboard_stack.remove(0);
+        }
         self.kitty_keyboard_stack
             .push(self.kitty_keyboard_flags.clone());
 
@@ -1145,19 +1158,21 @@ impl OscInterceptor {
                 }
             }
             3 => {
-                if !new_flags.disambiguate_escape_codes {
+                // Per Kitty keyboard protocol spec, mode 3 resets (clears) the
+                // bits that are SET in `flags` (current &= !new_flags).
+                if new_flags.disambiguate_escape_codes {
                     self.kitty_keyboard_flags.disambiguate_escape_codes = false;
                 }
-                if !new_flags.report_event_types {
+                if new_flags.report_event_types {
                     self.kitty_keyboard_flags.report_event_types = false;
                 }
-                if !new_flags.report_alternate_keys {
+                if new_flags.report_alternate_keys {
                     self.kitty_keyboard_flags.report_alternate_keys = false;
                 }
-                if !new_flags.report_all_keys_as_escape_codes {
+                if new_flags.report_all_keys_as_escape_codes {
                     self.kitty_keyboard_flags.report_all_keys_as_escape_codes = false;
                 }
-                if !new_flags.report_associated_text {
+                if new_flags.report_associated_text {
                     self.kitty_keyboard_flags.report_associated_text = false;
                 }
             }
@@ -1176,6 +1191,11 @@ impl OscInterceptor {
         for _ in 0..count {
             if let Some(flags) = self.kitty_keyboard_stack.pop() {
                 self.kitty_keyboard_flags = flags;
+            } else {
+                // Per Kitty keyboard protocol spec, popping past the bottom of
+                // the stack resets all flags to 0.
+                self.kitty_keyboard_flags = KittyKeyboardFlags::default();
+                break;
             }
         }
 
@@ -5399,5 +5419,32 @@ mod tests {
         let input = b"\x1bPq\x1b\\";
         let output = interceptor.process(input);
         assert!(!output.is_empty());
+    }
+
+    #[test]
+    fn test_kitty_keyboard_mode3_pop_underflow_cap_and_ris() {
+        let mut interceptor = OscInterceptor::new();
+        // Set flags = 3 (disambiguate | report_event_types)
+        interceptor.process(b"\x1b[>3u");
+        assert_eq!(interceptor.kitty_keyboard_flags().to_bits(), 3);
+
+        // Mode 3 with flags = 1 must clear bit 0 while keeping bit 1
+        interceptor.process(b"\x1b[>1;3u");
+        assert_eq!(interceptor.kitty_keyboard_flags().to_bits(), 2);
+
+        // Popping more than stack depth must reset flags to 0
+        interceptor.process(b"\x1b[<10u");
+        assert_eq!(interceptor.kitty_keyboard_flags().to_bits(), 0);
+
+        // Stack depth must remain bounded under flood
+        for _ in 0..100 {
+            interceptor.process(b"\x1b[>1u");
+        }
+        assert!(interceptor.kitty_keyboard_stack.len() <= 64);
+
+        // RIS (ESC c) must reset both flags and stack
+        interceptor.process(b"\x1bc");
+        assert_eq!(interceptor.kitty_keyboard_flags().to_bits(), 0);
+        assert!(interceptor.kitty_keyboard_stack.is_empty());
     }
 }

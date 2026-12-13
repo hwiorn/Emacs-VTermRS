@@ -7423,5 +7423,40 @@ across all 4 VT backends and in Server mode."
     (should (equal (upcase (plist-get face :background)) "#0000FF"))
     (should (equal (upcase (plist-get face :foreground)) "#0000FF"))))
 
+;;; 345. XTPUSHCOLORS/XTPOPCOLORS Restores Nil Custom Palette
+(ert-deftest vtermrs-ref-color-stack-pop-restores-nil-custom-palette ()
+  "Ref test: Pushing default (nil) custom palette, modifying via OSC 4, and
+popping restores vtermrs--custom-palette back to nil."
+  (with-temp-buffer
+    (setq-local vtermrs--custom-palette nil)
+    (setq-local vtermrs--color-stack nil)
+    (vtermrs--handle-color-stack-push nil)
+    (vtermrs--handle-color-changed 'palette 1 "#FF00FF")
+    (should (vectorp vtermrs--custom-palette))
+    (should (equal (aref vtermrs--custom-palette 1) "#FF00FF"))
+    (vtermrs--handle-color-stack-pop 1)
+    (should-not vtermrs--custom-palette)))
+
+;;; 346. Kitty Keyboard Mode 3 Unset, Pop Underflow & RIS Reset
+(ert-deftest vtermrs-ref-kitty-keyboard-mode3-pop-underflow-and-ris-reset ()
+  "Ref test: Kitty keyboard mode 3 clears specified bits, popping past bottom
+resets flags to 0, and RIS (ESC c) resets Kitty keyboard flags to 0."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+        ;; Push flags=3 (bits 1|2), then mode 3 with flags=1 -> clears bit 1, leaves bit 2
+        (vtermrs--write-input term "\033[>3u")
+        (should (= (vtermrs--get-kitty-keyboard-flags term) 3))
+        (vtermrs--write-input term "\033[>1;3u")
+        (should (= (vtermrs--get-kitty-keyboard-flags term) 2))
+        ;; Pop past bottom -> resets to 0
+        (vtermrs--write-input term "\033[<9u")
+        (should (= (vtermrs--get-kitty-keyboard-flags term) 0))
+        ;; Push flags=5, then RIS (ESC c) -> resets to 0
+        (vtermrs--write-input term "\033[>5u")
+        (should (= (vtermrs--get-kitty-keyboard-flags term) 5))
+        (vtermrs--write-input term "\033c")
+        (should (= (vtermrs--get-kitty-keyboard-flags term) 0))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
