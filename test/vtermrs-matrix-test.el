@@ -713,5 +713,23 @@ and corrupting the next terminal row."
         (should (equal (string-trim-right (nth 0 lines)) "NEW0"))
         (should (equal (string-trim-right (nth 1 lines)) "BBBBBBBBBB"))))))
 
+;;; ============================================================
+;;; Matrix 20: Row-Diff Must Preserve Non-Vtermrs External Overlays
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-row-diff-preserves-external-overlays ()
+  "Matrix: row-diff line updates must only remove 'vtermrs overlays and
+must preserve external user/package overlays (isearch, hl-line, avy, etc.)."
+  (with-temp-buffer
+    (let ((term (vtermrs--new 4 20 100 nil nil nil nil nil)))
+      (vtermrs--write-input term "hello\r\nworld")
+      (vtermrs--redraw-diff term)
+      (let ((ext-ov (make-overlay (point-min) (+ (point-min) 3))))
+        (overlay-put ext-ov 'vtermrs-test-external t)
+        (vtermrs--write-input term "\x1b[1;1H\x1b[Khello2")
+        (vtermrs--redraw-diff term)
+        (should (cl-some (lambda (ov) (overlay-get ov 'vtermrs-test-external))
+                         (overlays-in (point-min) (point-max))))))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here

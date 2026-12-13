@@ -798,7 +798,8 @@ impl BatchRenderer {
             let mut col = 0;
             while col < max_col {
                 let cell = &cells[col];
-                if cell.width == 0 {
+                let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+                if !is_jamo && cell.width == 0 {
                     col += 1;
                     continue;
                 }
@@ -1044,7 +1045,8 @@ impl BatchRenderer {
             while col < row_cells.len() && col < cols as usize {
                 let cell = &row_cells[col];
 
-                if cell.width == 0 {
+                let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+                if !is_jamo && cell.width == 0 {
                     col += 1;
                     continue;
                 }
@@ -1094,7 +1096,7 @@ impl BatchRenderer {
                 ));
             }
 
-            if row_idx < rows as usize - 1 {
+            if row_idx < (rows as usize).saturating_sub(1) {
                 text.push('\n');
                 char_pos += 1;
             }
@@ -1257,8 +1259,9 @@ impl BatchRenderer {
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
-            // Skip continuation cells: width=0 only
-            if cell.width == 0 {
+            // Skip continuation cells: width=0 only (preserve NFD Hangul jamo)
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+            if !is_jamo && cell.width == 0 {
                 col += 1;
                 continue;
             }
@@ -1464,7 +1467,8 @@ impl BatchRenderer {
             let mut col = 0usize;
                 while col < target_col {
                 let cell = &row_cells[col];
-                if cell.width == 0 {
+                let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+                if !is_jamo && cell.width == 0 {
                     col += 1;
                     continue;
                 }
@@ -1549,8 +1553,9 @@ impl BatchRenderer {
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
-            // Skip continuation cells: width=0 only
-            if cell.width == 0 {
+            // Skip continuation cells: width=0 only (preserve NFD Hangul jamo)
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+            if !is_jamo && cell.width == 0 {
                 col += 1;
                 continue;
             }
@@ -2319,6 +2324,8 @@ impl BatchRenderer {
             return Ok(());
         }
 
+        let vtermrs_sym = env.intern("vtermrs")?;
+        let face_sym = env.intern("face")?;
         let mut current_line: Option<i64> = None;
         for (row, row_hash) in &changed_rows {
             let linenr = self.row_to_linenr(*row);
@@ -2326,26 +2333,37 @@ impl BatchRenderer {
 
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end = env.call("line-end-position", [])?;
-            env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+            env.call(
+                "remove-overlays",
+                [
+                    line_start.into_lisp(env)?,
+                    line_end,
+                    vtermrs_sym,
+                    true.into_lisp(env)?,
+                ],
+            )?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
             env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
+            let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
 
             for (start, end, face_str) in &row_hash.spans {
-                if !face_str.is_empty() {
-                    let span_start = line_start + *start as i64;
-                    let span_end = line_start + *end as i64;
-                    let face = self.parse_face_string(env, face_str)?;
-                    if face.is_not_nil() {
-                        let overlay = env.call(
-                            "make-overlay",
-                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                        )?;
-                        env.call("overlay-put", [overlay, env.intern("face")?, face])?;
-                        env.call(
-                            "overlay-put",
-                            [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
-                        )?;
+                if !face_str.is_empty() && end > start {
+                    let span_start = (line_start + *start as i64).min(new_line_end);
+                    let span_end = (line_start + *end as i64).min(new_line_end);
+                    if span_end > span_start {
+                        let face = self.parse_face_string(env, face_str)?;
+                        if face.is_not_nil() {
+                            let overlay = env.call(
+                                "make-overlay",
+                                [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                            )?;
+                            env.call("overlay-put", [overlay, face_sym, face])?;
+                            env.call(
+                                "overlay-put",
+                                [overlay, vtermrs_sym, true.into_lisp(env)?],
+                            )?;
+                        }
                     }
                 }
             }
