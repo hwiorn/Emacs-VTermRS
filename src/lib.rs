@@ -2359,11 +2359,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         let scrollback = term.scrollback.read();
-        if renderer.is_alt_screen() && damage.is_full_redraw {
-            renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
-        } else {
-            renderer.render_diff_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
-        }
+        renderer.render_diff_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
 
         backend.clear_damage();
         backend.clear_invalidated();
@@ -2473,16 +2469,12 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         let scrollback = term.scrollback.read();
-        if renderer.is_alt_screen() && damage.is_full_redraw {
-            renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
-        } else {
-            renderer.render_char_diff_and_flush_with_scrollback(
-                env,
-                &*backend,
-                &scrollback,
-                &damage,
-            )?;
-        }
+        renderer.render_char_diff_and_flush_with_scrollback(
+            env,
+            &*backend,
+            &scrollback,
+            &damage,
+        )?;
 
         backend.clear_damage();
         backend.clear_invalidated();

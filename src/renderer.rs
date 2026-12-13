@@ -78,7 +78,7 @@ pub fn set_ansi_palette(colors: [String; 16]) {
 pub struct PrerenderedFrame {
     /// Full text content of the frame
     pub text: String,
-    /// Face spans: (start_byte, end_byte, face_spec)
+    /// Face spans: (start_char, end_char, face_spec)
     /// face_spec is a string like ":foreground \"#FF0000\" :weight bold"
     pub spans: Vec<(usize, usize, String)>,
     /// Cursor position (row, col)
@@ -499,7 +499,17 @@ impl BatchRenderer {
     ) -> Result<()> {
         if self.alt_screen {
             if self.needs_full_rebuild {
-                self.apply_prerendered_frame(env, backend)?;
+                // Prepare a clean empty buffer skeleton for diff renderers
+                // (row-diff / char-diff) so they render alt-screen once via
+                // their own overlay pipeline without double-rendering or
+                // leaving stale text-properties underneath overlays.
+                env.call("erase-buffer", [])?;
+                env.call("remove-overlays", [])?;
+                let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
+                if !empty_lines.is_empty() {
+                    env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
+                }
+                self.linenum = height;
                 self.needs_full_rebuild = false;
                 self.prev_rows.clear();
             }
@@ -1027,25 +1037,16 @@ impl BatchRenderer {
         env.call("remove-overlays", [])?;
         env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
 
-        // Convert UTF-8 byte offsets from prerender_frame into 1-based Emacs character positions.
-        let mut byte_to_char = vec![0usize; frame.text.len() + 1];
-        let mut char_idx = 0usize;
-        for (b_idx, ch) in frame.text.char_indices() {
-            byte_to_char[b_idx] = char_idx;
-            char_idx += 1;
-            let end_b = b_idx + ch.len_utf8();
-            if end_b <= frame.text.len() {
-                byte_to_char[end_b] = char_idx;
-            }
-        }
-
+        // prerender_frame emits 0-based character offsets; convert directly to
+        // 1-based Emacs buffer positions (O(1) per span, safe for CJK/emoji).
+        let total_chars = frame.text.chars().count();
         let face_sym = env.intern("face")?;
         for (start, end, face_str) in &frame.spans {
             if !face_str.is_empty() {
                 let face = self.parse_face_string(env, face_str)?;
                 if face.is_not_nil() {
-                    let c_start = byte_to_char[(*start).min(frame.text.len())];
-                    let c_end = byte_to_char[(*end).min(frame.text.len())];
+                    let c_start = (*start).min(total_chars);
+                    let c_end = (*end).min(total_chars);
                     if c_end > c_start {
                         let start_pos = (c_start + 1) as i64;
                         let end_pos = (c_end + 1) as i64;
@@ -1064,7 +1065,7 @@ impl BatchRenderer {
         }
 
         let cursor = backend.get_cursor();
-        self.adjust_cursor(env, backend, cursor)?;
+        self.park_cursor_or_adjust(env, backend, cursor, false, 1)?;
 
         Ok(())
     }
@@ -1958,12 +1959,19 @@ impl BatchRenderer {
     ) -> String {
         let mut parts = Vec::new();
 
-        if let Some(fg_str) = Self::color_to_string_static(fg) {
+        let color_token = |color: &Color| -> Option<String> {
+            match color {
+                Color::Indexed(idx) => Some(format!("idx:{}", idx)),
+                _ => Self::color_to_string_static(color),
+            }
+        };
+
+        if let Some(fg_str) = color_token(fg) {
             parts.push(format!(":foreground \"{}\"", fg_str));
         } else if attrs.contains(CellAttrs::DIM) {
             parts.push(":foreground \"#808080\"".to_string());
         }
-        if let Some(bg_str) = Self::color_to_string_static(bg) {
+        if let Some(bg_str) = color_token(bg) {
             parts.push(format!(":background \"{}\"", bg_str));
         }
         if attrs.contains(CellAttrs::BOLD) {
@@ -1992,19 +2000,26 @@ impl BatchRenderer {
                 UnderlineStyle::Dashed => "dashes",
             };
 
+            let ul_color_token = |color: &Color| -> Option<String> {
+                match color {
+                    Color::Indexed(idx) => Some(format!("idx:{}", idx)),
+                    _ => Self::color_to_string_static(color),
+                }
+            };
+
             match (style_str, underline_color) {
                 ("", _) => {}
                 ("line", None) => parts.push(":underline t".to_string()),
                 (s, None) => parts.push(format!(":underline (:style {})", s)),
                 ("line", Some(color)) => {
-                    if let Some(color_str) = Self::color_to_string_static(color) {
+                    if let Some(color_str) = ul_color_token(color) {
                         parts.push(format!(":underline (:color \"{}\")", color_str));
                     } else {
                         parts.push(":underline t".to_string());
                     }
                 }
                 (s, Some(color)) => {
-                    if let Some(color_str) = Self::color_to_string_static(color) {
+                    if let Some(color_str) = ul_color_token(color) {
                         parts.push(format!(
                             ":underline (:color \"{}\" :style {})",
                             color_str, s
@@ -2197,90 +2212,8 @@ impl BatchRenderer {
         &self,
         cells: &[Cell],
     ) -> (String, Vec<(usize, usize, String)>) {
-        let mut content = String::with_capacity(cells.len());
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
-
-        let mut col = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut last_underline_style = UnderlineStyle::None;
-        let mut last_underline_color: Option<Color> = None;
-        let mut first_cell = true;
-
-        while col < cells.len() {
-            let cell = &cells[col];
-
-            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
-            // Otherwise, use the cell's width (skipping continuation cells).
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-
-            if !is_jamo && cell.width == 0 {
-                col += 1;
-                continue;
-            }
-
-            if !first_cell
-                && (cell.fg != last_fg
-                    || cell.bg != last_bg
-                    || cell.attrs != last_attrs
-                    || cell.underline_style != last_underline_style
-                    || cell.underline_color != last_underline_color)
-            {
-                let face_str = Self::build_face_string_with_underline(
-                    &last_fg,
-                    &last_bg,
-                    &last_attrs,
-                    &last_underline_style,
-                    &last_underline_color,
-                );
-                if !face_str.is_empty() && content.len() > span_start {
-                    spans.push((span_start, content.len(), face_str));
-                }
-                span_start = content.len();
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            last_underline_style = cell.underline_style;
-            last_underline_color = cell.underline_color.clone();
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                content.push(' ');
-            } else {
-                for i in 0..cell.char_count as usize {
-                    if cell.chars[i] != '\0' {
-                        content.push(cell.chars[i]);
-                    }
-                }
-            }
-
-            let step = if is_jamo {
-                1
-            } else {
-                cell.width.max(1) as usize
-            };
-            col += step;
-        }
-
-        let face_str = Self::build_face_string_with_underline(
-            &last_fg,
-            &last_bg,
-            &last_attrs,
-            &last_underline_style,
-            &last_underline_color,
-        );
-        if !face_str.is_empty() && content.len() > span_start {
-            spans.push((span_start, content.len(), face_str));
-        }
-
-        // Final NFC normalization to handle any remaining NFD characters from backends
-        let normalized_content: String = content.nfc().collect();
-
-        (normalized_content.trim_end().to_string(), spans)
+        let row_hash = Self::render_cells_to_hash_static(cells);
+        (row_hash.content, row_hash.spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
@@ -2315,7 +2248,7 @@ impl BatchRenderer {
             }
 
             text.push_str(&row_hash.content);
-            pos += row_hash.content.len();
+            pos += row_hash.content.chars().count();
 
             if row_idx < rows as usize - 1 {
                 text.push('\n');
@@ -2416,7 +2349,11 @@ impl BatchRenderer {
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
             env.call("remove-overlays", [])?;
-            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+            let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
+            if !empty_lines.is_empty() {
+                env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
+            }
+            self.prev_rows.clear();
             self.initialized = true;
         }
 
@@ -2532,8 +2469,17 @@ impl BatchRenderer {
                                 let val = next_tok
                                     .trim_end_matches(')')
                                     .trim_matches('"');
+                                let color_val = if let Some(idx_str) = val.strip_prefix("idx:") {
+                                    if let Ok(idx) = idx_str.parse::<i64>() {
+                                        env.call("vtermrs--get-color", [idx.into_lisp(env)?])?
+                                    } else {
+                                        val.into_lisp(env)?
+                                    }
+                                } else {
+                                    val.into_lisp(env)?
+                                };
                                 ul_props.push(env.intern(":color")?);
-                                ul_props.push(val.into_lisp(env)?);
+                                ul_props.push(color_val);
                                 j += 2;
                                 if next_tok.ends_with(')') {
                                     break;
@@ -2829,20 +2775,29 @@ impl BatchRenderer {
         let saved_point: i64 = env.call("point", [])?.into_rust()?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
+        let mut force_full = false;
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
             env.call("remove-overlays", [])?;
-            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+            let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
+            if !empty_lines.is_empty() {
+                env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
+            }
+            self.prev_rows.clear();
             self.initialized = true;
+            force_full = true;
         }
 
         self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
 
         let rows = backend.get_rows();
-        let start_row = damage.start_row.min(rows) as i32;
-        let end_row = damage.end_row.min(rows) as i32;
+        let (start_row, end_row) = if force_full || damage.is_full_redraw || self.prev_rows.is_empty() {
+            (0i32, rows as i32)
+        } else {
+            (damage.start_row.min(rows) as i32, damage.end_row.min(rows) as i32)
+        };
 
         if self.prev_rows.len() != rows as usize {
             self.prev_rows.resize(rows as usize, None);

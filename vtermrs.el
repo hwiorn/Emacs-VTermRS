@@ -934,27 +934,41 @@ Format: \"vtermrs-<uuid>\".")
    "#5F5FFF" "#FF5FFF" "#5FFFFF" "#FFFFFF"]
   "16-color palette for vtermrs.")
 
+(defvar vtermrs--theme-palette nil
+  "Active Emacs theme's 16-color ANSI palette vector, synced by `vtermrs--sync-theme-palette'.")
+
+(defvar vtermrs--custom-palette)
+
 (defun vtermrs--get-color (index &optional args)
-  "Get color string for INDEX.
+  "Get color string for INDEX (0..255).
+Consults buffer-local OSC 4 overrides (`vtermrs--custom-palette') first,
+then the active theme palette (`vtermrs--theme-palette') for indices 0..15,
+falling back to `vtermrs--color-palette' and the xterm 256-color cube/grayscale.
 ARGS is ignored (for compatibility)."
   (ignore args)
-  (cond
-   ((< index 16)
-    (aref vtermrs--color-palette index))
-   ((< index 232)
-    ;; 216 color cube (6x6x6)
-    (let* ((idx (- index 16))
-           (r (/ idx 36))
-           (g (/ (mod idx 36) 6))
-           (b (mod idx 6)))
-      (format "#%02X%02X%02X"
-              (if (= r 0) 0 (+ 55 (* r 40)))
-              (if (= g 0) 0 (+ 55 (* g 40)))
-              (if (= b 0) 0 (+ 55 (* b 40))))))
-   (t
-    ;; 24 grayscale
-    (let ((gray (+ 8 (* (- index 232) 10))))
-      (format "#%02X%02X%02X" gray gray gray)))))
+  (or (and (vectorp vtermrs--custom-palette)
+           (integerp index) (>= index 0) (< index (length vtermrs--custom-palette))
+           (aref vtermrs--custom-palette index))
+      (cond
+       ((< index 16)
+        (or (and (vectorp vtermrs--theme-palette)
+                 (= (length vtermrs--theme-palette) 16)
+                 (aref vtermrs--theme-palette index))
+            (aref vtermrs--color-palette index)))
+       ((< index 232)
+        ;; 216 color cube (6x6x6)
+        (let* ((idx (- index 16))
+               (r (/ idx 36))
+               (g (/ (mod idx 36) 6))
+               (b (mod idx 6)))
+          (format "#%02X%02X%02X"
+                  (if (= r 0) 0 (+ 55 (* r 40)))
+                  (if (= g 0) 0 (+ 55 (* g 40)))
+                  (if (= b 0) 0 (+ 55 (* b 40))))))
+       (t
+        ;; 24 grayscale
+        (let ((gray (+ 8 (* (- index 232) 10))))
+          (format "#%02X%02X%02X" gray gray gray))))))
 
 ;;; ============================================================
 ;;; Functions called by Rust module
@@ -2646,30 +2660,35 @@ Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
       (_ nil))))
 
 (defun vtermrs--indexed-color-to-hex (index)
-  "Convert terminal color INDEX (0..255) to hex color string, or nil if out of range."
+  "Convert terminal color INDEX (0..255) to hex color string, or nil if out of range.
+Honors buffer-local OSC 4 overrides (`vtermrs--custom-palette') when set,
+otherwise falls back to the standard xterm 256-color palette."
   (when (and (integerp index) (>= index 0) (< index 256))
-    (cond
-     ;; Standard 16 colors
-     ((< index 8)
-      (nth index '("#000000" "#cd0000" "#00cd00" "#cdcd00"
-                   "#0000ee" "#cd00cd" "#00cdcd" "#e5e5e5")))
-     ((< index 16)
-      (nth (- index 8) '("#7f7f7f" "#ff0000" "#00ff00" "#ffff00"
-                         "#5c5cff" "#ff00ff" "#00ffff" "#ffffff")))
-     ;; 216 color cube (16-231)
-     ((< index 232)
-      (let* ((n (- index 16))
-             (b (% n 6))
-             (g (% (/ n 6) 6))
-             (r (/ n 36)))
-        (format "#%02x%02x%02x"
-                (if (= r 0) 0 (+ 55 (* r 40)))
-                (if (= g 0) 0 (+ 55 (* g 40)))
-                (if (= b 0) 0 (+ 55 (* b 40))))))
-     ;; Grayscale (232-255)
-     (t
-      (let ((gray (+ 8 (* (- index 232) 10))))
-        (format "#%02x%02x%02x" gray gray gray))))))
+    (or (and (vectorp vtermrs--custom-palette)
+             (< index (length vtermrs--custom-palette))
+             (aref vtermrs--custom-palette index))
+        (cond
+         ;; Standard 16 colors
+         ((< index 8)
+          (nth index '("#000000" "#cd0000" "#00cd00" "#cdcd00"
+                       "#0000ee" "#cd00cd" "#00cdcd" "#e5e5e5")))
+         ((< index 16)
+          (nth (- index 8) '("#7f7f7f" "#ff0000" "#00ff00" "#ffff00"
+                             "#5c5cff" "#ff00ff" "#00ffff" "#ffffff")))
+         ;; 216 color cube (16-231)
+         ((< index 232)
+          (let* ((n (- index 16))
+                 (b (% n 6))
+                 (g (% (/ n 6) 6))
+                 (r (/ n 36)))
+            (format "#%02x%02x%02x"
+                    (if (= r 0) 0 (+ 55 (* r 40)))
+                    (if (= g 0) 0 (+ 55 (* g 40)))
+                    (if (= b 0) 0 (+ 55 (* b 40))))))
+         ;; Grayscale (232-255)
+         (t
+          (let ((gray (+ 8 (* (- index 232) 10))))
+            (format "#%02x%02x%02x" gray gray gray)))))))
 
 (defun vtermrs--server-cell-to-face (cell)
   "Convert server CELL to Emacs face properties.
@@ -2686,6 +2705,8 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
      ((eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
       (push '(:weight bold) face-props))
      ((eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t)
+      (unless (cl-some (lambda (p) (eq (car p) :foreground)) face-props)
+        (push '(:foreground "#808080") face-props))
       (push '(:weight light) face-props)))
     (when (eq (or (cdr (assoc 'I attrs)) (cdr (assoc 'italic attrs))) t)
       (push '(:slant italic) face-props))
@@ -3600,6 +3621,9 @@ Strips control characters and avoids ugly empty-title buffer names."
 (defvar-local vtermrs--cursor-color nil
   "Terminal cursor color.")
 
+(defvar-local vtermrs--saved-cursor-color nil
+  "Original frame cursor color saved before OSC 12 overrides it.")
+
 (defvar-local vtermrs--fg-remap-cookie nil
   "Face-remap cookie for OSC 10 foreground color.")
 
@@ -3636,8 +3660,15 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
                (face-remap-add-relative 'default :background color))))
       ('cursor
        (setq vtermrs--cursor-color color)
-       (when color
-         (set-cursor-color color))))))
+       (if color
+           (progn
+             (unless vtermrs--saved-cursor-color
+               (setq vtermrs--saved-cursor-color
+                     (frame-parameter nil 'cursor-color)))
+             (set-cursor-color color))
+         (when (stringp vtermrs--saved-cursor-color)
+           (set-cursor-color vtermrs--saved-cursor-color)
+           (setq vtermrs--saved-cursor-color nil)))))))
 
 (defun vtermrs--color-to-hex (color)
   "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid."
@@ -3651,37 +3682,38 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
                 (/ (nth 2 rgb) 256))))))
 
 (defun vtermrs--sync-theme-palette ()
-  "Sync the active Emacs theme's ANSI 16-color palette to the Rust renderer.
+  "Sync the active Emacs theme's ANSI 16-color palette to Elisp and Rust renderers.
 Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
-  (when (fboundp 'vtermrs--set-ansi-palette)
-    (let* ((normal-faces
-            '((vterm-color-black ansi-color-black "#2B2B2B")
-              (vterm-color-red ansi-color-red "#CC6666")
-              (vterm-color-green ansi-color-green "#B5BD68")
-              (vterm-color-yellow ansi-color-yellow "#F0C674")
-              (vterm-color-blue ansi-color-blue "#81A2BE")
-              (vterm-color-magenta ansi-color-magenta "#B294BB")
-              (vterm-color-cyan ansi-color-cyan "#8ABEB7")
-              (vterm-color-white ansi-color-white "#C5C8C6")))
-           (bright-faces
-            '((vterm-color-bright-black ansi-color-bright-black "#666666")
-              (vterm-color-bright-red ansi-color-bright-red "#D54E53")
-              (vterm-color-bright-green ansi-color-bright-green "#B9CA4A")
-              (vterm-color-bright-yellow ansi-color-bright-yellow "#E7C547")
-              (vterm-color-bright-blue ansi-color-bright-blue "#7AA6DA")
-              (vterm-color-bright-magenta ansi-color-bright-magenta "#C397D8")
-              (vterm-color-bright-cyan ansi-color-bright-cyan "#70C0B1")
-              (vterm-color-bright-white ansi-color-bright-white "#EAEAEA")))
-           (resolve
-            (lambda (spec)
-              (let ((f1 (nth 0 spec))
-                    (f2 (nth 1 spec))
-                    (fallback (nth 2 spec)))
-                (or (and (facep f1) (vtermrs--color-to-hex (face-foreground f1 nil t)))
-                    (and (facep f2) (vtermrs--color-to-hex (face-foreground f2 nil t)))
-                    fallback))))
-           (palette (append (mapcar resolve normal-faces)
-                            (mapcar resolve bright-faces))))
+  (let* ((normal-faces
+          '((vterm-color-black ansi-color-black "#2B2B2B")
+            (vterm-color-red ansi-color-red "#CC6666")
+            (vterm-color-green ansi-color-green "#B5BD68")
+            (vterm-color-yellow ansi-color-yellow "#F0C674")
+            (vterm-color-blue ansi-color-blue "#81A2BE")
+            (vterm-color-magenta ansi-color-magenta "#B294BB")
+            (vterm-color-cyan ansi-color-cyan "#8ABEB7")
+            (vterm-color-white ansi-color-white "#C5C8C6")))
+         (bright-faces
+          '((vterm-color-bright-black ansi-color-bright-black "#666666")
+            (vterm-color-bright-red ansi-color-bright-red "#D54E53")
+            (vterm-color-bright-green ansi-color-bright-green "#B9CA4A")
+            (vterm-color-bright-yellow ansi-color-bright-yellow "#E7C547")
+            (vterm-color-bright-blue ansi-color-bright-blue "#7AA6DA")
+            (vterm-color-bright-magenta ansi-color-bright-magenta "#C397D8")
+            (vterm-color-bright-cyan ansi-color-bright-cyan "#70C0B1")
+            (vterm-color-bright-white ansi-color-bright-white "#EAEAEA")))
+         (resolve
+          (lambda (spec)
+            (let ((f1 (nth 0 spec))
+                  (f2 (nth 1 spec))
+                  (fallback (nth 2 spec)))
+              (or (and (facep f1) (vtermrs--color-to-hex (face-foreground f1 nil t)))
+                  (and (facep f2) (vtermrs--color-to-hex (face-foreground f2 nil t)))
+                  fallback))))
+         (palette (append (mapcar resolve normal-faces)
+                          (mapcar resolve bright-faces))))
+    (setq vtermrs--theme-palette (vconcat palette))
+    (when (fboundp 'vtermrs--set-ansi-palette)
       (vtermrs--set-ansi-palette palette))))
 
 (defun vtermrs--handle-kitty-keyboard-query ()

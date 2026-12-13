@@ -6991,5 +6991,150 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should (= (length font-log) 1))
         (should (= (length wt-log) 1))))))
 
+;;; 326. Alt-Screen Non-ASCII (Korean/Box-Drawing/Emoji) Face Span Char-Offset Alignment
+(ert-deftest vtermrs-ref-altscreen-nonascii-face-span-alignment ()
+  "Ref test: Alt-screen prerendered frame uses char offsets so CJK/Korean/box-drawing/emoji
+never shift or drop face spans on the same row or subsequent rows."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil)))
+          ;; Enter alt-screen, draw multi-byte Korean + box-drawing on row 1,
+          ;; then colored ASCII/Korean spans on rows 1 and 2.
+          (vtermrs--write-input
+           term
+           (concat "\033[?1049h\033[H"
+                   "┌─한글─┐ \033[38;2;255;0;0mRED1\033[0m\r\n"
+                   "🚀테스트 \033[38;2;0;255;0mGRN2\033[0m"))
+          (vtermrs--update term)
+          ;; Verify buffer face properties land on exact "RED1" and "GRN2" characters
+          (goto-char (point-min))
+          (should (search-forward "RED1" nil t))
+          (let ((face1 (get-text-property (match-beginning 0) 'face)))
+            (should face1)
+            (should (equal (plist-get face1 :foreground) "#FF0000")))
+          (goto-char (point-min))
+          (should (search-forward "GRN2" nil t))
+          (let ((face2 (get-text-property (match-beginning 0) 'face)))
+            (should face2)
+            (should (equal (plist-get face2 :foreground) "#00FF00")))
+          ;; Also verify vtermrs--get-prerendered-frame spans slice exact text via char offsets
+          (let* ((frame (vtermrs--get-prerendered-frame term))
+                 (text (nth 0 frame))
+                 (spans (nth 1 frame))
+                 (matched-red nil)
+                 (matched-grn nil))
+            (dotimes (i (length spans))
+              (let* ((sp (aref spans i))
+                     (s (aref sp 0))
+                     (e (aref sp 1))
+                     (f (aref sp 2))
+                     (sub (substring text s e)))
+                (when (and (string= sub "RED1") (string-match-p "#FF0000" f))
+                  (setq matched-red t))
+                (when (and (string= sub "GRN2") (string-match-p "#00FF00" f))
+                  (setq matched-grn t))))
+            (should matched-red)
+            (should matched-grn)))))))
+
+;;; 327. Diff Renderers (row-diff / char-diff) Alt-Screen Single Clean Pass (No Stale Text-Props)
+(ert-deftest vtermrs-ref-diff-renderers-altscreen-no-stale-text-props ()
+  "Ref test: row-diff and char-diff render alt-screen cleanly via overlays without
+leaving stale text-property faces underneath from apply_prerendered_frame."
+  (dolist (mode '(row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil)))
+          (vtermrs--write-input
+           term
+           (concat "\033[?1049h\033[H"
+                   "한글│\033[38;2;18;52;86mBLUE\033[0m"))
+          (if (eq mode 'row-diff)
+              (vtermrs--redraw-diff term)
+            (vtermrs--redraw-char-diff term))
+          (goto-char (point-min))
+          (should (search-forward "BLUE" nil t))
+          (let* ((pos (match-beginning 0))
+                 (tp-face (get-text-property pos 'face))
+                 (ov-faces (delq nil (mapcar (lambda (ov) (overlay-get ov 'face))
+                                             (overlays-at pos)))))
+            ;; No stale text-property face underneath overlays
+            (should-not tp-face)
+            ;; Overlay face carries exact RGB color
+            (should (cl-some (lambda (f) (equal (plist-get f :foreground) "#123456"))
+                             ov-faces))))))))
+
+;;; 328. Dynamic Palette Parity: OSC 4 & Theme Sync in vtermrs--get-color & Underline Color
+(ert-deftest vtermrs-ref-palette-parity-osc4-theme-and-underline ()
+  "Ref test: vtermrs--get-color and vtermrs--indexed-color-to-hex honor OSC 4 overrides
+and vtermrs--theme-palette, and alt-screen indexed fg + underline colors resolve dynamically."
+  (let ((vtermrs-backend 'wezterm)
+        (saved-theme vtermrs--theme-palette))
+    (unwind-protect
+        (with-temp-buffer
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil)))
+            (setq vtermrs--term term)
+            ;; 1. Theme palette takes precedence over hardcoded fallback
+            (setq vtermrs--theme-palette
+                  (vector "#111111" "#AA0011" "#00AA22" "#AAAA00"
+                          "#0000AA" "#AA00AA" "#00AAAA" "#CCCCCC"
+                          "#555555" "#FF1122" "#11FF22" "#FFFF22"
+                          "#2222FF" "#FF22FF" "#22FFFF" "#FFFFFF"))
+            (should (equal (vtermrs--get-color 1) "#AA0011"))
+            ;; 2. Buffer-local OSC 4 override takes precedence over theme & server defaults
+            (vtermrs--handle-color-changed 'palette 1 "#DEADB0")
+            (should (equal (vtermrs--get-color 1) "#DEADB0"))
+            (should (equal (vtermrs--indexed-color-to-hex 1) "#DEADB0"))
+            ;; 3. Alt-screen indexed fg + indexed underline color resolve via vtermrs--get-color
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "shell-ready\r\n")
+              (vtermrs--update term)
+              (vtermrs--write-input
+               term
+               "\033[?1049h\033[H\033[31;4:3;58:5:1mUL_IDX\033[0m")
+              (vtermrs--update term))
+            (goto-char (point-min))
+            (should (search-forward "UL_IDX" nil t))
+            (let ((face (get-text-property (match-beginning 0) 'face)))
+              (should (equal (plist-get face :foreground) "#DEADB0"))
+              (let ((ul (plist-get face :underline)))
+                (should (listp ul))
+                (should (equal (plist-get ul :color) "#DEADB0"))
+                (should (eq (plist-get ul :style) 'wave))))))
+      (setq vtermrs--theme-palette saved-theme))))
+
+;;; 329. Server Mode Dim Fallback & Custom Palette Parity
+(ert-deftest vtermrs-ref-server-cell-dim-fallback-and-palette ()
+  "Ref test: Server mode vtermrs--server-cell-to-face provides #808080 dim fallback
+when fg is omitted, matching Direct mode."
+  (with-temp-buffer
+    (let ((face-dim (vtermrs--server-cell-to-face '((a . ((D . t))))))
+          (face-dim-fg (vtermrs--server-cell-to-face
+                        '((f . ((t . "R") (r . 10) (g . 20) (b . 30)))
+                          (a . ((D . t)))))))
+      (should (eq (plist-get face-dim :weight) 'light))
+      (should (equal (plist-get face-dim :foreground) "#808080"))
+      (should (eq (plist-get face-dim-fg :weight) 'light))
+      (should (equal (plist-get face-dim-fg :foreground) "#0a141e")))))
+
+;;; 330. OSC 12 / OSC 112 Cursor Color Save & Restore
+(ert-deftest vtermrs-ref-osc12-osc112-cursor-color-restore ()
+  "Ref test: OSC 12 saves the original frame cursor color and OSC 112 (empty/nil) restores it."
+  (let ((applied-colors nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'frame-parameter)
+                 (lambda (_frame param)
+                   (if (eq param 'cursor-color) "#ABCDEF" nil)))
+                ((symbol-function 'set-cursor-color)
+                 (lambda (c) (push c applied-colors))))
+        (vtermrs--handle-color-changed 'cursor nil "#FF00AA")
+        (should (equal vtermrs--cursor-color "#FF00AA"))
+        (should (equal vtermrs--saved-cursor-color "#ABCDEF"))
+        (vtermrs--handle-color-changed 'cursor nil "")
+        (should-not vtermrs--cursor-color)
+        (should-not vtermrs--saved-cursor-color)
+        (should (equal (nreverse applied-colors) '("#FF00AA" "#ABCDEF")))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
