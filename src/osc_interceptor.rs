@@ -923,10 +923,11 @@ impl OscInterceptor {
         let has_question = self.csi_intermediate.first() == Some(&b'?');
         let has_gt = self.csi_intermediate.first() == Some(&b'>');
         let has_lt = self.csi_intermediate.first() == Some(&b'<');
+        let has_eq = self.csi_intermediate.first() == Some(&b'=');
 
-        match (final_byte, has_question, has_gt, has_lt) {
+        match (final_byte, has_question, has_gt, has_lt, has_eq) {
             // DEC private modes: CSI ? Ps h/l (mouse modes, etc.)
-            (b'h', true, false, false) | (b'l', true, false, false) => {
+            (b'h', true, false, false, false) | (b'l', true, false, false, false) => {
                 let enable = final_byte == b'h';
                 let modes: Vec<u32> = self.csi_params.clone();
                 for mode in modes {
@@ -936,22 +937,27 @@ impl OscInterceptor {
             }
             // Kitty keyboard protocol:
             // CSI ? u → Query current flags
-            (b'u', true, false, false) => {
+            (b'u', true, false, false, false) => {
                 self.handle_kitty_keyboard_query();
                 true
             }
-            // CSI > flags u → Push keyboard mode with flags
-            (b'u', false, true, false) => {
+            // CSI > flags ; mode u → Push keyboard mode with flags
+            (b'u', false, true, false, false) => {
                 self.handle_kitty_keyboard_push();
                 true
             }
+            // CSI = flags ; mode u → Set/update current flags without pushing
+            (b'u', false, false, false, true) => {
+                self.handle_kitty_keyboard_set();
+                true
+            }
             // CSI < count u → Pop keyboard mode (count times)
-            (b'u', false, false, true) => {
+            (b'u', false, false, true, false) => {
                 self.handle_kitty_keyboard_pop();
                 true
             }
             // DECSCUSR - Set cursor style (CSI Ps SP q)
-            (b'q', false, false, false) if self.csi_raw.ends_with(b" ") => {
+            (b'q', false, false, false, false) if self.csi_raw.ends_with(b" ") => {
                 let ps = self.csi_params.first().copied().unwrap_or(0);
                 let shape = match ps {
                     0 => CursorShape::Default,
@@ -966,31 +972,31 @@ impl OscInterceptor {
                 false
             }
             // CSI 3 J - Erase saved scrollback lines (xterm / `clear` command)
-            (b'J', false, false, false) if self.csi_params.contains(&3) => {
+            (b'J', false, false, false, false) if self.csi_params.contains(&3) => {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ScrollbackClear);
                 }
                 false
             }
             // CSI 22 J - Move screen to scrollback (kitty extension)
-            (b'J', false, false, false) if self.csi_params.first() == Some(&22) => {
+            (b'J', false, false, false, false) if self.csi_params.first() == Some(&22) => {
                 self.handle_move_screen_to_scrollback();
                 true
             }
             // DECSTR - Soft Terminal Reset (CSI ! p)
-            (b'p', false, false, false) if self.csi_intermediate.as_slice() == b"!" => {
+            (b'p', false, false, false, false) if self.csi_intermediate.as_slice() == b"!" => {
                 self.reset_terminal_modes();
                 false
             }
             // CSI 14 t - XTWINOPS Report window text area size in pixels
-            (b't', false, false, false) if self.csi_params.as_slice() == [14] => {
+            (b't', false, false, false, false) if self.csi_params.as_slice() == [14] => {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::WindowSizeQuery);
                 }
                 true
             }
             // CSI n + T - Unscroll (restore lines from scrollback)
-            (b'T', false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
+            (b'T', false, false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
                 self.handle_unscroll();
                 true
             }
@@ -998,6 +1004,7 @@ impl OscInterceptor {
             // to prevent multi-second CPU freezes (e.g., wezterm spinning 14s on CSI 999999999 b).
             (
                 b'b' | b'S' | b'T' | b'L' | b'M' | b'I' | b'Z' | b'X' | b'@' | b'P',
+                false,
                 false,
                 false,
                 false,
@@ -1126,17 +1133,7 @@ impl OscInterceptor {
         }
     }
 
-    fn handle_kitty_keyboard_push(&mut self) {
-        const MAX_KITTY_KEYBOARD_STACK: usize = 64;
-        let flags = self.csi_params.first().copied().unwrap_or(0);
-        let mode = self.csi_params.get(1).copied().unwrap_or(1);
-
-        if self.kitty_keyboard_stack.len() >= MAX_KITTY_KEYBOARD_STACK {
-            self.kitty_keyboard_stack.remove(0);
-        }
-        self.kitty_keyboard_stack
-            .push(self.kitty_keyboard_flags.clone());
-
+    fn apply_kitty_keyboard_mode(&mut self, flags: u32, mode: u32) {
         let new_flags = KittyKeyboardFlags::from_bits(flags);
         match mode {
             1 => self.kitty_keyboard_flags = new_flags,
@@ -1178,6 +1175,32 @@ impl OscInterceptor {
             }
             _ => {}
         }
+    }
+
+    fn handle_kitty_keyboard_set(&mut self) {
+        let flags = self.csi_params.first().copied().unwrap_or(0);
+        let mode = self.csi_params.get(1).copied().unwrap_or(1);
+        self.apply_kitty_keyboard_mode(flags, mode);
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::KittyKeyboardPush(
+                self.kitty_keyboard_flags.clone(),
+            ));
+        }
+    }
+
+    fn handle_kitty_keyboard_push(&mut self) {
+        const MAX_KITTY_KEYBOARD_STACK: usize = 64;
+        let flags = self.csi_params.first().copied().unwrap_or(0);
+        let mode = self.csi_params.get(1).copied().unwrap_or(1);
+
+        if self.kitty_keyboard_stack.len() >= MAX_KITTY_KEYBOARD_STACK {
+            self.kitty_keyboard_stack.remove(0);
+        }
+        self.kitty_keyboard_stack
+            .push(self.kitty_keyboard_flags.clone());
+
+        self.apply_kitty_keyboard_mode(flags, mode);
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::KittyKeyboardPush(
@@ -1614,14 +1637,48 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
+        // Per XTerm spec, OSC 10/11/12/13/14 accept semicolon-chained parameters
+        // that step sequentially through Foreground -> Background -> Cursor ->
+        // MouseForeground -> MouseBackground (e.g., `OSC 10;?;?;? BEL`).
+        let chain: &[ColorTarget] = match target {
+            ColorTarget::Foreground => &[
+                ColorTarget::Foreground,
+                ColorTarget::Background,
+                ColorTarget::Cursor,
+                ColorTarget::MouseForeground,
+                ColorTarget::MouseBackground,
+            ],
+            ColorTarget::Background => &[
+                ColorTarget::Background,
+                ColorTarget::Cursor,
+                ColorTarget::MouseForeground,
+                ColorTarget::MouseBackground,
+            ],
+            ColorTarget::Cursor => &[
+                ColorTarget::Cursor,
+                ColorTarget::MouseForeground,
+                ColorTarget::MouseBackground,
+            ],
+            _ => std::slice::from_ref(&target),
+        };
+
         if let Some(ref sender) = self.event_sender {
-            if payload == "?" {
-                sender.send(TermEvent::ColorQuery(target));
-            } else if let Some(color) = ColorSpec::from_rgb_str(payload) {
-                sender.send(TermEvent::ColorChanged {
-                    target,
-                    color: Some(color),
-                });
+            for (idx, part) in payload.split(';').enumerate() {
+                if idx >= chain.len() {
+                    break;
+                }
+                if part.is_empty() {
+                    continue;
+                }
+                let t = chain[idx].clone();
+                if part == "?" {
+                    sender.send(TermEvent::ColorQuery(t));
+                } else if let Some(color) = ColorSpec::from_rgb_str(part) {
+                    sender.send(TermEvent::ColorChanged {
+                        target: t,
+                        color: Some(color),
+                    });
+                }
             }
             true
         } else {
@@ -2154,6 +2211,9 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
+        if payload.is_empty() {
+            return true;
+        }
         if let Some(path) = payload.strip_prefix("file://") {
             if let Some(slash_pos) = path.find('/') {
                 let dir = &path[slash_pos..];
@@ -2310,7 +2370,9 @@ impl OscInterceptor {
                             });
                         }
                     }
-                    Err(_) => return false,
+                    Err(_) => {
+                        // Consume malformed OSC 52 without leaking raw sequence to backend.
+                    }
                 }
             }
             true

@@ -1343,6 +1343,9 @@ Returns a string suitable for sending to the terminal."
   (let ((mod (+ 1 (if shift 1 0) (if meta 2 0) (if ctrl 4 0)))
         (result nil))
     (cond
+     ;; Empty/nil keys produce no bytes
+     ((or (null key) (string-empty-p key))
+      (setq result nil))
      ;; Special keys (support both Emacs angle-bracket names and short names)
      ((member key '("RET" "<return>"))
       (setq result (if meta "\e\r" "\r")))

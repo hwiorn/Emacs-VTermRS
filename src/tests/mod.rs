@@ -3,6 +3,7 @@ mod backend_scrollback;
 mod backend_scrollback_edge_cases;
 mod libvterm_compat;
 mod ls_downloads_test;
+mod protocol_matrix;
 mod renderer_integration;
 mod renderer_scrollback;
 mod scrollback_consistency;
