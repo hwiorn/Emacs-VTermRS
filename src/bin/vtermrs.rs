@@ -2181,4 +2181,35 @@ mod tests {
             .iter()
             .any(|e| matches!(e, SerializableTermEvent::Bell)));
     }
+
+    #[test]
+    fn test_server_client_message_malformed_and_row_hash_cache_boundaries() {
+        // Malformed / unknown JSON messages must fail deserialization cleanly without panic
+        assert!(serde_json::from_str::<ClientMessage>("").is_err());
+        assert!(serde_json::from_str::<ClientMessage>("{bad json").is_err());
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"UnknownCmd"}"#).is_err());
+
+        // Valid Resize with 0x0 deserializes cleanly (clamped inside Session::resize)
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"Resize","session_id":"s1","rows":0,"cols":0}"#)
+                .expect("valid resize json");
+        assert!(matches!(msg, ClientMessage::Resize { rows: 0, cols: 0, .. }));
+
+        // SerializableCellAttrs preserves CONCEAL as "H":true
+        let attrs = SerializableCellAttrs::from(CellAttrs::BOLD | CellAttrs::CONCEAL);
+        let json = serde_json::to_string(&attrs).unwrap();
+        assert!(json.contains("\"B\":true"));
+        assert!(json.contains("\"H\":true"));
+
+        // RowHashCache get/set/OOB/clear_all boundaries
+        let cache = RowHashCache::new(3);
+        assert_eq!(cache.get(0), 0);
+        cache.set(0, 12345);
+        assert_eq!(cache.get(0), 12345);
+        // Out-of-bounds row index must never panic
+        assert_eq!(cache.get(99), 0);
+        cache.set(99, 777);
+        cache.clear_all();
+        assert_eq!(cache.get(0), 0);
+    }
 }

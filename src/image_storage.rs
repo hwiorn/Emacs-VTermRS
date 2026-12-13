@@ -403,6 +403,13 @@ impl ImageStorage {
 
         let size = source.size().unwrap_or(0);
 
+        // Reject oversized images before evicting existing cached entries.
+        if size > self.limits.max_image_size as u64
+            || size > self.limits.total_storage_limit as u64
+        {
+            return None;
+        }
+
         // Evict old images if needed
         self.evict_if_needed(size);
 

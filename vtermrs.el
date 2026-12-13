@@ -2639,9 +2639,8 @@ Buffers partial socket reads so split JSON lines are never dropped."
                (vtermrs--update vtermrs--term nil))
              (vtermrs--schedule-render)))))
       ("Frame"
-       (unless (bound-and-true-p vtermrs-copy-mode)
-         (vtermrs--server-render-frame (cdr (assoc 'frame msg))
-                                       (cdr (assoc 'events msg)))))
+       (vtermrs--server-render-frame (cdr (assoc 'frame msg))
+                                     (cdr (assoc 'events msg))))
       ("SessionExit"
        (message "vtermrs: Session exited")
        (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
@@ -3634,10 +3633,8 @@ TRAMP remote prefix on `default-directory'."
         (setq default-directory normalized)))))
 
 (defun vtermrs--handle-title-changed (title)
-  "Handle title change to TITLE."
-  (when title
-    (setq vtermrs--title title)
-    (vtermrs--update-buffer-name)))
+  "Handle OSC 0 title change to TITLE via the sanitized window-title handler."
+  (vtermrs--handle-window-title-changed title))
 
 (defun vtermrs--handle-badge-changed (badge)
   "Handle badge change to BADGE."

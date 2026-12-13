@@ -141,3 +141,56 @@ fn matrix_osc_round2_split_st_osc104_progress_iterm2_and_multi_decset() {
     let _ = ic.process(b"\x1bc");
     assert!(!ic.is_sync_output_active());
 }
+
+#[test]
+fn matrix_image_storage_limits_and_oversized_rejection() {
+    use crate::image_storage::{ImageFormat, ImageLimits, ImageSource, ImageStorage};
+
+    let limits = ImageLimits {
+        max_image_size: 100,
+        total_storage_limit: 150,
+        max_pixels: 100,
+        inline_threshold: 1024,
+        temp_dir: None,
+    };
+    let mut storage = ImageStorage::new(limits);
+
+    // 1. Valid 60-byte image stored
+    let id1 = storage
+        .store(ImageSource::Inline(vec![1u8; 60]), Some(10), Some(10), ImageFormat::Png)
+        .expect("valid 60B image");
+    assert_eq!(storage.count(), 1);
+    assert_eq!(storage.total_size(), 60);
+
+    // 2. Oversized image (> max_image_size) MUST be rejected WITHOUT evicting id1!
+    let rejected = storage.store(
+        ImageSource::Inline(vec![2u8; 120]),
+        Some(10),
+        Some(10),
+        ImageFormat::Png,
+    );
+    assert!(rejected.is_none());
+    assert!(storage.get(id1).is_some(), "existing valid image must survive rejected store");
+    assert_eq!(storage.total_size(), 60);
+
+    // 3. Pixel limit exceeded (> 100 pixels) rejected
+    assert!(storage
+        .store(ImageSource::Inline(vec![3u8; 10]), Some(20), Some(20), ImageFormat::Png)
+        .is_none());
+
+    // 4. FIFO eviction when adding valid images past total_storage_limit (150)
+    let id2 = storage
+        .store(ImageSource::Inline(vec![4u8; 80]), Some(5), Some(5), ImageFormat::Png)
+        .expect("id2");
+    assert_eq!(storage.count(), 2);
+    let id3 = storage
+        .store(ImageSource::Inline(vec![5u8; 80]), Some(5), Some(5), ImageFormat::Png)
+        .expect("id3");
+    assert!(storage.get(id1).is_none(), "oldest id1 should be evicted");
+    assert!(storage.get(id2).is_some() || storage.get(id3).is_some());
+    assert!(storage.total_size() <= 150);
+
+    storage.clear();
+    assert_eq!(storage.count(), 0);
+    assert_eq!(storage.total_size(), 0);
+}

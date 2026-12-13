@@ -406,5 +406,94 @@ allowlisted commands, and safely ignores nil/empty commands."
     (vtermrs--handle-emacs-shell-command "allowed-ok" '("arg1" "arg2"))
     (should (equal ran '("arg1" "arg2")))))
 
+;;; ============================================================
+;;; Matrix 10: Server Filter Split/Corrupt JSON & End-to-End Copy-Mode Deferral
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-server-filter-split-corrupt-json-and-copy-mode-e2e ()
+  "Matrix: vtermrs--server-filter handles byte-split JSON, recovers after corrupt
+JSON lines, and defers+replays Frame messages across vtermrs-copy-mode end-to-end."
+  (let ((buf (generate-new-buffer " *vtermrs-m10-server-filter*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (setq vtermrs--server-mode t)
+          (let* ((fake-proc 'mock-server-proc)
+                 (frame1-json (concat (json-encode
+                                       `((type . "Frame")
+                                         (frame . ((full . t) (nr . 1) (nc . 10)
+                                                   (cr . 0) (cc . 2) (cv . t)
+                                                   (r . [((i . 0) (c . [((c . "O")) ((c . "K"))]))])))))
+                                      "\n"))
+                 (frame2-json (concat (json-encode
+                                       `((type . "Frame")
+                                         (frame . ((full . t) (nr . 1) (nc . 10)
+                                                   (cr . 0) (cc . 2) (cv . t)
+                                                   (r . [((i . 0) (c . [((c . "N")) ((c . "W"))]))])))))
+                                      "\n")))
+            (cl-letf (((symbol-function 'process-buffer) (lambda (_p) buf)))
+              ;; 1. Corrupt JSON line + split valid Frame1 across 2 chunks
+              (let ((mid (/ (length frame1-json) 2)))
+                (vtermrs--server-filter fake-proc (concat "{corrupt-json\n" (substring frame1-json 0 mid)))
+                (vtermrs--server-filter fake-proc (substring frame1-json mid)))
+              (should (equal (buffer-substring-no-properties (point-min) (point-max)) "OK"))
+              ;; 2. Enter copy-mode -> Frame2 arrives via server-filter -> deferred, NOT dropped!
+              (vtermrs-copy-mode 1)
+              (vtermrs--server-filter fake-proc frame2-json)
+              (should (equal (buffer-substring-no-properties (point-min) (point-max)) "OK"))
+              (should vtermrs--server-deferred-frames)
+              ;; 3. Exit copy-mode -> Frame2 replays automatically!
+              (vtermrs-copy-mode -1)
+              (should (equal (buffer-substring-no-properties (point-min) (point-max)) "NW")))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; ============================================================
+;;; Matrix 11: Inline Image & Hyperlink Malformed Input Guards
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-inline-image-and-hyperlink-malformed-guards ()
+  "Matrix: Sixel image handler and OSC 8 hyperlink handlers tolerate nil,
+out-of-bounds dimensions, disabled flags, and malformed base64 without error."
+  (with-temp-buffer
+    (let ((vtermrs-enable-inline-images nil))
+      (vtermrs--handle-sixel-image 10 10 "AAAA"))
+    (let ((vtermrs-enable-inline-images t))
+      (vtermrs--handle-sixel-image 0 10 "AAAA")
+      (vtermrs--handle-sixel-image -5 10 "AAAA")
+      (vtermrs--handle-sixel-image 5000 10 "AAAA")
+      (vtermrs--handle-sixel-image 10 10 nil)
+      (vtermrs--handle-sixel-image 10 10 "!!!invalid!!!"))
+    ;; OSC 8 hyperlink start/end edge cases
+    (vtermrs--handle-hyperlink-start nil "https://example.com")
+    (should (equal vtermrs--current-hyperlink '(nil . "https://example.com")))
+    (vtermrs--handle-hyperlink-end)
+    (should-not vtermrs--current-hyperlink)))
+
+;;; ============================================================
+;;; Matrix 12: Lifecycle Cleanup Idempotency & Malformed Event Tuples
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-lifecycle-cleanup-idempotent-and-malformed-events ()
+  "Matrix: vtermrs--cleanup is idempotent when called multiple times, and
+vtermrs--handle-events safely ignores nil/unknown/truncated tuples while coalescing bells."
+  (let ((ding-count 0)
+        (vtermrs-enable-bell t))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'ding) (lambda (&optional _arg) (setq ding-count (1+ ding-count)))))
+        (vtermrs--handle-events
+         '(nil
+           (unknown-event 1 2 3)
+           (bell)
+           (bell)
+           (bell)
+           (title-changed "Safe\nTitle")))
+        (should (= ding-count 1))
+        (should (equal vtermrs--title "SafeTitle")))
+      ;; Calling cleanup twice must never error
+      (vtermrs--cleanup)
+      (vtermrs--cleanup))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here
