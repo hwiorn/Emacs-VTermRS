@@ -2197,7 +2197,12 @@ Returns t if the Unix socket exists."
                                    (cdr (assoc 'name session))
                                    "")
                         :attached-clients (or (cdr (assoc 'attached_clients session)) 0)
-                        :alive (eq (cdr (assoc 'alive session)) t)))
+                        :alive (eq (cdr (assoc 'alive session)) t)
+                        :command (cdr (assoc 'command session))
+                        :exit-code (cdr (assoc 'exit_code session))
+                        :started-at (cdr (assoc 'started_at session))
+                        :ended-at (cdr (assoc 'ended_at session))
+                        :log-file (cdr (assoc 'log_file session))))
                 sessions))
     (error
      (message "vtermrs: Failed to list sessions: %s" (error-message-string err))
@@ -2478,7 +2483,12 @@ SESSION-NAME optionally specifies which session to attach to."
                                    (cdr (assoc 'name session))
                                    "")
                         :attached-clients (or (cdr (assoc 'attached_clients session)) 0)
-                        :alive (eq (cdr (assoc 'alive session)) t)))
+                        :alive (eq (cdr (assoc 'alive session)) t)
+                        :command (cdr (assoc 'command session))
+                        :exit-code (cdr (assoc 'exit_code session))
+                        :started-at (cdr (assoc 'started_at session))
+                        :ended-at (cdr (assoc 'ended_at session))
+                        :log-file (cdr (assoc 'log_file session))))
                 sessions))
     (error
      (message "vtermrs: Failed to list remote sessions: %s" (error-message-string err))
@@ -2989,8 +2999,88 @@ DATA can be a string or a list of bytes."
              "\n"))))
 
 ;;; ============================================================
-;;; Session List UI
+;;; Session List UI & Command Bar
 ;;; ============================================================
+
+(defface vtermrs-command-bar-face
+  '((t :inherit header-line :extend t))
+  "Face for the top command bar in vtermrs list buffers."
+  :group 'vtermrs)
+
+(defface vtermrs-command-bar-key-face
+  '((t :inherit (font-lock-keyword-face vtermrs-command-bar-face) :weight bold))
+  "Face for key hints inside the vtermrs top command bar."
+  :group 'vtermrs)
+
+(defvar-local vtermrs--command-bar-overlay nil
+  "Overlay displaying the top command bar in vtermrs list buffers.")
+
+(defun vtermrs--make-command-bar-string (items &optional prefix-text)
+  "Build a propertized clickable command bar string from ITEMS.
+Each element of ITEMS is (KEY LABEL COMMAND).
+Optional PREFIX-TEXT is displayed before the items."
+  (let* ((parts
+          (mapcar
+           (lambda (item)
+             (pcase-let ((`(,key ,label ,cmd) item))
+               (let ((map (make-sparse-keymap)))
+                 (define-key map [mouse-1]
+                   (lambda (event)
+                     (interactive "e")
+                     (when (mouse-event-p event)
+                       (select-window (posn-window (event-start event))))
+                     (call-interactively cmd)))
+                 (propertize
+                  (concat
+                   (propertize (format "[%s]" key) 'face 'vtermrs-command-bar-key-face)
+                   (propertize (format " %s" label) 'face 'vtermrs-command-bar-face))
+                  'mouse-face 'highlight
+                  'keymap map
+                  'help-echo (format "mouse-1 / %s: %s" key cmd)))))
+           items))
+         (body (mapconcat #'identity parts (propertize "  " 'face 'vtermrs-command-bar-face)))
+         (prefix (if (and (stringp prefix-text) (not (string-empty-p prefix-text)))
+                     (propertize (concat " " prefix-text " │ ") 'face 'vtermrs-command-bar-face)
+                   (propertize " " 'face 'vtermrs-command-bar-face)))
+         (sep (propertize (concat (make-string 78 ?─) "\n") 'face 'shadow)))
+    (concat prefix body (propertize "\n" 'face 'vtermrs-command-bar-face) sep)))
+
+(defun vtermrs--install-command-bar (items &optional prefix-text)
+  "Install or refresh the top command bar overlay in the current buffer.
+ITEMS is a list of (KEY LABEL COMMAND) entries."
+  (when (overlayp vtermrs--command-bar-overlay)
+    (delete-overlay vtermrs--command-bar-overlay))
+  (let ((ov (make-overlay (point-min) (point-min) (current-buffer) nil nil)))
+    (overlay-put ov 'vtermrs-command-bar t)
+    (overlay-put ov 'before-string
+                 (vtermrs--make-command-bar-string items prefix-text))
+    (setq vtermrs--command-bar-overlay ov)
+    ov))
+
+(defun vtermrs--session-list-command-bar-items ()
+  "Return top command bar items for `vtermrs-session-list-mode'."
+  '(("RET" "Attach" vtermrs-session-attach)
+    ("n" "New" vtermrs)
+    ("!" "Detached Cmd" vtermrs-session-detached-command)
+    ("D" "Detached List" vtermrs-session-detached-list)
+    ("d" "Kill" vtermrs-session-kill)
+    ("g" "Refresh" vtermrs-list-sessions)
+    ("q" "Quit" quit-window)))
+
+(declare-function vtermrs-detached-shell-command "vtermrs-detached")
+(declare-function vtermrs-detached-list-sessions "vtermrs-detached")
+
+(defun vtermrs-session-detached-command ()
+  "Run a detached command from the vtermrs session list."
+  (interactive)
+  (require 'vtermrs-detached)
+  (call-interactively #'vtermrs-detached-shell-command))
+
+(defun vtermrs-session-detached-list ()
+  "Open the detached session list from the vtermrs session list."
+  (interactive)
+  (require 'vtermrs-detached)
+  (call-interactively #'vtermrs-detached-list-sessions))
 
 ;;;###autoload
 (defun vtermrs-list-sessions ()
@@ -3000,25 +3090,41 @@ DATA can be a string or a list of bytes."
            (not (vtermrs--session-server-running-p)))
       (user-error "Session management not enabled and no vtermrs server running")
     (let ((sessions (vtermrs--session-server-list-sessions)))
-      (if (null sessions)
-          (message "No sessions available")
-        (with-current-buffer (get-buffer-create "*vtermrs-sessions*")
-          (vtermrs-session-list-mode)
-          (setq tabulated-list-entries
-                (mapcar #'vtermrs--session-to-entry sessions))
-          (tabulated-list-print t)
-          (switch-to-buffer (current-buffer)))))))
+      (with-current-buffer (get-buffer-create "*vtermrs-sessions*")
+        (vtermrs-session-list-mode)
+        (setq tabulated-list-entries
+              (mapcar #'vtermrs--session-to-entry sessions))
+        (tabulated-list-print t)
+        (vtermrs--install-command-bar
+         (vtermrs--session-list-command-bar-items)
+         (format "Sessions (%d)" (length sessions)))
+        (switch-to-buffer (current-buffer)))
+      (when (null sessions)
+        (message "No sessions available")))))
 
 (defun vtermrs--session-to-entry (session)
   "Convert SESSION plist to tabulated-list entry."
-  (let ((id (or (plist-get session :id) "")))
+  (let* ((id (or (plist-get session :id) ""))
+         (cmd (plist-get session :command))
+         (title (or (plist-get session :title) ""))
+         (display-title (cond
+                         ((and (stringp title) (not (string-empty-p title))) title)
+                         ((and (stringp cmd) (not (string-empty-p cmd)))
+                          (format "[detached] %s" cmd))
+                         (t "")))
+         (alive (plist-get session :alive))
+         (exit-code (plist-get session :exit-code))
+         (status-str (cond
+                      (alive "alive")
+                      ((integerp exit-code) (format "exit:%d" exit-code))
+                      (t "dead"))))
     (list id
           (vector
            id
            (or (plist-get session :shell) "")
            (or (plist-get session :cwd) "")
-           (or (plist-get session :title) "")
-           (if (plist-get session :alive) "alive" "dead")
+           display-title
+           status-str
            (number-to-string (or (plist-get session :attached-clients) 0))))))
 
 (defun vtermrs-session-attach ()
@@ -3026,7 +3132,7 @@ DATA can be a string or a list of bytes."
   (interactive)
   (let ((session-id (tabulated-list-get-id)))
     (when session-id
-      (vtermrs--attach-to-session session-id))))
+      (vtermrs--server-mode-create session-id))))
 
 (defun vtermrs-session-kill ()
   "Kill session at point."
@@ -3054,6 +3160,8 @@ DATA can be a string or a list of bytes."
   (define-key vtermrs-session-list-mode-map (kbd "RET") #'vtermrs-session-attach)
   (define-key vtermrs-session-list-mode-map (kbd "d") #'vtermrs-session-kill)
   (define-key vtermrs-session-list-mode-map (kbd "n") #'vtermrs)
+  (define-key vtermrs-session-list-mode-map (kbd "!") #'vtermrs-session-detached-command)
+  (define-key vtermrs-session-list-mode-map (kbd "D") #'vtermrs-session-detached-list)
   (define-key vtermrs-session-list-mode-map (kbd "g") #'vtermrs-list-sessions))
 
 ;;; ============================================================

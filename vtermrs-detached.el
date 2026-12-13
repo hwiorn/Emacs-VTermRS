@@ -990,6 +990,35 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
               entries)))
     (nreverse entries)))
 
+(defun vtermrs-detached--list-command-bar-items ()
+  "Return top command bar items for `vtermrs-detached-list-mode'."
+  '(("RET" "Open" vtermrs-detached-open-session)
+    ("a" "Attach" vtermrs-detached-attach-session)
+    ("v" "View" vtermrs-detached-view-session)
+    ("!" "Run" vtermrs-detached-shell-command)
+    ("C" "Compile" vtermrs-detached-compile)
+    ("r" "Rerun" vtermrs-detached-rerun-session)
+    ("k" "Kill" vtermrs-detached-kill-session)
+    ("d" "Del" vtermrs-detached-delete-session)
+    ("x" "Clean" vtermrs-detached-delete-inactive-sessions)
+    ("=" "Diff" vtermrs-detached-diff-sessions)
+    ("/" "Filter" vtermrs-detached-list-narrow)
+    ("g" "Refresh" vtermrs-detached-list-refresh)
+    ("S" "Sessions" vtermrs-list-sessions)
+    ("q" "Quit" quit-window)))
+
+(defun vtermrs-detached--install-list-command-bar ()
+  "Install or refresh the top command bar in the detached list buffer."
+  (when (fboundp 'vtermrs--install-command-bar)
+    (let* ((count (length tabulated-list-entries))
+           (prefix (if (and vtermrs-detached--list-filter
+                            (not (string-empty-p vtermrs-detached--list-filter)))
+                       (format "Detached (%d | /%s/)" count vtermrs-detached--list-filter)
+                     (format "Detached (%d)" count))))
+      (vtermrs--install-command-bar
+       (vtermrs-detached--list-command-bar-items)
+       prefix))))
+
 (defun vtermrs-detached--refresh-list-buffer ()
   "Refresh `vtermrs-detached-list-buffer-name' if it exists."
   (when-let* ((buf (get-buffer vtermrs-detached-list-buffer-name)))
@@ -997,7 +1026,8 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
       (with-current-buffer buf
         (when (derived-mode-p 'vtermrs-detached-list-mode)
           (setq tabulated-list-entries (vtermrs-detached--list-entries))
-          (tabulated-list-print t))))))
+          (tabulated-list-print t)
+          (vtermrs-detached--install-list-command-bar))))))
 
 (defun vtermrs-detached-list-narrow (regexp)
   "Narrow the detached sessions list to entries matching REGEXP."
@@ -1022,6 +1052,8 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
     (define-key map (kbd "RET") #'vtermrs-detached-open-session)
     (define-key map (kbd "a") #'vtermrs-detached-attach-session)
     (define-key map (kbd "v") #'vtermrs-detached-view-session)
+    (define-key map (kbd "!") #'vtermrs-detached-shell-command)
+    (define-key map (kbd "C") #'vtermrs-detached-compile)
     (define-key map (kbd "r") #'vtermrs-detached-rerun-session)
     (define-key map (kbd "k") #'vtermrs-detached-kill-session)
     (define-key map (kbd "d") #'vtermrs-detached-delete-session)
@@ -1032,6 +1064,7 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
     (define-key map (kbd "A") #'vtermrs-detached-annotate-session)
     (define-key map (kbd "/") #'vtermrs-detached-list-narrow)
     (define-key map (kbd "c") #'vtermrs-detached-list-clear-filter)
+    (define-key map (kbd "S") #'vtermrs-list-sessions)
     (define-key map (kbd "g") #'vtermrs-detached-list-refresh)
     map)
   "Keymap for `vtermrs-detached-list-mode'.")
@@ -1060,7 +1093,8 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
       (unless (derived-mode-p 'vtermrs-detached-list-mode)
         (vtermrs-detached-list-mode))
       (setq tabulated-list-entries (vtermrs-detached--list-entries))
-      (tabulated-list-print t))
+      (tabulated-list-print t)
+      (vtermrs-detached--install-list-command-bar))
     (pop-to-buffer buf)
     buf))
 

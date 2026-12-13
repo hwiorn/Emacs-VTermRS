@@ -223,5 +223,48 @@
           (should (string-match-p "ORG_DETACHED"
                                   (vtermrs-detached-session-output (car sessions) t))))))))
 
+(ert-deftest vtermrs-detached-test-command-bars-and-session-list-integration ()
+  "Both `vtermrs-list-sessions' and `vtermrs-detached-list-sessions' render clickable top command bars."
+  (vtermrs-detached-test--with-sandbox
+    ;; 1. Server session list displays detached command metadata + top command bar
+    (let ((vtermrs-enable-session-management t))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+                     (lambda (_msg)
+                       '((type . "Sessions")
+                         (sessions . (((id . "d-9")
+                                       (shell . "/bin/sh")
+                                       (cwd . "/tmp")
+                                       (command . "make build")
+                                       (exit_code . 2)
+                                       (attached_clients . 0)
+                                       (alive . :json-false))))))))
+            (vtermrs-list-sessions)
+            (with-current-buffer "*vtermrs-sessions*"
+              (should (overlayp vtermrs--command-bar-overlay))
+              (let ((bar (overlay-get vtermrs--command-bar-overlay 'before-string)))
+                (should (stringp bar))
+                (should (string-match-p "\\[RET\\] Attach" bar))
+                (should (string-match-p "\\[!\\] Detached Cmd" bar))
+                (should (string-match-p "\\[D\\] Detached List" bar)))
+              (should (string-match-p "\\[detached\\] make build" (buffer-string)))
+              (should (string-match-p "exit:2" (buffer-string)))))
+        (when (get-buffer "*vtermrs-sessions*")
+          (kill-buffer "*vtermrs-sessions*"))))
+
+    ;; 2. Detached session list displays top command bar and filter indicator
+    (let ((s (vtermrs-detached-start-session "echo BAR_TEST" 'shell-command "/tmp/")))
+      (should (vtermrs-detached-test--wait-inactive s 5.0))
+      (let ((buf (vtermrs-detached-list-sessions)))
+        (with-current-buffer buf
+          (should (overlayp vtermrs--command-bar-overlay))
+          (let ((bar (overlay-get vtermrs--command-bar-overlay 'before-string)))
+            (should (string-match-p "\\[RET\\] Open" bar))
+            (should (string-match-p "\\[S\\] Sessions" bar))
+            (should (string-match-p "Detached (1)" bar)))
+          (vtermrs-detached-list-narrow "BAR_TEST")
+          (let ((bar2 (overlay-get vtermrs--command-bar-overlay 'before-string)))
+            (should (string-match-p "/BAR_TEST/" bar2))))))))
+
 (provide 'vtermrs-detached-test)
 ;;; vtermrs-detached-test.el ends here
