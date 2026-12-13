@@ -93,8 +93,23 @@ mod imp {
         initial_title: String,
     }
 
+    struct WeztermAlertHandler {
+        tx: EventSender,
+    }
+
+    impl wezterm_term::AlertHandler for WeztermAlertHandler {
+        fn alert(&mut self, alert: wezterm_term::Alert) {
+            if matches!(alert, wezterm_term::Alert::Bell) {
+                let _ = self.tx.send(TermEvent::Bell);
+            }
+        }
+    }
+
     impl WeztermBackend {
         pub fn set_event_sender(&mut self, tx: EventSender) {
+            self.terminal
+                .lock()
+                .set_notification_handler(Box::new(WeztermAlertHandler { tx: tx.clone() }));
             self.event_tx = Some(tx);
         }
 

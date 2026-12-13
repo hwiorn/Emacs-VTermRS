@@ -79,16 +79,41 @@ fn create_backend(
     backend_type: BackendType,
     rows: u16,
     cols: u16,
+    event_sender: Option<emacs_vtermrs::event::EventSender>,
 ) -> Result<Box<dyn VtBackend + Send>> {
     match backend_type {
         #[cfg(feature = "backend-wezterm")]
-        BackendType::Wezterm => Ok(Box::new(WeztermBackend::new(rows, cols)?)),
+        BackendType::Wezterm => {
+            let mut b = WeztermBackend::new(rows, cols)?;
+            if let Some(tx) = event_sender {
+                b.set_event_sender(tx);
+            }
+            Ok(Box::new(b))
+        }
         #[cfg(feature = "backend-libvtermrs")]
-        BackendType::Libvtermrs => Ok(Box::new(LibvtermrsBackend::new(rows, cols)?)),
+        BackendType::Libvtermrs => {
+            let mut b = LibvtermrsBackend::new(rows, cols)?;
+            if let Some(tx) = event_sender {
+                b.set_event_sender(tx);
+            }
+            Ok(Box::new(b))
+        }
         #[cfg(feature = "backend-ghostty")]
-        BackendType::Ghostty => Ok(Box::new(GhosttyBackend::new(rows, cols)?)),
+        BackendType::Ghostty => {
+            let b = GhosttyBackend::new(rows, cols)?;
+            if let Some(tx) = event_sender {
+                b.set_event_sender(tx);
+            }
+            Ok(Box::new(b))
+        }
         #[cfg(feature = "backend-alacritty")]
-        BackendType::Alacritty => Ok(Box::new(AlacrittyBackend::new(rows, cols)?)),
+        BackendType::Alacritty => {
+            let mut b = AlacrittyBackend::new(rows, cols)?;
+            if let Some(tx) = event_sender {
+                b.set_event_sender(tx);
+            }
+            Ok(Box::new(b))
+        }
     }
 }
 
@@ -605,7 +630,8 @@ impl Session {
             .spawn_command(cmd)
             .context("Failed to spawn shell")?;
 
-        let backend = create_backend(backend_type, rows, cols)?;
+        let event_channel = emacs_vtermrs::event::create_event_channel();
+        let backend = create_backend(backend_type, rows, cols, Some(event_channel.sender()))?;
         let (pty_cmd_tx, _pty_cmd_rx) = bounded::<PtyCommand>(256);
 
         let pty_writer = pty_pair
@@ -613,7 +639,6 @@ impl Session {
             .take_writer()
             .context("Failed to get PTY writer")?;
 
-        let event_channel = emacs_vtermrs::event::create_event_channel();
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
 
@@ -678,13 +703,14 @@ impl Session {
 
     fn process_pty_output(&self, data: &[u8]) -> Result<()> {
         let filtered = self.interceptor.lock().process(data);
-        let events = self.event_channel.drain();
-        if !events.is_empty() {
-            self.pending_events.lock().extend(events);
-        }
 
         if !filtered.is_empty() {
             self.backend.write().process_input(&filtered)?;
+        }
+
+        let events = self.event_channel.drain();
+        if !events.is_empty() {
+            self.pending_events.lock().extend(events);
         }
 
         Ok(())
@@ -735,7 +761,7 @@ impl Session {
             .drain(..)
             .filter_map(|e| match e {
                 TermEvent::Bell => Some(SerializableTermEvent::Bell),
-                TermEvent::TitleChanged(title) => {
+                TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
                     Some(SerializableTermEvent::TitleChanged { title })
                 }
                 TermEvent::DirectoryChanged(path) => {
@@ -780,7 +806,9 @@ impl Session {
                 .drain(..)
                 .filter_map(|e| match e {
                     TermEvent::Bell => Some(BinaryTermEvent::Bell),
-                    TermEvent::TitleChanged(title) => Some(BinaryTermEvent::TitleChanged(title)),
+                    TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
+                        Some(BinaryTermEvent::TitleChanged(title))
+                    }
                     TermEvent::DirectoryChanged(path) => {
                         Some(BinaryTermEvent::DirectoryChanged(path))
                     }
@@ -1325,6 +1353,44 @@ impl Server {
                 let mut sessions = self.sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
                     session.resize(rows.max(1), cols.max(2))?;
+                    // Immediately push a full frame to all attached Frame/FrameBinary
+                    // clients so idle shells/TUIs reflect the new dimensions at once.
+                    let has_json = session
+                        .attached_clients
+                        .iter()
+                        .any(|c| c.mode == ClientMode::Frame);
+                    let has_binary = session
+                        .attached_clients
+                        .iter()
+                        .any(|c| c.mode == ClientMode::FrameBinary);
+                    let json_frame = if has_json {
+                        Some(ServerMessage::Frame {
+                            frame: session.get_frame(true),
+                            events: Vec::new(),
+                        })
+                    } else {
+                        None
+                    };
+                    let bin_frame = if has_binary {
+                        Some(session.get_binary_frame(true))
+                    } else {
+                        None
+                    };
+                    for client in &session.attached_clients {
+                        match client.mode {
+                            ClientMode::Frame => {
+                                if let Some(ref msg) = json_frame {
+                                    let _ = send_message(&client.writer, msg);
+                                }
+                            }
+                            ClientMode::FrameBinary => {
+                                if let Some(ref bframe) = bin_frame {
+                                    let _ = send_binary_frame(&client.writer, bframe);
+                                }
+                            }
+                            ClientMode::Raw => {}
+                        }
+                    }
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {
@@ -1986,7 +2052,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
 fn setup_sigwinch_handler_simple(session_id: &str) {
     unsafe {
         RESIZE_SESSION_ID = Some(session_id.to_string());
-        libc::signal(libc::SIGWINCH, handle_sigwinch as usize);
+        libc::signal(libc::SIGWINCH, handle_sigwinch as *const () as usize);
     }
 }
 
@@ -2056,5 +2122,56 @@ fn main() -> Result<()> {
         Some(Commands::Kill { session }) => cmd_kill(&socket_path, &session, backend),
         Some(Commands::Server) => run_server_foreground(socket_path, backend),
         None => cmd_new(&socket_path, None, None, None, false, backend),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_server_event_channel_captures_osc0_osc2_osc7_and_bell() {
+        let ch = emacs_vtermrs::event::create_event_channel();
+        let mut interceptor = OscInterceptor::new();
+        interceptor.set_event_sender(ch.sender());
+        let mut backend =
+            create_backend(BackendType::default(), 24, 80, Some(ch.sender())).unwrap();
+
+        let payload = b"\x1b]0;TitleZero\x07\x1b]2;TitleTwo\x07\x1b]7;file://host/tmp/dir\x07\x07";
+        let filtered = interceptor.process(payload);
+        if !filtered.is_empty() {
+            backend.process_input(&filtered).unwrap();
+        }
+        let events = ch.drain();
+
+        let serialized: Vec<SerializableTermEvent> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                TermEvent::Bell => Some(SerializableTermEvent::Bell),
+                TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
+                    Some(SerializableTermEvent::TitleChanged { title })
+                }
+                TermEvent::DirectoryChanged(path) => {
+                    Some(SerializableTermEvent::DirectoryChanged { path })
+                }
+                TermEvent::ClipboardSet { data, .. } => {
+                    Some(SerializableTermEvent::ClipboardSet { data })
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert!(serialized
+            .iter()
+            .any(|e| matches!(e, SerializableTermEvent::TitleChanged { title } if title == "TitleZero")));
+        assert!(serialized
+            .iter()
+            .any(|e| matches!(e, SerializableTermEvent::TitleChanged { title } if title == "TitleTwo")));
+        assert!(serialized
+            .iter()
+            .any(|e| matches!(e, SerializableTermEvent::DirectoryChanged { path } if path == "/tmp/dir")));
+        assert!(serialized
+            .iter()
+            .any(|e| matches!(e, SerializableTermEvent::Bell)));
     }
 }
