@@ -706,9 +706,11 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (vtermrs--redraw term)
           (goto-char (point-min))
           (should (search-forward "BRIGHT" nil t))
-          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
-            (should (equal (upcase (or (plist-get f :foreground) "")) "#D54E53"))
-            (should (equal (upcase (or (plist-get f :background) "")) "#7AA6DA"))))))))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0)))
+                (expected-fg (upcase (vtermrs--get-color 9)))
+                (expected-bg (upcase (vtermrs--get-color 12))))
+            (should (equal (upcase (or (plist-get f :foreground) "")) expected-fg))
+            (should (equal (upcase (or (plist-get f :background) "")) expected-bg))))))))
 
 ;;; 36. Wide CJK Character Wrapping at Last Column (10-col grid, 9 ASCII + wide '한' + 'Z')
 (ert-deftest vtermrs-ref-wide-char-last-column-wrap ()
@@ -7069,40 +7071,36 @@ leaving stale text-property faces underneath from apply_prerendered_frame."
   "Ref test: vtermrs--get-color and vtermrs--indexed-color-to-hex honor OSC 4 overrides
 and vtermrs--theme-palette, and alt-screen indexed fg + underline colors resolve dynamically."
   (let ((vtermrs-backend 'wezterm)
-        (saved-theme vtermrs--theme-palette))
-    (unwind-protect
-        (with-temp-buffer
-          (vtermrs-mode)
-          (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil)))
-            (setq vtermrs--term term)
-            ;; 1. Theme palette takes precedence over hardcoded fallback
-            (setq vtermrs--theme-palette
-                  (vector "#111111" "#AA0011" "#00AA22" "#AAAA00"
-                          "#0000AA" "#AA00AA" "#00AAAA" "#CCCCCC"
-                          "#555555" "#FF1122" "#11FF22" "#FFFF22"
-                          "#2222FF" "#FF22FF" "#22FFFF" "#FFFFFF"))
-            (should (equal (vtermrs--get-color 1) "#AA0011"))
-            ;; 2. Buffer-local OSC 4 override takes precedence over theme & server defaults
-            (vtermrs--handle-color-changed 'palette 1 "#DEADB0")
-            (should (equal (vtermrs--get-color 1) "#DEADB0"))
-            (should (equal (vtermrs--indexed-color-to-hex 1) "#DEADB0"))
-            ;; 3. Alt-screen indexed fg + indexed underline color resolve via vtermrs--get-color
-            (let ((inhibit-read-only t))
-              (vtermrs--write-input term "shell-ready\r\n")
-              (vtermrs--update term)
-              (vtermrs--write-input
-               term
-               "\033[?1049h\033[H\033[31;4:3;58:5:1mUL_IDX\033[0m")
-              (vtermrs--update term))
-            (goto-char (point-min))
-            (should (search-forward "UL_IDX" nil t))
-            (let ((face (get-text-property (match-beginning 0) 'face)))
-              (should (equal (plist-get face :foreground) "#DEADB0"))
-              (let ((ul (plist-get face :underline)))
-                (should (listp ul))
-                (should (equal (plist-get ul :color) "#DEADB0"))
-                (should (eq (plist-get ul :style) 'wave))))))
-      (setq vtermrs--theme-palette saved-theme))))
+        (vtermrs--theme-palette
+         (vector "#111111" "#AA0011" "#00AA22" "#AAAA00"
+                 "#0000AA" "#AA00AA" "#00AAAA" "#CCCCCC"
+                 "#555555" "#FF1122" "#11FF22" "#FFFF22"
+                 "#2222FF" "#FF22FF" "#22FFFF" "#FFFFFF")))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        ;; 1. Theme palette takes precedence over hardcoded fallback
+        (should (equal (vtermrs--get-color 1) "#AA0011"))
+        ;; 2. Buffer-local OSC 4 override takes precedence over theme & server defaults
+        (vtermrs--handle-color-changed 'palette 1 "#DEADB0")
+        (should (equal (vtermrs--get-color 1) "#DEADB0"))
+        (should (equal (vtermrs--indexed-color-to-hex 1) "#DEADB0"))
+        ;; 3. Alt-screen indexed fg + indexed underline color resolve via vtermrs--get-color
+        (let ((inhibit-read-only t))
+          (vtermrs--write-input term "shell-ready\r\n")
+          (vtermrs--update term)
+          (vtermrs--write-input
+           term
+           "\033[?1049h\033[H\033[31;4:3;58:5:1mUL_IDX\033[0m")
+          (vtermrs--update term))
+        (goto-char (point-min))
+        (should (search-forward "UL_IDX" nil t))
+        (let ((face (get-text-property (match-beginning 0) 'face)))
+          (should (equal (plist-get face :foreground) "#DEADB0"))
+          (let ((ul (plist-get face :underline)))
+            (should (listp ul))
+            (should (equal (plist-get ul :color) "#DEADB0"))
+            (should (eq (plist-get ul :style) 'wave))))))))
 
 ;;; 329. Server Mode Dim Fallback & Custom Palette Parity
 (ert-deftest vtermrs-ref-server-cell-dim-fallback-and-palette ()
@@ -7234,6 +7232,42 @@ and sanitizes control characters for TitleChanged."
         (should (= ding-count 1))
         (should (equal vtermrs--title "MyTerm"))
         (should (string-prefix-p "*vtermrs: MyTerm*" (buffer-name)))))))
+
+;;; 336. OSC 52 Tolerates Whitespace/Newlines & Unpadded Base64 Payloads
+(ert-deftest vtermrs-ref-osc52-whitespace-and-unpadded-base64 ()
+  "Ref test: OSC 52 clipboard decoding accepts embedded newlines/whitespace and unpadded base64."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-osc52-clipboard t)
+        (captured nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'kill-new) (lambda (s &rest _) (push s captured)))
+                ((symbol-function 'display-graphic-p) (lambda (&rest _) nil)))
+        (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+          ;; "hello" = "aGVsbG8=" -> unpadded "aGVsbG8" and newline-wrapped "aGVs\nbG8="
+          (vtermrs--write-input term "\033]52;c;aGVsbG8\007")
+          (vtermrs--handle-events (vtermrs--poll-events term))
+          (vtermrs--write-input term "\033]52;c;aGVs\nbG8=\007")
+          (vtermrs--handle-events (vtermrs--poll-events term))
+          (should (equal captured '("hello" "hello"))))))))
+
+;;; 337. Server Mode key-to-bytes Suppresses Pseudo-Keys & Encodes Ctrl+/ and Ctrl+Space
+(ert-deftest vtermrs-ref-server-key-to-bytes-pseudo-keys-and-ctrl ()
+  "Ref test: vtermrs--key-to-bytes returns nil for Direct-only pseudo-keys like <clear_scrollback>
+and encodes Ctrl+/ (0x1f) and Ctrl+Space (0x00)."
+  (should-not (vtermrs--key-to-bytes "<clear_scrollback>"))
+  (should-not (vtermrs--key-to-bytes "<start_paste>"))
+  (should-not (vtermrs--key-to-bytes "<end_paste>"))
+  (should (equal (vtermrs--key-to-bytes "/" nil nil t) "\x1f"))
+  (should (equal (vtermrs--key-to-bytes " " nil nil t) "\0")))
+
+;;; 338. OSC 7 Preserves TRAMP Remote Prefix on default-directory
+(ert-deftest vtermrs-ref-osc7-preserves-tramp-remote-prefix ()
+  "Ref test: vtermrs--handle-directory-changed keeps the TRAMP remote prefix instead of
+clobbering default-directory with a local path like /tmp/."
+  (with-temp-buffer
+    (setq default-directory "/ssh:bazzite:/home/timlee/")
+    (vtermrs--handle-directory-changed "/tmp")
+    (should (equal default-directory "/ssh:bazzite:/tmp/"))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

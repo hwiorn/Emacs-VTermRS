@@ -1402,6 +1402,9 @@ Returns a string suitable for sending to the terminal."
                 (11 (if (> mod 1) (format "\e[23;%d~" mod) "\e[23~"))
                 (12 (if (> mod 1) (format "\e[24;%d~" mod) "\e[24~"))
                 (_ nil)))))
+     ;; Internal Direct-mode pseudo-keys must never be typed verbatim into a Server shell
+     ((member key '("<clear_scrollback>" "<start_paste>" "<end_paste>"))
+      (setq result nil))
      ;; Single character
      ((= (length key) 1)
       (let ((char (aref key 0)))
@@ -1412,12 +1415,12 @@ Returns a string suitable for sending to the terminal."
                  (cond
                   ((and (>= char ?a) (<= char ?z)) (- char 96))
                   ((and (>= char ?A) (<= char ?Z)) (- char 64))
-                  ((= char ?@) 0)
+                  ((or (= char ?@) (= char ?\s)) 0)
                   ((= char ?\[) 27)
                   ((= char ?\\) 28)
                   ((= char ?\]) 29)
                   ((= char ?^) 30)
-                  ((= char ?_) 31)
+                  ((or (= char ?_) (= char ?/)) 31)
                   ((= char ??) 127)
                   (t nil))))
             (when ctrl-byte
@@ -3564,17 +3567,25 @@ Falls back cleanly to `message' on macOS, headless, or non-D-Bus Emacs."
 (defun vtermrs--handle-directory-changed (dir)
   "Handle OSC 7 directory change to DIR.
 Avoids double URL-decoding literal `%' directories when DIR already exists,
-while still decoding UTF-8 percent-encoded paths if needed."
+decodes UTF-8 percent-encoded paths if needed, and preserves any active
+TRAMP remote prefix on `default-directory'."
   (when (and (stringp dir) (not (string-empty-p dir)))
-    (let* ((direct (file-name-as-directory dir))
+    (let* ((remote (file-remote-p default-directory))
+           (apply-remote
+            (lambda (p)
+              (if (and remote (not (file-remote-p p)))
+                  (concat remote p)
+                p)))
+           (direct (funcall apply-remote (file-name-as-directory dir)))
            (normalized
-            (if (file-directory-p direct)
+            (if (or remote (file-directory-p direct))
                 direct
               (if (string-match-p "%" dir)
-                  (file-name-as-directory
-                   (decode-coding-string (url-unhex-string dir) 'utf-8))
+                  (funcall apply-remote
+                           (file-name-as-directory
+                            (decode-coding-string (url-unhex-string dir) 'utf-8)))
                 direct))))
-      (when (file-directory-p normalized)
+      (when (or remote (file-directory-p normalized))
         (setq default-directory normalized)))))
 
 (defun vtermrs--handle-title-changed (title)

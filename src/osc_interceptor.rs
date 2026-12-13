@@ -2266,7 +2266,22 @@ impl OscInterceptor {
                     data: String::new(),
                 });
             } else {
-                match BASE64.decode_to_vec(data) {
+                // Tolerate embedded ASCII whitespace (e.g. `base64` without `-w 0`)
+                // and missing `=` padding from tmux/osc52.sh clients.
+                let raw_slice: std::borrow::Cow<'_, str> =
+                    if data.bytes().any(|b| b.is_ascii_whitespace()) {
+                        std::borrow::Cow::Owned(
+                            data.chars().filter(|c| !c.is_ascii_whitespace()).collect(),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(data)
+                    };
+                let decoded_res = if raw_slice.len() % 4 != 0 && !raw_slice.contains('=') {
+                    base64_simd::STANDARD_NO_PAD.decode_to_vec(raw_slice.as_ref())
+                } else {
+                    BASE64.decode_to_vec(raw_slice.as_ref())
+                };
+                match decoded_res {
                     Ok(decoded) => {
                         if let Ok(text) = String::from_utf8(decoded) {
                             sender.send(TermEvent::ClipboardSet {
