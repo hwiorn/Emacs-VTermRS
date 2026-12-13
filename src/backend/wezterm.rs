@@ -23,7 +23,7 @@ mod imp {
     const HISTORY_FLUSH_THRESHOLD: usize = 512;
 
     struct SharedWriterState {
-        buf: Vec<u8>,
+        buf: std::collections::VecDeque<u8>,
         flush_gen: u64,
     }
 
@@ -34,7 +34,7 @@ mod imp {
     impl io::Write for SharedWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let mut state = self.0 .0.lock();
-            state.buf.extend_from_slice(buf);
+            state.buf.extend(buf);
             self.0 .1.notify_all();
             Ok(buf.len())
         }
@@ -421,7 +421,7 @@ mod imp {
 
             let output = Arc::new((
                 Mutex::new(SharedWriterState {
-                    buf: Vec::with_capacity(256),
+                    buf: std::collections::VecDeque::with_capacity(256),
                     flush_gen: 0,
                 }),
                 Condvar::new(),
@@ -677,7 +677,7 @@ mod imp {
 
         fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
             let bytes = encode_unichar(c, modifiers);
-            self.output.0.lock().buf.extend_from_slice(&bytes);
+            self.output.0.lock().buf.extend(bytes);
         }
 
         fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
@@ -703,18 +703,18 @@ mod imp {
 
         fn keyboard_start_paste(&mut self) {
             if self.terminal.lock().bracketed_paste_enabled() {
-                self.output.0.lock().buf.extend_from_slice(b"\x1b[200~");
+                self.output.0.lock().buf.extend(b"\x1b[200~");
             }
         }
 
         fn keyboard_end_paste(&mut self) {
             if self.terminal.lock().bracketed_paste_enabled() {
-                self.output.0.lock().buf.extend_from_slice(b"\x1b[201~");
+                self.output.0.lock().buf.extend(b"\x1b[201~");
             }
         }
 
         fn keyboard_string(&mut self, s: &str) {
-            self.output.0.lock().buf.extend_from_slice(s.as_bytes());
+            self.output.0.lock().buf.extend(s.as_bytes());
         }
 
         fn output_read(&mut self, buf: &mut [u8]) -> usize {
@@ -730,7 +730,12 @@ mod imp {
             }
             let len = state.buf.len().min(buf.len());
             if len > 0 {
-                buf[..len].copy_from_slice(&state.buf[..len]);
+                let (front, back) = state.buf.as_slices();
+                let first = len.min(front.len());
+                buf[..first].copy_from_slice(&front[..first]);
+                if first < len {
+                    buf[first..len].copy_from_slice(&back[..(len - first)]);
+                }
                 state.buf.drain(..len);
             }
             len

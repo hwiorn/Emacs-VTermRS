@@ -47,7 +47,7 @@ mod imp {
 
     #[derive(Clone)]
     struct AlacrittyEventProxy {
-        output_buffer: Arc<Mutex<Vec<u8>>>,
+        output_buffer: Arc<Mutex<std::collections::VecDeque<u8>>>,
         title: Arc<RwLock<Option<String>>>,
         event_tx: Arc<RwLock<Option<EventSender>>>,
     }
@@ -56,7 +56,7 @@ mod imp {
         fn send_event(&self, event: AlacrittyEvent) {
             match event {
                 AlacrittyEvent::PtyWrite(text) => {
-                    self.output_buffer.lock().extend_from_slice(text.as_bytes());
+                    self.output_buffer.lock().extend(text.as_bytes());
                 }
                 AlacrittyEvent::Title(title) => {
                     *self.title.write() = if title.is_empty() {
@@ -86,7 +86,7 @@ mod imp {
         parser: Processor,
         rows: u16,
         cols: u16,
-        output_buffer: Arc<Mutex<Vec<u8>>>,
+        output_buffer: Arc<Mutex<std::collections::VecDeque<u8>>>,
         title: Arc<RwLock<Option<String>>>,
         event_tx: Arc<RwLock<Option<EventSender>>>,
         damage: DamageRegion,
@@ -335,7 +335,7 @@ mod imp {
                 lines: safe_rows as usize,
             };
             let config = Config::default();
-            let output_buffer = Arc::new(Mutex::new(Vec::with_capacity(256)));
+            let output_buffer = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(256)));
             let title = Arc::new(RwLock::new(None));
             let event_tx = Arc::new(RwLock::new(None));
             let proxy = AlacrittyEventProxy {
@@ -554,7 +554,7 @@ mod imp {
 
         fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
             let bytes = encode_unichar(c, modifiers);
-            self.output_buffer.lock().extend_from_slice(&bytes);
+            self.output_buffer.lock().extend(bytes);
         }
 
         fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
@@ -567,30 +567,35 @@ mod imp {
                 )
             };
             let bytes = encode_xterm_key(key, modifiers, app_cursor, app_keypad);
-            self.output_buffer.lock().extend_from_slice(&bytes);
+            self.output_buffer.lock().extend(bytes);
         }
 
         fn keyboard_start_paste(&mut self) {
             if self.term.read().mode().contains(TermMode::BRACKETED_PASTE) {
-                self.output_buffer.lock().extend_from_slice(b"\x1b[200~");
+                self.output_buffer.lock().extend(b"\x1b[200~");
             }
         }
 
         fn keyboard_end_paste(&mut self) {
             if self.term.read().mode().contains(TermMode::BRACKETED_PASTE) {
-                self.output_buffer.lock().extend_from_slice(b"\x1b[201~");
+                self.output_buffer.lock().extend(b"\x1b[201~");
             }
         }
 
         fn keyboard_string(&mut self, s: &str) {
-            self.output_buffer.lock().extend_from_slice(s.as_bytes());
+            self.output_buffer.lock().extend(s.as_bytes());
         }
 
         fn output_read(&mut self, buf: &mut [u8]) -> usize {
             let mut out = self.output_buffer.lock();
             let len = out.len().min(buf.len());
             if len > 0 {
-                buf[..len].copy_from_slice(&out[..len]);
+                let (front, back) = out.as_slices();
+                let first = len.min(front.len());
+                buf[..first].copy_from_slice(&front[..first]);
+                if first < len {
+                    buf[first..len].copy_from_slice(&back[..(len - first)]);
+                }
                 out.drain(..len);
             }
             len

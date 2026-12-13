@@ -53,7 +53,7 @@ pub struct LibvtermrsBackend {
     ctx: *mut CallbackContext,
     rows: u16,
     cols: u16,
-    output_buffer: Vec<u8>,
+    output_buffer: VecDeque<u8>,
     _callbacks: Box<VTermScreenCallbacks>,
 }
 
@@ -515,7 +515,7 @@ impl VtBackend for LibvtermrsBackend {
             ctx: ctx_ptr,
             rows: safe_rows,
             cols: safe_cols,
-            output_buffer: Vec::new(),
+            output_buffer: VecDeque::new(),
             _callbacks: callbacks,
         })
     }
@@ -670,9 +670,9 @@ impl VtBackend for LibvtermrsBackend {
             && !mods.contains(Modifiers::SHIFT)
         {
             if mods.contains(Modifiers::ALT) {
-                self.output_buffer.extend_from_slice(&[0x1b, 0x08]);
+                self.output_buffer.extend([0x1b, 0x08]);
             } else {
-                self.output_buffer.push(0x08);
+                self.output_buffer.push_back(0x08);
             }
             return;
         }
@@ -694,7 +694,7 @@ impl VtBackend for LibvtermrsBackend {
             TermKey::PageDown => VTermKey::PageDown,
             TermKey::Function(n) => {
                 let bytes = encode_xterm_key(TermKey::Function(n), mods, false, false);
-                self.output_buffer.extend_from_slice(&bytes);
+                self.output_buffer.extend(bytes);
                 return;
             }
             TermKey::Keypad(0) => VTermKey::Kp0,
@@ -726,9 +726,9 @@ impl VtBackend for LibvtermrsBackend {
         // instead of libvterm's CSI 47;5u.
         if c == '/' && mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::SHIFT) {
             if mods.contains(Modifiers::ALT) {
-                self.output_buffer.extend_from_slice(&[0x1b, 0x1f]);
+                self.output_buffer.extend([0x1b, 0x1f]);
             } else {
-                self.output_buffer.push(0x1f);
+                self.output_buffer.push_back(0x1f);
             }
             return;
         }
@@ -758,12 +758,17 @@ impl VtBackend for LibvtermrsBackend {
                 break;
             }
             self.output_buffer
-                .extend_from_slice(&stack_buf[..vterm_len]);
+                .extend(&stack_buf[..vterm_len]);
         }
 
         let len = self.output_buffer.len().min(buf.len());
         if len > 0 {
-            buf[..len].copy_from_slice(&self.output_buffer[..len]);
+            let (front, back) = self.output_buffer.as_slices();
+            let first = len.min(front.len());
+            buf[..first].copy_from_slice(&front[..first]);
+            if first < len {
+                buf[first..len].copy_from_slice(&back[..(len - first)]);
+            }
             self.output_buffer.drain(..len);
         }
         len

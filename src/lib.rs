@@ -1253,6 +1253,7 @@ fn get_scrollback_slice<'a>(
     };
 
     let mut result_vec: Vec<Value<'a>> = Vec::with_capacity(slice.len());
+    let face_builder = BatchRenderer::new();
 
     for line in slice.iter() {
         let mut spans_vec: Vec<Value> = Vec::new();
@@ -1261,6 +1262,8 @@ fn get_scrollback_slice<'a>(
         let mut last_fg = Color::Default;
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
+        let mut last_ul_style = crate::backend::UnderlineStyle::None;
+        let mut last_ul_color: Option<Color> = None;
         let mut first_cell = true;
         let mut char_pos: usize = 0;
 
@@ -1268,16 +1271,28 @@ fn get_scrollback_slice<'a>(
             if cell.width == 0 {
                 continue;
             }
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            if !first_cell
+                && (cell.fg != last_fg
+                    || cell.bg != last_bg
+                    || cell.attrs != last_attrs
+                    || cell.underline_style != last_ul_style
+                    || cell.underline_color != last_ul_color)
             {
-                let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-                if !face.is_empty() && char_pos > span_start {
+                let face = face_builder.build_face_with_underline(
+                    env,
+                    &last_fg,
+                    &last_bg,
+                    &last_attrs,
+                    &last_ul_style,
+                    &last_ul_color,
+                )?;
+                if face.is_not_nil() && char_pos > span_start {
                     spans_vec.push(env.call(
                         "vector",
                         [
                             (span_start as i64).into_lisp(env)?,
                             (char_pos as i64).into_lisp(env)?,
-                            face.into_lisp(env)?,
+                            face,
                         ],
                     )?);
                 }
@@ -1287,6 +1302,8 @@ fn get_scrollback_slice<'a>(
             last_fg = cell.fg.clone();
             last_bg = cell.bg.clone();
             last_attrs = cell.attrs;
+            last_ul_style = cell.underline_style;
+            last_ul_color = cell.underline_color.clone();
             first_cell = false;
 
             if cell.char_count == 0 {
@@ -1294,10 +1311,9 @@ fn get_scrollback_slice<'a>(
                 char_pos += 1;
             } else {
                 for i in 0..cell.char_count as usize {
-                    let ch = if cell.chars[i] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[i]
+                    let ch = match cell.chars[i] {
+                        '\0' | '\r' | '\n' => ' ',
+                        c => c,
                     };
                     text.push(ch);
                     char_pos += 1;
@@ -1305,14 +1321,21 @@ fn get_scrollback_slice<'a>(
             }
         }
 
-        let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-        if !face.is_empty() && char_pos > span_start {
+        let face = face_builder.build_face_with_underline(
+            env,
+            &last_fg,
+            &last_bg,
+            &last_attrs,
+            &last_ul_style,
+            &last_ul_color,
+        )?;
+        if face.is_not_nil() && char_pos > span_start {
             spans_vec.push(env.call(
                 "vector",
                 [
                     (span_start as i64).into_lisp(env)?,
                     (char_pos as i64).into_lisp(env)?,
-                    face.into_lisp(env)?,
+                    face,
                 ],
             )?);
         }

@@ -414,13 +414,18 @@ impl BatchRenderer {
                     &full_damage,
                     height,
                     cols,
+                    win,
+                    user_scrolled_up,
                 )?;
             } else {
                 self.linenum = height;
                 self.sb_current = 0;
                 self.sb_pending = 0;
                 env.call("erase-buffer", [])?;
-                env.call("remove-overlays", [])?;
+                let nil = env.intern("nil")?;
+                let t_sym = env.intern("t")?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
                 self.refresh_lines(env, backend, 0, height as i32, cols)?;
                 self.sb_window_start = 0;
                 self.sb_window_limit = 0;
@@ -433,10 +438,26 @@ impl BatchRenderer {
         // Skip the second render if we just did the initial render
         if !just_initialized {
             if !self.alt_screen && self.sb_pending > 0 {
-                self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+                self.refresh_scrollback_from_ring(
+                    env,
+                    backend,
+                    scrollback,
+                    damage,
+                    height,
+                    cols,
+                    win,
+                    user_scrolled_up,
+                )?;
             } else {
                 self.refresh_screen_with_scrollback(
-                    env, backend, scrollback, damage, height, cols,
+                    env,
+                    backend,
+                    scrollback,
+                    damage,
+                    height,
+                    cols,
+                    win,
+                    user_scrolled_up,
                 )?;
             }
         }
@@ -446,6 +467,7 @@ impl BatchRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_scrollback_from_ring(
         &mut self,
         env: &Env,
@@ -454,6 +476,8 @@ impl BatchRenderer {
         _damage: &DamageRegion,
         height: i64,
         cols: u16,
+        win: Value<'_>,
+        user_scrolled_up: bool,
     ) -> Result<()> {
         if self.alt_screen {
             if self.needs_full_rebuild {
@@ -487,19 +511,15 @@ impl BatchRenderer {
             let new_lines = self.sb_pending;
             let sb_len = scrollback.len();
 
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
-
             let insert_line = self.sb_current + 1;
             self.goto_line(env, insert_line)?;
 
             let lines_to_render = (new_lines as usize).min(sb_len);
-            let mut sb_rows: Vec<Vec<Cell>> = Vec::with_capacity(lines_to_render);
-            for i in (0..lines_to_render).rev() {
-                if let Some(line) = scrollback.get_line(i) {
-                    sb_rows.push(line.cells);
-                }
-            }
+            let sb_rows: Vec<Vec<Cell>> = scrollback
+                .get_oldest_range(sb_len.saturating_sub(lines_to_render), lines_to_render)
+                .into_iter()
+                .map(|line| line.cells)
+                .collect();
             let rendered = sb_rows.len() as i64;
             if rendered > 0 {
                 let (block_text, block_spans) =
@@ -565,6 +585,7 @@ impl BatchRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_screen_with_scrollback(
         &mut self,
         env: &Env,
@@ -573,6 +594,8 @@ impl BatchRenderer {
         damage: &DamageRegion,
         height: i64,
         cols: u16,
+        win: Value<'_>,
+        user_scrolled_up: bool,
     ) -> Result<()> {
         let is_full =
             damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
@@ -593,9 +616,6 @@ impl BatchRenderer {
         } else {
             // Normal screen update: update damaged visible rows in-place without erasing buffer
             // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
-
             let effective_damage = if is_full {
                 DamageRegion {
                     start_row: 0,
@@ -1743,7 +1763,7 @@ impl BatchRenderer {
         self.build_face_with_underline(env, fg, bg, attrs, &UnderlineStyle::None, &None)
     }
 
-    fn build_face_with_underline<'a>(
+    pub(crate) fn build_face_with_underline<'a>(
         &self,
         env: &'a Env,
         fg: &Color,
@@ -2383,7 +2403,16 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+        self.refresh_scrollback_from_ring(
+            env,
+            backend,
+            scrollback,
+            damage,
+            height,
+            cols,
+            win,
+            user_scrolled_up,
+        )?;
 
         let changed_rows = self.prerender_diff(backend, damage);
 
@@ -2846,7 +2875,16 @@ impl BatchRenderer {
             force_full = true;
         }
 
-        self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+        self.refresh_scrollback_from_ring(
+            env,
+            backend,
+            scrollback,
+            damage,
+            height,
+            cols,
+            win,
+            user_scrolled_up,
+        )?;
 
         let rows = backend.get_rows();
         let height_changed = self.prev_rows.len() != rows as usize;

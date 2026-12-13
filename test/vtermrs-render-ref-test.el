@@ -7619,5 +7619,28 @@ without :inverse-video across normal, row-diff, and char-diff renderers."
             (should (equal (cdr (assoc 'session_id (car handled))) "s-42")))
         (when (process-live-p fake-proc) (delete-process fake-proc))))))
 
+;;; 355. get_scrollback_slice Returns Valid Face Plists (Including Underline Style & Color)
+(ert-deftest vtermrs-ref-get-scrollback-slice-returns-valid-face-plist-with-underline ()
+  "Ref test: vtermrs--get-scrollback-slice returns real Emacs face plists (not raw strings)
+with foreground color and curly underline style preserved."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 3 40 50 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input term "\033[38;2;255;0;0;4:3mRED_WAVE\033[0m\r\n")
+        (dotimes (i 5)
+          (vtermrs--write-input term (format "FILL_%d\r\n" i)))
+        (vtermrs--redraw term)
+        (let* ((slice (vtermrs--get-scrollback-slice term 0 1))
+               (entry (aref slice 0))
+               (text (aref entry 0))
+               (spans (aref entry 1))
+               (span0 (aref spans 0))
+               (face (aref span0 2)))
+          (should (string-match-p "RED_WAVE" text))
+          (should (listp face))
+          (should (equal (upcase (or (plist-get face :foreground) "")) "#FF0000"))
+          (should (plist-get face :underline)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
