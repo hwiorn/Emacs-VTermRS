@@ -1720,9 +1720,16 @@ With prefix ARG, also clear the scrollback buffer."
     (use-local-map vtermrs-mode-map)
     (setq-local cursor-type (if vtermrs--cursor-visible vtermrs--cursor-shape nil))
     (vtermrs--scroll-to-bottom)
-    (when (and vtermrs--term (buffer-live-p (current-buffer)))
+    (cond
+     ((and vtermrs--server-mode vtermrs--server-deferred-frames
+           (buffer-live-p (current-buffer)))
+      (let ((pending (nreverse vtermrs--server-deferred-frames)))
+        (setq vtermrs--server-deferred-frames nil)
+        (dolist (frame pending)
+          (vtermrs--server-render-frame frame nil))))
+     ((and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
-      (vtermrs--do-render))))
+      (vtermrs--do-render)))))
 
 (defun vtermrs-copy-mode-done (arg)
   "Copy active region (if any) and exit `vtermrs-copy-mode'.
@@ -2718,6 +2725,14 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
       (push '(:underline t) face-props))
     (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
+    (when (eq (or (cdr (assoc 'H attrs)) (cdr (assoc 'hidden attrs))) t)
+      ;; SGR 8 (conceal): match foreground to cell background (or default bg)
+      (let* ((bg-entry (cl-find-if (lambda (p) (eq (car p) :background)) face-props))
+             (conceal-color (or (cadr bg-entry) (vtermrs--default-bg-color))))
+        (setq face-props
+              (cl-remove-if (lambda (p) (eq (car p) :foreground)) face-props))
+        (when conceal-color
+          (push (list :foreground conceal-color) face-props))))
     (when (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)
       (let ((has-fg (cl-some (lambda (p) (eq (car p) :foreground)) face-props))
             (has-bg (cl-some (lambda (p) (eq (car p) :background)) face-props)))
@@ -2766,29 +2781,45 @@ continuation cells and normalizing empty cell strings to space."
 (defvar-local vtermrs--server-row-cache nil
   "Cache of rendered rows for diff-based updates.")
 
+(defvar-local vtermrs--server-deferred-frames nil
+  "Reverse-ordered queue of server frames received during `vtermrs-copy-mode'.")
+
 (defun vtermrs--server-render-frame (frame events)
   "Render FRAME data and process EVENTS from server.
-Supports diff-based updates: only changed rows are sent."
+Supports diff-based updates: only changed rows are sent.
+When `vtermrs-copy-mode' is active, freezes the buffer and queues FRAME
+for replay on exit while still applying non-buffer-mutating metadata."
   (when frame
     (let* ((rows (or (cdr (assoc 'r frame)) (cdr (assoc 'rows frame))))
-          (cursor-row (or (cdr (assoc 'cr frame)) (cdr (assoc 'cursor_row frame))))
-          (cursor-col (or (cdr (assoc 'cc frame)) (cdr (assoc 'cursor_col frame))))
-          (cursor-visible (or (cdr (assoc 'cv frame)) (cdr (assoc 'cursor_visible frame))))
-          (title (or (cdr (assoc 't frame)) (cdr (assoc 'title frame))))
-          (num-rows (or (cdr (assoc 'nr frame)) (cdr (assoc 'num_rows frame))))
-          (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
-          (is-full-frame (cdr (assoc 'full frame)))
-          (selected-win (let ((w (selected-window)))
-                          (and (window-live-p w)
-                               (eq (window-buffer w) (current-buffer))
-                               w)))
-          (selected-was-at-bottom (and selected-win
-                                       (vtermrs--window-at-bottom-p selected-win)))
-          (inhibit-read-only t)
-          (inhibit-modification-hooks t))
+           (cursor-row (or (cdr (assoc 'cr frame)) (cdr (assoc 'cursor_row frame))))
+           (cursor-col (or (cdr (assoc 'cc frame)) (cdr (assoc 'cursor_col frame))))
+           (cursor-visible (or (cdr (assoc 'cv frame)) (cdr (assoc 'cursor_visible frame))))
+           (title (or (cdr (assoc 't frame)) (cdr (assoc 'title frame))))
+           (num-rows (or (cdr (assoc 'nr frame)) (cdr (assoc 'num_rows frame))))
+           (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
+           (is-full-frame (cdr (assoc 'full frame)))
+           (has-cv (or (assoc 'cv frame) (assoc 'cursor_visible frame)))
+           (visible-p (and cursor-visible (not (eq cursor-visible :json-false)))))
       (when title
         (vtermrs--handle-window-title-changed title))
-      (when rows
+      (when has-cv
+        (vtermrs--handle-cursor-visibility visible-p))
+      (if vtermrs-copy-mode
+          (progn
+            (when (or (eq is-full-frame t)
+                      (and (vectorp rows) (> (length rows) 0)
+                           (not (cdr (assoc 'i (aref rows 0))))))
+              (setq vtermrs--server-deferred-frames nil))
+            (push frame vtermrs--server-deferred-frames))
+        (let* ((selected-win (let ((w (selected-window)))
+                               (and (window-live-p w)
+                                    (eq (window-buffer w) (current-buffer))
+                                    w)))
+               (selected-was-at-bottom (and selected-win
+                                            (vtermrs--window-at-bottom-p selected-win)))
+               (inhibit-read-only t)
+               (inhibit-modification-hooks t))
+          (when rows
         (unless vtermrs--server-row-cache
           (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
         (if (or (eq is-full-frame t)
@@ -2855,10 +2886,6 @@ Supports diff-based updates: only changed rows are sent."
                             (line-end (line-end-position)))
                         (delete-region line-start line-end)
                         (insert rendered)))))))))
-        (let* ((has-cv (or (assoc 'cv frame) (assoc 'cursor_visible frame)))
-               (visible-p (and cursor-visible (not (eq cursor-visible :json-false)))))
-          (when has-cv
-            (vtermrs--handle-cursor-visibility visible-p))
           (cond
            ((and visible-p
                  (integerp cursor-row) (integerp cursor-col)
@@ -2872,7 +2899,7 @@ Supports diff-based updates: only changed rows are sent."
             ;; full-frame/diff updates never drift point or bounce smooth cursors.
             (goto-char (point-min))
             (dolist (win (get-buffer-window-list (current-buffer) nil t))
-              (set-window-point win (point-min)))))))))
+              (set-window-point win (point-min))))))))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))
@@ -2902,7 +2929,10 @@ PROC is the network process, EVENT describes what happened."
 (defun vtermrs--server-send-input (data)
   "Send input DATA to the server.
 DATA can be a string or a list of bytes."
-  (when (and vtermrs--server-process vtermrs--session-id)
+  (when (and vtermrs--server-process
+             (or (not (processp vtermrs--server-process))
+                 (process-live-p vtermrs--server-process))
+             vtermrs--session-id)
     (let ((bytes (if (stringp data)
                      ;; Convert string to list of byte values
                      (mapcar #'identity (encode-coding-string data 'utf-8))
@@ -2917,7 +2947,10 @@ DATA can be a string or a list of bytes."
 
 (defun vtermrs--server-send-resize (rows cols)
   "Send resize request to server with ROWS and COLS."
-  (when (and vtermrs--server-process vtermrs--session-id)
+  (when (and vtermrs--server-process
+             (or (not (processp vtermrs--server-process))
+                 (process-live-p vtermrs--server-process))
+             vtermrs--session-id)
     (process-send-string
      vtermrs--server-process
      (concat (json-encode `((type . "Resize")
@@ -3687,6 +3720,12 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
          (when (stringp vtermrs--saved-cursor-color)
            (set-cursor-color vtermrs--saved-cursor-color)
            (setq vtermrs--saved-cursor-color nil)))))))
+
+(defun vtermrs--default-bg-color ()
+  "Return the active terminal default background color as `#RRGGBB'."
+  (or (vtermrs--color-to-hex vtermrs--background-color)
+      (vtermrs--color-to-hex (face-background 'default nil t))
+      "#1D1F21"))
 
 (defun vtermrs--color-to-hex (color)
   "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid.

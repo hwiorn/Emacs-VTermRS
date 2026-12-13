@@ -1786,7 +1786,19 @@ impl BatchRenderer {
     ) -> Result<Value<'a>> {
         let mut props: Vec<Value> = Vec::with_capacity(16);
 
-        if let Some(fg_val) = self.color_to_value(env, fg)? {
+        if attrs.contains(CellAttrs::CONCEAL) {
+            let conceal_fg = if let Some(bg_val) = self.color_to_value(env, bg)? {
+                Some(bg_val)
+            } else {
+                env.call("vtermrs--default-bg-color", [])
+                    .ok()
+                    .filter(|v| v.is_not_nil())
+            };
+            if let Some(fg_val) = conceal_fg {
+                props.push(env.intern(":foreground")?);
+                props.push(fg_val);
+            }
+        } else if let Some(fg_val) = self.color_to_value(env, fg)? {
             props.push(env.intern(":foreground")?);
             props.push(fg_val);
         } else if attrs.contains(CellAttrs::DIM) {
@@ -1925,7 +1937,13 @@ impl BatchRenderer {
             }
         };
 
-        if let Some(fg_str) = color_token(fg) {
+        if attrs.contains(CellAttrs::CONCEAL) {
+            if let Some(bg_str) = color_token(bg) {
+                parts.push(format!(":foreground \"{}\"", bg_str));
+            } else {
+                parts.push(":foreground \"bg:default\"".to_string());
+            }
+        } else if let Some(fg_str) = color_token(fg) {
             parts.push(format!(":foreground \"{}\"", fg_str));
         } else if attrs.contains(CellAttrs::DIM) {
             parts.push(":foreground \"#808080\"".to_string());
@@ -2394,6 +2412,12 @@ impl BatchRenderer {
                             let args = env.call("list", &[])?;
                             let color =
                                 env.call("vtermrs--get-color", [idx.into_lisp(env)?, args])?;
+                            if color.is_not_nil() {
+                                props.push(key);
+                                props.push(color);
+                            }
+                        } else if val_str == "bg:default" {
+                            let color = env.call("vtermrs--default-bg-color", [])?;
                             if color.is_not_nil() {
                                 props.push(key);
                                 props.push(color);

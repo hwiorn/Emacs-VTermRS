@@ -130,6 +130,7 @@ impl LibvtermrsBackend {
             && !cell.attrs.blink()
             && !cell.attrs.reverse()
             && !cell.attrs.strike()
+            && !cell.attrs.conceal()
         {
             return Cell {
                 chars: ['\0'; 6],
@@ -181,6 +182,9 @@ impl LibvtermrsBackend {
         }
         if cell.attrs.strike() {
             attrs.insert(CellAttrs::STRIKE);
+        }
+        if cell.attrs.conceal() {
+            attrs.insert(CellAttrs::CONCEAL);
         }
 
         Cell {
@@ -413,6 +417,7 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
         attrs.set_blink(src.attrs.contains(CellAttrs::BLINK));
         attrs.set_reverse(src.attrs.contains(CellAttrs::REVERSE));
         attrs.set_strike(src.attrs.contains(CellAttrs::STRIKE));
+        attrs.set_conceal(src.attrs.contains(CellAttrs::CONCEAL));
         cell.attrs = attrs;
         out[i] = cell;
     }

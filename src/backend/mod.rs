@@ -231,6 +231,7 @@ bitflags! {
         const REVERSE   = 0b00010000;
         const STRIKE    = 0b00100000;
         const DIM       = 0b01000000;
+        const CONCEAL   = 0b10000000;
     }
 }
 

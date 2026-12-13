@@ -163,6 +163,9 @@ mod imp {
             if attrs.strikethrough() {
                 flags.insert(CellAttrs::STRIKE);
             }
+            if attrs.invisible() {
+                flags.insert(CellAttrs::CONCEAL);
+            }
             flags
         }
 

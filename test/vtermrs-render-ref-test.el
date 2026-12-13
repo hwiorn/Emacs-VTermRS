@@ -7348,5 +7348,80 @@ to match wezterm, alacritty, ghostty, and Server mode."
           (vtermrs--update term "<backspace>" nil t t)
           (should (equal (nreverse sent) '("\x1f" "\x08" "\x1b\x08"))))))))
 
+;;; 342. Server Mode Copy-Mode Freezes Buffer & Replays Deferred Frames on Exit
+(ert-deftest vtermrs-ref-server-copy-mode-defers-frames-and-replays-on-exit ()
+  "Ref test: vtermrs--server-render-frame freezes buffer and point while
+vtermrs-copy-mode is active, then replays deferred frames on exit."
+  (let ((buf (generate-new-buffer " *vtermrs-ref-server-copy*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (setq vtermrs--server-mode t)
+          (let ((frame1 `((full . t) (nr . 2) (nc . 10) (cr . 0) (cc . 2) (cv . t)
+                          (r . [((i . 0) (c . [((c . "A")) ((c . "B"))]))
+                                ((i . 1) (c . [((c . "C")) ((c . "D"))]))])))
+                (frame2 `((full . t) (nr . 2) (nc . 10) (cr . 1) (cc . 1) (cv . t)
+                          (r . [((i . 0) (c . [((c . "X")) ((c . "Y"))]))
+                                ((i . 1) (c . [((c . "Z")) ((c . "W"))]))]))))
+            (vtermrs--server-render-frame frame1 nil)
+            (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                           "AB\nCD"))
+            (vtermrs-copy-mode 1)
+            (goto-char (point-min))
+            ;; Frame arriving during copy-mode must NOT mutate buffer or move point
+            (vtermrs--server-render-frame frame2 nil)
+            (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                           "AB\nCD"))
+            (should (= (point) (point-min)))
+            (should vtermrs--server-deferred-frames)
+            ;; Exiting copy-mode replays deferred frame cleanly
+            (vtermrs-copy-mode -1)
+            (should-not vtermrs--server-deferred-frames)
+            (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                           "XY\nZW"))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 343. Server Mode Dead Socket Process Guard on Input & Resize
+(ert-deftest vtermrs-ref-server-dead-socket-send-safe ()
+  "Ref test: vtermrs--server-send-input and vtermrs--server-send-resize safely
+return nil instead of signaling an error when the server process is dead."
+  (with-temp-buffer
+    (let ((dead-proc (start-process "vtermrs-dead-test" nil "true")))
+      (while (process-live-p dead-proc)
+        (accept-process-output dead-proc 0.01))
+      (setq-local vtermrs--server-process dead-proc)
+      (setq-local vtermrs--session-id "sess-dead")
+      ;; Must return nil silently instead of signaling "Process not running"
+      (should-not (vtermrs--server-send-input "hello"))
+      (should-not (vtermrs--server-send-resize 24 80)))))
+
+;;; 344. SGR 8 Conceal/Hidden Parity Across All 4 Backends & Server Mode
+(ert-deftest vtermrs-ref-sgr8-conceal-4backends-and-server-mode ()
+  "Ref test: SGR 8 (conceal) hides foreground by matching cell/default background
+across all 4 VT backends and in Server mode."
+  (dolist (backend '(libvtermrs wezterm alacritty ghostty))
+    (let ((vtermrs-backend backend)
+          (vtermrs-render-method 'normal))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 50 nil nil nil nil nil)))
+          ;; Explicit blue bg (#0000FF) + red fg (#FF0000) + SGR 8 conceal
+          (vtermrs--write-input term "\033[38;2;255;0;0;48;2;0;0;255;8mSEC\033[0m")
+          (let ((inhibit-read-only t))
+            (vtermrs--redraw term))
+          (let* ((face (get-text-property 1 'face))
+                 (fg (plist-get face :foreground))
+                 (bg (plist-get face :background)))
+            (should (equal (upcase bg) "#0000FF"))
+            (should (equal (upcase fg) "#0000FF")))))))
+  ;; Server mode hidden attribute parity
+  (let ((face (vtermrs--server-cell-to-face
+               '((c . "S") (f . ((t . "R") (r . 255) (g . 0) (b . 0)))
+                 (b . ((t . "R") (r . 0) (g . 0) (b . 255)))
+                 (a . ((H . t)))))))
+    (should (equal (upcase (plist-get face :background)) "#0000FF"))
+    (should (equal (upcase (plist-get face :foreground)) "#0000FF"))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

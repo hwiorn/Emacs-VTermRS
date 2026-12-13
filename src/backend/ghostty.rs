@@ -181,6 +181,9 @@ mod imp {
         if style.strikethrough {
             attrs.insert(CellAttrs::STRIKE);
         }
+        if style.invisible {
+            attrs.insert(CellAttrs::CONCEAL);
+        }
 
         Cell {
             chars,

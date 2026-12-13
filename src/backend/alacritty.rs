@@ -159,6 +159,9 @@ mod imp {
             if flags.contains(Flags::STRIKEOUT) {
                 attrs.insert(CellAttrs::STRIKE);
             }
+            if flags.contains(Flags::HIDDEN) {
+                attrs.insert(CellAttrs::CONCEAL);
+            }
 
             let underline_style = if flags.contains(Flags::UNDERCURL) {
                 attrs.insert(CellAttrs::UNDERLINE);

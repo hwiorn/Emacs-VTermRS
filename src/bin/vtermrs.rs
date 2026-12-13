@@ -244,6 +244,8 @@ struct SerializableCellAttrs {
     reverse: bool,
     #[serde(rename = "S", default, skip_serializing_if = "is_false")]
     strikethrough: bool,
+    #[serde(rename = "H", default, skip_serializing_if = "is_false")]
+    hidden: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -260,6 +262,7 @@ impl From<CellAttrs> for SerializableCellAttrs {
             blink: attrs.contains(CellAttrs::BLINK),
             reverse: attrs.contains(CellAttrs::REVERSE),
             strikethrough: attrs.contains(CellAttrs::STRIKE),
+            hidden: attrs.contains(CellAttrs::CONCEAL),
         }
     }
 }
