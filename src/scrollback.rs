@@ -319,21 +319,32 @@ fn read_u32(input: &[u8], pos: &mut usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-fn decode_lines(input: &[u8]) -> Option<Vec<ScrollbackLine>> {
+pub(crate) fn decode_lines(input: &[u8]) -> Option<Vec<ScrollbackLine>> {
     let mut pos = 0usize;
     let line_count = read_u32(input, &mut pos)? as usize;
+    // Each encoded line requires at least 5 bytes (1B wrapped + 4B cell_count)
+    if line_count > input.len().saturating_sub(pos) / 5 {
+        return None;
+    }
     let mut lines = Vec::with_capacity(line_count);
 
     for _ in 0..line_count {
         let wrapped = *input.get(pos)? != 0;
         pos += 1;
         let cell_count = read_u32(input, &mut pos)? as usize;
+        // Each encoded cell requires at least 7 bytes
+        if cell_count > input.len().saturating_sub(pos) / 7 {
+            return None;
+        }
         let mut cells = Vec::with_capacity(cell_count);
 
         for _ in 0..cell_count {
             let char_count = *input.get(pos)?;
             pos += 1;
-            let count = (char_count as usize).min(6);
+            if char_count > 6 {
+                return None;
+            }
+            let count = char_count as usize;
             let mut chars = ['\0'; 6];
             for i in 0..count {
                 let cp = read_u32(input, &mut pos)?;

@@ -629,5 +629,20 @@ while preserving the TRAMP remote prefix and leaving literal non-hex % intact."
     (vtermrs--handle-directory-changed "/home/timlee/100%done")
     (should (equal default-directory "/ssh:bazzite:/home/timlee/100%done/"))))
 
+;;; ============================================================
+;;; Matrix 17: Server Color & Cell Malformed Non-Alist Guards
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-server-cell-and-color-malformed-non-alist ()
+  "Matrix: malformed non-alist color, cell, and attrs payloads from server JSON
+must return nil safely instead of throwing wrong-type-argument listp."
+  (should-not (vtermrs--server-color-to-face-spec "#ff0000" :foreground))
+  (should-not (vtermrs--server-color-to-face-spec 123 :background))
+  (should-not (vtermrs--server-color-to-face-spec [1 2 3] :foreground))
+  (should-not (vtermrs--server-cell-to-face "not-a-cell"))
+  (should-not (vtermrs--server-cell-to-face 42))
+  (should-not (vtermrs--server-cell-to-face [1 2]))
+  (should-not (vtermrs--server-cell-to-face '((f . "bad") (b . 99) (a . "bad-attrs")))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here

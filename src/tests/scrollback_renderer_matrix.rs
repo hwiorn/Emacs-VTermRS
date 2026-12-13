@@ -363,3 +363,53 @@ fn matrix_renderer_span_swap_hash_collision_and_resize_alt_screen_invalidation()
         "set_alt_screen transition must invalidate prev_rows cache"
     );
 }
+
+#[test]
+fn matrix_scrollback_decode_corrupt_oom_and_char_count_guard() {
+    use crate::scrollback::decode_lines;
+
+    // 1. Huge line_count (u32::MAX) on tiny 4-byte payload must return None, NOT OOM panic
+    let oom_lines = [0xFFu8, 0xFF, 0xFF, 0xFF];
+    assert!(decode_lines(&oom_lines).is_none());
+
+    // 2. Valid 1 line header with huge cell_count (u32::MAX) must return None, NOT OOM panic
+    let oom_cells = [1, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+    assert!(decode_lines(&oom_cells).is_none());
+
+    // 3. Invalid char_count > 6 must be rejected with None rather than desyncing stream
+    let mut bad_char_count = Vec::new();
+    bad_char_count.extend_from_slice(&1u32.to_le_bytes()); // 1 line
+    bad_char_count.push(0); // wrapped = false
+    bad_char_count.extend_from_slice(&1u32.to_le_bytes()); // 1 cell
+    bad_char_count.push(99); // invalid char_count > 6
+    bad_char_count.extend_from_slice(&[0u8; 64]); // padding
+    assert!(decode_lines(&bad_char_count).is_none());
+}
+
+#[test]
+fn matrix_sixel_hls_color_model_and_autoselect() {
+    let ch = create_event_channel();
+    let mut ic = OscInterceptor::new();
+    ic.set_event_sender(ch.sender());
+
+    // 1. Huge HLS params must not overflow/panic
+    let _ = ic.process(b"\x1bPq\"1;1;2;6#2;1;999999999;999999999;999999999~\x1b\\");
+    let _ = ch.drain();
+
+    // 2. DEC Sixel HLS: H=120 (Red in DEC HLS), L=50%, S=100% -> pure red (255, 0, 0)
+    let _ = ic.process(b"\x1bPq\"1;1;2;6#2;1;120;50;100~\x1b\\");
+    let events = ch.drain();
+    let img = events
+        .iter()
+        .find_map(|e| match e {
+            TermEvent::SixelImage(img) => Some(img.clone()),
+            _ => None,
+        })
+        .expect("HLS sixel should emit SixelImage event");
+    assert!(img.data.len() >= 3);
+    assert_eq!(
+        &img.data[0..3],
+        &[255, 0, 0],
+        "DEC Sixel HLS #2;1;120;50;100 must decode to pure red and auto-select color 2"
+    );
+}

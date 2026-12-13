@@ -2661,23 +2661,24 @@ Buffers partial socket reads so split JSON lines are never dropped."
   "Convert server COLOR to Emacs face spec.
 TYPE is either :foreground or :background.
 Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
-  (let ((color-type (or (cdr (assoc 't color)) (cdr (assoc 'type color)))))
-    (pcase color-type
-      ((or "Rgb" "R")
-       (let ((r (cdr (assoc 'r color)))
-             (g (cdr (assoc 'g color)))
-             (b (cdr (assoc 'b color))))
-         (when (and (integerp r) (integerp g) (integerp b))
-           (list type (format "#%02x%02x%02x"
-                              (min 255 (max 0 r))
-                              (min 255 (max 0 g))
-                              (min 255 (max 0 b)))))))
-      ((or "Indexed" "I")
-       (let* ((index (or (cdr (assoc 'i color)) (cdr (assoc 'index color))))
-              (hex (vtermrs--indexed-color-to-hex index)))
-         (when hex
-           (list type hex))))
-      (_ nil))))
+  (when (listp color)
+    (let ((color-type (or (cdr (assoc 't color)) (cdr (assoc 'type color)))))
+      (pcase color-type
+        ((or "Rgb" "R")
+         (let ((r (cdr (assoc 'r color)))
+               (g (cdr (assoc 'g color)))
+               (b (cdr (assoc 'b color))))
+           (when (and (integerp r) (integerp g) (integerp b))
+             (list type (format "#%02x%02x%02x"
+                                (min 255 (max 0 r))
+                                (min 255 (max 0 g))
+                                (min 255 (max 0 b)))))))
+        ((or "Indexed" "I")
+         (let* ((index (or (cdr (assoc 'i color)) (cdr (assoc 'index color))))
+                (hex (vtermrs--indexed-color-to-hex index)))
+           (when hex
+             (list type hex))))
+        (_ nil)))))
 
 (defun vtermrs--indexed-color-to-hex (index)
   "Convert terminal color INDEX (0..255) to hex color string, or nil if out of range.
@@ -2713,14 +2714,16 @@ otherwise falls back to the standard xterm 256-color palette."
 (defun vtermrs--server-cell-to-face (cell)
   "Convert server CELL to Emacs face properties.
 Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
-  (let ((fg (or (cdr (assoc 'f cell)) (cdr (assoc 'fg cell))))
-        (bg (or (cdr (assoc 'b cell)) (cdr (assoc 'bg cell))))
-        (attrs (or (cdr (assoc 'a cell)) (cdr (assoc 'attrs cell))))
-        (face-props nil))
-    (when-let* ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
-      (push fg-spec face-props))
-    (when-let* ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
-      (push bg-spec face-props))
+  (when (listp cell)
+    (let* ((fg (or (cdr (assoc 'f cell)) (cdr (assoc 'fg cell))))
+           (bg (or (cdr (assoc 'b cell)) (cdr (assoc 'bg cell))))
+           (raw-attrs (or (cdr (assoc 'a cell)) (cdr (assoc 'attrs cell))))
+           (attrs (when (listp raw-attrs) raw-attrs))
+           (face-props nil))
+      (when-let* ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
+        (push fg-spec face-props))
+      (when-let* ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
+        (push bg-spec face-props))
     (cond
      ((eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
       (push '(:weight bold) face-props))
@@ -2756,7 +2759,7 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
                  (t (push prop new-props))))
               (setq face-props new-props))
           (push '(:inverse-video t) face-props))))
-    (apply #'append face-props)))
+      (apply #'append face-props))))
 
 (defun vtermrs--server-render-row (row-cells)
   "Render ROW-CELLS (vector or list) to a propertized string in O(N) time.
@@ -2765,22 +2768,27 @@ continuation cells and normalizing empty cell strings to space."
   (let ((segments nil)
         (current-chars nil)
         (current-face nil)
-        (cells-list (if (vectorp row-cells) (append row-cells nil) row-cells)))
+        (cells-list (cond
+                     ((vectorp row-cells) (append row-cells nil))
+                     ((listp row-cells) row-cells)
+                     (t nil))))
     (dolist (cell cells-list)
-      (let ((width (or (cdr (assoc 'w cell)) (cdr (assoc 'width cell)) 1)))
-        (unless (= width 0)
-          (let* ((raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
-                 (char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
-                           raw-char
-                         " "))
-                 (face (vtermrs--server-cell-to-face cell)))
-            (when (and current-chars (not (equal face current-face)))
-              (let ((run (apply #'concat (nreverse current-chars))))
-                (push (if current-face (propertize run 'face current-face) run)
-                      segments))
-              (setq current-chars nil))
-            (push char current-chars)
-            (setq current-face face)))))
+      (when (listp cell)
+        (let* ((raw-w (or (cdr (assoc 'w cell)) (cdr (assoc 'width cell)) 1))
+               (width (if (integerp raw-w) raw-w 1)))
+          (unless (= width 0)
+            (let* ((raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
+                   (char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
+                             raw-char
+                           " "))
+                   (face (vtermrs--server-cell-to-face cell)))
+              (when (and current-chars (not (equal face current-face)))
+                (let ((run (apply #'concat (nreverse current-chars))))
+                  (push (if current-face (propertize run 'face current-face) run)
+                        segments))
+                (setq current-chars nil))
+              (push char current-chars)
+              (setq current-face face))))))
     (when current-chars
       (let ((run (apply #'concat (nreverse current-chars))))
         (push (if current-face (propertize run 'face current-face) run)

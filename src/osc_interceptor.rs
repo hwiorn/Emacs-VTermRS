@@ -3247,6 +3247,26 @@ impl OscInterceptor {
                             let b = (params[3].min(100) * 255 / 100) as u8;
                             palette[color_num as usize] = (r, g, b);
                             current_color = color_num as usize;
+                        } else if params[0] == 1 && color_num < 256 {
+                            // DEC Sixel HLS color model: H in degrees (0=Blue, 120=Red, 240=Green),
+                            // L in 0..100, S in 0..100. Convert to standard HSL (0=Red) via (H + 240) % 360.
+                            let h = ((params[1] % 360) + 240) % 360;
+                            let l = (params[2].min(100) as f64) / 100.0;
+                            let s = (params[3].min(100) as f64) / 100.0;
+                            let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+                            let x_val = c * (1.0 - (((h as f64) / 60.0) % 2.0 - 1.0).abs());
+                            let m = l - c / 2.0;
+                            let (rf, gf, bf) = match h {
+                                0..=59 => (c, x_val, 0.0),
+                                60..=119 => (x_val, c, 0.0),
+                                120..=179 => (0.0, c, x_val),
+                                180..=239 => (0.0, x_val, c),
+                                240..=299 => (x_val, 0.0, c),
+                                _ => (c, 0.0, x_val),
+                            };
+                            let to_u8 = |v: f64| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            palette[color_num as usize] = (to_u8(rf), to_u8(gf), to_u8(bf));
+                            current_color = color_num as usize;
                         }
                     } else {
                         current_color = (color_num as usize).min(255);
@@ -3277,7 +3297,7 @@ impl OscInterceptor {
                                 &palette,
                                 current_color,
                             );
-                            x += 1;
+                            x = x.saturating_add(1);
                         }
                     }
                 }
@@ -3287,7 +3307,7 @@ impl OscInterceptor {
                 }
                 b'-' => {
                     x = 0;
-                    y += 6;
+                    y = y.saturating_add(6);
                     i += 1;
                 }
                 0x3F..=0x7E => {
@@ -3302,7 +3322,7 @@ impl OscInterceptor {
                         &palette,
                         current_color,
                     );
-                    x += 1;
+                    x = x.saturating_add(1);
                     i += 1;
                 }
                 _ => {
