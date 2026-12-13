@@ -78,6 +78,7 @@ emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
 	-l vtermrs-scrollback-test.el \
 	-l vtermrs-render-ref-test.el \
 	-l vtermrs-matrix-test.el \
+	-l vtermrs-detached-test.el \
 	-f ert-run-tests-batch-and-exit
 
 echo ""
@@ -95,6 +96,7 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
                   (unwind-protect
                       (progn
                         (byte-compile-file (expand-file-name \"vtermrs.el\" \"$PROJECT_ROOT\"))
+                        (byte-compile-file (expand-file-name \"vtermrs-detached.el\" \"$PROJECT_ROOT\"))
                         (let ((bad (seq-filter
                                     (lambda (w)
                                       (and (string-match-p \"not known to be defined\" w)

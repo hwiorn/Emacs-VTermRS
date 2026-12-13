@@ -197,6 +197,15 @@ enum ClientMessage {
         cols: u16,
         #[serde(default)]
         backend: Option<BackendType>,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        log_file: Option<String>,
+    },
+    GetLog {
+        session_id: String,
+        #[serde(default)]
+        max_bytes: Option<usize>,
     },
     Attach {
         session_id: String,
@@ -490,6 +499,13 @@ enum ServerMessage {
     },
     SessionExit {
         session_id: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    Log {
+        session_id: String,
+        data: String,
+        truncated: bool,
     },
     Sessions {
         sessions: Vec<SessionInfo>,
@@ -512,6 +528,16 @@ struct SessionInfo {
     last_attached: Option<String>,
     attached_clients: usize,
     alive: bool,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    started_at: i64,
+    #[serde(default)]
+    ended_at: Option<i64>,
+    #[serde(default)]
+    log_file: Option<String>,
 }
 
 /// Client mode determines what kind of output they receive
@@ -577,6 +603,11 @@ struct Session {
     cwd: String,
     created: chrono::DateTime<chrono::Utc>,
     last_attached: Option<chrono::DateTime<chrono::Utc>>,
+    command: Option<String>,
+    log_file: Option<PathBuf>,
+    log_writer: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
+    exit_code: Option<i32>,
+    ended_at: Option<chrono::DateTime<chrono::Utc>>,
     pty_master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     pty_writer: Arc<parking_lot::Mutex<Box<dyn Write + Send>>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -599,6 +630,7 @@ struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: String,
         name: Option<String>,
@@ -609,6 +641,8 @@ impl Session {
         rows: u16,
         cols: u16,
         backend_type: BackendType,
+        command: Option<String>,
+        log_file: Option<String>,
     ) -> Result<Self> {
         let rows = rows.clamp(1, 500);
         let cols = cols.clamp(2, 1000);
@@ -622,8 +656,37 @@ impl Session {
             })
             .context("Failed to create PTY")?;
 
+        let effective_args = if args.is_empty() {
+            if let Some(ref cmd_str) = command {
+                vec!["-c".to_string(), cmd_str.clone()]
+            } else {
+                args
+            }
+        } else {
+            args
+        };
+
+        let (log_path, log_writer) = if let Some(lf) = log_file.filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(&lf);
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("Failed to create log directory {:?}", parent))?;
+                }
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .with_context(|| format!("Failed to open log file {:?}", path))?;
+            (Some(path), Some(Arc::new(parking_lot::Mutex::new(file))))
+        } else {
+            (None, None)
+        };
+
         let mut cmd = CommandBuilder::new(&shell);
-        cmd.args(args);
+        cmd.args(effective_args);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -656,6 +719,11 @@ impl Session {
             cwd,
             created: chrono::Utc::now(),
             last_attached: None,
+            command,
+            log_file: log_path,
+            log_writer,
+            exit_code: None,
+            ended_at: None,
             pty_master: Arc::new(Mutex::new(pty_pair.master)),
             pty_writer: Arc::new(parking_lot::Mutex::new(pty_writer)),
             child: Some(child),
@@ -675,12 +743,59 @@ impl Session {
         })
     }
 
+    fn poll_exit_status(&mut self, wait_briefly: bool) -> Option<i32> {
+        if let Some(code) = self.exit_code {
+            return Some(code);
+        }
+        let max_attempts = if wait_briefly { 15 } else { 1 };
+        if let Some(child) = self.child.as_mut() {
+            for attempt in 0..max_attempts {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status.exit_code() as i32;
+                        self.exit_code = Some(code);
+                        if self.ended_at.is_none() {
+                            self.ended_at = Some(chrono::Utc::now());
+                        }
+                        return Some(code);
+                    }
+                    Ok(None) => {
+                        if attempt + 1 < max_attempts {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    Err(_) => {
+                        if self.ended_at.is_none() {
+                            self.ended_at = Some(chrono::Utc::now());
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn is_alive(&mut self) -> bool {
+        if self.exit_code.is_some() {
+            return false;
+        }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
-                Ok(Some(_)) => false,
+                Ok(Some(status)) => {
+                    self.exit_code = Some(status.exit_code() as i32);
+                    if self.ended_at.is_none() {
+                        self.ended_at = Some(chrono::Utc::now());
+                    }
+                    false
+                }
                 Ok(None) => true,
-                Err(_) => false,
+                Err(_) => {
+                    if self.ended_at.is_none() {
+                        self.ended_at = Some(chrono::Utc::now());
+                    }
+                    false
+                }
             }
         } else {
             false
@@ -846,6 +961,7 @@ impl Session {
     }
 
     fn to_info(&mut self) -> SessionInfo {
+        let alive = self.is_alive();
         SessionInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -854,9 +970,41 @@ impl Session {
             created: self.created.to_rfc3339(),
             last_attached: self.last_attached.map(|t| t.to_rfc3339()),
             attached_clients: self.attached_clients.len(),
-            alive: self.is_alive(),
+            alive,
+            command: self.command.clone(),
+            exit_code: self.exit_code,
+            started_at: self.created.timestamp(),
+            ended_at: self.ended_at.map(|t| t.timestamp()),
+            log_file: self
+                .log_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
         }
     }
+}
+
+fn read_session_log_file(path: &std::path::Path, max_bytes: Option<usize>) -> Result<(String, bool)> {
+    const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
+    const HARD_MAX_BYTES: usize = 16 * 1024 * 1024;
+    let limit = max_bytes.unwrap_or(DEFAULT_MAX_BYTES).clamp(1, HARD_MAX_BYTES);
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open session log file {:?}", path))?;
+    let total_len = file.metadata()?.len() as usize;
+    let (truncated, buf) = if total_len > limit {
+        use std::io::Seek;
+        let offset = (total_len - limit) as u64;
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        let mut buf = Vec::with_capacity(limit);
+        file.take(limit as u64).read_to_end(&mut buf)?;
+        (true, buf)
+    } else {
+        let mut buf = Vec::with_capacity(total_len);
+        file.read_to_end(&mut buf)?;
+        (false, buf)
+    };
+
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
 type Sessions = Arc<parking_lot::RwLock<HashMap<String, Session>>>;
@@ -887,12 +1035,16 @@ impl Server {
         let sessions = Arc::clone(&self.sessions);
 
         thread::spawn(move || {
-            let (pty_reader, shutdown_flag) = {
+            let (pty_reader, shutdown_flag, log_writer) = {
                 let sessions_lock = sessions.read();
                 if let Some(session) = sessions_lock.get(&session_id) {
                     let master = session.pty_master.lock().unwrap();
                     match master.try_clone_reader() {
-                        Ok(r) => (r, Arc::clone(&session.shutdown)),
+                        Ok(r) => (
+                            r,
+                            Arc::clone(&session.shutdown),
+                            session.log_writer.clone(),
+                        ),
                         Err(_) => return,
                     }
                 } else {
@@ -913,11 +1065,21 @@ impl Server {
 
                 match pty_reader.read(&mut buf) {
                     Ok(0) => {
+                        if let Some(ref writer) = log_writer {
+                            let _ = writer.lock().flush();
+                        }
+                        let exit_code = {
+                            let mut sessions_lock = sessions.write();
+                            sessions_lock
+                                .get_mut(&session_id)
+                                .and_then(|s| s.poll_exit_status(true))
+                        };
                         broadcast_to_session(
                             &sessions,
                             &session_id,
                             &ServerMessage::SessionExit {
                                 session_id: session_id.clone(),
+                                exit_code,
                             },
                             None,
                         );
@@ -925,6 +1087,11 @@ impl Server {
                     }
                     Ok(n) => {
                         let data = &buf[..n];
+                        if let Some(ref writer) = log_writer {
+                            let mut guard = writer.lock();
+                            let _ = guard.write_all(data);
+                            let _ = guard.flush();
+                        }
                         coalesce_buf.extend_from_slice(data);
 
                         // Always emit a frame on each PTY read return so the final frame
@@ -1042,11 +1209,21 @@ impl Server {
                         thread::sleep(Duration::from_millis(1));
                     }
                     Err(_) => {
+                        if let Some(ref writer) = log_writer {
+                            let _ = writer.lock().flush();
+                        }
+                        let exit_code = {
+                            let mut sessions_lock = sessions.write();
+                            sessions_lock
+                                .get_mut(&session_id)
+                                .and_then(|s| s.poll_exit_status(true))
+                        };
                         broadcast_to_session(
                             &sessions,
                             &session_id,
                             &ServerMessage::SessionExit {
                                 session_id: session_id.clone(),
+                                exit_code,
                             },
                             None,
                         );
@@ -1062,7 +1239,7 @@ impl Server {
         let dead_ids: Vec<String> = sessions
             .iter_mut()
             .filter_map(|(id, s)| {
-                if !s.is_alive() && s.attached_clients.is_empty() {
+                if !s.is_alive() && s.attached_clients.is_empty() && s.command.is_none() {
                     Some(id.clone())
                 } else {
                     None
@@ -1254,6 +1431,8 @@ impl Server {
                 rows,
                 cols,
                 backend,
+                command,
+                log_file,
             } => {
                 let backend_type = backend.unwrap_or(self.default_backend);
                 if let Some(ref n) = name {
@@ -1279,6 +1458,8 @@ impl Server {
                     rows,
                     cols,
                     backend_type,
+                    command,
+                    log_file,
                 )?;
 
                 {
@@ -1293,6 +1474,42 @@ impl Server {
                     session_id, backend_type
                 );
                 Ok(ServerMessage::Created { session_id })
+            }
+            ClientMessage::GetLog {
+                session_id,
+                max_bytes,
+            } => {
+                let actual_id = self.find_session_id(&session_id);
+                let lookup_id = actual_id.unwrap_or(session_id.clone());
+                let log_path = {
+                    let sessions = self.sessions.read();
+                    match sessions.get(&lookup_id) {
+                        Some(session) => session.log_file.clone(),
+                        None => {
+                            return Ok(ServerMessage::Error {
+                                code: "SESSION_NOT_FOUND".to_string(),
+                                message: format!("Session {} does not exist", session_id),
+                            });
+                        }
+                    }
+                };
+                match log_path {
+                    Some(path) => match read_session_log_file(&path, max_bytes) {
+                        Ok((data, truncated)) => Ok(ServerMessage::Log {
+                            session_id: lookup_id,
+                            data,
+                            truncated,
+                        }),
+                        Err(e) => Ok(ServerMessage::Error {
+                            code: "LOG_READ_ERROR".to_string(),
+                            message: e.to_string(),
+                        }),
+                    },
+                    None => Ok(ServerMessage::Error {
+                        code: "NO_LOG_FILE".to_string(),
+                        message: format!("Session {} has no log file configured", lookup_id),
+                    }),
+                }
             }
             ClientMessage::Attach { session_id, .. } => {
                 self.handle_attach(&session_id, writer, client_mode, attached_session, false)
@@ -1766,6 +1983,8 @@ fn cmd_new(
         rows,
         cols,
         backend: Some(backend),
+        command: None,
+        log_file: None,
     })?;
 
     match response {
@@ -2252,5 +2471,147 @@ mod tests {
         plain_cell.chars[0] = '\n';
         let s_nl = SerializableCell::from(plain_cell);
         assert_eq!(s_nl.char, " ");
+    }
+
+    #[test]
+    fn test_server_detached_protocol_and_log_reader() {
+        // 1. Backwards-compatible Create deserialization (command/log_file omitted)
+        let legacy_json = r#"{"type":"Create","shell":"/bin/sh","cwd":"/tmp","rows":24,"cols":80}"#;
+        let parsed: ClientMessage = serde_json::from_str(legacy_json).expect("legacy Create parses");
+        match parsed {
+            ClientMessage::Create {
+                command, log_file, ..
+            } => {
+                assert!(command.is_none());
+                assert!(log_file.is_none());
+            }
+            _ => panic!("expected ClientMessage::Create"),
+        }
+
+        // 2. Detached Create + GetLog serialization/deserialization
+        let detached_json = r#"{"type":"Create","shell":"/bin/sh","cwd":"/tmp","rows":24,"cols":80,"command":"echo hi","log_file":"/tmp/test.log"}"#;
+        let parsed_detached: ClientMessage =
+            serde_json::from_str(detached_json).expect("detached Create parses");
+        match parsed_detached {
+            ClientMessage::Create {
+                command, log_file, ..
+            } => {
+                assert_eq!(command.as_deref(), Some("echo hi"));
+                assert_eq!(log_file.as_deref(), Some("/tmp/test.log"));
+            }
+            _ => panic!("expected ClientMessage::Create"),
+        }
+
+        let get_log: ClientMessage =
+            serde_json::from_str(r#"{"type":"GetLog","session_id":"42","max_bytes":1024}"#)
+                .expect("GetLog parses");
+        match get_log {
+            ClientMessage::GetLog {
+                session_id,
+                max_bytes,
+            } => {
+                assert_eq!(session_id, "42");
+                assert_eq!(max_bytes, Some(1024));
+            }
+            _ => panic!("expected ClientMessage::GetLog"),
+        }
+
+        // 3. SessionExit with exit_code roundtrip
+        let exit_msg = ServerMessage::SessionExit {
+            session_id: "7".to_string(),
+            exit_code: Some(42),
+        };
+        let json = serde_json::to_string(&exit_msg).expect("serialize SessionExit");
+        assert!(json.contains("\"exit_code\":42"));
+
+        // 4. Bounded read_session_log_file tail truncation
+        let tmp_path = std::env::temp_dir().join(format!(
+            "vtermrs-detached-log-test-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, b"0123456789abcdef").expect("write temp log");
+        let (full, trunc_full) = read_session_log_file(&tmp_path, Some(100)).expect("read full");
+        assert_eq!(full, "0123456789abcdef");
+        assert!(!trunc_full);
+
+        let (tail, trunc_tail) = read_session_log_file(&tmp_path, Some(6)).expect("read tail");
+        assert_eq!(tail, "abcdef");
+        assert!(trunc_tail);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_server_detached_session_command_exit_and_log() {
+        let log_path = std::env::temp_dir().join(format!(
+            "vtermrs-detached-session-test-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let server = Server::new(
+            std::env::temp_dir().join("vtermrs-unused-test.sock"),
+            BackendType::default(),
+        );
+        let session = Session::new(
+            "detached-1".to_string(),
+            Some("build".to_string()),
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            24,
+            80,
+            BackendType::default(),
+            Some("echo DETACHED_OK && exit 7".to_string()),
+            Some(log_path.to_string_lossy().into_owned()),
+        )
+        .expect("spawn detached session");
+
+        {
+            let mut sessions = server.sessions.write();
+            sessions.insert("detached-1".to_string(), session);
+        }
+        server.start_pty_reader("detached-1".to_string());
+
+        // Wait up to 3 seconds for the short command to complete
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut info = None;
+        while std::time::Instant::now() < deadline {
+            let mut sessions = server.sessions.write();
+            if let Some(s) = sessions.get_mut("detached-1") {
+                let current = s.to_info();
+                if !current.alive && current.exit_code.is_some() {
+                    info = Some(current);
+                    break;
+                }
+            }
+            drop(sessions);
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let info = info.expect("detached session should exit and record exit_code");
+        assert!(!info.alive);
+        assert_eq!(info.exit_code, Some(7));
+        assert_eq!(info.command.as_deref(), Some("echo DETACHED_OK && exit 7"));
+        assert!(info.ended_at.is_some());
+        assert!(info.started_at > 0);
+
+        // cleanup_dead_sessions must retain detached command sessions
+        server.cleanup_dead_sessions();
+        assert!(
+            server.sessions.read().contains_key("detached-1"),
+            "cleanup_dead_sessions must keep detached command sessions until explicitly killed"
+        );
+
+        // Log file must contain the command output
+        let (log_data, truncated) = read_session_log_file(&log_path, None).expect("read log");
+        assert!(!truncated);
+        assert!(
+            log_data.contains("DETACHED_OK"),
+            "expected DETACHED_OK in log, got: {:?}",
+            log_data
+        );
+
+        let _ = std::fs::remove_file(&log_path);
     }
 }

@@ -1,0 +1,1094 @@
+;;; vtermrs-detached.el --- Detached shell sessions for vtermrs -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2024-2026
+
+;; Author: emacs-vtermrs contributors
+;; Version: 0.1.16
+;; Package-Requires: ((emacs "28.1") (vtermrs "0.1.16"))
+;; Keywords: terminals, processes, tools
+;; URL: https://github.com/hwiorn/Emacs-VTermRS
+
+;;; Commentary:
+
+;; Native detached shell session management absorbed from `detached.el`
+;; (https://github.com/emacs-straight/detached) into `vtermrs`.
+;;
+;; Unlike `detached.el`, no external `dtach` binary is required:
+;; - When the Rust `vtermrs` session server is running, detached commands
+;;   execute inside native server PTYs that survive Emacs restarts, with
+;;   live re-attach via `vtermrs--server-mode-create` and full output
+;;   teed to per-session log files.
+;; - When the server is not running (or inside TRAMP buffers), commands
+;;   transparently fall back to `start-file-process` while preserving the
+;;   exact same session database, unlimited log files, notifications,
+;;   list UI, diff, rerun, and compilation-mode viewing experience.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ansi-color)
+(require 'compile)
+(require 'diff)
+(require 'json)
+(require 'seq)
+(require 'subr-x)
+(require 'tabulated-list)
+(require 'vtermrs)
+
+(declare-function dired-get-marked-files "dired")
+(declare-function org-babel-sh-evaluate "ob-shell")
+
+;;; Customization
+
+(defgroup vtermrs-detached nil
+  "Detached shell session management for vtermrs."
+  :group 'vtermrs
+  :prefix "vtermrs-detached-")
+
+(defcustom vtermrs-detached-db-file
+  (expand-file-name "vtermrs-detached-sessions.eld" user-emacs-directory)
+  "Path to the persistent detached session database file."
+  :type 'file
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-log-directory
+  (expand-file-name "vtermrs-detached-logs"
+                    (or (getenv "XDG_CACHE_HOME")
+                        (expand-file-name ".cache" "~")))
+  "Directory where detached session output log files are stored."
+  :type 'directory
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-shell nil
+  "Shell executable used to run detached commands.
+When nil, falls back to `vtermrs-shell', `shell-file-name', or \"/bin/sh\"."
+  :type '(choice (const :tag "Auto" nil) string)
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-use-server t
+  "When non-nil, run local detached commands on the `vtermrs' session server.
+Falls back to `start-file-process' when the server is not running or when
+the working directory is remote (TRAMP)."
+  :type 'boolean
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-max-log-bytes (* 2 1024 1024)
+  "Maximum number of bytes to load from a session log file into a buffer."
+  :type 'integer
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-notification-function
+  #'vtermrs-detached-default-notification
+  "Function called with one argument (SESSION) when a detached session finishes.
+Set to nil to disable completion notifications."
+  :type '(choice (const :tag "Disabled" nil) function)
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-session-finish-hook nil
+  "Hook run with one argument (SESSION) when a detached session completes."
+  :type 'hook
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-server-poll-interval 2.0
+  "Interval in seconds to poll active `vtermrs' server detached sessions."
+  :type 'number
+  :group 'vtermrs-detached)
+
+(defcustom vtermrs-detached-list-auto-refresh t
+  "When non-nil, automatically refresh the session list buffer on state changes."
+  :type 'boolean
+  :group 'vtermrs-detached)
+
+;;; Faces
+
+(defface vtermrs-detached-active-face
+  '((t :inherit font-lock-keyword-face :weight bold))
+  "Face for active detached sessions."
+  :group 'vtermrs-detached)
+
+(defface vtermrs-detached-success-face
+  '((t :inherit success :weight bold))
+  "Face for succeeded detached sessions."
+  :group 'vtermrs-detached)
+
+(defface vtermrs-detached-failure-face
+  '((t :inherit error :weight bold))
+  "Face for failed detached sessions."
+  :group 'vtermrs-detached)
+
+(defface vtermrs-detached-unknown-face
+  '((t :inherit shadow))
+  "Face for sessions with unknown status."
+  :group 'vtermrs-detached)
+
+(defface vtermrs-detached-header-face
+  '((t :inherit header-line))
+  "Face for metadata headers in detached log view buffers."
+  :group 'vtermrs-detached)
+
+;;; Data Structure
+
+(cl-defstruct (vtermrs-detached-session
+               (:constructor vtermrs-detached-session--create)
+               (:copier nil))
+  "Metadata for a single detached command session."
+  id
+  command
+  working-directory
+  host
+  origin
+  state
+  status
+  exit-code
+  started-at
+  ended-at
+  log-file
+  annotation
+  backend
+  server-session-id
+  process)
+
+(defvar vtermrs-detached--sessions (make-hash-table :test 'equal)
+  "Hash table mapping session ID string to `vtermrs-detached-session'.")
+
+(defvar vtermrs-detached--db-loaded nil
+  "Non-nil once `vtermrs-detached-db-file' has been loaded in this Emacs session.")
+
+(defvar vtermrs-detached--poll-timer nil
+  "Timer polling active server-backed detached sessions.")
+
+(defvar vtermrs-detached--id-counter 0
+  "Monotonic counter appended to generated session IDs for uniqueness.")
+
+(defvar vtermrs-detached-list-buffer-name "*vtermrs-detached-list*"
+  "Name of the buffer displaying detached sessions.")
+
+(defvar-local vtermrs-detached--list-filter nil
+  "Current regexp filter active in `vtermrs-detached-list-mode'.")
+
+(defvar-local vtermrs-detached--view-session-id nil
+  "Session ID displayed in the current `vtermrs-detached-log-mode' buffer.")
+
+;;; Session Predicates & Formatters
+
+(defun vtermrs-detached-session-active-p (session)
+  "Return non-nil if SESSION is currently running."
+  (eq (vtermrs-detached-session-state session) 'active))
+
+(defun vtermrs-detached-session-succeeded-p (session)
+  "Return non-nil if SESSION finished with status `success'."
+  (eq (vtermrs-detached-session-status session) 'success))
+
+(defun vtermrs-detached-session-failed-p (session)
+  "Return non-nil if SESSION finished with status `failure'."
+  (eq (vtermrs-detached-session-status session) 'failure))
+
+(defun vtermrs-detached-session-duration (session)
+  "Return duration of SESSION in seconds as a float."
+  (let ((start (or (vtermrs-detached-session-started-at session) 0.0))
+        (end (or (vtermrs-detached-session-ended-at session) (float-time))))
+    (max 0.0 (- end start))))
+
+(defun vtermrs-detached--format-duration (seconds)
+  "Format SECONDS into a compact human-readable duration string."
+  (let ((secs (max 0.0 (float seconds))))
+    (cond
+     ((< secs 60.0) (format "%.1fs" secs))
+     ((< secs 3600.0)
+      (let* ((total (floor secs))
+             (m (/ total 60))
+             (s (% total 60)))
+        (format "%dm%02ds" m s)))
+     (t
+      (let* ((total (floor secs))
+             (h (/ total 3600))
+             (m (/ (% total 3600) 60))
+             (s (% total 60)))
+        (format "%dh%02dm%02ds" h m s))))))
+
+(defun vtermrs-detached--generate-id ()
+  "Generate a unique detached session ID."
+  (setq vtermrs-detached--id-counter (1+ vtermrs-detached--id-counter))
+  (format "%s-%04d-%04x"
+          (format-time-string "%Y%m%d-%H%M%S")
+          vtermrs-detached--id-counter
+          (random 65536)))
+
+(defun vtermrs-detached--effective-shell ()
+  "Return the shell executable path to use for detached commands."
+  (or vtermrs-detached-shell
+      (and (boundp 'vtermrs-shell) vtermrs-shell)
+      shell-file-name
+      (getenv "SHELL")
+      "/bin/sh"))
+
+(defun vtermrs-detached--host-for-directory (dir)
+  "Return host name string for directory DIR."
+  (if (file-remote-p dir)
+      (or (file-remote-p dir 'host) "remote")
+    "localhost"))
+
+(defun vtermrs-detached--ensure-log-directory ()
+  "Ensure `vtermrs-detached-log-directory' exists and return it."
+  (unless (file-directory-p vtermrs-detached-log-directory)
+    (make-directory vtermrs-detached-log-directory t))
+  vtermrs-detached-log-directory)
+
+;;; Persistent Database
+
+(defun vtermrs-detached--session-to-plist (session)
+  "Serialize SESSION to a persistence-safe plist."
+  (list :id (vtermrs-detached-session-id session)
+        :command (vtermrs-detached-session-command session)
+        :working-directory (vtermrs-detached-session-working-directory session)
+        :host (vtermrs-detached-session-host session)
+        :origin (vtermrs-detached-session-origin session)
+        :state (vtermrs-detached-session-state session)
+        :status (vtermrs-detached-session-status session)
+        :exit-code (vtermrs-detached-session-exit-code session)
+        :started-at (vtermrs-detached-session-started-at session)
+        :ended-at (vtermrs-detached-session-ended-at session)
+        :log-file (vtermrs-detached-session-log-file session)
+        :annotation (vtermrs-detached-session-annotation session)
+        :backend (vtermrs-detached-session-backend session)
+        :server-session-id (vtermrs-detached-session-server-session-id session)))
+
+(defun vtermrs-detached--plist-to-session (plist)
+  "Deserialize a `vtermrs-detached-session' from PLIST, or nil if invalid."
+  (when (and (listp plist)
+             (stringp (plist-get plist :id))
+             (stringp (plist-get plist :command)))
+    (vtermrs-detached-session--create
+     :id (plist-get plist :id)
+     :command (plist-get plist :command)
+     :working-directory (or (plist-get plist :working-directory) default-directory)
+     :host (or (plist-get plist :host) "localhost")
+     :origin (or (plist-get plist :origin) 'shell-command)
+     :state (or (plist-get plist :state) 'inactive)
+     :status (or (plist-get plist :status) 'unknown)
+     :exit-code (plist-get plist :exit-code)
+     :started-at (or (plist-get plist :started-at) 0.0)
+     :ended-at (plist-get plist :ended-at)
+     :log-file (plist-get plist :log-file)
+     :annotation (plist-get plist :annotation)
+     :backend (or (plist-get plist :backend) 'local)
+     :server-session-id (plist-get plist :server-session-id)
+     :process nil)))
+
+(defun vtermrs-detached--save-db ()
+  "Persist all detached sessions atomically to `vtermrs-detached-db-file'."
+  (when (and (stringp vtermrs-detached-db-file)
+             (not (string-empty-p vtermrs-detached-db-file)))
+    (let* ((dir (file-name-directory vtermrs-detached-db-file))
+           (tmp-file (concat vtermrs-detached-db-file ".tmp"))
+           (records nil))
+      (when (and dir (not (file-directory-p dir)))
+        (make-directory dir t))
+      (maphash (lambda (_id session)
+                 (push (vtermrs-detached--session-to-plist session) records))
+               vtermrs-detached--sessions)
+      (with-temp-file tmp-file
+        (let ((print-length nil)
+              (print-level nil))
+          (insert ";; vtermrs-detached session database (auto-generated)\n")
+          (prin1 (nreverse records) (current-buffer))
+          (insert "\n")))
+      (rename-file tmp-file vtermrs-detached-db-file t))))
+
+(defun vtermrs-detached--load-db ()
+  "Load detached sessions from `vtermrs-detached-db-file'.
+Handles corrupt or unreadable files gracefully without signaling."
+  (clrhash vtermrs-detached--sessions)
+  (when (and (stringp vtermrs-detached-db-file)
+             (file-readable-p vtermrs-detached-db-file))
+    (condition-case err
+        (let ((data (with-temp-buffer
+                      (insert-file-contents vtermrs-detached-db-file)
+                      (goto-char (point-min))
+                      (read (current-buffer)))))
+          (when (listp data)
+            (dolist (entry data)
+              (when-let* ((session (vtermrs-detached--plist-to-session entry)))
+                ;; Local processes cannot survive an Emacs restart
+                (when (and (eq (vtermrs-detached-session-backend session) 'local)
+                           (eq (vtermrs-detached-session-state session) 'active))
+                  (setf (vtermrs-detached-session-state session) 'inactive)
+                  (unless (vtermrs-detached-session-ended-at session)
+                    (setf (vtermrs-detached-session-ended-at session) (float-time))))
+                (puthash (vtermrs-detached-session-id session)
+                         session
+                         vtermrs-detached--sessions)))))
+      (error
+       (message "vtermrs-detached: Ignoring corrupt DB %s: %s"
+                vtermrs-detached-db-file
+                (error-message-string err)))))
+  (setq vtermrs-detached--db-loaded t))
+
+(defun vtermrs-detached-initialize (&optional force)
+  "Initialize the detached session database and sync server state.
+When FORCE is non-nil, reload from disk even if already loaded."
+  (when (or force (not vtermrs-detached--db-loaded))
+    (vtermrs-detached--load-db))
+  (vtermrs-detached-sync-server-sessions))
+
+(defun vtermrs-detached-get-session (id)
+  "Return the detached session for ID, or nil if not found."
+  (vtermrs-detached-initialize)
+  (gethash id vtermrs-detached--sessions))
+
+(defun vtermrs-detached-get-sessions ()
+  "Return all detached sessions sorted newest-first by start time."
+  (vtermrs-detached-initialize)
+  (let (res)
+    (maphash (lambda (_id session) (push session res))
+             vtermrs-detached--sessions)
+    (sort res (lambda (a b)
+                (> (or (vtermrs-detached-session-started-at a) 0.0)
+                   (or (vtermrs-detached-session-started-at b) 0.0))))))
+
+;;; Notifications & Completion Lifecycle
+
+(defun vtermrs-detached-default-notification (session)
+  "Default notification handler for finished SESSION."
+  (let* ((status (vtermrs-detached-session-status session))
+         (code (vtermrs-detached-session-exit-code session))
+         (dur (vtermrs-detached--format-duration
+               (vtermrs-detached-session-duration session)))
+         (cmd (vtermrs-detached-session-command session))
+         (title (format "vtermrs-detached: %s"
+                        (pcase status
+                          ('success "Finished")
+                          ('failure (format "Failed (exit %s)" (or code "?")))
+                          (_ "Ended"))))
+         (body (format "%s (%s)" cmd dur)))
+    (if (fboundp 'vtermrs--handle-notification)
+        (vtermrs--handle-notification title body)
+      (message "%s — %s" title body))))
+
+(defun vtermrs-detached--finalize-session (session exit-code &optional ended-at)
+  "Mark SESSION inactive with EXIT-CODE and optional ENDED-AT, save DB, and notify."
+  (let ((was-active (vtermrs-detached-session-active-p session)))
+    (setf (vtermrs-detached-session-state session) 'inactive
+          (vtermrs-detached-session-exit-code session) exit-code
+          (vtermrs-detached-session-status session)
+          (cond
+           ((null exit-code) 'unknown)
+           ((= exit-code 0) 'success)
+           (t 'failure))
+          (vtermrs-detached-session-ended-at session)
+          (or ended-at (vtermrs-detached-session-ended-at session) (float-time))
+          (vtermrs-detached-session-process session) nil)
+    (vtermrs-detached--save-db)
+    (when was-active
+      (run-hook-with-args 'vtermrs-detached-session-finish-hook session)
+      (when (functionp vtermrs-detached-notification-function)
+        (condition-case err
+            (funcall vtermrs-detached-notification-function session)
+          (error
+           (message "vtermrs-detached: Notification error: %s"
+                    (error-message-string err))))))
+    (when vtermrs-detached-list-auto-refresh
+      (vtermrs-detached--refresh-list-buffer))))
+
+;;; Server IPC & Synchronization
+
+(defun vtermrs-detached--server-available-p (dir)
+  "Return non-nil if `vtermrs' server backend should be used for DIR."
+  (and vtermrs-detached-use-server
+       (not (file-remote-p dir))
+       (fboundp 'vtermrs--session-server-running-p)
+       (vtermrs--session-server-running-p)))
+
+(defun vtermrs-detached--server-create (command cwd log-file &optional name)
+  "Create a detached command session on the running `vtermrs' server.
+Returns the server session ID string on success, or nil on failure."
+  (condition-case err
+      (let* ((shell (vtermrs-detached--effective-shell))
+             (rows (max 24 (if (fboundp 'window-body-height) (window-body-height) 24)))
+             (cols (max 80 (if (fboundp 'window-body-width) (window-body-width) 80)))
+             (payload `((type . "Create")
+                        (shell . ,shell)
+                        (args . [])
+                        (cwd . ,(expand-file-name cwd))
+                        (env . ,(make-hash-table))
+                        (rows . ,rows)
+                        (cols . ,cols)
+                        (command . ,command)
+                        (log_file . ,(expand-file-name log-file))))
+             (payload (if name (cons `(name . ,name) payload) payload))
+             (response (vtermrs--session-server-send-message payload)))
+        (if (equal (cdr (assoc 'type response)) "Created")
+            (cdr (assoc 'session_id response))
+          (message "vtermrs-detached: Server Create failed: %s"
+                   (or (cdr (assoc 'message response)) response))
+          nil))
+    (error
+     (message "vtermrs-detached: Server Create error: %s"
+              (error-message-string err))
+     nil)))
+
+(defun vtermrs-detached--server-fetch-log (server-session-id &optional max-bytes)
+  "Fetch log output from `vtermrs' server for SERVER-SESSION-ID.
+Returns a cons cell (DATA . TRUNCATED), or nil on error."
+  (condition-case nil
+      (when (and server-session-id
+                 (fboundp 'vtermrs--session-server-running-p)
+                 (vtermrs--session-server-running-p))
+        (let ((response (vtermrs--session-server-send-message
+                         `((type . "GetLog")
+                           (session_id . ,server-session-id)
+                           (max_bytes . ,(or max-bytes vtermrs-detached-max-log-bytes))))))
+          (when (equal (cdr (assoc 'type response)) "Log")
+            (cons (or (cdr (assoc 'data response)) "")
+                  (eq (cdr (assoc 'truncated response)) t)))))
+    (error nil)))
+
+(defun vtermrs-detached-sync-server-sessions ()
+  "Synchronize active server-backed detached sessions with `vtermrs' server."
+  (let ((has-active-server nil))
+    (maphash (lambda (_id s)
+               (when (and (eq (vtermrs-detached-session-backend s) 'server)
+                          (vtermrs-detached-session-active-p s))
+                 (setq has-active-server t)))
+             vtermrs-detached--sessions)
+    (when (and has-active-server
+               (fboundp 'vtermrs--session-server-running-p)
+               (vtermrs--session-server-running-p))
+      (condition-case nil
+          (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
+                 (server-sessions (cdr (assoc 'sessions response)))
+                 (by-id (make-hash-table :test 'equal))
+                 (still-active nil))
+            (dolist (entry server-sessions)
+              (when-let* ((sid (cdr (assoc 'id entry))))
+                (puthash sid entry by-id)))
+            (maphash
+             (lambda (_id session)
+               (when (and (eq (vtermrs-detached-session-backend session) 'server)
+                          (vtermrs-detached-session-active-p session))
+                 (let* ((sid (vtermrs-detached-session-server-session-id session))
+                        (info (and sid (gethash sid by-id))))
+                   (cond
+                    ((null info)
+                     (vtermrs-detached--finalize-session session nil))
+                    ((eq (cdr (assoc 'alive info)) t)
+                     (setq still-active t))
+                    (t
+                     (vtermrs-detached--finalize-session
+                      session
+                      (cdr (assoc 'exit_code info))
+                      (let ((ended (cdr (assoc 'ended_at info))))
+                        (and (numberp ended) (float ended)))))))))
+             vtermrs-detached--sessions)
+            (unless still-active
+              (vtermrs-detached--stop-poll-timer)))
+        (error nil)))))
+
+(defun vtermrs-detached--ensure-poll-timer ()
+  "Start the background poll timer for server-backed detached sessions."
+  (unless (timerp vtermrs-detached--poll-timer)
+    (setq vtermrs-detached--poll-timer
+          (run-with-timer vtermrs-detached-server-poll-interval
+                          vtermrs-detached-server-poll-interval
+                          #'vtermrs-detached-sync-server-sessions))))
+
+(defun vtermrs-detached--stop-poll-timer ()
+  "Stop the background poll timer if running."
+  (when (timerp vtermrs-detached--poll-timer)
+    (cancel-timer vtermrs-detached--poll-timer)
+    (setq vtermrs-detached--poll-timer nil)))
+
+;;; Local / TRAMP Process Execution Fallback
+
+(defun vtermrs-detached--start-local-process (session)
+  "Start SESSION using `start-file-process' with output streamed to its log file."
+  (let* ((default-directory (vtermrs-detached-session-working-directory session))
+         (shell (vtermrs-detached--effective-shell))
+         (log-file (vtermrs-detached-session-log-file session))
+         (proc-name (format "vtermrs-detached-%s" (vtermrs-detached-session-id session)))
+         (process-environment (append '("TERM=xterm-256color" "INSIDE_EMACS=vterm")
+                                      process-environment))
+         (proc (start-file-process proc-name nil shell "-c"
+                                   (vtermrs-detached-session-command session))))
+    ;; Create empty log file immediately so viewers always find it
+    (write-region "" nil log-file nil 'silent)
+    (set-process-coding-system proc 'utf-8-unix 'utf-8-unix)
+    (set-process-query-on-exit-flag proc nil)
+    (set-process-filter
+     proc
+     (lambda (_p chunk)
+       (when (and (stringp chunk) (> (length chunk) 0))
+         (let ((coding-system-for-write 'raw-text))
+           (condition-case nil
+               (write-region chunk nil log-file 'append 'silent)
+             (error nil))))))
+    (set-process-sentinel
+     proc
+     (lambda (p _event)
+       (when (memq (process-status p) '(exit signal))
+         (let ((code (process-exit-status p)))
+           (vtermrs-detached--finalize-session session code)))))
+    (setf (vtermrs-detached-session-process session) proc)
+    proc))
+
+;;; Log Reading Helpers
+
+(defun vtermrs-detached--read-log-file (path &optional max-bytes)
+  "Read up to MAX-BYTES from tail of PATH.
+Returns cons cell (CONTENT . TRUNCATED)."
+  (let* ((limit (max 1 (or max-bytes vtermrs-detached-max-log-bytes)))
+         (attrs (and path (file-readable-p path) (file-attributes path)))
+         (size (and attrs (file-attribute-size attrs))))
+    (if (not size)
+        (cons "" nil)
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix))
+          (if (> size limit)
+              (progn
+                (insert-file-contents path nil (- size limit) size)
+                (cons (buffer-string) t))
+            (insert-file-contents path)
+            (cons (buffer-string) nil)))))))
+
+(defun vtermrs-detached-session-output (session &optional strip-ansi)
+  "Return the output string captured for SESSION.
+When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
+  (let* ((log-file (vtermrs-detached-session-log-file session))
+         (pair (cond
+                ((and log-file (file-readable-p log-file))
+                 (vtermrs-detached--read-log-file log-file))
+                ((eq (vtermrs-detached-session-backend session) 'server)
+                 (or (vtermrs-detached--server-fetch-log
+                      (vtermrs-detached-session-server-session-id session))
+                     (cons "" nil)))
+                (t (cons "" nil))))
+         (raw (or (car pair) "")))
+    (if strip-ansi
+        (ansi-color-filter-apply raw)
+      raw)))
+
+;;; Core Session Creation
+
+;;;###autoload
+(defun vtermrs-detached-start-session (command &optional origin working-directory)
+  "Start COMMAND as a detached session in WORKING-DIRECTORY with ORIGIN.
+Returns the created `vtermrs-detached-session' struct."
+  (when (or (not (stringp command)) (string-empty-p (string-trim command)))
+    (user-error "vtermrs-detached: Command must be a non-empty string"))
+  (vtermrs-detached-initialize)
+  (let* ((dir (file-name-as-directory (or working-directory default-directory)))
+         (id (vtermrs-detached--generate-id))
+         (log-dir (vtermrs-detached--ensure-log-directory))
+         (log-file (expand-file-name (concat id ".log") log-dir))
+         (host (vtermrs-detached--host-for-directory dir))
+         (use-server (vtermrs-detached--server-available-p dir))
+         (server-sid (when use-server
+                       (vtermrs-detached--server-create command dir log-file)))
+         (backend (if server-sid 'server 'local))
+         (session (vtermrs-detached-session--create
+                   :id id
+                   :command command
+                   :working-directory dir
+                   :host host
+                   :origin (or origin 'shell-command)
+                   :state 'active
+                   :status 'unknown
+                   :exit-code nil
+                   :started-at (float-time)
+                   :ended-at nil
+                   :log-file log-file
+                   :annotation nil
+                   :backend backend
+                   :server-session-id server-sid
+                   :process nil)))
+    (puthash id session vtermrs-detached--sessions)
+    (if (eq backend 'server)
+        (vtermrs-detached--ensure-poll-timer)
+      (vtermrs-detached--start-local-process session))
+    (vtermrs-detached--save-db)
+    (when vtermrs-detached-list-auto-refresh
+      (vtermrs-detached--refresh-list-buffer))
+    session))
+
+;;; Session Selection Helper
+
+(defun vtermrs-detached--format-candidate (session)
+  "Format SESSION as a completion candidate label."
+  (let ((state-tag (cond
+                    ((vtermrs-detached-session-active-p session) "[RUN]")
+                    ((vtermrs-detached-session-succeeded-p session) "[OK]")
+                    ((vtermrs-detached-session-failed-p session)
+                     (format "[ERR:%s]" (or (vtermrs-detached-session-exit-code session) "?")))
+                    (t "[END]")))
+        (dur (vtermrs-detached--format-duration (vtermrs-detached-session-duration session)))
+        (ann (vtermrs-detached-session-annotation session)))
+    (format "%-8s %-8s %s%s  (%s)"
+            state-tag
+            dur
+            (vtermrs-detached-session-command session)
+            (if (and ann (not (string-empty-p ann))) (format "  #%s" ann) "")
+            (abbreviate-file-name (vtermrs-detached-session-working-directory session)))))
+
+(defun vtermrs-detached--completing-read-session (&optional prompt)
+  "Prompt the user to select a detached session."
+  (let* ((sessions (vtermrs-detached-get-sessions)))
+    (unless sessions
+      (user-error "vtermrs-detached: No detached sessions found"))
+    (let* ((alist (mapcar (lambda (s)
+                            (cons (vtermrs-detached--format-candidate s) s))
+                          sessions))
+           (choice (completing-read (or prompt "Detached session: ")
+                                    alist nil t)))
+      (cdr (assoc choice alist)))))
+
+(defun vtermrs-detached--session-at-point-or-prompt (&optional prompt)
+  "Return session at point in list/view mode, or prompt user."
+  (or (and (derived-mode-p 'vtermrs-detached-list-mode)
+           (when-let* ((id (tabulated-list-get-id)))
+             (vtermrs-detached-get-session id)))
+      (and (derived-mode-p 'vtermrs-detached-log-mode)
+           vtermrs-detached--view-session-id
+           (vtermrs-detached-get-session vtermrs-detached--view-session-id))
+      (vtermrs-detached--completing-read-session prompt)))
+
+;;; Interactive Commands
+
+;;;###autoload
+(defun vtermrs-detached-shell-command (command &optional suppress-output)
+  "Execute COMMAND as a detached shell session.
+With prefix argument SUPPRESS-OUTPUT, run in the background without opening
+or attaching to the session."
+  (interactive
+   (list (read-shell-command "Detached shell command: ")
+         current-prefix-arg))
+  (let ((session (vtermrs-detached-start-session command 'shell-command default-directory)))
+    (if suppress-output
+        (message "vtermrs-detached: Started [%s] %s"
+                 (vtermrs-detached-session-id session)
+                 command)
+      (vtermrs-detached-open-session session))
+    session))
+
+;;;###autoload
+(defun vtermrs-detached-compile (command &optional suppress-output)
+  "Execute compilation COMMAND as a detached session.
+Opens with `compilation-minor-mode' enabled for `next-error' navigation.
+With prefix argument SUPPRESS-OUTPUT, run in the background."
+  (interactive
+   (list (compilation-read-command compile-command)
+         current-prefix-arg))
+  (setq compile-command command)
+  (let ((session (vtermrs-detached-start-session command 'compile default-directory)))
+    (if suppress-output
+        (message "vtermrs-detached: Compiling in background [%s] %s"
+                 (vtermrs-detached-session-id session)
+                 command)
+      (vtermrs-detached-view-session session))
+    session))
+
+;;;###autoload
+(defun vtermrs-detached-dired-do-shell-command (command &optional suppress-output)
+  "Run detached shell COMMAND on marked Dired files.
+Replaces `*' or `?' placeholders with shell-quoted file names, or appends them."
+  (interactive
+   (list (read-shell-command "Detached dired command: ")
+         current-prefix-arg))
+  (unless (derived-mode-p 'dired-mode)
+    (user-error "vtermrs-detached: Not in a Dired buffer"))
+  (let* ((files (dired-get-marked-files t))
+         (quoted (mapconcat #'shell-quote-argument files " "))
+         (expanded (cond
+                    ((string-match-p "\\*" command)
+                     (replace-regexp-in-string "\\*" quoted command t t))
+                    ((string-match-p "\\?" command)
+                     (replace-regexp-in-string "\\?" quoted command t t))
+                    (t (concat command " " quoted)))))
+    (let ((session (vtermrs-detached-start-session expanded 'dired default-directory)))
+      (if suppress-output
+          (message "vtermrs-detached: Started dired command [%s]"
+                   (vtermrs-detached-session-id session))
+        (vtermrs-detached-open-session session))
+      session)))
+
+;;;###autoload
+(defun vtermrs-detached-attach-session (session)
+  "Attach live to an active server-backed detached SESSION.
+Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "Attach session: ")))
+  (vtermrs-detached-sync-server-sessions)
+  (if (and (eq (vtermrs-detached-session-backend session) 'server)
+           (vtermrs-detached-session-active-p session)
+           (vtermrs-detached-session-server-session-id session)
+           (fboundp 'vtermrs--server-mode-create))
+      (vtermrs--server-mode-create (vtermrs-detached-session-server-session-id session))
+    (message "vtermrs-detached: Session is %s; opening log view"
+             (if (vtermrs-detached-session-active-p session) "local" "inactive"))
+    (vtermrs-detached-view-session session)))
+
+;;;###autoload
+(defun vtermrs-detached-open-session (session)
+  "Open SESSION (DWIM): attach live if active on server, otherwise view log."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "Open session: ")))
+  (vtermrs-detached-sync-server-sessions)
+  (if (and (eq (vtermrs-detached-session-backend session) 'server)
+           (vtermrs-detached-session-active-p session)
+           (vtermrs-detached-session-server-session-id session)
+           (fboundp 'vtermrs--server-mode-create))
+      (vtermrs--server-mode-create (vtermrs-detached-session-server-session-id session))
+    (vtermrs-detached-view-session session)))
+
+;;; Log Viewer Mode
+
+(defvar vtermrs-detached-log-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "g") #'vtermrs-detached-log-refresh)
+    (define-key map (kbd "r") #'vtermrs-detached-rerun-session)
+    (define-key map (kbd "k") #'vtermrs-detached-kill-session)
+    (define-key map (kbd "w") #'vtermrs-detached-copy-output)
+    (define-key map (kbd "o") #'vtermrs-detached-open-log-file)
+    (define-key map (kbd "q") #'quit-window)
+    map)
+  "Keymap for `vtermrs-detached-log-mode'.")
+
+(define-derived-mode vtermrs-detached-log-mode special-mode "VTermRS-Detached-Log"
+  "Major mode for viewing output of a detached `vtermrs' session."
+  (setq-local buffer-read-only t)
+  (compilation-minor-mode 1))
+
+(defun vtermrs-detached--render-log-buffer (session)
+  "Populate current buffer with SESSION metadata header and ANSI-rendered log."
+  (let ((inhibit-read-only t)
+        (raw (vtermrs-detached-session-output session nil)))
+    (erase-buffer)
+    (setq default-directory (vtermrs-detached-session-working-directory session))
+    (setq vtermrs-detached--view-session-id (vtermrs-detached-session-id session))
+    (insert (propertize
+             (format "Command: %s\nDir:     %s (%s)\nStatus:  %s  Exit: %s  Duration: %s  Backend: %s\n%s\n"
+                     (vtermrs-detached-session-command session)
+                     (vtermrs-detached-session-working-directory session)
+                     (vtermrs-detached-session-host session)
+                     (if (vtermrs-detached-session-active-p session)
+                         "active"
+                       (symbol-name (vtermrs-detached-session-status session)))
+                     (if (vtermrs-detached-session-exit-code session)
+                         (number-to-string (vtermrs-detached-session-exit-code session))
+                       "-")
+                     (vtermrs-detached--format-duration
+                      (vtermrs-detached-session-duration session))
+                     (vtermrs-detached-session-backend session)
+                     (make-string 72 ?─))
+             'face 'vtermrs-detached-header-face))
+    (let ((body-start (point)))
+      (insert raw)
+      (ansi-color-apply-on-region body-start (point-max)))
+    (goto-char (point-min))))
+
+(defun vtermrs-detached-log-refresh ()
+  "Refresh the current detached session log buffer."
+  (interactive)
+  (unless vtermrs-detached--view-session-id
+    (user-error "vtermrs-detached: No session associated with this buffer"))
+  (vtermrs-detached-sync-server-sessions)
+  (let ((session (vtermrs-detached-get-session vtermrs-detached--view-session-id)))
+    (unless session
+      (user-error "vtermrs-detached: Session %s no longer exists"
+                  vtermrs-detached--view-session-id))
+    (vtermrs-detached--render-log-buffer session)))
+
+;;;###autoload
+(defun vtermrs-detached-view-session (session)
+  "View the captured output of SESSION in a dedicated buffer."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "View session: ")))
+  (let* ((buf-name (format "*vtermrs-detached: %s*"
+                           (truncate-string-to-width
+                            (vtermrs-detached-session-command session) 48 nil nil "...")))
+         (buf (get-buffer-create buf-name)))
+    (with-current-buffer buf
+      (vtermrs-detached-log-mode)
+      (vtermrs-detached--render-log-buffer session))
+    (pop-to-buffer buf)
+    buf))
+
+;;;###autoload
+(defun vtermrs-detached-rerun-session (session &optional suppress-output)
+  "Re-run SESSION's command in its original working directory and origin.
+With prefix argument SUPPRESS-OUTPUT, run in the background."
+  (interactive
+   (list (vtermrs-detached--session-at-point-or-prompt "Rerun session: ")
+         current-prefix-arg))
+  (let ((new-session (vtermrs-detached-start-session
+                      (vtermrs-detached-session-command session)
+                      (vtermrs-detached-session-origin session)
+                      (vtermrs-detached-session-working-directory session))))
+    (unless suppress-output
+      (vtermrs-detached-open-session new-session))
+    new-session))
+
+;;;###autoload
+(defun vtermrs-detached-kill-session (session)
+  "Terminate an active detached SESSION."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "Kill session: ")))
+  (pcase (vtermrs-detached-session-backend session)
+    ('server
+     (when-let* ((sid (vtermrs-detached-session-server-session-id session)))
+       (when (and (fboundp 'vtermrs--session-server-running-p)
+                  (vtermrs--session-server-running-p)
+                  (fboundp 'vtermrs--session-server-kill-session))
+         (vtermrs--session-server-kill-session sid))))
+    ('local
+     (let ((proc (vtermrs-detached-session-process session)))
+       (when (and (processp proc) (process-live-p proc))
+         (delete-process proc)))))
+  (vtermrs-detached--finalize-session session -1)
+  (message "vtermrs-detached: Killed session %s" (vtermrs-detached-session-id session)))
+
+;;;###autoload
+(defun vtermrs-detached-delete-session (session)
+  "Delete SESSION from the database and remove its log file."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "Delete session: ")))
+  (when (vtermrs-detached-session-active-p session)
+    (vtermrs-detached-kill-session session))
+  (when (and (eq (vtermrs-detached-session-backend session) 'server)
+             (vtermrs-detached-session-server-session-id session)
+             (fboundp 'vtermrs--session-server-running-p)
+             (vtermrs--session-server-running-p)
+             (fboundp 'vtermrs--session-server-kill-session))
+    (ignore-errors
+      (vtermrs--session-server-kill-session
+       (vtermrs-detached-session-server-session-id session))))
+  (let ((log-file (vtermrs-detached-session-log-file session)))
+    (when (and log-file (file-exists-p log-file))
+      (ignore-errors (delete-file log-file))))
+  (remhash (vtermrs-detached-session-id session) vtermrs-detached--sessions)
+  (vtermrs-detached--save-db)
+  (when vtermrs-detached-list-auto-refresh
+    (vtermrs-detached--refresh-list-buffer))
+  (message "vtermrs-detached: Deleted session %s" (vtermrs-detached-session-id session)))
+
+;;;###autoload
+(defun vtermrs-detached-delete-inactive-sessions ()
+  "Delete all inactive detached sessions and their log files."
+  (interactive)
+  (vtermrs-detached-initialize)
+  (let ((to-delete nil))
+    (maphash (lambda (_id s)
+               (unless (vtermrs-detached-session-active-p s)
+                 (push s to-delete)))
+             vtermrs-detached--sessions)
+    (dolist (s to-delete)
+      (let ((log-file (vtermrs-detached-session-log-file s)))
+        (when (and log-file (file-exists-p log-file))
+          (ignore-errors (delete-file log-file))))
+      (remhash (vtermrs-detached-session-id s) vtermrs-detached--sessions))
+    (vtermrs-detached--save-db)
+    (when vtermrs-detached-list-auto-refresh
+      (vtermrs-detached--refresh-list-buffer))
+    (message "vtermrs-detached: Deleted %d inactive session(s)" (length to-delete))
+    (length to-delete)))
+
+;;;###autoload
+(defun vtermrs-detached-copy-output (session)
+  "Copy ANSI-stripped output of SESSION to the kill ring."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "Copy output of session: ")))
+  (let ((text (vtermrs-detached-session-output session t)))
+    (kill-new text)
+    (message "vtermrs-detached: Copied %d chars from session %s"
+             (length text) (vtermrs-detached-session-id session))
+    text))
+
+;;;###autoload
+(defun vtermrs-detached-open-log-file (session)
+  "Open the raw log file of SESSION."
+  (interactive (list (vtermrs-detached--session-at-point-or-prompt "Open log file: ")))
+  (let ((log-file (vtermrs-detached-session-log-file session)))
+    (unless (and log-file (file-exists-p log-file))
+      (user-error "vtermrs-detached: Log file does not exist for session %s"
+                  (vtermrs-detached-session-id session)))
+    (find-file log-file)))
+
+;;;###autoload
+(defun vtermrs-detached-annotate-session (session annotation)
+  "Set ANNOTATION string on SESSION and persist to DB."
+  (interactive
+   (let ((s (vtermrs-detached--session-at-point-or-prompt "Annotate session: ")))
+     (list s (read-string "Annotation (empty to clear): "
+                          (or (vtermrs-detached-session-annotation s) "")))))
+  (setf (vtermrs-detached-session-annotation session)
+        (if (and (stringp annotation) (not (string-empty-p (string-trim annotation))))
+            (string-trim annotation)
+          nil))
+  (vtermrs-detached--save-db)
+  (when vtermrs-detached-list-auto-refresh
+    (vtermrs-detached--refresh-list-buffer))
+  session)
+
+;;;###autoload
+(defun vtermrs-detached-diff-sessions (session1 session2)
+  "Display a unified diff between the ANSI-stripped outputs of SESSION1 and SESSION2."
+  (interactive
+   (list (vtermrs-detached--session-at-point-or-prompt "First session to diff: ")
+         (vtermrs-detached--completing-read-session "Second session to diff: ")))
+  (let ((buf1 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session1))))
+        (buf2 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session2)))))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf1
+            (insert (vtermrs-detached-session-output session1 t)))
+          (with-current-buffer buf2
+            (insert (vtermrs-detached-session-output session2 t)))
+          (let ((diff-buf (diff-no-select buf1 buf2 nil 'noasync)))
+            (pop-to-buffer diff-buf)
+            diff-buf))
+      (when (buffer-live-p buf1) (kill-buffer buf1))
+      (when (buffer-live-p buf2) (kill-buffer buf2)))))
+
+;;; Tabulated List UI
+
+(defun vtermrs-detached--status-badge (session)
+  "Return a propertized status badge string for SESSION."
+  (cond
+   ((vtermrs-detached-session-active-p session)
+    (propertize "active" 'face 'vtermrs-detached-active-face))
+   ((vtermrs-detached-session-succeeded-p session)
+    (propertize "success" 'face 'vtermrs-detached-success-face))
+   ((vtermrs-detached-session-failed-p session)
+    (propertize "failure" 'face 'vtermrs-detached-failure-face))
+   (t
+    (propertize "unknown" 'face 'vtermrs-detached-unknown-face))))
+
+(defun vtermrs-detached--matches-filter-p (session regexp)
+  "Return non-nil if SESSION matches REGEXP."
+  (if (or (null regexp) (string-empty-p regexp))
+      t
+    (let ((case-fold-search t))
+      (or (string-match-p regexp (or (vtermrs-detached-session-command session) ""))
+          (string-match-p regexp (or (vtermrs-detached-session-working-directory session) ""))
+          (string-match-p regexp (or (vtermrs-detached-session-host session) ""))
+          (string-match-p regexp (or (vtermrs-detached-session-annotation session) ""))
+          (string-match-p regexp (symbol-name (or (vtermrs-detached-session-status session) 'unknown)))
+          (string-match-p regexp (symbol-name (or (vtermrs-detached-session-state session) 'inactive)))))))
+
+(defun vtermrs-detached--list-entries ()
+  "Build `tabulated-list-entries' for `vtermrs-detached-list-mode'."
+  (let ((filter vtermrs-detached--list-filter)
+        (entries nil))
+    (dolist (s (vtermrs-detached-get-sessions))
+      (when (vtermrs-detached--matches-filter-p s filter)
+        (push (list (vtermrs-detached-session-id s)
+                    (vector
+                     (vtermrs-detached--status-badge s)
+                     (if (vtermrs-detached-session-exit-code s)
+                         (number-to-string (vtermrs-detached-session-exit-code s))
+                       "-")
+                     (vtermrs-detached--format-duration
+                      (vtermrs-detached-session-duration s))
+                     (or (vtermrs-detached-session-host s) "localhost")
+                     (abbreviate-file-name
+                      (or (vtermrs-detached-session-working-directory s) ""))
+                     (or (vtermrs-detached-session-command s) "")
+                     (or (vtermrs-detached-session-annotation s) "")))
+              entries)))
+    (nreverse entries)))
+
+(defun vtermrs-detached--refresh-list-buffer ()
+  "Refresh `vtermrs-detached-list-buffer-name' if it exists."
+  (when-let* ((buf (get-buffer vtermrs-detached-list-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (derived-mode-p 'vtermrs-detached-list-mode)
+          (setq tabulated-list-entries (vtermrs-detached--list-entries))
+          (tabulated-list-print t))))))
+
+(defun vtermrs-detached-list-narrow (regexp)
+  "Narrow the detached sessions list to entries matching REGEXP."
+  (interactive "sFilter sessions (regexp): ")
+  (setq vtermrs-detached--list-filter (if (string-empty-p regexp) nil regexp))
+  (vtermrs-detached--refresh-list-buffer))
+
+(defun vtermrs-detached-list-clear-filter ()
+  "Clear any active filter in the detached sessions list."
+  (interactive)
+  (setq vtermrs-detached--list-filter nil)
+  (vtermrs-detached--refresh-list-buffer))
+
+(defun vtermrs-detached-list-refresh ()
+  "Sync server state and refresh the detached sessions list."
+  (interactive)
+  (vtermrs-detached-sync-server-sessions)
+  (vtermrs-detached--refresh-list-buffer))
+
+(defvar vtermrs-detached-list-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'vtermrs-detached-open-session)
+    (define-key map (kbd "a") #'vtermrs-detached-attach-session)
+    (define-key map (kbd "v") #'vtermrs-detached-view-session)
+    (define-key map (kbd "r") #'vtermrs-detached-rerun-session)
+    (define-key map (kbd "k") #'vtermrs-detached-kill-session)
+    (define-key map (kbd "d") #'vtermrs-detached-delete-session)
+    (define-key map (kbd "x") #'vtermrs-detached-delete-inactive-sessions)
+    (define-key map (kbd "=") #'vtermrs-detached-diff-sessions)
+    (define-key map (kbd "w") #'vtermrs-detached-copy-output)
+    (define-key map (kbd "o") #'vtermrs-detached-open-log-file)
+    (define-key map (kbd "A") #'vtermrs-detached-annotate-session)
+    (define-key map (kbd "/") #'vtermrs-detached-list-narrow)
+    (define-key map (kbd "c") #'vtermrs-detached-list-clear-filter)
+    (define-key map (kbd "g") #'vtermrs-detached-list-refresh)
+    map)
+  "Keymap for `vtermrs-detached-list-mode'.")
+
+(define-derived-mode vtermrs-detached-list-mode tabulated-list-mode "VTermRS-Detached"
+  "Major mode for managing detached `vtermrs' sessions."
+  (setq tabulated-list-format
+        [("Status" 9 t)
+         ("Exit" 5 t)
+         ("Duration" 10 t)
+         ("Host" 12 t)
+         ("Directory" 24 t)
+         ("Command" 36 t)
+         ("Annotation" 20 t)])
+  (setq tabulated-list-padding 2)
+  (tabulated-list-init-header)
+  (add-hook 'tabulated-list-revert-hook #'vtermrs-detached-list-refresh nil t))
+
+;;;###autoload
+(defun vtermrs-detached-list-sessions ()
+  "Display a tabulated list of all detached `vtermrs' sessions."
+  (interactive)
+  (vtermrs-detached-initialize)
+  (let ((buf (get-buffer-create vtermrs-detached-list-buffer-name)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'vtermrs-detached-list-mode)
+        (vtermrs-detached-list-mode))
+      (setq tabulated-list-entries (vtermrs-detached--list-entries))
+      (tabulated-list-print t))
+    (pop-to-buffer buf)
+    buf))
+
+;;; Org Babel Integration
+
+(defun vtermrs-detached--org-babel-sh-advice (orig-fun session body params &rest rest)
+  "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."
+  (if (cdr (assq :detached params))
+      (let* ((dir (or (cdr (assq :dir params)) default-directory))
+             (s (vtermrs-detached-start-session body 'org-babel dir)))
+        (format "vtermrs-detached session %s started (%s)"
+                (vtermrs-detached-session-id s)
+                (vtermrs-detached-session-log-file s)))
+    (apply orig-fun session body params rest)))
+
+;;;###autoload
+(defun vtermrs-detached-org-babel-enable ()
+  "Enable `:detached t' header argument support for Org Babel shell blocks."
+  (interactive)
+  (advice-add 'org-babel-sh-evaluate :around #'vtermrs-detached--org-babel-sh-advice)
+  (message "vtermrs-detached: Org Babel :detached integration enabled"))
+
+;;;###autoload
+(defun vtermrs-detached-org-babel-disable ()
+  "Disable `:detached t' header argument support for Org Babel shell blocks."
+  (interactive)
+  (advice-remove 'org-babel-sh-evaluate #'vtermrs-detached--org-babel-sh-advice)
+  (message "vtermrs-detached: Org Babel :detached integration disabled"))
+
+(provide 'vtermrs-detached)
+;;; vtermrs-detached.el ends here
