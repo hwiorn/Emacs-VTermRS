@@ -685,9 +685,17 @@ impl Session {
             (None, None)
         };
 
+        let effective_cwd = if cwd.trim().is_empty() {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/tmp".to_string())
+        } else {
+            cwd
+        };
+
         let mut cmd = CommandBuilder::new(&shell);
         cmd.args(effective_args);
-        cmd.cwd(&cwd);
+        cmd.cwd(&effective_cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("INSIDE_EMACS", "vterm");
@@ -716,7 +724,7 @@ impl Session {
             id,
             name,
             shell,
-            cwd,
+            cwd: effective_cwd,
             created: chrono::Utc::now(),
             last_attached: None,
             command,
@@ -960,6 +968,13 @@ impl Session {
         }
     }
 
+    fn release_finished_resources(&mut self) {
+        if let Some(writer) = self.log_writer.take() {
+            let _ = writer.lock().flush();
+        }
+        self.child = None;
+    }
+
     fn to_info(&mut self) -> SessionInfo {
         let alive = self.is_alive();
         SessionInfo {
@@ -997,6 +1012,15 @@ fn read_session_log_file(path: &std::path::Path, max_bytes: Option<usize>) -> Re
         file.seek(std::io::SeekFrom::Start(offset))?;
         let mut buf = Vec::with_capacity(limit);
         file.take(limit as u64).read_to_end(&mut buf)?;
+        // Advance past up to 3 leading UTF-8 continuation bytes (0b10xxxxxx)
+        // when the tail cut lands mid-character.
+        let mut skip = 0usize;
+        while skip < buf.len() && skip < 3 && (buf[skip] & 0xC0) == 0x80 {
+            skip += 1;
+        }
+        if skip > 0 {
+            buf.drain(..skip);
+        }
         (true, buf)
     } else {
         let mut buf = Vec::with_capacity(total_len);
@@ -1070,9 +1094,11 @@ impl Server {
                         }
                         let exit_code = {
                             let mut sessions_lock = sessions.write();
-                            sessions_lock
-                                .get_mut(&session_id)
-                                .and_then(|s| s.poll_exit_status(true))
+                            sessions_lock.get_mut(&session_id).and_then(|s| {
+                                let code = s.poll_exit_status(true);
+                                s.release_finished_resources();
+                                code
+                            })
                         };
                         broadcast_to_session(
                             &sessions,
@@ -1214,9 +1240,11 @@ impl Server {
                         }
                         let exit_code = {
                             let mut sessions_lock = sessions.write();
-                            sessions_lock
-                                .get_mut(&session_id)
-                                .and_then(|s| s.poll_exit_status(true))
+                            sessions_lock.get_mut(&session_id).and_then(|s| {
+                                let code = s.poll_exit_status(true);
+                                s.release_finished_resources();
+                                code
+                            })
                         };
                         broadcast_to_session(
                             &sessions,
@@ -1235,17 +1263,30 @@ impl Server {
     }
 
     fn cleanup_dead_sessions(&self) {
+        const MAX_RETAINED_DETACHED: usize = 256;
         let mut sessions = self.sessions.write();
-        let dead_ids: Vec<String> = sessions
-            .iter_mut()
-            .filter_map(|(id, s)| {
-                if !s.is_alive() && s.attached_clients.is_empty() && s.command.is_none() {
-                    Some(id.clone())
+        let mut dead_ids: Vec<String> = Vec::new();
+        let mut dead_detached: Vec<(i64, String)> = Vec::new();
+
+        for (id, s) in sessions.iter_mut() {
+            if !s.is_alive() && s.attached_clients.is_empty() {
+                s.release_finished_resources();
+                if s.command.is_none() {
+                    dead_ids.push(id.clone());
                 } else {
-                    None
+                    let ts = s.ended_at.unwrap_or(s.created).timestamp();
+                    dead_detached.push((ts, id.clone()));
                 }
-            })
-            .collect();
+            }
+        }
+
+        if dead_detached.len() > MAX_RETAINED_DETACHED {
+            dead_detached.sort_by_key(|(ts, _)| *ts);
+            let overflow = dead_detached.len() - MAX_RETAINED_DETACHED;
+            for (_, id) in dead_detached.into_iter().take(overflow) {
+                dead_ids.push(id);
+            }
+        }
 
         for id in dead_ids {
             eprintln!("[vtermrs] Cleaning up dead session: {}", id);
@@ -2537,6 +2578,19 @@ mod tests {
         let (tail, trunc_tail) = read_session_log_file(&tmp_path, Some(6)).expect("read tail");
         assert_eq!(tail, "abcdef");
         assert!(trunc_tail);
+
+        // 5. UTF-8 multibyte tail truncation must align past leading continuation bytes (no U+FFFD)
+        std::fs::write(&tmp_path, "한글테스트".as_bytes()).expect("write utf8 log");
+        // "한글테스트" is 15 bytes (3 bytes/char); reading last 7 bytes lands mid-"테" (byte 8)
+        let (utf8_tail, trunc_utf8) =
+            read_session_log_file(&tmp_path, Some(7)).expect("read utf8 tail");
+        assert!(trunc_utf8);
+        assert!(
+            !utf8_tail.contains('\u{FFFD}'),
+            "truncated UTF-8 tail must not contain replacement char: {:?}",
+            utf8_tail
+        );
+        assert_eq!(utf8_tail, "스트");
         let _ = std::fs::remove_file(&tmp_path);
     }
 

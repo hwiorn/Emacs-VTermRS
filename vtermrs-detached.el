@@ -512,13 +512,16 @@ Returns a cons cell (DATA . TRUNCATED), or nil on error."
                                    (vtermrs-detached-session-command session))))
     ;; Create empty log file immediately so viewers always find it
     (write-region "" nil log-file nil 'silent)
-    (set-process-coding-system proc 'utf-8-unix 'utf-8-unix)
+    ;; Use raw no-conversion for process stdout -> file write so multi-byte
+    ;; UTF-8 sequences (e.g. Korean/emoji) split across PTY chunks are never
+    ;; corrupted and are decoded cleanly as utf-8-unix on read.
+    (set-process-coding-system proc 'no-conversion 'utf-8-unix)
     (set-process-query-on-exit-flag proc nil)
     (set-process-filter
      proc
      (lambda (_p chunk)
        (when (and (stringp chunk) (> (length chunk) 0))
-         (let ((coding-system-for-write 'raw-text))
+         (let ((coding-system-for-write 'no-conversion))
            (condition-case nil
                (write-region chunk nil log-file 'append 'silent)
              (error nil))))))
@@ -542,13 +545,25 @@ Returns cons cell (CONTENT . TRUNCATED)."
     (if (not size)
         (cons "" nil)
       (with-temp-buffer
-        (let ((coding-system-for-read 'utf-8-unix))
-          (if (> size limit)
-              (progn
-                (insert-file-contents path nil (- size limit) size)
-                (cons (buffer-string) t))
-            (insert-file-contents path)
-            (cons (buffer-string) nil)))))))
+        (set-buffer-multibyte nil)
+        (let ((truncated (> size limit)))
+          (if truncated
+              (insert-file-contents-literally path nil (- size limit) size)
+            (insert-file-contents-literally path))
+          ;; When truncated, skip up to 3 leading UTF-8 continuation bytes
+          ;; (0x80..0xBF) so we never start mid-character.
+          (when truncated
+            (goto-char (point-min))
+            (let ((skipped 0))
+              (while (and (< skipped 3)
+                          (not (eobp))
+                          (let ((b (following-char)))
+                            (and (>= b #x80) (<= b #xbf))))
+                (delete-char 1)
+                (setq skipped (1+ skipped)))))
+          (decode-coding-region (point-min) (point-max) 'utf-8-unix)
+          (set-buffer-multibyte t)
+          (cons (buffer-string) truncated))))))
 
 (defun vtermrs-detached-session-output (session &optional strip-ansi)
   "Return the output string captured for SESSION.
@@ -799,9 +814,11 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
 (defun vtermrs-detached-view-session (session)
   "View the captured output of SESSION in a dedicated buffer."
   (interactive (list (vtermrs-detached--session-at-point-or-prompt "View session: ")))
-  (let* ((buf-name (format "*vtermrs-detached: %s*"
-                           (truncate-string-to-width
-                            (vtermrs-detached-session-command session) 48 nil nil "...")))
+  (let* ((clean-cmd (replace-regexp-in-string
+                     "[\r\n\t]+" " "
+                     (or (vtermrs-detached-session-command session) "")))
+         (buf-name (format "*vtermrs-detached: %s*"
+                           (truncate-string-to-width clean-cmd 48 nil nil "...")))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
       (vtermrs-detached-log-mode)
@@ -960,13 +977,15 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   "Return non-nil if SESSION matches REGEXP."
   (if (or (null regexp) (string-empty-p regexp))
       t
-    (let ((case-fold-search t))
-      (or (string-match-p regexp (or (vtermrs-detached-session-command session) ""))
-          (string-match-p regexp (or (vtermrs-detached-session-working-directory session) ""))
-          (string-match-p regexp (or (vtermrs-detached-session-host session) ""))
-          (string-match-p regexp (or (vtermrs-detached-session-annotation session) ""))
-          (string-match-p regexp (symbol-name (or (vtermrs-detached-session-status session) 'unknown)))
-          (string-match-p regexp (symbol-name (or (vtermrs-detached-session-state session) 'inactive)))))))
+    (condition-case nil
+        (let ((case-fold-search t))
+          (or (string-match-p regexp (or (vtermrs-detached-session-command session) ""))
+              (string-match-p regexp (or (vtermrs-detached-session-working-directory session) ""))
+              (string-match-p regexp (or (vtermrs-detached-session-host session) ""))
+              (string-match-p regexp (or (vtermrs-detached-session-annotation session) ""))
+              (string-match-p regexp (symbol-name (or (vtermrs-detached-session-status session) 'unknown)))
+              (string-match-p regexp (symbol-name (or (vtermrs-detached-session-state session) 'inactive)))))
+      (invalid-regexp nil))))
 
 (defun vtermrs-detached--list-entries ()
   "Build `tabulated-list-entries' for `vtermrs-detached-list-mode'."
@@ -1025,13 +1044,19 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when (derived-mode-p 'vtermrs-detached-list-mode)
+          (setq vtermrs--command-bar-reinstaller #'vtermrs-detached--install-list-command-bar)
           (setq tabulated-list-entries (vtermrs-detached--list-entries))
-          (tabulated-list-print t)
-          (vtermrs-detached--install-list-command-bar))))))
+          (tabulated-list-print t))))))
 
 (defun vtermrs-detached-list-narrow (regexp)
   "Narrow the detached sessions list to entries matching REGEXP."
   (interactive "sFilter sessions (regexp): ")
+  (when (and (stringp regexp) (not (string-empty-p regexp)))
+    (condition-case err
+        (string-match-p regexp "")
+      (invalid-regexp
+       (user-error "vtermrs-detached: Invalid filter regexp: %s"
+                   (error-message-string err)))))
   (setq vtermrs-detached--list-filter (if (string-empty-p regexp) nil regexp))
   (vtermrs-detached--refresh-list-buffer))
 
@@ -1092,17 +1117,23 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
     (with-current-buffer buf
       (unless (derived-mode-p 'vtermrs-detached-list-mode)
         (vtermrs-detached-list-mode))
+      (setq vtermrs--command-bar-reinstaller #'vtermrs-detached--install-list-command-bar)
       (setq tabulated-list-entries (vtermrs-detached--list-entries))
-      (tabulated-list-print t)
-      (vtermrs-detached--install-list-command-bar))
+      (tabulated-list-print t))
     (pop-to-buffer buf)
     buf))
 
 ;;; Org Babel Integration
 
+(defun vtermrs-detached--org-babel-enabled-arg-p (val)
+  "Return non-nil if Org Babel `:detached' header value VAL enables detachment."
+  (and val
+       (not (member (if (stringp val) (downcase (string-trim val)) val)
+                    '("no" "nil" "false" "0" no)))))
+
 (defun vtermrs-detached--org-babel-sh-advice (orig-fun session body params &rest rest)
   "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."
-  (if (cdr (assq :detached params))
+  (if (vtermrs-detached--org-babel-enabled-arg-p (cdr (assq :detached params)))
       (let* ((dir (or (cdr (assq :dir params)) default-directory))
              (s (vtermrs-detached-start-session body 'org-babel dir)))
         (format "vtermrs-detached session %s started (%s)"

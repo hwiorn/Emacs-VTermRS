@@ -2168,7 +2168,16 @@ Returns parsed JSON response or nil on error."
         (unwind-protect
             (progn
               (process-send-string proc (concat (json-encode message) "\n"))
-              (accept-process-output proc 5)
+              (let ((deadline (+ (float-time) 5.0))
+                    (done nil))
+                (while (and (not done)
+                            (< (float-time) deadline))
+                  (goto-char (point-min))
+                  (if (search-forward "\n" nil t)
+                      (setq done t)
+                    (if (process-live-p proc)
+                        (accept-process-output proc 0.1)
+                      (setq done t)))))
               (goto-char (point-min))
               (when (> (buffer-size) 0)
                 (let ((json-object-type 'alist)
@@ -2656,10 +2665,15 @@ Buffers partial socket reads so split JSON lines are never dropped."
        (vtermrs--server-render-frame (cdr (assoc 'frame msg))
                                      (cdr (assoc 'events msg))))
       ("SessionExit"
-       (message "vtermrs: Session exited")
+       (let ((code (cdr (assoc 'exit_code msg))))
+         (if (integerp code)
+             (message "vtermrs: Session exited (exit %d)" code)
+           (message "vtermrs: Session exited")))
        (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
          (delete-process vtermrs--server-process))
-       (setq vtermrs--server-process nil))
+       (setq vtermrs--server-process nil)
+       (when (fboundp 'vtermrs-detached-sync-server-sessions)
+         (ignore-errors (vtermrs-detached-sync-server-sessions))))
       ("Error"
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
@@ -3015,6 +3029,16 @@ DATA can be a string or a list of bytes."
 (defvar-local vtermrs--command-bar-overlay nil
   "Overlay displaying the top command bar in vtermrs list buffers.")
 
+(defvar-local vtermrs--command-bar-reinstaller nil
+  "Zero-arg function called after `tabulated-list-print' to preserve the command bar.")
+
+(defun vtermrs--after-tabulated-list-print (&rest _args)
+  "Reinstall top command bar overlay after `tabulated-list-print' erases the buffer."
+  (when (functionp vtermrs--command-bar-reinstaller)
+    (funcall vtermrs--command-bar-reinstaller)))
+
+(advice-add 'tabulated-list-print :after #'vtermrs--after-tabulated-list-print)
+
 (defun vtermrs--make-command-bar-string (items &optional prefix-text)
   "Build a propertized clickable command bar string from ITEMS.
 Each element of ITEMS is (KEY LABEL COMMAND).
@@ -3069,6 +3093,7 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
 
 (declare-function vtermrs-detached-shell-command "vtermrs-detached")
 (declare-function vtermrs-detached-list-sessions "vtermrs-detached")
+(declare-function vtermrs-detached-sync-server-sessions "vtermrs-detached")
 
 (defun vtermrs-session-detached-command ()
   "Run a detached command from the vtermrs session list."
@@ -3094,10 +3119,12 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
         (vtermrs-session-list-mode)
         (setq tabulated-list-entries
               (mapcar #'vtermrs--session-to-entry sessions))
+        (setq vtermrs--command-bar-reinstaller
+              (lambda ()
+                (vtermrs--install-command-bar
+                 (vtermrs--session-list-command-bar-items)
+                 (format "Sessions (%d)" (length tabulated-list-entries)))))
         (tabulated-list-print t)
-        (vtermrs--install-command-bar
-         (vtermrs--session-list-command-bar-items)
-         (format "Sessions (%d)" (length sessions)))
         (switch-to-buffer (current-buffer)))
       (when (null sessions)
         (message "No sessions available")))))

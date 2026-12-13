@@ -266,5 +266,61 @@
           (let ((bar2 (overlay-get vtermrs--command-bar-overlay 'before-string)))
             (should (string-match-p "/BAR_TEST/" bar2))))))))
 
+(ert-deftest vtermrs-detached-test-utf8-korean-logs-and-tail-boundary ()
+  "Local detached logs preserve multibyte Korean/emoji UTF-8 and align truncated tail reads."
+  (vtermrs-detached-test--with-sandbox
+    ;; 1. Local process writing Korean + emoji UTF-8 must not be corrupted by raw-text encoding
+    (let ((s (vtermrs-detached-start-session
+              "printf '한글 출력 테스트 🎉\\n'"
+              'shell-command "/tmp/")))
+      (should (vtermrs-detached-test--wait-inactive s 5.0))
+      (should (vtermrs-detached-session-succeeded-p s))
+      (let ((out (vtermrs-detached-session-output s t)))
+        (should (string-match-p "한글 출력 테스트" out))
+        (should (string-match-p "🎉" out))))
+
+    ;; 2. Truncated tail read landing mid-UTF-8 char aligns past continuation bytes
+    (let ((utf8-log (expand-file-name "utf8.log" (vtermrs-detached--ensure-log-directory))))
+      (let ((coding-system-for-write 'utf-8-unix))
+        (with-temp-file utf8-log
+          (insert "한글테스트")))
+      ;; 15 bytes total (3 bytes/char); last 7 bytes lands mid-"테"
+      (let ((res (vtermrs-detached--read-log-file utf8-log 7)))
+        (should (eq (cdr res) t))
+        (should (equal (car res) "스트"))))))
+
+(ert-deftest vtermrs-detached-test-command-bar-survives-sort-and-defensive-guards ()
+  "Command bar survives `tabulated-list-sort'; invalid regexp, multiline cmd, and :detached no are handled."
+  (vtermrs-detached-test--with-sandbox
+    ;; 1. Multiline command buffer name is sanitized (no newlines)
+    (let ((s (vtermrs-detached-start-session "echo LINE1\necho LINE2" 'shell-command "/tmp/")))
+      (should (vtermrs-detached-test--wait-inactive s 5.0))
+      (let ((view-buf (vtermrs-detached-view-session s)))
+        (unwind-protect
+            (should-not (string-match-p "[\r\n]" (buffer-name view-buf)))
+          (when (buffer-live-p view-buf) (kill-buffer view-buf))))
+
+      ;; 2. Command bar survives tabulated-list-sort (which calls tabulated-list-print)
+      (let ((buf (vtermrs-detached-list-sessions)))
+        (with-current-buffer buf
+          (tabulated-list-sort 0)
+          (should (overlayp vtermrs--command-bar-overlay))
+          (should (string-match-p "\\[RET\\] Open"
+                                  (overlay-get vtermrs--command-bar-overlay 'before-string)))
+          ;; 3. Invalid filter regexp signals user-error cleanly without breaking list
+          (should-error (vtermrs-detached-list-narrow "[unclosed") :type 'user-error)
+          (should-not (vtermrs-detached--matches-filter-p s "[unclosed")))))
+
+    ;; 4. Org Babel :detached "no" / "false" / "nil" must NOT detach
+    (let ((called 0))
+      (let ((fake-orig (lambda (_s _b _p &rest _r)
+                         (setq called (1+ called))
+                         "PASSTHROUGH")))
+        (dolist (val '("no" "NO" "false" "nil" "0"))
+          (should (equal (vtermrs-detached--org-babel-sh-advice
+                          fake-orig nil "echo nope" `((:detached . ,val)))
+                         "PASSTHROUGH")))
+        (should (= called 5))))))
+
 (provide 'vtermrs-detached-test)
 ;;; vtermrs-detached-test.el ends here
