@@ -645,6 +645,19 @@ impl VtBackend for LibvtermrsBackend {
 
     fn keyboard_key(&mut self, key: TermKey, mods: Modifiers) {
         let _guard = self.lock.lock();
+        // Match traditional xterm/4-backend encoding for Ctrl+Backspace (\x08)
+        // and Ctrl+Alt+Backspace (\x1b\x08) instead of libvterm's CSI 127;5u.
+        if key == TermKey::Backspace
+            && mods.contains(Modifiers::CTRL)
+            && !mods.contains(Modifiers::SHIFT)
+        {
+            if mods.contains(Modifiers::ALT) {
+                self.output_buffer.extend_from_slice(&[0x1b, 0x08]);
+            } else {
+                self.output_buffer.push(0x08);
+            }
+            return;
+        }
         let vmods = Self::map_mods(mods);
         let vkey = match key {
             TermKey::Enter => VTermKey::Enter,
@@ -691,6 +704,16 @@ impl VtBackend for LibvtermrsBackend {
 
     fn keyboard_unichar(&mut self, c: char, mods: Modifiers) {
         let _guard = self.lock.lock();
+        // Match traditional xterm/4-backend encoding for Ctrl+/ (\x1f, readline undo)
+        // instead of libvterm's CSI 47;5u.
+        if c == '/' && mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::SHIFT) {
+            if mods.contains(Modifiers::ALT) {
+                self.output_buffer.extend_from_slice(&[0x1b, 0x1f]);
+            } else {
+                self.output_buffer.push(0x1f);
+            }
+            return;
+        }
         vterm_keyboard_unichar(self.vt, c as u32, Self::map_mods(mods));
     }
 
@@ -812,5 +835,32 @@ impl VtBackend for LibvtermrsBackend {
     }
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+}
+
+#[cfg(all(test, feature = "backend-libvtermrs"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_slash_and_ctrl_backspace_match_xterm_parity() {
+        let mut backend = LibvtermrsBackend::new(24, 80).expect("backend");
+        let mut buf = [0u8; 32];
+
+        backend.keyboard_unichar('/', Modifiers::CTRL);
+        let n = backend.output_read(&mut buf);
+        assert_eq!(&buf[..n], b"\x1f");
+
+        backend.keyboard_unichar('/', Modifiers::CTRL | Modifiers::ALT);
+        let n = backend.output_read(&mut buf);
+        assert_eq!(&buf[..n], b"\x1b\x1f");
+
+        backend.keyboard_key(TermKey::Backspace, Modifiers::CTRL);
+        let n = backend.output_read(&mut buf);
+        assert_eq!(&buf[..n], b"\x08");
+
+        backend.keyboard_key(TermKey::Backspace, Modifiers::CTRL | Modifiers::ALT);
+        let n = backend.output_read(&mut buf);
+        assert_eq!(&buf[..n], b"\x1b\x08");
     }
 }

@@ -605,6 +605,8 @@ impl Session {
         cols: u16,
         backend_type: BackendType,
     ) -> Result<Self> {
+        let rows = rows.clamp(1, 500);
+        let cols = cols.clamp(2, 1000);
         let pty_system = portable_pty::native_pty_system();
         let pty_pair = pty_system
             .openpty(PtySize {
@@ -681,6 +683,8 @@ impl Session {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        let rows = rows.clamp(1, 500);
+        let cols = cols.clamp(2, 1000);
         self.rows = rows;
         self.cols = cols;
         self.pty_master

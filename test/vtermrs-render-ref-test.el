@@ -7269,5 +7269,84 @@ clobbering default-directory with a local path like /tmp/."
     (vtermrs--handle-directory-changed "/tmp")
     (should (equal default-directory "/ssh:bazzite:/tmp/"))))
 
+;;; 339. Copy-Mode, DECTCEM, DECSCUSR Cursor Visibility & Mouse Guard
+(ert-deftest vtermrs-ref-copy-mode-and-decscusr-preserve-cursor-visibility ()
+  "Ref test: DECSCUSR while DECTCEM-hidden does not resurrect cursor; copy-mode
+shows cursor, disables mouse tracking, ignores background ?25l, and restores
+hidden cursor-type on exit."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-copy-cursor*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+            (setq vtermrs--term term)
+            ;; Hide cursor + enable mouse tracking
+            (vtermrs--write-input term "\033[?25l\033[?1000h")
+            (vtermrs--handle-events (vtermrs--poll-events term))
+            (should-not vtermrs--cursor-visible)
+            (should-not cursor-type)
+            (should (vtermrs-mouse-enabled-p))
+            ;; DECSCUSR (bar) while hidden updates shape without showing cursor
+            (vtermrs--write-input term "\033[6 q")
+            (vtermrs--handle-events (vtermrs--poll-events term))
+            (should (eq vtermrs--cursor-shape 'bar))
+            (should-not cursor-type)
+            ;; Enter copy-mode -> cursor visible as bar, mouse tracking paused
+            (vtermrs-copy-mode 1)
+            (should (eq cursor-type 'bar))
+            (should-not (vtermrs-mouse-enabled-p))
+            ;; Background ?25l during copy-mode must NOT hide navigation cursor
+            (vtermrs--handle-cursor-visibility nil)
+            (should (eq cursor-type 'bar))
+            ;; Exit copy-mode -> cursor restored to nil (hidden), mouse tracking resumes
+            (vtermrs-copy-mode -1)
+            (should-not cursor-type)
+            (should (vtermrs-mouse-enabled-p))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 340. Exact #RRGGBB Preservation & OSC 4 Query Honors Theme Palette
+(ert-deftest vtermrs-ref-color-to-hex-and-osc4-query-follow-theme-palette ()
+  "Ref test: vtermrs--color-to-hex and vtermrs--encode-color-response preserve exact
+#RRGGBB values without TTY 8-color quantization, and OSC 4;? queries honor
+vtermrs--theme-palette and vtermrs--custom-palette identically to vtermrs--get-color."
+  (should (equal (vtermrs--color-to-hex "#123456") "#123456"))
+  (should (equal (vtermrs--encode-color-response 'palette 1 "#123456")
+                 "\e]4;1;rgb:1212/3434/5656\e\\"))
+  (let ((vtermrs--theme-palette (copy-sequence vtermrs--color-palette))
+        (sent nil))
+    (aset vtermrs--theme-palette 1 "#123456")
+    (with-temp-buffer
+      (setq-local vtermrs--term 'mock-term)
+      (setq-local vtermrs--process 'mock-proc)
+      (setq-local vtermrs--custom-palette nil)
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (_p s) (push s sent))))
+        (vtermrs--handle-color-query 'palette 1)
+        (should (equal (car sent) "\e]4;1;rgb:1212/3434/5656\e\\"))
+        ;; OSC 4 override takes precedence over theme palette
+        (setq-local vtermrs--custom-palette (make-vector 256 nil))
+        (aset vtermrs--custom-palette 1 "#ABCDEF")
+        (vtermrs--handle-color-query 'palette 1)
+        (should (equal (car sent) "\e]4;1;rgb:abab/cdcd/efef\e\\"))))))
+
+;;; 341. Libvtermrs Backend Ctrl+/ & Ctrl+Backspace Parity
+(ert-deftest vtermrs-ref-libvtermrs-ctrl-slash-and-ctrl-backspace ()
+  "Ref test: libvtermrs backend encodes Ctrl+/ as 0x1f and Ctrl+Backspace as 0x08
+to match wezterm, alacritty, ghostty, and Server mode."
+  (let ((vtermrs-backend 'libvtermrs)
+        (sent nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (push s sent))))
+        (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+          (vtermrs--update term "/" nil nil t)
+          (vtermrs--update term "<backspace>" nil nil t)
+          (vtermrs--update term "<backspace>" nil t t)
+          (should (equal (nreverse sent) '("\x1f" "\x08" "\x1b\x08"))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

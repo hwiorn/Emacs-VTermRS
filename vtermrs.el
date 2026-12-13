@@ -1718,6 +1718,7 @@ With prefix ARG, also clear the scrollback buffer."
         (setq-local cursor-type (or vtermrs--cursor-shape 'box))
         (use-local-map vtermrs-copy-mode-map))
     (use-local-map vtermrs-mode-map)
+    (setq-local cursor-type (if vtermrs--cursor-visible vtermrs--cursor-shape nil))
     (vtermrs--scroll-to-bottom)
     (when (and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
@@ -3544,9 +3545,11 @@ Sends the clipboard content back to the terminal."
     (setq vtermrs--mouse-mode (vtermrs--get-mouse-mode vtermrs--term))))
 
 (defun vtermrs--handle-cursor-visibility (visible)
-  "Handle DECTCEM (?25h/?25l) cursor visibility change."
+  "Handle DECTCEM (?25h/?25l) cursor visibility change.
+Preserves visible navigation cursor while `vtermrs-copy-mode' is active."
   (setq vtermrs--cursor-visible (if visible t nil))
-  (setq-local cursor-type (if visible vtermrs--cursor-shape nil)))
+  (unless vtermrs-copy-mode
+    (setq-local cursor-type (if visible vtermrs--cursor-shape nil))))
 
 (defun vtermrs--handle-notification (title body)
   "Handle desktop notification with TITLE and BODY.
@@ -3686,15 +3689,19 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
            (setq vtermrs--saved-cursor-color nil)))))))
 
 (defun vtermrs--color-to-hex (color)
-  "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid."
+  "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid.
+Preserves exact `#RRGGBB' strings directly so TTY/batch Emacs does not
+quantize truecolor hex values via `color-values'."
   (when (and (stringp color)
              (not (member color '("unspecified" "unspecified-fg" "unspecified-bg"))))
-    (let ((rgb (color-values color)))
-      (when (and rgb (= (length rgb) 3))
-        (format "#%02X%02X%02X"
-                (/ (nth 0 rgb) 256)
-                (/ (nth 1 rgb) 256)
-                (/ (nth 2 rgb) 256))))))
+    (if (string-match-p "^#[0-9a-fA-F]\\{6\\}$" color)
+        (upcase color)
+      (let ((rgb (color-values color)))
+        (when (and rgb (= (length rgb) 3))
+          (format "#%02X%02X%02X"
+                  (/ (nth 0 rgb) 256)
+                  (/ (nth 1 rgb) 256)
+                  (/ (nth 2 rgb) 256)))))))
 
 (defun vtermrs--sync-theme-palette ()
   "Sync the active Emacs theme's ANSI 16-color palette to Elisp and Rust renderers.
@@ -3749,10 +3756,7 @@ active default theme colors so applications like Vim detect dark/light mode."
     (let ((color (pcase target
                    ('palette
                     (when (and (integerp index) (>= index 0) (< index 256))
-                      (or (and (vectorp vtermrs--custom-palette)
-                               (< index (length vtermrs--custom-palette))
-                               (aref vtermrs--custom-palette index))
-                          (vtermrs--indexed-color-to-hex index))))
+                      (vtermrs--get-color index)))
                    ('foreground (or (vtermrs--color-to-hex vtermrs--foreground-color)
                                     (vtermrs--color-to-hex (face-foreground 'default nil t))
                                     "#C5C8C6"))
@@ -3772,12 +3776,12 @@ active default theme colors so applications like Vim detect dark/light mode."
 Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format, with deterministic
 `#RRGGBB' fallback when `color-values' returns nil in headless/batch Emacs."
   (when color
-    (let* ((rgb (or (color-values color)
-                    (when (and (stringp color)
+    (let* ((rgb (or (when (and (stringp color)
                                (string-match "^#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)$" color))
                       (list (* (string-to-number (match-string 1 color) 16) 257)
                             (* (string-to-number (match-string 2 color) 16) 257)
-                            (* (string-to-number (match-string 3 color) 16) 257))))))
+                            (* (string-to-number (match-string 3 color) 16) 257)))
+                    (color-values color))))
       (when (and rgb (= (length rgb) 3))
         (let ((color-str (format "rgb:%04x/%04x/%04x"
                                  (nth 0 rgb) (nth 1 rgb) (nth 2 rgb))))
@@ -3788,14 +3792,16 @@ Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format, with deterministic
             ('cursor (format "\e]12;%s\e\\" color-str))))))))
 
 (defun vtermrs--handle-cursor-shape-changed (shape)
-  "Handle cursor shape change to SHAPE."
+  "Handle cursor shape change to SHAPE.
+Does not make a DECTCEM-hidden cursor visible outside `vtermrs-copy-mode'."
   (setq vtermrs--cursor-shape
         (pcase shape
           ('block 'box)
           ('underline 'hbar)
           ('bar 'bar)
           (_ 'box)))
-  (setq-local cursor-type vtermrs--cursor-shape))
+  (when (or vtermrs--cursor-visible vtermrs-copy-mode)
+    (setq-local cursor-type vtermrs--cursor-shape)))
 
 (defvar vtermrs-shell-integration-hook nil
   "Hook called on shell integration events.
@@ -4092,6 +4098,7 @@ If STORE-P is non-nil, store the image data in the hash table."
 (defun vtermrs-mouse-enabled-p ()
   "Return non-nil if mouse tracking is enabled in the current buffer."
   (and vtermrs--term
+       (not vtermrs-copy-mode)
        (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
          (and mode (not (null mode))))))
 
