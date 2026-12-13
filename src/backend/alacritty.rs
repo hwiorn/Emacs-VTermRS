@@ -24,7 +24,7 @@ mod imp {
     /// Chunk size for `process_input` so even huge single bursts never overflow `scrolling_history`.
     const INPUT_CHUNK_BYTES: usize = 32768;
     /// Internal history clear threshold (well below `scrolling_history = 10_000`).
-    const HISTORY_FLUSH_THRESHOLD: usize = 4096;
+    const HISTORY_FLUSH_THRESHOLD: usize = 512;
 
     struct TermSize {
         cols: usize,
@@ -92,6 +92,7 @@ mod imp {
         damage: DamageRegion,
         is_invalidated: bool,
         prev_scrollback_len: usize,
+        max_scrollback: usize,
         was_alt_screen: bool,
     }
 
@@ -299,6 +300,11 @@ mod imp {
                 }
                 drop(tx_guard);
 
+                if self.max_scrollback == 0 {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len = 0;
+                    return;
+                }
                 self.prev_scrollback_len = history_size;
 
                 // Prevent hitting the internal scrolling_history cap (10,000) so scrollback never stops.
@@ -308,7 +314,13 @@ mod imp {
                 }
             } else if history_size < self.prev_scrollback_len {
                 // History was cleared (e.g. CSI 3 J) or shrunk.
+                let cleared = history_size == 0 && self.prev_scrollback_len > 0;
                 self.prev_scrollback_len = history_size;
+                if cleared {
+                    if let Some(ref tx) = *self.event_tx.read() {
+                        let _ = tx.send(TermEvent::ScrollbackClear);
+                    }
+                }
             }
         }
     }
@@ -348,6 +360,7 @@ mod imp {
                 },
                 is_invalidated: true,
                 prev_scrollback_len: 0,
+                max_scrollback: 1000,
                 was_alt_screen: false,
             })
         }
@@ -589,6 +602,19 @@ mod imp {
 
         fn get_cols(&self) -> u16 {
             self.cols
+        }
+
+        fn clear_scrollback(&mut self) {
+            self.term.write().grid_mut().clear_history();
+            self.prev_scrollback_len = 0;
+        }
+
+        fn set_max_scrollback(&mut self, max: usize) {
+            self.max_scrollback = max;
+            if max == 0 {
+                self.term.write().grid_mut().clear_history();
+                self.prev_scrollback_len = 0;
+            }
         }
     }
 }

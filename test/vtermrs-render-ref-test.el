@@ -7555,5 +7555,69 @@ without :inverse-video across normal, row-diff, and char-diff renderers."
             (should (string-match-p "A\u00a0" txt))
             (should (string-match-p "한\u3000" txt))))))))
 
+;;; 352. 4-Backend CSI 3J & <clear_scrollback> Parity (No Stale Lines)
+(ert-deftest vtermrs-ref-4backend-csi-3j-and-clear-scrollback-parity ()
+  "Ref test: CSI 3J and <clear_scrollback> clear RingScrollback across all 4 backends."
+  (dolist (backend (vtermrs--available-backends))
+    (let ((vtermrs-backend backend)
+          (vtermrs-render-method 'row-diff))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 200 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (dotimes (i 20)
+            (vtermrs--write-input term (format "SB_LINE_%02d\r\n" i)))
+          (vtermrs--redraw term)
+          (should (> (vtermrs--get-scrollback-len term) 0))
+          ;; Shell CSI 3J must emit ScrollbackClear and empty RingScrollback
+          (vtermrs--write-input term "\033[3J")
+          (vtermrs--redraw term)
+          (should (= (vtermrs--get-scrollback-len term) 0))
+          ;; Push again, then clear via Emacs <clear_scrollback>
+          (dotimes (i 12)
+            (vtermrs--write-input term (format "AGAIN_%02d\r\n" i)))
+          (vtermrs--redraw term)
+          (should (> (vtermrs--get-scrollback-len term) 0))
+          (vtermrs--update term "<clear_scrollback>" nil nil nil)
+          (vtermrs--redraw term)
+          (should (= (vtermrs--get-scrollback-len term) 0)))))))
+
+;;; 353. 4-Backend Zero-Scrollback (max_scrollback = 0) Parity
+(ert-deftest vtermrs-ref-4backend-zero-max-scrollback-propagation ()
+  "Ref test: Setting max_scrollback = 0 prevents scrollback accumulation across all 4 backends."
+  (dolist (backend (vtermrs--available-backends))
+    (let ((vtermrs-backend backend))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 0 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (dotimes (i 25)
+            (vtermrs--write-input term (format "NO_SB_%02d\r\n" i)))
+          (vtermrs--redraw term)
+          (should (= (vtermrs--get-scrollback-len term) 0)))))))
+
+;;; 354. Virtual Scrollback FFI Sync & O(1) Server Filter Multi-Chunk Reassembly
+(ert-deftest vtermrs-ref-virtual-scrollback-ffi-sync-and-server-filter-chunks ()
+  "Ref test: vtermrs--sync-scrollback-window updates renderer state and server filter reassembles split chunks."
+  (with-temp-buffer
+    (let* ((vtermrs-backend 'libvtermrs)
+           (term (vtermrs--new 4 40 100 nil nil nil nil nil))
+           (inhibit-read-only t))
+      (should (fboundp 'vtermrs--sync-scrollback-window))
+      (should (eq (vtermrs--sync-scrollback-window term 0 0 0) t))))
+  ;; Server filter reassembles a JSON message split across 3 partial chunks
+  (with-temp-buffer
+    (let ((handled nil)
+          (fake-proc (start-process "vtermrs-chunk-dummy" (current-buffer) "true")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vtermrs--server-handle-message)
+                     (lambda (msg) (push msg handled))))
+            (vtermrs--server-filter fake-proc "{\"type\":")
+            (should (null handled))
+            (vtermrs--server-filter fake-proc "\"Attached\",")
+            (should (null handled))
+            (vtermrs--server-filter fake-proc "\"session_id\":\"s-42\"}\n")
+            (should (= (length handled) 1))
+            (should (equal (cdr (assoc 'session_id (car handled))) "s-42")))
+        (when (process-live-p fake-proc) (delete-process fake-proc))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

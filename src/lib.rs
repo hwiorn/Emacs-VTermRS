@@ -124,8 +124,10 @@ fn init(env: &Env) -> Result<()> {
                     TermHandleEnum::Libvterm(handle) => {
                         let term = handle.read();
                         if key_str == "<clear_scrollback>" {
-                            term.scrollback.write().clear();
-                            term.renderer.lock().clear_row_cache();
+                            term.clear_scrollback();
+                            let mut renderer = term.renderer.lock();
+                            renderer.clear_scrollback();
+                            renderer.clear_row_cache();
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
@@ -138,8 +140,10 @@ fn init(env: &Env) -> Result<()> {
                     TermHandleEnum::Ghostty(handle) => {
                         let term = handle.read();
                         if key_str == "<clear_scrollback>" {
-                            term.scrollback.write().clear();
-                            term.renderer.lock().clear_row_cache();
+                            term.clear_scrollback();
+                            let mut renderer = term.renderer.lock();
+                            renderer.clear_scrollback();
+                            renderer.clear_row_cache();
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
@@ -152,8 +156,10 @@ fn init(env: &Env) -> Result<()> {
                     TermHandleEnum::Wezterm(handle) => {
                         let term = handle.read();
                         if key_str == "<clear_scrollback>" {
-                            term.scrollback.write().clear();
-                            term.renderer.lock().clear_row_cache();
+                            term.clear_scrollback();
+                            let mut renderer = term.renderer.lock();
+                            renderer.clear_scrollback();
+                            renderer.clear_row_cache();
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
@@ -166,8 +172,10 @@ fn init(env: &Env) -> Result<()> {
                     TermHandleEnum::Libvtermrs(handle) => {
                         let term = handle.read();
                         if key_str == "<clear_scrollback>" {
-                            term.scrollback.write().clear();
-                            term.renderer.lock().clear_row_cache();
+                            term.clear_scrollback();
+                            let mut renderer = term.renderer.lock();
+                            renderer.clear_scrollback();
+                            renderer.clear_row_cache();
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
@@ -180,8 +188,10 @@ fn init(env: &Env) -> Result<()> {
                     TermHandleEnum::Alacritty(handle) => {
                         let term = handle.read();
                         if key_str == "<clear_scrollback>" {
-                            term.scrollback.write().clear();
-                            term.renderer.lock().clear_row_cache();
+                            term.clear_scrollback();
+                            let mut renderer = term.renderer.lock();
+                            renderer.clear_scrollback();
+                            renderer.clear_row_cache();
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
@@ -1052,6 +1062,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
+    let mut scrollback_popped = 0i64;
     let mut scrollback_cleared = false;
     let mut alt_screen_change: Option<bool> = None;
 
@@ -1068,9 +1079,19 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
+            crate::event::TermEvent::ScrollbackPop => {
+                if term.scrollback.write().pop_newest().is_some() {
+                    if scrollback_count > 0 {
+                        scrollback_count -= 1;
+                    } else {
+                        scrollback_popped += 1;
+                    }
+                }
+            }
             crate::event::TermEvent::ScrollbackClear => {
                 term.scrollback.write().clear();
                 scrollback_count = 0;
+                scrollback_popped = 0;
                 scrollback_cleared = true;
             }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
@@ -1085,8 +1106,11 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let pmax: i64 = env.call("point-max", [])?.into_rust()?;
         pmin == pmax
     };
-    let needs_render =
-        backend.is_invalidated() || force_redraw || scrollback_cleared || buffer_empty;
+    let needs_render = backend.is_invalidated()
+        || force_redraw
+        || scrollback_cleared
+        || scrollback_popped > 0
+        || buffer_empty;
 
     if needs_render {
         let mut damage = if buffer_empty {
@@ -1099,6 +1123,16 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             backend.get_damage()
         };
         let mut renderer = term.renderer.lock();
+
+        if scrollback_cleared {
+            renderer.clear_scrollback();
+            renderer.clear_row_cache();
+        }
+        if scrollback_popped > 0 {
+            for _ in 0..scrollback_popped {
+                renderer.mark_scrollback_popped();
+            }
+        }
 
         if let Some(active) = alt_screen_change {
             if renderer.set_alt_screen(active, height) {
@@ -1125,6 +1159,52 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     }
 
     env.intern("nil")
+}
+
+#[defun]
+fn sync_scrollback_window<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    sb_current: i64,
+    window_start: i64,
+    window_limit: i64,
+) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let ws = window_start.max(0) as usize;
+    let wl = window_limit.max(0) as usize;
+    match handle_enum {
+        TermHandleEnum::Libvterm(h) => {
+            let t = h.read();
+            let h_rows = t.backend.read().get_rows() as i64;
+            t.renderer.lock().sync_scrollback_window(sb_current, ws, wl, h_rows);
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(h) => {
+            let t = h.read();
+            let h_rows = t.backend.read().get_rows() as i64;
+            t.renderer.lock().sync_scrollback_window(sb_current, ws, wl, h_rows);
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(h) => {
+            let t = h.read();
+            let h_rows = t.backend.read().get_rows() as i64;
+            t.renderer.lock().sync_scrollback_window(sb_current, ws, wl, h_rows);
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(h) => {
+            let t = h.read();
+            let h_rows = t.backend.read().get_rows() as i64;
+            t.renderer.lock().sync_scrollback_window(sb_current, ws, wl, h_rows);
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(h) => {
+            let t = h.read();
+            let h_rows = t.backend.read().get_rows() as i64;
+            t.renderer.lock().sync_scrollback_window(sb_current, ws, wl, h_rows);
+        }
+    }
+    env.intern("t")
 }
 
 #[defun]

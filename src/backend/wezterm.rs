@@ -20,7 +20,7 @@ mod imp {
     use wezterm_term::{CellAttributes, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
 
     const INPUT_CHUNK_BYTES: usize = 32768;
-    const HISTORY_FLUSH_THRESHOLD: usize = 4096;
+    const HISTORY_FLUSH_THRESHOLD: usize = 512;
 
     struct SharedWriterState {
         buf: Vec<u8>,
@@ -324,6 +324,12 @@ mod imp {
                     }
                 }
 
+                if self.config.0.read().scrollback_size == 0 {
+                    terminal.erase_scrollback();
+                    self.prev_scrollback_len = 0;
+                    return;
+                }
+
                 self.prev_scrollback_len = actual_scrollback;
 
                 if actual_scrollback >= HISTORY_FLUSH_THRESHOLD {
@@ -331,7 +337,13 @@ mod imp {
                     self.prev_scrollback_len = 0;
                 }
             } else if actual_scrollback < self.prev_scrollback_len {
+                let cleared = actual_scrollback == 0 && self.prev_scrollback_len > 0;
                 self.prev_scrollback_len = actual_scrollback;
+                if cleared {
+                    if let Some(ref tx) = self.event_tx {
+                        let _ = tx.send(TermEvent::ScrollbackClear);
+                    }
+                }
             }
         }
 
@@ -730,6 +742,26 @@ mod imp {
 
         fn get_cols(&self) -> u16 {
             self.cols
+        }
+
+        fn clear_scrollback(&mut self) {
+            let mut terminal = self.terminal.lock();
+            terminal.erase_scrollback();
+            self.prev_scrollback_len = 0;
+        }
+
+        fn set_max_scrollback(&mut self, max: usize) {
+            let internal_cap = if max == 0 {
+                0
+            } else {
+                max.min(HISTORY_FLUSH_THRESHOLD * 2)
+            };
+            self.config.0.write().scrollback_size = internal_cap;
+            if internal_cap == 0 {
+                let mut terminal = self.terminal.lock();
+                terminal.erase_scrollback();
+                self.prev_scrollback_len = 0;
+            }
         }
 
         fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {

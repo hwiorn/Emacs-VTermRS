@@ -569,6 +569,44 @@ impl RingScrollback {
         self.len() == 0
     }
 
+    /// Remove and return the newest line from the scrollback buffer (used on
+    /// terminal height grow / `ScrollbackPop` so pulled-back lines are not duplicated).
+    pub fn pop_newest(&mut self) -> Option<ScrollbackLine> {
+        if let Some(line) = self.hot.pop_back() {
+            return Some(line);
+        }
+        // If hot is empty, pull from the newest cold block.
+        while let Some(block) = self.cold_blocks.pop_back() {
+            let skip = if self.cold_blocks.is_empty() {
+                self.cold_head_offset
+            } else {
+                0
+            };
+            let effective_len = block.line_count.saturating_sub(skip);
+            self.cold_line_count = self.cold_line_count.saturating_sub(effective_len);
+            if self.cold_blocks.is_empty() {
+                self.cold_head_offset = 0;
+            }
+            if effective_len == 0 {
+                continue;
+            }
+            if let Ok(raw) = zstd::bulk::decompress(&block.data, block.uncompressed_bytes) {
+                if let Some(mut lines) = decode_lines(&raw) {
+                    if skip > 0 && skip <= lines.len() {
+                        lines.drain(..skip);
+                    }
+                    let popped = lines.pop();
+                    for line in lines {
+                        self.hot.push_back(line);
+                    }
+                    *self.decoded_cache.lock() = None;
+                    return popped;
+                }
+            }
+        }
+        None
+    }
+
     /// Return `[start .. start + count)` ordered oldest-first (`0` = oldest line).
     pub fn get_oldest_range(&self, start: usize, count: usize) -> Vec<ScrollbackLine> {
         let total = self.len();

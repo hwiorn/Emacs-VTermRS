@@ -128,6 +128,12 @@ pub trait VtBackend: Send + Sync {
             cursor,
         }
     }
+
+    /// Clear any backend-internal scrollback history and reset delta tracking cursors.
+    fn clear_scrollback(&mut self) {}
+
+    /// Propagate `vtermrs-max-scrollback` limit to backend-internal history buffers.
+    fn set_max_scrollback(&mut self, _max: usize) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,8 +18,13 @@ mod imp {
     use parking_lot::Mutex;
     use std::collections::BTreeSet;
 
-    /// Default scrollback budget (~10 MiB, matching libghostty-vt default).
-    const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
+    /// Default delta scrollback budget (4 MiB — 60% smaller than 10 MiB default
+    /// while safely holding >5,000 lines per 16 KiB chunk without evicting `last_sb_ref`).
+    const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 4 * 1024 * 1024;
+    /// Chunk size for `vt_write` so bursts are captured before history eviction.
+    const INPUT_CHUNK_BYTES: usize = 16384;
+    /// Maximum lines emitted when a pinned `last_sb_ref` is evicted by a massive burst.
+    const MAX_EVICTION_FALLBACK_LINES: u32 = 256;
 
     struct GhosttyInner {
         terminal: Terminal,
@@ -37,6 +42,7 @@ mod imp {
         cached_rows: Vec<Vec<Cell>>,
         cache_valid: bool,
         last_sb_ref: Option<TrackedGridRef>,
+        max_scrollback: usize,
         was_alt_screen: bool,
         title: Option<String>,
         directory: Option<String>,
@@ -298,19 +304,37 @@ mod imp {
 
             let sb_len = self.terminal.scrollback_rows().unwrap_or(0);
             if sb_len == 0 {
-                self.last_sb_ref = None;
+                let had_ref = self.last_sb_ref.take().is_some();
+                if had_ref {
+                    if let Some(ref tx) = self.event_tx {
+                        let _ = tx.send(TermEvent::ScrollbackClear);
+                    }
+                }
                 return;
             }
 
+            if self.max_scrollback == 0 {
+                self.last_sb_ref = self
+                    .terminal
+                    .track_grid_ref(Point::History(PointCoordinate {
+                        x: 0,
+                        y: (sb_len - 1) as u32,
+                    }))
+                    .ok();
+                return;
+            }
+
+            let end_y = sb_len as u32;
             let start_y: u32 = match &self.last_sb_ref {
                 Some(tracked) => match tracked.point(PointSpace::History) {
                     Ok(Some(coord)) => coord.y.saturating_add(1),
-                    _ => 0,
+                    // Pinned line was evicted during a massive burst: cap fallback window
+                    // instead of re-emitting the entire Ghostty history as duplicates.
+                    _ => end_y.saturating_sub(MAX_EVICTION_FALLBACK_LINES),
                 },
                 None => 0,
             };
 
-            let end_y = sb_len as u32;
             if start_y < end_y {
                 if let Some(ref tx) = self.event_tx {
                     let mut batch = Vec::with_capacity((end_y - start_y) as usize);
@@ -442,6 +466,7 @@ mod imp {
                     cached_rows: Vec::new(),
                     cache_valid: false,
                     last_sb_ref: None,
+                    max_scrollback: 1000,
                     was_alt_screen: false,
                     title: None,
                     directory: None,
@@ -451,49 +476,51 @@ mod imp {
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
             let mut inner = self.inner.lock();
-            inner.terminal.vt_write(data);
+            for chunk in data.chunks(INPUT_CHUNK_BYTES) {
+                inner.terminal.vt_write(chunk);
 
-            // Drain terminal events (PTY query responses, title, pwd, bell).
-            let events: Vec<GhosttyEvent> = inner.terminal.events().collect();
-            for ev in events {
-                match ev {
-                    GhosttyEvent::PtyWrite(bytes) => {
-                        inner.output_buffer.extend_from_slice(&bytes);
-                    }
-                    GhosttyEvent::TitleChanged(t) => {
-                        inner.title = if t.is_empty() { None } else { Some(t.clone()) };
-                        if let Some(ref tx) = inner.event_tx {
-                            let _ = tx.send(TermEvent::TitleChanged(t));
+                // Drain terminal events (PTY query responses, title, pwd, bell).
+                let events: Vec<GhosttyEvent> = inner.terminal.events().collect();
+                for ev in events {
+                    match ev {
+                        GhosttyEvent::PtyWrite(bytes) => {
+                            inner.output_buffer.extend_from_slice(&bytes);
                         }
-                    }
-                    GhosttyEvent::PwdChanged(d) => {
-                        inner.directory = if d.is_empty() { None } else { Some(d.clone()) };
-                        if let Some(ref tx) = inner.event_tx {
-                            let _ = tx.send(TermEvent::DirectoryChanged(d));
+                        GhosttyEvent::TitleChanged(t) => {
+                            inner.title = if t.is_empty() { None } else { Some(t.clone()) };
+                            if let Some(ref tx) = inner.event_tx {
+                                let _ = tx.send(TermEvent::TitleChanged(t));
+                            }
                         }
-                    }
-                    GhosttyEvent::Bell => {
-                        if let Some(ref tx) = inner.event_tx {
-                            let _ = tx.send(TermEvent::Bell);
+                        GhosttyEvent::PwdChanged(d) => {
+                            inner.directory = if d.is_empty() { None } else { Some(d.clone()) };
+                            if let Some(ref tx) = inner.event_tx {
+                                let _ = tx.send(TermEvent::DirectoryChanged(d));
+                            }
                         }
+                        GhosttyEvent::Bell => {
+                            if let Some(ref tx) = inner.event_tx {
+                                let _ = tx.send(TermEvent::Bell);
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
 
-            // Detect alt-screen transition.
-            let is_alt = matches!(inner.terminal.active_screen(), Ok(Screen::Alternate));
-            if is_alt != inner.was_alt_screen {
-                inner.was_alt_screen = is_alt;
-                inner.full_redraw = true;
-                inner.is_invalidated = true;
-                if let Some(ref tx) = inner.event_tx {
-                    let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
+                // Detect alt-screen transition.
+                let is_alt = matches!(inner.terminal.active_screen(), Ok(Screen::Alternate));
+                if is_alt != inner.was_alt_screen {
+                    inner.was_alt_screen = is_alt;
+                    inner.full_redraw = true;
+                    inner.is_invalidated = true;
+                    if let Some(ref tx) = inner.event_tx {
+                        let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
+                    }
                 }
-            }
 
-            // Capture newly scrolled lines (primary screen only).
-            inner.capture_scrollback();
+                // Capture newly scrolled lines per chunk (primary screen only).
+                inner.capture_scrollback();
+            }
 
             // Union dirty rows into accumulated damage.
             inner.update_damage_from_render_state();
@@ -815,6 +842,17 @@ mod imp {
             inner.dirty_rows.clear();
             inner.full_redraw = false;
             inner.is_invalidated = false;
+        }
+
+        fn clear_scrollback(&mut self) {
+            let mut inner = self.inner.lock();
+            inner.terminal.vt_write(b"\x1b[3J");
+            inner.last_sb_ref = None;
+        }
+
+        fn set_max_scrollback(&mut self, max: usize) {
+            let mut inner = self.inner.lock();
+            inner.max_scrollback = max;
         }
 
         fn keyboard_unichar(&mut self, c: char, mods: Modifiers) {

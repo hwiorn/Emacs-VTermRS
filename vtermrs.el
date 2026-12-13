@@ -1086,12 +1086,22 @@ Returns non-nil if successful."
                     (let* ((span (aref spans i))
                            (s (aref span 0))
                            (e (aref span 1))
-                           (face (aref span 2)))
-                      (let ((ov (make-overlay (+ start-pos s) (+ start-pos e))))
-                        (overlay-put ov 'face face)
-                        (overlay-put ov 'vtermrs t)))))))))
+                           (face (aref span 2))
+                           (p-start (+ start-pos s))
+                           (p-end (min (point) (+ start-pos e))))
+                      (when (and face (> p-end p-start))
+                        (put-text-property p-start p-end 'face face))))))))
           (setq vtermrs--sb-window-start start)
           (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
+          (when (and vtermrs-enable-virtual-scrollback
+                     vtermrs--term
+                     (> vtermrs--sb-window-limit 0)
+                     (fboundp 'vtermrs--sync-scrollback-window))
+            (vtermrs--sync-scrollback-window
+             vtermrs--term
+             (max 0 (- vtermrs--sb-window-limit vtermrs--sb-window-start))
+             vtermrs--sb-window-start
+             vtermrs--sb-window-limit))
           ;; Keep viewport anchored at newly prepended lines only when user
           ;; is actually browsing the top of scrollback (never jump on input).
           (let ((win (get-buffer-window (current-buffer))))
@@ -1099,7 +1109,7 @@ Returns non-nil if successful."
                        (not vtermrs--scroll-to-bottom-pending)
                        (<= (line-number-at-pos (window-start win)) vtermrs--sb-scroll-guard))
               (set-window-start win (point-min))
-              (set-window-point win (point-min))))))))
+              (set-window-point win (point-min)))))))))
 
 
 
@@ -1115,10 +1125,19 @@ Returns non-nil if successful."
               (del-end (point)))
           ;; Remove overlays BEFORE delete-region; calling remove-overlays after
           ;; delete-region shifts del-end into surviving lines and wipes their colors!
-          (remove-overlays del-start del-end)
+          (remove-overlays del-start del-end 'vtermrs t)
           (delete-region del-start del-end)
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
-          (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n))))))))
+          (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n)))
+          (when (and vtermrs-enable-virtual-scrollback
+                     vtermrs--term
+                     (> vtermrs--sb-window-limit 0)
+                     (fboundp 'vtermrs--sync-scrollback-window))
+            (vtermrs--sync-scrollback-window
+             vtermrs--term
+             (max 0 (- vtermrs--sb-window-limit vtermrs--sb-window-start))
+             vtermrs--sb-window-start
+             vtermrs--sb-window-limit)))))))
 
 (defun vtermrs--setup-virtual-scrollback ()
   "Initialize virtual scrollback window tracking."
@@ -2618,33 +2637,55 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                                    "\n")))))
 
 (defvar-local vtermrs--server-pending-output ""
-  "Incomplete line buffer for Unix socket JSON stream from vtermrs server.")
+  "Legacy incomplete line buffer (kept for compatibility).")
+
+(defvar-local vtermrs--server-pending-chunks nil
+  "Reversed list of partial socket chunks awaiting newline delimiter (O(1) push).")
+
+(defvar-local vtermrs--server-pending-bytes 0
+  "Total accumulated byte length of `vtermrs--server-pending-chunks'.")
 
 (defun vtermrs--server-filter (proc output)
   "Process filter for server connection.
 PROC is the network process, OUTPUT is the received data.
-Buffers partial socket reads so split JSON lines are never dropped."
+Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^2) concat."
   (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (let* ((combined (concat (or vtermrs--server-pending-output "") output))
-               (parts (split-string combined "\n"))
-               (complete-lines (butlast parts))
-               (tail (car (last parts))))
-          ;; Guard against unbounded partial-line growth (O(N^2) concat / OOM)
-          (if (> (length tail) (* 16 1024 1024))
-              (progn
-                (setq vtermrs--server-pending-output "")
-                (message "vtermrs: Discarded oversized incomplete server frame (>16MB)"))
-            (setq vtermrs--server-pending-output tail))
-          (dolist (line complete-lines)
-            (when (> (length line) 0)
-              (condition-case err
-                  (let ((msg (json-read-from-string line)))
-                    (vtermrs--server-handle-message msg))
-                (error
-                 (message "vtermrs: Failed to parse server message: %s"
-                          (error-message-string err)))))))))))
+        (let ((limit (* 16 1024 1024)))
+          (if (not (string-search "\n" output))
+              (let ((new-total (+ vtermrs--server-pending-bytes (length output))))
+                (if (> new-total limit)
+                    (progn
+                      (setq vtermrs--server-pending-chunks nil
+                            vtermrs--server-pending-bytes 0
+                            vtermrs--server-pending-output "")
+                      (message "vtermrs: Discarded oversized incomplete server frame (>16MB)"))
+                  (push output vtermrs--server-pending-chunks)
+                  (setq vtermrs--server-pending-bytes new-total)))
+            (let* ((prefix (if vtermrs--server-pending-chunks
+                               (apply #'concat (nreverse vtermrs--server-pending-chunks))
+                             ""))
+                   (combined (concat prefix (or vtermrs--server-pending-output "") output))
+                   (parts (split-string combined "\n"))
+                   (complete-lines (butlast parts))
+                   (tail (car (last parts))))
+              (setq vtermrs--server-pending-chunks nil
+                    vtermrs--server-pending-bytes 0
+                    vtermrs--server-pending-output "")
+              (when (> (length tail) 0)
+                (if (> (length tail) limit)
+                    (message "vtermrs: Discarded oversized incomplete server frame (>16MB)")
+                  (setq vtermrs--server-pending-chunks (list tail)
+                        vtermrs--server-pending-bytes (length tail))))
+              (dolist (line complete-lines)
+                (when (> (length line) 0)
+                  (condition-case err
+                      (let ((msg (json-read-from-string line)))
+                        (vtermrs--server-handle-message msg))
+                    (error
+                     (message "vtermrs: Failed to parse server message: %s"
+                              (error-message-string err)))))))))))))
 
 (defun vtermrs--server-handle-message (msg)
   "Handle a message MSG from the vtermrs server."
@@ -2655,7 +2696,13 @@ Buffers partial socket reads so split JSON lines are never dropped."
       ("Output"
        (let ((data (cdr (assoc 'data msg))))
          (when (and vtermrs--term data)
-           (let ((bytes (apply #'unibyte-string (append data nil))))
+           (let ((bytes (if (vectorp data)
+                            (let* ((len (length data))
+                                   (s (make-string len 0)))
+                              (dotimes (i len)
+                                (aset s i (logand (aref data i) #xff)))
+                              s)
+                          (apply #'unibyte-string data))))
              (vtermrs--write-input vtermrs--term bytes)
              (let ((inhibit-read-only t)
                    (inhibit-modification-hooks t))

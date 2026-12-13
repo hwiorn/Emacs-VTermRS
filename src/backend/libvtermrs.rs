@@ -41,6 +41,7 @@ struct BackendState {
     title: Option<String>,
     title_buf: String,
     scrollback: VecDeque<ScrollbackLine>,
+    max_scrollback_cap: usize,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -341,13 +342,17 @@ unsafe extern "C" fn sb_pushline_callback(
         // No scrollback consumer attached (e.g. headless/benchmark): skip 80-cell conversion.
         return 1;
     };
+    let cap = ctx.state.read().max_scrollback_cap;
+    if cap == 0 {
+        return 1;
+    }
     let cells_slice = std::slice::from_raw_parts(cells, cols as usize);
     let line = scrollback_line_from_libvtermrs_cells(cells_slice);
     let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
     drop(tx_guard);
 
     let mut guard = ctx.state.write();
-    if guard.scrollback.len() >= INTERNAL_SCROLLBACK_CAP {
+    if guard.scrollback.len() >= guard.max_scrollback_cap {
         guard.scrollback.pop_front();
     }
     guard.scrollback.push_back(line);
@@ -366,6 +371,10 @@ unsafe extern "C" fn sb_popline_callback(
     let ctx = &*(user as *const CallbackContext);
     let mut guard = ctx.state.write();
     if let Some(line) = guard.scrollback.pop_back() {
+        drop(guard);
+        if let Some(ref tx) = *ctx.event_tx.read() {
+            let _ = tx.send(TermEvent::ScrollbackPop);
+        }
         let out_slice = std::slice::from_raw_parts_mut(cells, cols as usize);
         scrollback_line_to_libvtermrs_cells(&line, out_slice);
         1
@@ -381,6 +390,9 @@ unsafe extern "C" fn sb_clear_callback(user: *mut c_void) -> c_int {
     }
     let ctx = &*(user as *const CallbackContext);
     ctx.state.write().scrollback.clear();
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::ScrollbackClear);
+    }
     1
 }
 
@@ -475,6 +487,7 @@ impl VtBackend for LibvtermrsBackend {
                 title: None,
                 title_buf: String::new(),
                 scrollback: VecDeque::new(),
+                max_scrollback_cap: INTERNAL_SCROLLBACK_CAP,
             }),
             event_tx: RwLock::new(None),
         });
@@ -763,6 +776,27 @@ impl VtBackend for LibvtermrsBackend {
     fn get_cols(&self) -> u16 {
         self.cols
     }
+
+    fn clear_scrollback(&mut self) {
+        let _guard = self.lock.lock();
+        if !self.ctx.is_null() {
+            let ctx = unsafe { &*self.ctx };
+            ctx.state.write().scrollback.clear();
+        }
+    }
+
+    fn set_max_scrollback(&mut self, max: usize) {
+        let _guard = self.lock.lock();
+        if !self.ctx.is_null() {
+            let ctx = unsafe { &*self.ctx };
+            let cap = max.min(INTERNAL_SCROLLBACK_CAP);
+            let mut state = ctx.state.write();
+            state.max_scrollback_cap = cap;
+            while state.scrollback.len() > cap {
+                state.scrollback.pop_front();
+            }
+        }
+    }
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -840,6 +874,27 @@ impl VtBackend for LibvtermrsBackend {
     }
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+
+    fn clear_scrollback(&mut self) {
+        let _guard = self.lock.lock();
+        if !self.ctx.is_null() {
+            let ctx = unsafe { &*self.ctx };
+            ctx.state.write().scrollback.clear();
+        }
+    }
+
+    fn set_max_scrollback(&mut self, max: usize) {
+        let _guard = self.lock.lock();
+        if !self.ctx.is_null() {
+            let ctx = unsafe { &*self.ctx };
+            let cap = max.min(INTERNAL_SCROLLBACK_CAP);
+            let mut state = ctx.state.write();
+            state.max_scrollback_cap = cap;
+            while state.scrollback.len() > cap {
+                state.scrollback.pop_front();
+            }
+        }
     }
 }
 

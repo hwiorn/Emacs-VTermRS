@@ -267,7 +267,33 @@ impl BatchRenderer {
     pub fn clear_scrollback(&mut self) {
         self.sb_current = 0;
         self.sb_pending = 0;
+        self.saved_sb_current = 0;
+        self.sb_window_start = 0;
+        self.sb_window_limit = 0;
         self.needs_full_rebuild = true;
+    }
+
+    pub fn mark_scrollback_popped(&mut self) {
+        if self.sb_current > 0 {
+            self.sb_current -= 1;
+        }
+        self.needs_full_rebuild = true;
+    }
+
+    /// Synchronize renderer scrollback window tracking after Elisp virtual
+    /// scrollback loads or trims lines at `(point-min)`, preventing spurious
+    /// `is_buffer_scrollback_desynced()` full rebuilds on the next frame.
+    pub fn sync_scrollback_window(
+        &mut self,
+        sb_current: i64,
+        window_start: usize,
+        window_limit: usize,
+        height: i64,
+    ) {
+        self.sb_current = sb_current.max(0);
+        self.sb_window_start = window_start;
+        self.sb_window_limit = window_limit;
+        self.linenum = self.sb_current + height.max(0);
     }
 
     fn row_to_linenr(&self, row: i32) -> i64 {
@@ -452,41 +478,8 @@ impl BatchRenderer {
             || self.is_buffer_scrollback_desynced(env)?
             || (self.sb_pending == 0 && self.sb_current != scrollback.len() as i64)
         {
-            let sb_len = scrollback.len();
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-
-            for i in 0..sb_len {
-                let sb_index = sb_len - 1 - i;
-                if let Some(line) = scrollback.get_line(sb_index) {
-                    self.render_line_from_cells(env, &line.cells, cols)?;
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                }
-            }
-
-            let all_rows = backend.get_screen_rows_batch(0, height as u16);
-            for (row_idx, row_cells) in all_rows.iter().enumerate() {
-                self.render_line_from_cells(env, row_cells, cols)?;
-                if row_idx < all_rows.len() - 1 {
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                }
-            }
-
-            self.sb_current = sb_len as i64;
-            self.linenum = self.sb_current + height;
-            self.sb_pending = 0;
-            self.sb_window_start = 0;
-            self.sb_window_limit = sb_len;
-            self.needs_full_rebuild = false;
+            self.rebuild_buffer_batched(env, backend, scrollback, height, cols)?;
             self.prev_rows.clear();
-
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            if win.is_not_nil() {
-                let screen_start_line = self.sb_current + 1;
-                self.goto_line(env, screen_start_line)?;
-                let screen_start_pos = env.call("point", [])?;
-                env.call("set-window-start", [win, screen_start_pos])?;
-            }
             return Ok(());
         }
 
@@ -596,41 +589,7 @@ impl BatchRenderer {
             || self.sb_current != scrollback.len() as i64
         {
             // Structural rebuild only (initial scrollback, alt-screen exit, resize, or clear).
-            let sb_len = scrollback.len();
-
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-
-            for i in 0..sb_len {
-                let sb_index = sb_len - 1 - i;
-                if let Some(line) = scrollback.get_line(sb_index) {
-                    self.render_line_from_cells(env, &line.cells, cols)?;
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                }
-            }
-
-            let all_rows = backend.get_screen_rows_batch(0, height as u16);
-            for (row_idx, row_cells) in all_rows.iter().enumerate() {
-                self.render_line_from_cells(env, row_cells, cols)?;
-                if row_idx < all_rows.len() - 1 {
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                }
-            }
-
-            self.sb_current = sb_len as i64;
-            self.linenum = self.sb_current + height;
-            self.sb_pending = 0;
-            self.sb_window_start = 0;
-            self.sb_window_limit = sb_len;
-            self.needs_full_rebuild = false;
-
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            if win.is_not_nil() {
-                let screen_start_line = self.sb_current + 1;
-                self.goto_line(env, screen_start_line)?;
-                let screen_start_pos = env.call("point", [])?;
-                env.call("set-window-start", [win, screen_start_pos])?;
-            }
+            self.rebuild_buffer_batched(env, backend, scrollback, height, cols)?;
         } else {
             // Normal screen update: update damaged visible rows in-place without erasing buffer
             // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
@@ -754,6 +713,72 @@ impl BatchRenderer {
         self.refresh_damaged_screen_rows(env, backend, &full, height, cols)
     }
 
+    /// Batched full-buffer rebuild using `scrollback.get_oldest_range()` (each cold
+    /// block decompressed once) + single `insert` + span `put-text-property` pass.
+    fn rebuild_buffer_batched(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
+        height: i64,
+        cols: u16,
+    ) -> Result<()> {
+        let sb_len = scrollback.len();
+        let sb_lines = scrollback.get_oldest_range(0, sb_len);
+        let screen_rows = backend.get_screen_rows_batch(0, height.max(0) as u16);
+
+        let mut all_rows: Vec<Vec<Cell>> = Vec::with_capacity(sb_lines.len() + screen_rows.len());
+        for line in sb_lines {
+            all_rows.push(line.cells);
+        }
+        all_rows.extend(screen_rows);
+
+        let (block_text, all_spans) =
+            Self::build_rows_block_text_and_spans(&all_rows, cols, false);
+
+        env.call("erase-buffer", [])?;
+        let nil = env.intern("nil")?;
+        let t_sym = env.intern("t")?;
+        let vtermrs_sym = env.intern("vtermrs")?;
+        env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+        if !block_text.is_empty() {
+            env.call("insert", [block_text.as_str().into_lisp(env)?])?;
+        }
+
+        let face_sym = env.intern("face")?;
+        let buf_end: i64 = env.call("point-max", [])?.into_rust()?;
+        for (s, e, fg, bg, attrs, ul_style, ul_color) in all_spans {
+            let face =
+                self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
+            if face.is_not_nil() {
+                let start = (1 + s as i64).clamp(1, buf_end);
+                let end = (1 + e as i64).clamp(1, buf_end);
+                if end > start {
+                    env.call(
+                        "put-text-property",
+                        [start.into_lisp(env)?, end.into_lisp(env)?, face_sym, face],
+                    )?;
+                }
+            }
+        }
+
+        self.sb_current = sb_len as i64;
+        self.linenum = self.sb_current + height;
+        self.sb_pending = 0;
+        self.sb_window_start = 0;
+        self.sb_window_limit = sb_len;
+        self.needs_full_rebuild = false;
+
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        if win.is_not_nil() {
+            let screen_start_line = self.sb_current + 1;
+            self.goto_line(env, screen_start_line)?;
+            let screen_start_pos = env.call("point", [])?;
+            env.call("set-window-start", [win, screen_start_pos])?;
+        }
+        Ok(())
+    }
+
     fn build_rows_block_text_and_spans(
         rows: &[Vec<Cell>],
         cols: u16,
@@ -855,13 +880,13 @@ impl BatchRenderer {
                 ));
             }
 
-            let normalized = if line_text.is_ascii() {
-                line_text.clone()
+            let normalized: std::borrow::Cow<'_, str> = if line_text.is_ascii() {
+                std::borrow::Cow::Borrowed(&line_text)
             } else {
-                line_text.nfc().collect()
+                std::borrow::Cow::Owned(line_text.nfc().collect())
             };
             let max_chars = normalized.chars().count();
-            if line_text == normalized {
+            if line_text.as_str() == normalized.as_ref() {
                 for (s, e, fg, bg, attrs, ul_style, ul_color) in line_spans {
                     let cs = s.min(max_chars);
                     let ce = e.min(max_chars);

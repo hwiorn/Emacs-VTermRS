@@ -43,6 +43,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         let event_channel = create_event_channel();
         backend.set_event_sender(event_channel.sender());
 
+        let mut backend = backend;
+        backend.set_max_scrollback(max_scrollback);
+
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
 
@@ -72,6 +75,12 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
         let filtered = self.interceptor.lock().process(data);
         if filtered.is_empty() {
+            return Ok(());
+        }
+
+        // Fast-path: pure ASCII / escape sequences need no NFC normalization or allocation.
+        if filtered.is_ascii() {
+            self.backend.write().process_input(&filtered)?;
             return Ok(());
         }
 
@@ -123,6 +132,19 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         let mut render_q = self.pending_render_events.lock();
         let mut proto_q = self.pending_protocol_events.lock();
         let mut has_bell = proto_q.iter().any(|e| matches!(e, TermEvent::Bell));
+        let mut pending_batch: Vec<crate::scrollback::ScrollbackLine> = Vec::new();
+
+        let flush_batch =
+            |batch: &mut Vec<crate::scrollback::ScrollbackLine>, q: &mut Vec<TermEvent>| {
+                if !batch.is_empty() {
+                    if q.len() < MAX_PENDING_RENDER_EVENTS {
+                        q.push(TermEvent::ScrollbackPushBatch(std::mem::take(batch)));
+                    } else {
+                        batch.clear();
+                    }
+                }
+            };
+
         for ev in raw {
             match ev {
                 TermEvent::Damage { .. } => {
@@ -133,13 +155,25 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                         render_q.push(ev);
                     }
                 }
-                TermEvent::ScrollbackPush(_)
-                | TermEvent::ScrollbackPushBatch(_)
-                | TermEvent::ScrollbackClear
-                | TermEvent::AltScreenChanged(_) => {
-                    if render_q.len() < MAX_PENDING_RENDER_EVENTS {
-                        render_q.push(ev);
+                TermEvent::ScrollbackPush(line) => {
+                    pending_batch.push(line);
+                }
+                TermEvent::ScrollbackPushBatch(mut lines) => {
+                    pending_batch.append(&mut lines);
+                }
+                // Control events are NEVER dropped even if render_q is saturated.
+                TermEvent::ScrollbackClear => {
+                    pending_batch.clear();
+                    render_q.push(TermEvent::ScrollbackClear);
+                }
+                TermEvent::ScrollbackPop => {
+                    if pending_batch.pop().is_none() {
+                        render_q.push(TermEvent::ScrollbackPop);
                     }
+                }
+                TermEvent::AltScreenChanged(is_alt) => {
+                    flush_batch(&mut pending_batch, &mut render_q);
+                    render_q.push(TermEvent::AltScreenChanged(is_alt));
                 }
                 TermEvent::Bell => {
                     if !has_bell && proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
@@ -175,6 +209,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 }
             }
         }
+        flush_batch(&mut pending_batch, &mut render_q);
     }
 
     pub fn drain_render_events(&self) -> Vec<TermEvent> {
@@ -218,6 +253,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     pub fn clear_scrollback(&self) {
+        self.backend.write().clear_scrollback();
         self.scrollback.write().clear();
     }
 
