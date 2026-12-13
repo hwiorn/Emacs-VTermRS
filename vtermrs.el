@@ -3629,14 +3629,21 @@ TRAMP remote prefix on `default-directory'."
                   (concat remote p)
                 p)))
            (direct (funcall apply-remote (file-name-as-directory dir)))
+           (has-hex-escape (string-match-p "%[0-9a-fA-F][0-9a-fA-F]" dir))
            (normalized
-            (if (or remote (file-directory-p direct))
-                direct
-              (if (string-match-p "%" dir)
+            (cond
+             (remote
+              (if has-hex-escape
                   (funcall apply-remote
                            (file-name-as-directory
                             (decode-coding-string (url-unhex-string dir) 'utf-8)))
-                direct))))
+                direct))
+             ((file-directory-p direct) direct)
+             (has-hex-escape
+              (funcall apply-remote
+                       (file-name-as-directory
+                        (decode-coding-string (url-unhex-string dir) 'utf-8))))
+             (t direct))))
       (when (or remote (file-directory-p normalized))
         (setq default-directory normalized)))))
 

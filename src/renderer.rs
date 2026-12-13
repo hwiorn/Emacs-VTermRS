@@ -233,6 +233,7 @@ impl BatchRenderer {
     }
 
     pub fn handle_resize(&mut self, new_height: i64) {
+        self.prev_rows.clear();
         if self.initialized {
             self.linenum = self.sb_current + new_height;
             self.needs_full_rebuild = true;
@@ -241,6 +242,9 @@ impl BatchRenderer {
 
     pub fn set_alt_screen(&mut self, active: bool, height: i64) -> bool {
         let changed = active != self.alt_screen;
+        if changed {
+            self.prev_rows.clear();
+        }
         if active && !self.alt_screen {
             self.saved_sb_current = self.sb_current;
             self.sb_current = 0;
@@ -2110,10 +2114,8 @@ impl BatchRenderer {
                 content.push(' ');
                 char_pos += 1;
             } else if cell.char_count == 1 {
-                if cell.chars[0] != '\0' {
-                    content.push(cell.chars[0]);
-                    char_pos += 1;
-                }
+                content.push(if cell.chars[0] == '\0' { ' ' } else { cell.chars[0] });
+                char_pos += 1;
             } else {
                 let count = (cell.char_count as usize).min(cell.chars.len());
                 for ch in cell.chars[..count]
@@ -2190,7 +2192,13 @@ impl BatchRenderer {
         });
         let mut hash = Self::simple_hash(&content_trimmed);
         for (s, e, f) in &spans {
-            hash ^= Self::simple_hash(f).wrapping_mul(31) ^ ((*s as u64) << 16) ^ (*e as u64);
+            let span_mix = Self::simple_hash(f).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ((*s as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                ^ ((*e as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
+            hash = hash
+                .rotate_left(13)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ span_mix;
         }
 
         RowHash {
@@ -2306,7 +2314,11 @@ impl BatchRenderer {
         let mut changed_rows = Vec::new();
         for (row, new_hash) in new_hashes {
             let needs_update = match &self.prev_rows[row as usize] {
-                Some(prev) => prev.hash != new_hash.hash || prev.content != new_hash.content,
+                Some(prev) => {
+                    prev.hash != new_hash.hash
+                        || prev.content != new_hash.content
+                        || prev.spans != new_hash.spans
+                }
                 None => true,
             };
 

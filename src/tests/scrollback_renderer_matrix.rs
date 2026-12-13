@@ -280,3 +280,86 @@ fn matrix_terminal_state_extreme_row_indices_and_cold_scrollback() {
         "TerminalState::get_line must read cold zstd scrollback tier"
     );
 }
+
+#[test]
+fn matrix_renderer_span_swap_hash_collision_and_resize_alt_screen_invalidation() {
+    use crate::backend::{Cell, CellAttrs, Color, DamageRegion, UnderlineStyle, VtBackend};
+    use crate::renderer::BatchRenderer;
+
+    let make_cell = |ch: char, fg: &Color| Cell {
+        chars: [ch, '\0', '\0', '\0', '\0', '\0'],
+        char_count: 1,
+        width: 1,
+        fg: fg.clone(),
+        bg: Color::Default,
+        attrs: CellAttrs::empty(),
+        underline_style: UnderlineStyle::None,
+        underline_color: None,
+    };
+
+    // 1. Swapping face colors between two spans on identical text MUST NOT collide in RowHash
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let row_a = vec![
+        make_cell('A', &red),
+        make_cell('B', &red),
+        make_cell('C', &blue),
+        make_cell('D', &blue),
+    ];
+    let row_b = vec![
+        make_cell('A', &blue),
+        make_cell('B', &blue),
+        make_cell('C', &red),
+        make_cell('D', &red),
+    ];
+    let hash_a = BatchRenderer::render_cells_to_hash_static(&row_a);
+    let hash_b = BatchRenderer::render_cells_to_hash_static(&row_b);
+    assert_ne!(
+        hash_a.hash, hash_b.hash,
+        "Swapped span styles must produce distinct RowHash values (no XOR cancellation)"
+    );
+
+    // 2. NUL cell (char_count == 1, chars[0] == '\0') must emit space so columns stay aligned
+    let nul_row = vec![make_cell('\0', &Color::Default), make_cell('X', &red)];
+    let nul_hash = BatchRenderer::render_cells_to_hash_static(&nul_row);
+    assert_eq!(
+        nul_hash.content, " X",
+        "NUL cell must preserve column width as space"
+    );
+
+    // 3. prerender_diff must detect swapped spans AND must re-emit rows after handle_resize/set_alt_screen
+    #[cfg(feature = "backend-libvtermrs")]
+    let mut backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).expect("backend");
+    #[cfg(all(not(feature = "backend-libvtermrs"), feature = "backend-wezterm"))]
+    let mut backend = crate::backend::wezterm::WeztermBackend::new(4, 20).expect("backend");
+
+    let mut renderer = BatchRenderer::new();
+    backend
+        .process_input(b"\x1b[31mAB\x1b[34mCD\x1b[0m")
+        .expect("input a");
+    let dmg = DamageRegion {
+        start_row: 0,
+        end_row: 4,
+        is_full_redraw: true,
+    };
+    let diff1 = renderer.prerender_diff(&backend, &dmg);
+    assert!(!diff1.is_empty());
+
+    // Swap colors on row 0 without changing text "ABCD"
+    backend
+        .process_input(b"\r\x1b[34mAB\x1b[31mCD\x1b[0m")
+        .expect("input b");
+    let diff2 = renderer.prerender_diff(&backend, &dmg);
+    assert!(
+        diff2.iter().any(|(r, _)| *r == 0),
+        "prerender_diff must detect swapped span styles on row 0"
+    );
+
+    // Transition alt-screen -> prev_rows must be invalidated so identical row content is re-emitted
+    renderer.set_alt_screen(true, 4);
+    let diff3 = renderer.prerender_diff(&backend, &dmg);
+    assert!(
+        diff3.iter().any(|(r, _)| *r == 0),
+        "set_alt_screen transition must invalidate prev_rows cache"
+    );
+}

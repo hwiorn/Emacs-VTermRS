@@ -613,5 +613,21 @@ ESC[201~ bracketed-paste escape sequences, and mouse handler ignores non-cons ev
       (when orig-goto (fset 'vterm--goto-line orig-goto))
       (when orig-del (fset 'vterm--delete-lines orig-del)))))
 
+;;; ============================================================
+;;; Matrix 16: TRAMP OSC 7 Percent-Decoding & Literal Percent
+;;; ============================================================
+
+(ert-deftest vtermrs-matrix-tramp-osc7-percent-decode-and-literal-percent ()
+  "Matrix: OSC 7 directory change over TRAMP must percent-decode %XX (spaces & UTF-8)
+while preserving the TRAMP remote prefix and leaving literal non-hex % intact."
+  (with-temp-buffer
+    (setq default-directory "/ssh:bazzite:/home/timlee/")
+    (vtermrs--handle-directory-changed "/home/timlee/my%20project")
+    (should (equal default-directory "/ssh:bazzite:/home/timlee/my project/"))
+    (vtermrs--handle-directory-changed "/home/timlee/%EC%84%9C%EC%8B%9D")
+    (should (equal default-directory "/ssh:bazzite:/home/timlee/서식/"))
+    (vtermrs--handle-directory-changed "/home/timlee/100%done")
+    (should (equal default-directory "/ssh:bazzite:/home/timlee/100%done/"))))
+
 (provide 'vtermrs-matrix-test)
 ;;; vtermrs-matrix-test.el ends here
