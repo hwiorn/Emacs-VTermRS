@@ -155,122 +155,50 @@ pub struct BatchRenderer {
     needs_full_rebuild: bool,
 }
 
-/// Build byte position mappings for NFC normalization.
-/// Returns (original char-to-byte map, normalized char-to-byte map, original byte-to-char map).
-fn build_nfc_position_maps(
-    text: &str,
-    normalized: &str,
-) -> (
-    Vec<usize>,
-    Vec<usize>,
-    std::collections::HashMap<usize, usize>,
-) {
-    let mut char_to_byte_orig: Vec<usize> = Vec::with_capacity(text.chars().count() + 1);
-    let mut byte_pos = 0;
-    for ch in text.chars() {
-        char_to_byte_orig.push(byte_pos);
-        byte_pos += ch.len_utf8();
-    }
-    char_to_byte_orig.push(byte_pos);
-
-    let mut char_to_byte_norm: Vec<usize> = Vec::with_capacity(normalized.chars().count() + 1);
-    let mut byte_pos = 0;
-    for ch in normalized.chars() {
-        char_to_byte_norm.push(byte_pos);
-        byte_pos += ch.len_utf8();
-    }
-    char_to_byte_norm.push(byte_pos);
-
-    let orig_byte_to_char: std::collections::HashMap<usize, usize> = char_to_byte_orig
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| (b, i))
-        .collect();
-
-    (char_to_byte_orig, char_to_byte_norm, orig_byte_to_char)
+/// Map a 0-based pre-NFC character range `(start, end)` in `orig` to its exact
+/// post-NFC character range in `normalized` (`orig.nfc().collect()`).
+fn remap_char_range_for_nfc(
+    orig: &str,
+    orig_char_to_byte: &[usize],
+    norm_chars: usize,
+    start: usize,
+    end: usize,
+) -> (usize, usize) {
+    let orig_chars = orig_char_to_byte.len().saturating_sub(1);
+    let sb = orig_char_to_byte[start.min(orig_chars)];
+    let eb = orig_char_to_byte[end.min(orig_chars)];
+    let cs = orig[..sb].nfc().count().min(norm_chars);
+    let ce = orig[..eb].nfc().count().min(norm_chars);
+    (cs, ce)
 }
 
-/// Normalize text to NFC form and adjust span byte positions accordingly.
+/// Normalize text to NFC form and remap 0-based character-offset spans accordingly.
 /// This is needed for macOS which uses NFD for Korean filenames.
 fn normalize_text_with_spans(
     text: &str,
     spans: Vec<(usize, usize, Color, Color, CellAttrs)>,
 ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+    if text.is_ascii() {
+        return (text.to_string(), spans);
+    }
     let normalized: String = text.nfc().collect();
-
     if text == normalized {
         return (normalized, spans);
     }
-
-    let (_, char_to_byte_norm, orig_byte_to_char) = build_nfc_position_maps(text, &normalized);
-    let norm_char_count = char_to_byte_norm.len().saturating_sub(1);
-
-    let adjusted_spans: Vec<(usize, usize, Color, Color, CellAttrs)> = spans
-        .into_iter()
-        .filter_map(|(start, end, fg, bg, attrs)| {
-            let start_char = orig_byte_to_char.get(&start).copied()?;
-            let end_char = orig_byte_to_char.get(&end).copied()?;
-
-            if start_char >= norm_char_count || end_char > norm_char_count {
-                return None;
-            }
-
-            let new_start = char_to_byte_norm
-                .get(start_char.min(norm_char_count))
-                .copied()?;
-            let new_end = char_to_byte_norm
-                .get(end_char.min(norm_char_count))
-                .copied()?;
-
-            if new_start < new_end {
-                Some((new_start, new_end, fg, bg, attrs))
-            } else {
-                None
-            }
-        })
+    let orig_char_to_byte: Vec<usize> = text
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(text.len()))
         .collect();
+    let norm_chars = normalized.chars().count();
 
-    (normalized, adjusted_spans)
-}
-
-/// Normalize text to NFC form and adjust string-based span positions.
-fn normalize_text_with_string_spans(
-    text: &str,
-    spans: Vec<(usize, usize, String)>,
-) -> (String, Vec<(usize, usize, String)>) {
-    let normalized: String = text.nfc().collect();
-
-    if text == normalized {
-        return (normalized, spans);
+    let mut adjusted_spans = Vec::with_capacity(spans.len());
+    for (start, end, fg, bg, attrs) in spans {
+        let (cs, ce) = remap_char_range_for_nfc(text, &orig_char_to_byte, norm_chars, start, end);
+        if ce > cs {
+            adjusted_spans.push((cs, ce, fg, bg, attrs));
+        }
     }
-
-    let (_, char_to_byte_norm, orig_byte_to_char) = build_nfc_position_maps(text, &normalized);
-    let norm_char_count = char_to_byte_norm.len().saturating_sub(1);
-
-    let adjusted_spans: Vec<(usize, usize, String)> = spans
-        .into_iter()
-        .filter_map(|(start, end, face)| {
-            let start_char = orig_byte_to_char.get(&start).copied()?;
-            let end_char = orig_byte_to_char.get(&end).copied()?;
-
-            if start_char >= norm_char_count || end_char > norm_char_count {
-                return None;
-            }
-
-            let new_start = char_to_byte_norm
-                .get(start_char.min(norm_char_count))
-                .copied()?;
-            let new_end = char_to_byte_norm
-                .get(end_char.min(norm_char_count))
-                .copied()?;
-
-            if new_start < new_end {
-                Some((new_start, new_end, face))
-            } else {
-                None
-            }
-        })
-        .collect();
 
     (normalized, adjusted_spans)
 }
@@ -2201,10 +2129,25 @@ impl BatchRenderer {
         }
 
         let normalized_content: String = if content.is_ascii() {
-            content
+            content.clone()
         } else {
             content.nfc().collect()
         };
+        if content != normalized_content {
+            let orig_char_to_byte: Vec<usize> = content
+                .char_indices()
+                .map(|(b, _)| b)
+                .chain(std::iter::once(content.len()))
+                .collect();
+            let norm_chars = normalized_content.chars().count();
+            spans.retain_mut(|(s, e, _)| {
+                let (cs, ce) =
+                    remap_char_range_for_nfc(&content, &orig_char_to_byte, norm_chars, *s, *e);
+                *s = cs;
+                *e = ce;
+                *e > *s
+            });
+        }
         // Preserve trailing spaces that carry visible styling (BCE background fill,
         // reverse-video statuslines in vim/htop, shaded code blocks in claude/codex).
         let text_end = normalized_content.trim_end().chars().count();
@@ -3614,5 +3557,33 @@ mod empty_cell_tests {
         assert_eq!(spans.len(), 1);
         assert_eq!((spans[0].0, spans[0].1), (1, 3));
         assert_eq!(spans[0].2, Color::Rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn test_render_cells_to_hash_static_nfd_hangul_span_alignment() {
+        let mut cells = Vec::new();
+        for ch in ['\u{1112}', '\u{1161}', '\u{11AB}'] {
+            cells.push(Cell::new(ch));
+        }
+        for ch in ['O', 'K'] {
+            let mut c = Cell::new(ch);
+            c.fg = Color::Rgb(255, 0, 0);
+            cells.push(c);
+        }
+        let row_hash = BatchRenderer::render_cells_to_hash_static(&cells);
+        assert_eq!(row_hash.content, "한OK");
+        assert_eq!(row_hash.spans.len(), 1);
+        assert_eq!((row_hash.spans[0].0, row_hash.spans[0].1), (1, 3));
+        assert!(row_hash.spans[0].2.contains("#FF0000"));
+    }
+
+    #[test]
+    fn test_normalize_text_with_spans_nfd_hangul_char_offsets() {
+        let nfd = "\u{1112}\u{1161}\u{11AB}RED";
+        let spans = vec![(3, 6, Color::Rgb(255, 0, 0), Color::Default, CellAttrs::empty())];
+        let (norm, out) = normalize_text_with_spans(nfd, spans);
+        assert_eq!(norm, "한RED");
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0, out[0].1), (1, 4));
     }
 }

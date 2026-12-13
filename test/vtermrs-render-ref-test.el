@@ -7217,5 +7217,23 @@ Ctrl+Alt+Backspace as ESC+BS (\\x1b\\x08), and Ctrl+/ as US (\\x1f)."
         (should-not vtermrs--saved-cursor-color)
         (should (equal (nreverse applied-colors) '("#EE4455" "#112233")))))))
 
+;;; 335. Server Mode Events Honor vtermrs-enable-bell & Sanitize TitleChanged
+(ert-deftest vtermrs-ref-server-mode-events-bell-and-title-parity ()
+  "Ref test: vtermrs--server-render-frame honors vtermrs-enable-bell for Bell
+and sanitizes control characters for TitleChanged."
+  (let ((ding-count 0))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'ding) (lambda (&optional _arg) (setq ding-count (1+ ding-count)))))
+        (let ((vtermrs-enable-bell nil))
+          (vtermrs--server-render-frame nil '(((event_type . "Bell")))))
+        (should (= ding-count 0))
+        (let ((vtermrs-enable-bell t))
+          (vtermrs--server-render-frame nil '(((event_type . "Bell"))
+                                              ((event_type . "Bell"))
+                                              ((event_type . "TitleChanged") (title . "My\nTerm")))))
+        (should (= ding-count 1))
+        (should (equal vtermrs--title "MyTerm"))
+        (should (string-prefix-p "*vtermrs: MyTerm*" (buffer-name)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

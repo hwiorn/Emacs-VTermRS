@@ -2877,7 +2877,8 @@ Supports diff-based updates: only changed rows are sent."
             ("Bell"
              (unless rang-bell
                (setq rang-bell t)
-               (ding)))
+               (when vtermrs-enable-bell
+                 (ding))))
             ("TitleChanged"
              (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
             ("DirectoryChanged"

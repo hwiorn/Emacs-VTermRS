@@ -555,6 +555,7 @@ struct Session {
     attached_clients: Vec<AttachedClient>,
     backend: Arc<parking_lot::RwLock<Box<dyn VtBackend + Send>>>,
     interceptor: Arc<parking_lot::Mutex<OscInterceptor>>,
+    event_channel: emacs_vtermrs::event::SharedEventChannel,
     #[allow(dead_code)]
     scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
     pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
@@ -612,6 +613,10 @@ impl Session {
             .take_writer()
             .context("Failed to get PTY writer")?;
 
+        let event_channel = emacs_vtermrs::event::create_event_channel();
+        let mut interceptor = OscInterceptor::new();
+        interceptor.set_event_sender(event_channel.sender());
+
         Ok(Self {
             id,
             name,
@@ -626,7 +631,8 @@ impl Session {
             cols,
             attached_clients: Vec::new(),
             backend: Arc::new(parking_lot::RwLock::new(backend)),
-            interceptor: Arc::new(parking_lot::Mutex::new(OscInterceptor::new())),
+            interceptor: Arc::new(parking_lot::Mutex::new(interceptor)),
+            event_channel,
             scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
             pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
             row_hashes: Arc::new(RowHashCache::new(rows as usize)),
@@ -672,6 +678,10 @@ impl Session {
 
     fn process_pty_output(&self, data: &[u8]) -> Result<()> {
         let filtered = self.interceptor.lock().process(data);
+        let events = self.event_channel.drain();
+        if !events.is_empty() {
+            self.pending_events.lock().extend(events);
+        }
 
         if !filtered.is_empty() {
             self.backend.write().process_input(&filtered)?;
