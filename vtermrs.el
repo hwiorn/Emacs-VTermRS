@@ -3924,6 +3924,12 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
       (vtermrs--color-to-hex (face-background 'default nil t))
       "#1D1F21"))
 
+(defun vtermrs--default-fg-color ()
+  "Return the active terminal default foreground color as `#RRGGBB'."
+  (or (vtermrs--color-to-hex vtermrs--foreground-color)
+      (vtermrs--color-to-hex (face-foreground 'default nil t))
+      "#C5C8C6"))
+
 (defun vtermrs--color-to-hex (color)
   "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid.
 Preserves exact `#RRGGBB' strings directly so TTY/batch Emacs does not

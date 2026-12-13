@@ -7517,5 +7517,43 @@ and row trimming preserves external non-vtermrs overlays."
          nil)
         (should (overlay-buffer ext-ov))))))
 
+;;; 350. SGR 8 (CONCEAL) + SGR 7 (REVERSE) Parity Across All 3 Renderers
+(ert-deftest vtermrs-ref-conceal-plus-reverse-3renderers-no-inverse-video ()
+  "Ref test: SGR 8 + SGR 7 hides text in the effective reversed background (original fg)
+without :inverse-video across normal, row-diff, and char-diff renderers."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Explicit red fg + blue bg + reverse + conceal -> solid red block, no :inverse-video
+          (vtermrs--write-input term "\033[38;2;255;0;0;48;2;0;0;255;7;8mSECRET\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "SECRET" nil t))
+          (let* ((pos (match-beginning 0))
+                 (face (or (get-text-property pos 'face)
+                           (cl-some (lambda (ov) (overlay-get ov 'face))
+                                    (overlays-at pos)))))
+            (should-not (plist-get face :inverse-video))
+            (should (equal (upcase (or (plist-get face :foreground) "")) "#FF0000"))
+            (should (equal (upcase (or (plist-get face :background) "")) "#FF0000"))))))))
+
+;;; 351. Trailing Unicode NBSP (U+00A0) and CJK Space (U+3000) Preserved in Diff Renderers
+(ert-deftest vtermrs-ref-trailing-nbsp-and-ideographic-space-preserved ()
+  "Ref test: Diff renderers trim only ASCII padding spaces and preserve trailing U+00A0 / U+3000."
+  (dolist (method '(row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "A\u00a0\r\n한\u3000")
+          (vtermrs--redraw term)
+          (let ((txt (buffer-string)))
+            (should (string-match-p "A\u00a0" txt))
+            (should (string-match-p "한\u3000" txt))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

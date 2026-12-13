@@ -1729,29 +1729,50 @@ impl BatchRenderer {
     ) -> Result<Value<'a>> {
         let mut props: Vec<Value> = Vec::with_capacity(16);
 
-        if attrs.contains(CellAttrs::CONCEAL) {
-            let conceal_fg = if let Some(bg_val) = self.color_to_value(env, bg)? {
-                Some(bg_val)
+        let is_conceal = attrs.contains(CellAttrs::CONCEAL);
+        let is_reverse = attrs.contains(CellAttrs::REVERSE);
+
+        if is_conceal && is_reverse {
+            // SGR 8 (conceal) + SGR 7 (reverse): effective bg is original fg
+            // (or default fg), and concealed glyph matches that effective bg.
+            let conceal_color = if let Some(fg_val) = self.color_to_value(env, fg)? {
+                Some(fg_val)
             } else {
-                env.call("vtermrs--default-bg-color", [])
+                env.call("vtermrs--default-fg-color", [])
                     .ok()
                     .filter(|v| v.is_not_nil())
             };
-            if let Some(fg_val) = conceal_fg {
+            if let Some(c_val) = conceal_color {
+                props.push(env.intern(":foreground")?);
+                props.push(c_val);
+                props.push(env.intern(":background")?);
+                props.push(c_val);
+            }
+        } else {
+            if is_conceal {
+                let conceal_fg = if let Some(bg_val) = self.color_to_value(env, bg)? {
+                    Some(bg_val)
+                } else {
+                    env.call("vtermrs--default-bg-color", [])
+                        .ok()
+                        .filter(|v| v.is_not_nil())
+                };
+                if let Some(fg_val) = conceal_fg {
+                    props.push(env.intern(":foreground")?);
+                    props.push(fg_val);
+                }
+            } else if let Some(fg_val) = self.color_to_value(env, fg)? {
                 props.push(env.intern(":foreground")?);
                 props.push(fg_val);
+            } else if attrs.contains(CellAttrs::DIM) {
+                props.push(env.intern(":foreground")?);
+                props.push("#808080".into_lisp(env)?);
             }
-        } else if let Some(fg_val) = self.color_to_value(env, fg)? {
-            props.push(env.intern(":foreground")?);
-            props.push(fg_val);
-        } else if attrs.contains(CellAttrs::DIM) {
-            props.push(env.intern(":foreground")?);
-            props.push("#808080".into_lisp(env)?);
-        }
 
-        if let Some(bg_val) = self.color_to_value(env, bg)? {
-            props.push(env.intern(":background")?);
-            props.push(bg_val);
+            if let Some(bg_val) = self.color_to_value(env, bg)? {
+                props.push(env.intern(":background")?);
+                props.push(bg_val);
+            }
         }
 
         if attrs.contains(CellAttrs::BOLD) {
@@ -1809,7 +1830,7 @@ impl BatchRenderer {
             props.push(env.intern("t")?);
         }
 
-        if attrs.contains(CellAttrs::REVERSE) {
+        if is_reverse && !is_conceal {
             props.push(env.intern(":inverse-video")?);
             props.push(env.intern("t")?);
         }
@@ -1880,19 +1901,28 @@ impl BatchRenderer {
             }
         };
 
-        if attrs.contains(CellAttrs::CONCEAL) {
-            if let Some(bg_str) = color_token(bg) {
-                parts.push(format!(":foreground \"{}\"", bg_str));
-            } else {
-                parts.push(":foreground \"bg:default\"".to_string());
+        let is_conceal = attrs.contains(CellAttrs::CONCEAL);
+        let is_reverse = attrs.contains(CellAttrs::REVERSE);
+
+        if is_conceal && is_reverse {
+            let token = color_token(fg).unwrap_or_else(|| "fg:default".to_string());
+            parts.push(format!(":foreground \"{}\"", token));
+            parts.push(format!(":background \"{}\"", token));
+        } else {
+            if is_conceal {
+                if let Some(bg_str) = color_token(bg) {
+                    parts.push(format!(":foreground \"{}\"", bg_str));
+                } else {
+                    parts.push(":foreground \"bg:default\"".to_string());
+                }
+            } else if let Some(fg_str) = color_token(fg) {
+                parts.push(format!(":foreground \"{}\"", fg_str));
+            } else if attrs.contains(CellAttrs::DIM) {
+                parts.push(":foreground \"#808080\"".to_string());
             }
-        } else if let Some(fg_str) = color_token(fg) {
-            parts.push(format!(":foreground \"{}\"", fg_str));
-        } else if attrs.contains(CellAttrs::DIM) {
-            parts.push(":foreground \"#808080\"".to_string());
-        }
-        if let Some(bg_str) = color_token(bg) {
-            parts.push(format!(":background \"{}\"", bg_str));
+            if let Some(bg_str) = color_token(bg) {
+                parts.push(format!(":background \"{}\"", bg_str));
+            }
         }
         if attrs.contains(CellAttrs::BOLD) {
             parts.push(":weight bold".to_string());
@@ -1954,7 +1984,7 @@ impl BatchRenderer {
         if attrs.contains(CellAttrs::STRIKE) {
             parts.push(":strike-through t".to_string());
         }
-        if attrs.contains(CellAttrs::REVERSE) {
+        if is_reverse && !is_conceal {
             parts.push(":inverse-video t".to_string());
         }
 
@@ -2126,8 +2156,9 @@ impl BatchRenderer {
             });
         }
         // Preserve trailing spaces that carry visible styling (BCE background fill,
-        // reverse-video statuslines in vim/htop, shaded code blocks in claude/codex).
-        let text_end = normalized_content.trim_end().chars().count();
+        // reverse-video statuslines in vim/htop, shaded code blocks in claude/codex),
+        // and only trim plain ASCII padding spaces (preserving NBSP U+00A0 / CJK U+3000).
+        let text_end = normalized_content.trim_end_matches(' ').chars().count();
         let styled_end = spans
             .iter()
             .filter(|(_, _, f)| {
@@ -2409,6 +2440,12 @@ impl BatchRenderer {
                             }
                         } else if val_str == "bg:default" {
                             let color = env.call("vtermrs--default-bg-color", [])?;
+                            if color.is_not_nil() {
+                                props.push(key);
+                                props.push(color);
+                            }
+                        } else if val_str == "fg:default" {
+                            let color = env.call("vtermrs--default-fg-color", [])?;
                             if color.is_not_nil() {
                                 props.push(key);
                                 props.push(color);
@@ -2787,15 +2824,16 @@ impl BatchRenderer {
         self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
 
         let rows = backend.get_rows();
-        let (start_row, end_row) = if force_full || damage.is_full_redraw || self.prev_rows.is_empty() {
-            (0i32, rows as i32)
-        } else {
-            (damage.start_row.min(rows) as i32, damage.end_row.min(rows) as i32)
-        };
-
-        if self.prev_rows.len() != rows as usize {
-            self.prev_rows.resize(rows as usize, None);
+        let height_changed = self.prev_rows.len() != rows as usize;
+        if height_changed {
+            self.prev_rows = vec![None; rows as usize];
         }
+        let (start_row, end_row) =
+            if force_full || damage.is_full_redraw || height_changed || self.prev_rows.is_empty() {
+                (0i32, rows as i32)
+            } else {
+                (damage.start_row.min(rows) as i32, damage.end_row.min(rows) as i32)
+            };
 
         let mut current_line: Option<i64> = None;
         for row in start_row..end_row {
@@ -3755,5 +3793,47 @@ mod empty_cell_tests {
             1,
             "prerender_diff must clear stale prev_rows when height changes"
         );
+    }
+
+    #[test]
+    fn test_conceal_plus_reverse_and_unicode_trailing_space_preservation() {
+        // 1. CONCEAL + REVERSE with explicit fg/bg uses fg for both and omits :inverse-video
+        let cr_explicit = BatchRenderer::build_face_string_static(
+            &Color::Rgb(255, 0, 0),
+            &Color::Rgb(0, 0, 255),
+            &(CellAttrs::CONCEAL | CellAttrs::REVERSE),
+        );
+        assert!(cr_explicit.contains(":foreground \"#FF0000\""));
+        assert!(cr_explicit.contains(":background \"#FF0000\""));
+        assert!(!cr_explicit.contains(":inverse-video"));
+
+        // 2. CONCEAL + REVERSE with default colors uses fg:default for both and omits :inverse-video
+        let cr_default = BatchRenderer::build_face_string_static(
+            &Color::Default,
+            &Color::Default,
+            &(CellAttrs::CONCEAL | CellAttrs::REVERSE),
+        );
+        assert!(cr_default.contains(":foreground \"fg:default\""));
+        assert!(cr_default.contains(":background \"fg:default\""));
+        assert!(!cr_default.contains(":inverse-video"));
+
+        // 3. render_cells_to_hash_static preserves trailing NBSP (U+00A0) and CJK space (U+3000)
+        //    while still trimming trailing ASCII padding spaces
+        let nbsp_cells = vec![
+            Cell::new('A'),
+            Cell::new('\u{00A0}'),
+            Cell::new(' '),
+            Cell::new(' '),
+        ];
+        let nbsp_hash = BatchRenderer::render_cells_to_hash_static(&nbsp_cells);
+        assert_eq!(nbsp_hash.content, "A\u{00A0}");
+
+        let cjk_sp_cells = vec![
+            Cell::new('한'),
+            Cell::new('\u{3000}'),
+            Cell::new(' '),
+        ];
+        let cjk_hash = BatchRenderer::render_cells_to_hash_static(&cjk_sp_cells);
+        assert_eq!(cjk_hash.content, "한\u{3000}");
     }
 }
