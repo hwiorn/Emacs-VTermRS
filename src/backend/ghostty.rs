@@ -623,6 +623,7 @@ mod imp {
                 if let Ok(mut rows_view) = row_iter.update(&snapshot) {
                     let mut grapheme_buf = ['\0'; 32];
                     let mut current_row: u16 = 0;
+                    let mut snapshot_failed = false;
 
                     while let Some(row) = rows_view.next() {
                         if current_row >= rows {
@@ -681,6 +682,9 @@ mod imp {
                                         row_cells.push(Cell::new(' '));
                                     }
                                 }
+                            } else {
+                                snapshot_failed = true;
+                                break;
                             }
                             while row_cells.len() < cols as usize {
                                 row_cells.push(Cell::new(' '));
@@ -690,9 +694,13 @@ mod imp {
                         }
                         current_row = current_row.saturating_add(1);
                     }
-                    let _ = snapshot.clean();
-                    *cache_valid = true;
-                    return cached_rows[clamped_start as usize..clamped_end as usize].to_vec();
+                    if !snapshot_failed {
+                        let _ = snapshot.clean();
+                        *cache_valid = true;
+                        return cached_rows[clamped_start as usize..clamped_end as usize].to_vec();
+                    }
+                    // Discard partial snapshot and fall through to GridRef fallback.
+                    *cache_valid = false;
                 }
             }
 

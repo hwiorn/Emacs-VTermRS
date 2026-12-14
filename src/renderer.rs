@@ -2391,8 +2391,10 @@ impl BatchRenderer {
             };
 
             if needs_update {
-                changed_rows.push((row, new_hash.clone()));
-                self.prev_rows[row_idx] = Some(new_hash);
+                // Do not commit self.prev_rows[row_idx] yet; commit only after
+                // Emacs buffer/overlay updates succeed so an error cannot leave
+                // prev_rows ahead of the visible buffer.
+                changed_rows.push((row, new_hash));
             }
         }
 
@@ -2450,45 +2452,56 @@ impl BatchRenderer {
         let vtermrs_sym = env.intern("vtermrs")?;
         let face_sym = env.intern("face")?;
         let mut current_line: Option<i64> = None;
-        for (row, row_hash) in &changed_rows {
-            let linenr = self.row_to_linenr(*row);
-            self.goto_line_incremental(env, &mut current_line, linenr)?;
+        for (row, row_hash) in changed_rows {
+            let row_result: Result<()> = (|| {
+                let linenr = self.row_to_linenr(row);
+                self.goto_line_incremental(env, &mut current_line, linenr)?;
 
-            let line_start: i64 = env.call("point", [])?.into_rust()?;
-            let line_end = env.call("line-end-position", [])?;
-            env.call(
-                "remove-overlays",
-                [
-                    line_start.into_lisp(env)?,
-                    line_end,
-                    vtermrs_sym,
-                    true.into_lisp(env)?,
-                ],
-            )?;
-            env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
+                let line_start: i64 = env.call("point", [])?.into_rust()?;
+                let line_end = env.call("line-end-position", [])?;
+                env.call(
+                    "remove-overlays",
+                    [
+                        line_start.into_lisp(env)?,
+                        line_end,
+                        vtermrs_sym,
+                        true.into_lisp(env)?,
+                    ],
+                )?;
+                env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
-            env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
-            let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
+                let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
 
-            for (start, end, face_str) in &row_hash.spans {
-                if !face_str.is_empty() && end > start {
-                    let span_start = (line_start + *start as i64).min(new_line_end);
-                    let span_end = (line_start + *end as i64).min(new_line_end);
-                    if span_end > span_start {
-                        let face = self.parse_face_string(env, face_str)?;
-                        if face.is_not_nil() {
-                            let overlay = env.call(
-                                "make-overlay",
-                                [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                            )?;
-                            env.call("overlay-put", [overlay, face_sym, face])?;
-                            env.call(
-                                "overlay-put",
-                                [overlay, vtermrs_sym, true.into_lisp(env)?],
-                            )?;
+                for (start, end, face_str) in &row_hash.spans {
+                    if !face_str.is_empty() && end > start {
+                        let span_start = (line_start + *start as i64).min(new_line_end);
+                        let span_end = (line_start + *end as i64).min(new_line_end);
+                        if span_end > span_start {
+                            let face = self.parse_face_string(env, face_str)?;
+                            if face.is_not_nil() {
+                                let overlay = env.call(
+                                    "make-overlay",
+                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                                )?;
+                                env.call("overlay-put", [overlay, face_sym, face])?;
+                                env.call(
+                                    "overlay-put",
+                                    [overlay, vtermrs_sym, true.into_lisp(env)?],
+                                )?;
+                            }
                         }
                     }
                 }
+                Ok(())
+            })();
+            if let Err(e) = row_result {
+                self.needs_full_rebuild = true;
+                self.prev_rows.clear();
+                return Err(e);
+            }
+            if (row as usize) < self.prev_rows.len() {
+                self.prev_rows[row as usize] = Some(row_hash);
             }
         }
 

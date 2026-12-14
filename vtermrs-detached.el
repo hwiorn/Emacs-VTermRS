@@ -746,11 +746,17 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
                                   ((eq (cdr (assoc 'alive info)) t)
                                    (setq still-active t))
                                   (t
-                                   (vtermrs-detached--finalize-session
-                                    session
-                                    (cdr (assoc 'exit_code info))
-                                    (let ((ended (cdr (assoc 'ended_at info))))
-                                      (and (numberp ended) (float ended)))))))))))
+                                   (let ((log-failed (eq (cdr (assoc 'log_write_failed info)) t))
+                                         (exit-code (cdr (assoc 'exit_code info))))
+                                     (when log-failed
+                                       (message "vtermrs-detached: Warning: log write failed for session %s" sid))
+                                     (vtermrs-detached--finalize-session
+                                      session
+                                      (if (and log-failed (or (null exit-code) (zerop exit-code)))
+                                          -1
+                                        exit-code)
+                                      (let ((ended (cdr (assoc 'ended_at info))))
+                                        (and (numberp ended) (float ended))))))))))))
                      (error (setq still-active t)))))))
            by-socket)
           (unless still-active

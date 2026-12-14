@@ -27,7 +27,7 @@ mod imp {
     /// `alacritty_terminal`'s 10,000-line history cap so short lines never overflow.
     const INPUT_CHUNK_BYTES: usize = 4096;
     /// Internal history clear threshold (well below `scrolling_history = 10_000`).
-    const HISTORY_FLUSH_THRESHOLD: usize = 512;
+    const HISTORY_FLUSH_THRESHOLD: usize = 8192;
 
     struct TermSize {
         cols: usize,

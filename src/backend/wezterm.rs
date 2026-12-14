@@ -20,7 +20,7 @@ mod imp {
     use wezterm_term::{CellAttributes, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
 
     const INPUT_CHUNK_BYTES: usize = 32768;
-    const HISTORY_FLUSH_THRESHOLD: usize = 512;
+    const HISTORY_FLUSH_THRESHOLD: usize = 8192;
     /// Generous internal staging buffer (> HISTORY_FLUSH_THRESHOLD) so WezTerm's
     /// internal scrollback ring never saturates before `capture_scrollback_locked`
     /// flushes lines into our unified `RingScrollback` (which enforces user max_scrollback).

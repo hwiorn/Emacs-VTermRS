@@ -91,6 +91,7 @@ Used for both local and remote installations."
         (arch (pcase (car (split-string system-configuration "-"))
                 ((or "x86_64" "amd64") "x86_64")
                 ((or "aarch64" "arm64") "aarch64")
+                ((or "armv7l" "armv7" "armhf" "arm") "armv7")
                 (_ nil))))
     (cons os arch)))
 
@@ -323,16 +324,21 @@ If module is not found, prompt user to download or compile it."
 ;;; Server Binary Installation
 ;;; ============================================================
 
-(defun vtermrs--server-binary-name ()
-  "Return the server binary name for current OS."
-  (if (eq system-type 'windows-nt)
-      "vtermrs.exe"
-    "vtermrs"))
+(defun vtermrs--server-binary-name (&optional remote)
+  "Return the server binary name for current OS, or remote OS when REMOTE is non-nil."
+  (if remote
+      (let ((remote-os (car (vtermrs--remote-system-info))))
+        (if (string= remote-os "windows")
+            "vtermrs.exe"
+          "vtermrs"))
+    (if (eq system-type 'windows-nt)
+        "vtermrs.exe"
+      "vtermrs")))
 
 (defun vtermrs--find-server-binary (&optional remote)
   "Find vtermrs server binary.
 If REMOTE is non-nil, search on the remote host via TRAMP."
-  (let ((binary-name (vtermrs--server-binary-name)))
+  (let ((binary-name (vtermrs--server-binary-name remote)))
     (if remote
         ;; Search on remote host using remote `~` (never expand `~` locally!)
         (let* ((tramp-prefix (file-remote-p default-directory))
@@ -369,6 +375,7 @@ Returns (OS . ARCH) or nil if detection fails."
            (arch (pcase uname-m
                    ((or "x86_64" "amd64") "x86_64")
                    ((or "aarch64" "arm64") "aarch64")
+                   ((or "armv7l" "armv7" "armhf" "arm") "armv7")
                    (_ nil))))
       (when (and os arch)
         (cons os arch)))))
@@ -399,14 +406,13 @@ Otherwise, install locally."
    (list (when (vtermrs--tramp-remote-p)
            (read-directory-name "Install directory on remote: "
                                 (concat (file-remote-p default-directory)
-                                        (expand-file-name ".local/bin" "~"))))))
+                                        "~/.local/bin")))))
   (let* ((remote (or remote-dir (vtermrs--tramp-remote-p)))
          (install-dir (cond
                        (remote-dir remote-dir)
-                       (remote (expand-file-name "~/.local/bin"
-                                                 (file-remote-p default-directory)))
+                       (remote (concat (file-remote-p default-directory) "~/.local/bin"))
                        (t vtermrs-server-install-dir)))
-         (binary-name (vtermrs--server-binary-name))
+         (binary-name (vtermrs--server-binary-name remote))
          (dest (expand-file-name binary-name install-dir))
          (url (vtermrs--server-download-url remote)))
     (message "vtermrs: Downloading server from %s..." url)
@@ -3352,7 +3358,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
               ("TitleChanged"
                (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
               ("DirectoryChanged"
-               (vtermrs--handle-directory-changed (cdr (assoc 'path event))))
+               (vtermrs--handle-directory-changed (cdr (assoc 'path event)) t))
               ("ClipboardSet"
                (let* ((sel-raw (cdr (assoc 'selection event)))
                       (sel (cond
@@ -4024,8 +4030,8 @@ This bypasses server detection and always uses the Rust module directly."
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
-    (let* ((width (window-body-width))
-           (height (window-body-height))
+    (let* ((width (min 1000 (max 1 (window-body-width))))
+           (height (min 1000 (max 1 (window-body-height))))
            (is-remote (file-remote-p default-directory))
            ;; When running over TRAMP on a Unix remote host from Windows Emacs,
            ;; do not treat the remote target as Windows (avoid cmd.exe + pipe).
@@ -4082,8 +4088,8 @@ This bypasses server detection and always uses the Rust module directly."
   "Resize terminal to WINDOW (default selected window) if dimensions changed."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
     (let* ((win (or window (selected-window)))
-           (height (max (window-body-height win) 1))
-           (width (max (window-body-width win) 1))
+           (height (min 1000 (max (window-body-height win) 1)))
+           (width (min 1000 (max (window-body-width win) 1)))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
         (if (bound-and-true-p vtermrs--server-mode)

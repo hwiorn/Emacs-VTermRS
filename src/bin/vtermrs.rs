@@ -618,6 +618,8 @@ struct SessionInfo {
     ended_at: Option<i64>,
     #[serde(default)]
     log_file: Option<String>,
+    #[serde(default)]
+    log_write_failed: bool,
 }
 
 /// Client mode determines what kind of output they receive
@@ -699,7 +701,11 @@ struct Session {
     pty_reply_tx: Option<Sender<PtyWriteItem>>,
     pty_query_reply_tx: Option<Sender<Vec<u8>>>,
     palette: parking_lot::Mutex<[Option<(u8, u8, u8)>; 256]>,
+    fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    cursor_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     current_directory: parking_lot::Mutex<Option<String>>,
+    current_title: parking_lot::Mutex<Option<String>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
@@ -921,7 +927,7 @@ impl Session {
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
 
-        let child = pty_pair
+        let mut child = pty_pair
             .slave
             .spawn_command(cmd)
             .context("Failed to spawn shell")?;
@@ -934,15 +940,16 @@ impl Session {
         // Client Input acknowledgements are sent ONLY after the bytes are actually
         // written to the PTY master so CLI input credits reflect true PTY progress.
         let (pty_reply_tx, pty_reply_rx) = bounded::<PtyWriteItem>(256);
-        // Dedicated unbounded priority channel for terminal query replies (OSC 4/10/11/12/7501,
-        // Kitty keyboard query, XTWINOPS, DECRQM) so large client pastes can never drop replies.
-        let (pty_query_reply_tx, pty_query_reply_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        // Dedicated bounded channel for terminal query replies (OSC 4/10/11/12/7501,
+        // Kitty keyboard query, XTWINOPS, DECRQM) with fair `select!` so neither
+        // unbounded growth nor client-input starvation can occur.
+        let (pty_query_reply_tx, pty_query_reply_rx) = bounded::<Vec<u8>>(256);
         let writer_shutdown = Arc::clone(&shutdown_flag);
         #[cfg(unix)]
         {
             let mut write_file = pty_write_file_opt.unwrap();
             let _wake_rx = writer_wake_rx_opt.unwrap();
-            let _ = thread::Builder::new()
+            if let Err(e) = thread::Builder::new()
                 .name("vtermrs-pty-writer".to_string())
                 .spawn(move || {
                     use std::os::unix::io::AsRawFd;
@@ -961,7 +968,7 @@ impl Session {
                         }
                     };
                     loop {
-                        let item = crossbeam_channel::select_biased! {
+                        let item = crossbeam_channel::select! {
                             recv(pty_query_reply_rx) -> msg => match msg {
                                 Ok(data) => PtyWriteItem { data, ack_writer: None, seq: None },
                                 Err(_) => match pty_reply_rx.recv() {
@@ -1046,12 +1053,18 @@ impl Session {
                             return;
                         }
                     }
-                });
+                }) {
+                if let Some(mut k) = child_killer {
+                    let _ = k.kill();
+                }
+                let _ = child.wait();
+                return Err(anyhow::anyhow!("Failed to spawn PTY writer thread: {}", e));
+            }
         }
         #[cfg(windows)]
         {
             let pty_writer_bg = Arc::clone(&pty_writer_arc);
-            let _ = thread::Builder::new()
+            if let Err(e) = thread::Builder::new()
                 .name("vtermrs-pty-writer".to_string())
                 .spawn(move || {
                     let notify_closed = |item: PtyWriteItem| {
@@ -1067,7 +1080,7 @@ impl Session {
                         }
                     };
                     loop {
-                        let item = crossbeam_channel::select_biased! {
+                        let item = crossbeam_channel::select! {
                             recv(pty_query_reply_rx) -> msg => match msg {
                                 Ok(data) => PtyWriteItem { data, ack_writer: None, seq: None },
                                 Err(_) => match pty_reply_rx.recv() {
@@ -1103,7 +1116,13 @@ impl Session {
                             return;
                         }
                     }
-                });
+                }) {
+                if let Some(mut k) = child_killer {
+                    let _ = k.kill();
+                }
+                let _ = child.wait();
+                return Err(anyhow::anyhow!("Failed to spawn PTY writer thread: {}", e));
+            }
         }
 
         Ok((
@@ -1124,7 +1143,11 @@ impl Session {
                 pty_reply_tx: Some(pty_reply_tx),
                 pty_query_reply_tx: Some(pty_query_reply_tx),
                 palette: parking_lot::Mutex::new([None; 256]),
+                fg_color: parking_lot::Mutex::new(None),
+                bg_color: parking_lot::Mutex::new(None),
+                cursor_color: parking_lot::Mutex::new(None),
                 current_directory: parking_lot::Mutex::new(None),
+                current_title: parking_lot::Mutex::new(None),
                 child: Some(child),
                 child_killer,
                 rows,
@@ -1295,39 +1318,64 @@ impl Session {
                                 (g.get_rows(), g.get_cols())
                             })
                             .unwrap_or((self.rows, self.cols));
-                        replies.extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
+                        // CSI 14 t queries pixel dimensions -> reply CSI 4 ; height_px ; width_px t
+                        let height_px = (rows as u32).saturating_mul(16);
+                        let width_px = (cols as u32).saturating_mul(8);
+                        replies.extend_from_slice(
+                            format!("\x1b[4;{};{}t", height_px, width_px).as_bytes(),
+                        );
                     }
                     TermEvent::ColorChanged { target, color } => {
                         use emacs_vtermrs::osc_interceptor::ColorTarget;
-                        if let ColorTarget::Palette(idx) = target {
-                            self.palette.lock()[*idx as usize] =
-                                color.as_ref().map(|c| (c.r, c.g, c.b));
+                        let rgb = color.as_ref().map(|c| (c.r, c.g, c.b));
+                        match target {
+                            ColorTarget::Palette(idx) => {
+                                self.palette.lock()[*idx as usize] = rgb;
+                            }
+                            ColorTarget::Foreground => {
+                                *self.fg_color.lock() = rgb;
+                            }
+                            ColorTarget::Background => {
+                                *self.bg_color.lock() = rgb;
+                            }
+                            ColorTarget::Cursor => {
+                                *self.cursor_color.lock() = rgb;
+                            }
+                            _ => {}
                         }
+                    }
+                    TermEvent::TitleChanged(title) => {
+                        *self.current_title.lock() = Some(title.clone());
                     }
                     TermEvent::DirectoryChanged(path) => {
                         *self.current_directory.lock() = Some(path.clone());
                     }
                     TermEvent::ColorQuery(target) => {
                         use emacs_vtermrs::osc_interceptor::ColorTarget;
+                        let fmt_osc = |code: &str, (r, g, b): (u8, u8, u8)| {
+                            format!(
+                                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                                code, r, r, g, g, b, b
+                            )
+                        };
                         match target {
                             ColorTarget::Foreground => {
-                                replies.extend_from_slice(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
+                                let rgb = self.fg_color.lock().unwrap_or((0xff, 0xff, 0xff));
+                                replies.extend_from_slice(fmt_osc("10", rgb).as_bytes());
                             }
                             ColorTarget::Background => {
-                                replies.extend_from_slice(b"\x1b]11;rgb:0000/0000/0000\x1b\\");
+                                let rgb = self.bg_color.lock().unwrap_or((0x00, 0x00, 0x00));
+                                replies.extend_from_slice(fmt_osc("11", rgb).as_bytes());
                             }
                             ColorTarget::Cursor => {
-                                replies.extend_from_slice(b"\x1b]12;rgb:ffff/ffff/ffff\x1b\\");
+                                let rgb = self.cursor_color.lock().unwrap_or((0xff, 0xff, 0xff));
+                                replies.extend_from_slice(fmt_osc("12", rgb).as_bytes());
                             }
                             ColorTarget::Palette(idx) => {
-                                let (r, g, b) = self.palette.lock()[*idx as usize]
+                                let rgb = self.palette.lock()[*idx as usize]
                                     .unwrap_or_else(|| xterm_256_rgb(*idx));
                                 replies.extend_from_slice(
-                                    format!(
-                                        "\x1b]4;{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                                        idx, r, r, g, g, b, b
-                                    )
-                                    .as_bytes(),
+                                    fmt_osc(&format!("4;{}", idx), rgb).as_bytes(),
                                 );
                             }
                             _ => {}
@@ -1518,7 +1566,11 @@ impl Session {
             cursor_row: cursor.row,
             cursor_col: cursor.col,
             cursor_visible,
-            title: backend.get_title(),
+            title: self
+                .current_title
+                .lock()
+                .clone()
+                .or_else(|| backend.get_title()),
             directory: self
                 .current_directory
                 .lock()
@@ -1704,7 +1756,11 @@ impl Session {
             cursor_row: cursor.row,
             cursor_col: cursor.col,
             cursor_visible,
-            title: backend.get_title(),
+            title: self
+                .current_title
+                .lock()
+                .clone()
+                .or_else(|| backend.get_title()),
             directory: self
                 .current_directory
                 .lock()
@@ -1793,6 +1849,7 @@ impl Session {
                 .log_file
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            log_write_failed: self.log_write_failed.load(Ordering::Acquire),
         }
     }
 }
@@ -1939,14 +1996,16 @@ impl Server {
         reaping_flag: Arc<AtomicBool>,
         sync_flush_flag: Arc<AtomicBool>,
         publish_lock: Arc<parking_lot::Mutex<()>>,
-    ) {
+    ) -> Result<()> {
         let sessions = Arc::clone(&self.sessions);
         #[cfg(windows)]
         let win_waiter_sessions = Arc::clone(&sessions);
         #[cfg(windows)]
         let win_waiter_session_id = session_id.clone();
 
-        thread::spawn(move || {
+        thread::Builder::new()
+            .name(format!("vtermrs-pty-reader-{}", session_id))
+            .spawn(move || {
             let mut pty_reader = pty_reader;
             let _wake_rx = shutdown_wake_rx;
             let mut buf = [0u8; 8192];
@@ -2374,6 +2433,14 @@ impl Server {
 
                         coalesce_buf.clear();
 
+                        // Enqueue PTY query replies BEFORE broadcasting to clients so a
+                        // slow client can never stall terminal query responses.
+                        if let Some(reply_tx) = pty_reply_tx_opt {
+                            if !replies.is_empty() {
+                                let _ = reply_tx.try_send(replies);
+                            }
+                        }
+
                         if let Some(msg) = raw_msg {
                             broadcast_to_session(
                                 &sessions,
@@ -2397,13 +2464,7 @@ impl Server {
                             broadcast_binary_frame(&sessions, &session_id, &bf);
                         }
 
-                        // Drop frame_publish_lock & enqueue reply on dedicated unbounded priority channel
                         drop(_publish_guard);
-                        if let Some(reply_tx) = pty_reply_tx_opt {
-                            if !replies.is_empty() {
-                                let _ = reply_tx.send(replies);
-                            }
-                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if !coalesce_buf.is_empty() {
@@ -2621,7 +2682,8 @@ impl Server {
                     }
                 }
             }
-        });
+        })
+        .map_err(|e| anyhow::anyhow!("Failed to spawn PTY reader thread: {}", e))?;
 
         // Spawn the Windows ConPTY child waiter AFTER the PTY reader thread is
         // already running so any fallback `ClosePseudoConsole` drain cannot
@@ -2682,6 +2744,7 @@ impl Server {
                 }
             }
         }
+        Ok(())
     }
 
     fn cleanup_dead_sessions(&self) {
@@ -2693,7 +2756,9 @@ impl Server {
         eprintln!("[vtermrs] Client connected: {}", peer_id);
 
         stream.set_nonblocking(false)?;
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .ok();
 
         let mut reader = BufReader::new(stream.try_clone()?);
         let writer = Arc::new(Mutex::new(stream));
@@ -2791,6 +2856,9 @@ impl Server {
                                         {
                                             snap.push(TermEvent::DirectoryChanged(dir));
                                         }
+                                        if let Some(title) = session.current_title.lock().clone() {
+                                            snap.push(TermEvent::TitleChanged(title));
+                                        }
                                         let bev = Session::map_binary_events(&snap);
                                         let bf = if is_first {
                                             session.get_binary_frame_with_events(true, bev)
@@ -2807,6 +2875,9 @@ impl Server {
                                         if let Some(dir) = session.current_directory.lock().clone()
                                         {
                                             snap.push(TermEvent::DirectoryChanged(dir));
+                                        }
+                                        if let Some(title) = session.current_title.lock().clone() {
+                                            snap.push(TermEvent::TitleChanged(title));
                                         }
                                         let f = if is_first {
                                             session.get_frame(true)
@@ -3105,7 +3176,7 @@ impl Server {
                     sessions.insert(session_id.clone(), session);
                 }
 
-                self.spawn_pty_reader_thread(
+                if let Err(e) = self.spawn_pty_reader_thread(
                     session_id.clone(),
                     pty_reader,
                     shutdown_wake_rx,
@@ -3114,7 +3185,25 @@ impl Server {
                     reaping_flag,
                     sync_flush_flag,
                     publish_lock,
-                );
+                ) {
+                    let removed = {
+                        let mut sessions = self.sessions.write();
+                        sessions.remove(&session_id)
+                    };
+                    if let Some(mut s) = removed {
+                        s.shutdown.store(true, Ordering::Release);
+                        if let Some(mut k) = s.child_killer.take() {
+                            let _ = k.kill();
+                        }
+                        if let Some(mut c) = s.child.take() {
+                            let _ = c.wait();
+                        }
+                    }
+                    return Ok(ServerMessage::Error {
+                        code: "SPAWN_ERROR".to_string(),
+                        message: format!("Failed to spawn PTY reader thread: {}", e),
+                    });
+                }
 
                 eprintln!(
                     "[vtermrs] Created session: {} (backend: {:?})",

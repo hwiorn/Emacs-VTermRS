@@ -65,10 +65,47 @@ enum TermHandleEnum {
     Alacritty(AlacrittyTermHandle),
 }
 
+static LIVE_TERM_HANDLES: std::sync::LazyLock<RwLock<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
+
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
+    LIVE_TERM_HANDLES.write().remove(&(ptr as usize));
     unsafe {
         let _ = Box::from_raw(ptr as *mut TermHandleEnum);
     }
+}
+
+/// Verify that an Emacs `user-ptr` was created by vtermrs (matching `term_finalizer`
+/// and registered in `LIVE_TERM_HANDLES`) before casting to `TermHandleEnum`.
+unsafe fn verify_term_handle_raw(
+    env: *mut emacs::raw::emacs_env,
+    val: emacs_value,
+) -> Option<*mut TermHandleEnum> {
+    let env_ref = &*env;
+    let ptr = (env_ref.get_user_ptr?)(env, val);
+    if ptr.is_null() || (env_ref.non_local_exit_check?)(env) != 0 {
+        return None;
+    }
+    if !LIVE_TERM_HANDLES.read().contains(&(ptr as usize)) {
+        return None;
+    }
+    Some(ptr as *mut TermHandleEnum)
+}
+
+fn verify_term_handle(term_handle: Value<'_>) -> Result<&'static TermHandleEnum> {
+    let ptr = term_handle.get_user_ptr()?;
+    if ptr.is_null() || !LIVE_TERM_HANDLES.read().contains(&(ptr as usize)) {
+        return Err(emacs::Error::msg("Invalid vtermrs terminal handle"));
+    }
+    Ok(unsafe { &*(ptr as *const TermHandleEnum) })
+}
+
+fn verify_term_handle_mut(term_handle: Value<'_>) -> Result<&'static mut TermHandleEnum> {
+    let ptr = term_handle.get_user_ptr()?;
+    if ptr.is_null() || !LIVE_TERM_HANDLES.read().contains(&(ptr as usize)) {
+        return Err(emacs::Error::msg("Invalid vtermrs terminal handle"));
+    }
+    Ok(unsafe { &mut *(ptr as *mut TermHandleEnum) })
 }
 
 #[emacs::module(name = "vtermrs-module", defun_prefix = "vtermrs", separator = "--")]
@@ -84,13 +121,10 @@ fn init(env: &Env) -> Result<()> {
         }
         let env_ref = unsafe { &*env };
         let args_slice = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
-        let term_ptr = unsafe { (env_ref.get_user_ptr.unwrap())(env, args_slice[0]) };
-        if term_ptr.is_null()
-            || unsafe { (env_ref.non_local_exit_check.unwrap())(env) } != 0
-        {
+        let Some(term_ptr) = (unsafe { verify_term_handle_raw(env, args_slice[0]) }) else {
             return std::ptr::null_mut();
-        }
-        let handle_enum = unsafe { &*(term_ptr as *mut TermHandleEnum) };
+        };
+        let handle_enum = unsafe { &*term_ptr };
 
         let mut kitty_key_output: Vec<u8> = Vec::new();
         let has_key = nargs > 1 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[1]) };
@@ -497,12 +531,16 @@ fn new<'a>(
 
     let boxed_handle = Box::new(handle_enum);
 
-    unsafe {
-        env.make_user_ptr(
-            Some(term_finalizer),
-            Box::into_raw(boxed_handle) as *mut c_void,
-        )
+    let raw_ptr = Box::into_raw(boxed_handle) as *mut c_void;
+    LIVE_TERM_HANDLES.write().insert(raw_ptr as usize);
+    let res = unsafe { env.make_user_ptr(Some(term_finalizer), raw_ptr) };
+    if res.is_err() {
+        LIVE_TERM_HANDLES.write().remove(&(raw_ptr as usize));
+        unsafe {
+            let _ = Box::from_raw(raw_ptr as *mut TermHandleEnum);
+        }
     }
+    res
 }
 
 /// LUT for hex digit to value conversion
@@ -727,8 +765,7 @@ fn process_key_generic<B: VtBackend>(backend: &mut B, key: &str, modifiers: Modi
 
 macro_rules! with_term {
     ($env:expr, $term_handle:expr, |$term:ident, $backend:ident| $body:expr) => {{
-        let ptr = $term_handle.get_user_ptr()?;
-        let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+        let handle_enum = verify_term_handle($term_handle)?;
         match handle_enum {
             TermHandleEnum::Libvterm(handle) => {
                 let $term = handle.read();
@@ -765,8 +802,7 @@ macro_rules! with_term {
 
 macro_rules! with_term_read {
     ($env:expr, $term_handle:expr, |$term:ident, $backend:ident| $body:expr) => {{
-        let ptr = $term_handle.get_user_ptr()?;
-        let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+        let handle_enum = verify_term_handle($term_handle)?;
         match handle_enum {
             TermHandleEnum::Libvterm(handle) => {
                 let $term = handle.read();
@@ -801,8 +837,8 @@ macro_rules! with_term_read {
     }};
 }
 
-#[defun(name = "vtermrs--get-color")]
-fn get_color<'a>(env: &'a Env, idx: i64, _args: Value<'a>) -> Result<Value<'a>> {
+#[defun(name = "vtermrs--get-indexed-color")]
+fn get_indexed_color<'a>(env: &'a Env, idx: i64, _args: Value<'a>) -> Result<Value<'a>> {
     let clamped = idx.clamp(0, 255) as u8;
     renderer::indexed_color_hex(clamped).into_lisp(env)
 }
@@ -1123,8 +1159,7 @@ fn archived_color_to_lisp<'a>(
 
 #[defun]
 fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     // Chunk large pastes into <= 512-byte UTF-8 slices and drain backend output
     // after each chunk so libvtermrs's 4096-byte output buffer never overflows (H2).
@@ -1210,8 +1245,7 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: Value<'a>) -> Re
             encoded.clone_string_contents()?
         }
     };
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -1384,8 +1418,7 @@ fn sync_scrollback_window<'a>(
     window_start: i64,
     window_limit: i64,
 ) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
     let ws = window_start.max(0) as usize;
     let wl = window_limit.max(0) as usize;
     match handle_enum {
@@ -1429,8 +1462,7 @@ fn get_scrollback_slice<'a>(
     start: i64,
     count: i64,
 ) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let start_usize = if start < 0 { 0 } else { start as usize };
     let count_usize = if count < 0 { 0 } else { count as usize };
@@ -1566,8 +1598,7 @@ fn get_scrollback_slice<'a>(
 
 #[defun]
 fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
     let len = match handle_enum {
         TermHandleEnum::Libvterm(handle) => handle.read().scrollback_len(),
         #[cfg(feature = "backend-ghostty")]
@@ -1584,8 +1615,7 @@ fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<
 
 #[defun]
 fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -1617,8 +1647,7 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 
 #[defun]
 fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -1652,8 +1681,7 @@ fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     use crate::event::TermEvent;
 
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let events = match handle_enum {
         TermHandleEnum::Libvterm(handle) => handle.read().drain_protocol_events(),
@@ -2490,8 +2518,7 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
     let rows_u16 = clamped_rows as u16;
     let cols_u16 = clamped_cols as u16;
 
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &mut *(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle_mut(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -2551,8 +2578,7 @@ fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
 
 #[defun]
 fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
     let Some(row_u16) = u16::try_from(row).ok().filter(|&r| r < u16::MAX) else {
         return env.intern("nil");
     };
@@ -2614,8 +2640,7 @@ fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result
 
 #[defun]
 fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let frame = match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -2801,8 +2826,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
 #[defun]
 fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -2955,8 +2979,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
 #[defun]
 fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -3041,8 +3064,7 @@ fn set_channel<'a>(
     term_handle: Value<'a>,
     pipe_process: Value<'a>,
 ) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let fd = open_channel_raw(env, pipe_process)?;
 
@@ -3176,8 +3198,7 @@ fn encode_mouse_event<'a>(
 ) -> Result<Value<'a>> {
     use crate::osc_interceptor::{MouseButton, MouseEvent, MouseEventType};
 
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let button = match button {
         1 => MouseButton::Left,
@@ -3253,8 +3274,7 @@ fn encode_mouse_event<'a>(
 
 #[defun]
 fn get_kitty_keyboard_flags<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
     let flags = match handle_enum {
         TermHandleEnum::Libvterm(handle) => handle.read().kitty_keyboard_flags().to_bits(),
         #[cfg(feature = "backend-ghostty")]
@@ -3271,8 +3291,7 @@ fn get_kitty_keyboard_flags<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<
 
 #[defun]
 fn get_mouse_mode<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let mode = match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
@@ -3334,8 +3353,7 @@ fn set_mouse_mode<'a>(
     mode: i64,
     enabled: Value<'a>,
 ) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
     let enabled = enabled.is_not_nil();
     let Ok(mode_u16) = u16::try_from(mode) else {
         return env.intern("nil");
@@ -3380,8 +3398,7 @@ fn encode_clipboard_response<'a>(
 ) -> Result<Value<'a>> {
     use crate::osc_interceptor::ClipboardSelection;
 
-    let ptr = term_handle.get_user_ptr()?;
-    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let handle_enum = verify_term_handle(term_handle)?;
 
     let selection_sym = selection.into_rust::<String>()?;
     let sel = match selection_sym.as_str() {
