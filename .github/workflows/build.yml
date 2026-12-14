@@ -134,10 +134,17 @@ jobs:
         if: ${{ matrix.run_tests }}
         shell: bash
         run: |
-          cargo test --target ${{ matrix.target }} \
-            --no-default-features \
-            --features "${{ matrix.features }}" \
-            --lib -- --test-threads=4
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cargo test --target ${{ matrix.target }} \
+              --no-default-features \
+              --features "${{ matrix.features }}" \
+              --lib -- --test-threads=4
+          else
+            cargo test --target ${{ matrix.target }} \
+              --no-default-features \
+              --features "${{ matrix.features }}" \
+              --lib --bin vtermrs -- --test-threads=4
+          fi
 
       - name: Build Emacs module and vtermrs server binary
         shell: bash

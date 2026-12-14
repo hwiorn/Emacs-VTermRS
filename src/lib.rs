@@ -1079,6 +1079,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     }
 
     let events = term.drain_render_events();
+    let resync_needed = term.event_channel.take_resync_needed();
     let mut scrollback_count = 0i64;
     let mut scrollback_popped = 0i64;
     let mut scrollback_cleared = false;
@@ -1126,12 +1127,13 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     };
     let needs_render = backend.is_invalidated()
         || force_redraw
+        || resync_needed
         || scrollback_cleared
         || scrollback_popped > 0
         || buffer_empty;
 
     if needs_render {
-        let mut damage = if buffer_empty {
+        let mut damage = if buffer_empty || resync_needed {
             crate::backend::DamageRegion {
                 start_row: 0,
                 end_row: height as u16,
@@ -1144,6 +1146,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
         if scrollback_cleared {
             renderer.clear_scrollback();
+            renderer.clear_row_cache();
+        } else if resync_needed {
             renderer.clear_row_cache();
         }
         if scrollback_popped > 0 {
@@ -2424,6 +2428,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     }
 
     let events = term.drain_render_events();
+    let resync_needed = term.event_channel.take_resync_needed();
     let mut scrollback_count = 0i64;
     let mut scrollback_popped = 0i64;
     let mut scrollback_cleared = false;
@@ -2469,11 +2474,14 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let pmax: i64 = env.call("point-max", [])?.into_rust()?;
         pmin == pmax
     };
-    let needs_render =
-        backend.is_invalidated() || scrollback_cleared || scrollback_popped > 0 || buffer_empty;
+    let needs_render = backend.is_invalidated()
+        || resync_needed
+        || scrollback_cleared
+        || scrollback_popped > 0
+        || buffer_empty;
 
     if needs_render {
-        let damage = if buffer_empty {
+        let damage = if buffer_empty || resync_needed {
             crate::backend::DamageRegion {
                 start_row: 0,
                 end_row: height as u16,
@@ -2486,6 +2494,8 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
         if scrollback_cleared {
             renderer.clear_scrollback();
+            renderer.clear_row_cache();
+        } else if resync_needed {
             renderer.clear_row_cache();
         }
         if scrollback_popped > 0 {
@@ -2556,6 +2566,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     }
 
     let events = term.drain_render_events();
+    let resync_needed = term.event_channel.take_resync_needed();
     let mut scrollback_count = 0i64;
     let mut scrollback_popped = 0i64;
     let mut scrollback_cleared = false;
@@ -2601,11 +2612,14 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let pmax: i64 = env.call("point-max", [])?.into_rust()?;
         pmin == pmax
     };
-    let needs_render =
-        backend.is_invalidated() || scrollback_cleared || scrollback_popped > 0 || buffer_empty;
+    let needs_render = backend.is_invalidated()
+        || resync_needed
+        || scrollback_cleared
+        || scrollback_popped > 0
+        || buffer_empty;
 
     if needs_render {
-        let damage = if buffer_empty {
+        let damage = if buffer_empty || resync_needed {
             crate::backend::DamageRegion {
                 start_row: 0,
                 end_row: height as u16,
@@ -2618,6 +2632,8 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
         if scrollback_cleared {
             renderer.clear_scrollback();
+            renderer.clear_row_cache();
+        } else if resync_needed {
             renderer.clear_row_cache();
         }
         if scrollback_popped > 0 {

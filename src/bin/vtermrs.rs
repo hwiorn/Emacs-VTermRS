@@ -211,6 +211,8 @@ enum ClientMessage {
         session_id: String,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        raw: bool,
     },
     AttachBinary {
         session_id: String,
@@ -471,10 +473,21 @@ struct FrameData {
 #[serde(tag = "event_type")]
 enum SerializableTermEvent {
     Bell,
-    TitleChanged { title: String },
-    DirectoryChanged { path: String },
-    ClipboardSet { data: String },
-    // Add more as needed
+    TitleChanged {
+        title: String,
+    },
+    DirectoryChanged {
+        path: String,
+    },
+    ClipboardSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<String>,
+        data: String,
+    },
+    MouseModeChanged {
+        mode: u16,
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -813,11 +826,9 @@ impl Session {
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         let rows = rows.clamp(1, 500);
         let cols = cols.clamp(2, 1000);
-        self.rows = rows;
-        self.cols = cols;
         self.pty_master
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .resize(PtySize {
                 rows,
                 cols,
@@ -827,6 +838,8 @@ impl Session {
             .context("Failed to resize PTY")?;
 
         self.backend.write().resize(rows, cols)?;
+        self.rows = rows;
+        self.cols = cols;
         self.row_hashes = Arc::new(RowHashCache::new(rows as usize));
         self.binary_row_hashes = Arc::new(RowHashCache::new(rows as usize));
 
@@ -834,15 +847,42 @@ impl Session {
     }
 
     fn process_pty_output(&self, data: &[u8]) -> Result<()> {
+        const MAX_PENDING_EVENTS: usize = 2048;
+
         let filtered = self.interceptor.lock().process(data);
 
+        let mut replies = Vec::new();
         if !filtered.is_empty() {
-            self.backend.write().process_input(&filtered)?;
+            let mut backend = self.backend.write();
+            backend.process_input(&filtered)?;
+            let mut reply_buf = [0u8; 4096];
+            loop {
+                let n = backend.output_read(&mut reply_buf);
+                if n == 0 {
+                    break;
+                }
+                replies.extend_from_slice(&reply_buf[..n]);
+                if n < reply_buf.len() {
+                    break;
+                }
+            }
+        }
+
+        if !replies.is_empty() {
+            let mut pty_writer = self.pty_writer.lock();
+            if pty_writer.write_all(&replies).is_ok() {
+                let _ = pty_writer.flush();
+            }
         }
 
         let events = self.event_channel.drain();
         if !events.is_empty() {
-            self.pending_events.lock().extend(events);
+            let mut pending = self.pending_events.lock();
+            pending.extend(events);
+            if pending.len() > MAX_PENDING_EVENTS {
+                let excess = pending.len() - MAX_PENDING_EVENTS;
+                pending.drain(..excess);
+            }
         }
 
         Ok(())
@@ -887,28 +927,68 @@ impl Session {
         }
     }
 
-    fn drain_events(&self) -> Vec<SerializableTermEvent> {
+    fn drain_raw_events(&self) -> Vec<TermEvent> {
         let mut events = self.pending_events.lock();
-        let result: Vec<SerializableTermEvent> = events
-            .drain(..)
+        events.drain(..).collect()
+    }
+
+    fn map_serializable_events(raw: &[TermEvent]) -> Vec<SerializableTermEvent> {
+        raw.iter()
             .filter_map(|e| match e {
                 TermEvent::Bell => Some(SerializableTermEvent::Bell),
                 TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
-                    Some(SerializableTermEvent::TitleChanged { title })
+                    Some(SerializableTermEvent::TitleChanged {
+                        title: title.clone(),
+                    })
                 }
                 TermEvent::DirectoryChanged(path) => {
-                    Some(SerializableTermEvent::DirectoryChanged { path })
+                    Some(SerializableTermEvent::DirectoryChanged { path: path.clone() })
                 }
-                TermEvent::ClipboardSet { data, .. } => {
-                    Some(SerializableTermEvent::ClipboardSet { data })
+                TermEvent::ClipboardSet { selection, data } => {
+                    Some(SerializableTermEvent::ClipboardSet {
+                        selection: Some(format!("{:?}", selection).to_lowercase()),
+                        data: data.clone(),
+                    })
+                }
+                TermEvent::MouseModeChanged { mode, enabled } => {
+                    Some(SerializableTermEvent::MouseModeChanged {
+                        mode: *mode,
+                        enabled: *enabled,
+                    })
                 }
                 _ => None,
             })
-            .collect();
-        result
+            .collect()
+    }
+
+    fn map_binary_events(raw: &[TermEvent]) -> Vec<BinaryTermEvent> {
+        raw.iter()
+            .filter_map(|e| match e {
+                TermEvent::Bell => Some(BinaryTermEvent::Bell),
+                TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
+                    Some(BinaryTermEvent::TitleChanged(title.clone()))
+                }
+                TermEvent::DirectoryChanged(path) => {
+                    Some(BinaryTermEvent::DirectoryChanged(path.clone()))
+                }
+                TermEvent::ClipboardSet { data, .. } => {
+                    Some(BinaryTermEvent::ClipboardSet(data.clone()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn get_binary_frame(&self, force_full: bool) -> BinaryFrameData {
+        let raw = self.drain_raw_events();
+        self.get_binary_frame_with_events(force_full, Self::map_binary_events(&raw))
+    }
+
+    fn get_binary_frame_with_events(
+        &self,
+        force_full: bool,
+        events: Vec<BinaryTermEvent>,
+    ) -> BinaryFrameData {
         let backend = self.backend.read();
         let cursor = backend.get_cursor();
 
@@ -932,26 +1012,6 @@ impl Session {
             }
         }
 
-        let events: Vec<BinaryTermEvent> = {
-            let mut pending = self.pending_events.lock();
-            pending
-                .drain(..)
-                .filter_map(|e| match e {
-                    TermEvent::Bell => Some(BinaryTermEvent::Bell),
-                    TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
-                        Some(BinaryTermEvent::TitleChanged(title))
-                    }
-                    TermEvent::DirectoryChanged(path) => {
-                        Some(BinaryTermEvent::DirectoryChanged(path))
-                    }
-                    TermEvent::ClipboardSet { data, .. } => {
-                        Some(BinaryTermEvent::ClipboardSet(data))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-
         let cursor_visible = self.interceptor.lock().cursor_visible();
 
         BinaryFrameData {
@@ -973,6 +1033,8 @@ impl Session {
             let _ = writer.lock().flush();
         }
         self.child = None;
+        self.pending_events.lock().clear();
+        self.pending_events.lock().shrink_to_fit();
     }
 
     fn to_info(&mut self) -> SessionInfo {
@@ -1141,20 +1203,28 @@ impl Server {
                                     .attached_clients
                                     .iter()
                                     .any(|c| c.mode == ClientMode::Frame);
+                                let has_binary = session
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::FrameBinary);
+
+                                let raw_events = if has_frame || has_binary {
+                                    session.drain_raw_events()
+                                } else {
+                                    Vec::new()
+                                };
+
                                 let frame = if has_frame {
                                     let f = session.get_frame(false);
-                                    let events = session.drain_events();
+                                    let events = Session::map_serializable_events(&raw_events);
                                     Some(ServerMessage::Frame { frame: f, events })
                                 } else {
                                     None
                                 };
 
-                                let has_binary = session
-                                    .attached_clients
-                                    .iter()
-                                    .any(|c| c.mode == ClientMode::FrameBinary);
                                 let bframe = if has_binary {
-                                    Some(session.get_binary_frame(false))
+                                    let bevents = Session::map_binary_events(&raw_events);
+                                    Some(session.get_binary_frame_with_events(false, bevents))
                                 } else {
                                     None
                                 };
@@ -1208,9 +1278,11 @@ impl Server {
                                         Some(ClientMode::Raw),
                                     );
 
+                                    let raw_events = session.drain_raw_events();
                                     let f = session.get_frame(false);
-                                    let events = session.drain_events();
-                                    let bf = session.get_binary_frame(false);
+                                    let events = Session::map_serializable_events(&raw_events);
+                                    let bevents = Session::map_binary_events(&raw_events);
+                                    let bf = session.get_binary_frame_with_events(false, bevents);
                                     (Some(ServerMessage::Frame { frame: f, events }), Some(bf))
                                 } else {
                                     (None, None)
@@ -1327,20 +1399,43 @@ impl Server {
                         Ok(msg) => msg,
                         Err(e) => {
                             eprintln!("[vtermrs] Invalid message: {}", e);
-                            send_message(
+                            if send_message(
                                 &writer,
                                 &ServerMessage::Error {
                                     code: "INVALID_MESSAGE".to_string(),
                                     message: format!("Failed to parse message: {}", e),
                                 },
-                            )?;
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
                             continue;
                         }
                     };
 
-                    let response =
-                        self.handle_message(msg, &writer, &mut attached_session, &mut client_mode)?;
-                    send_message(&writer, &response)?;
+                    let response = match self.handle_message(
+                        msg,
+                        &writer,
+                        &mut attached_session,
+                        &mut client_mode,
+                    ) {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            eprintln!("[vtermrs] Handler error for {}: {}", peer_id, e);
+                            let _ = send_message(
+                                &writer,
+                                &ServerMessage::Error {
+                                    code: "INTERNAL_ERROR".to_string(),
+                                    message: e.to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                    };
+                    if send_message(&writer, &response).is_err() {
+                        break;
+                    }
                     if let ServerMessage::Attached { ref session_id, .. } = response {
                         // Send an immediate full-screen snapshot so attaching to an
                         // existing/idle session never shows a blank screen.
@@ -1412,7 +1507,7 @@ impl Server {
         writer: &Arc<Mutex<UnixStream>>,
         client_mode: &mut ClientMode,
         attached_session: &mut Option<String>,
-        binary_mode: bool,
+        target_mode: ClientMode,
     ) -> Result<ServerMessage> {
         let actual_id = self
             .find_session_id(session_id)
@@ -1421,11 +1516,7 @@ impl Server {
         let mut sessions = self.sessions.write();
         if let Some(session) = sessions.get_mut(&actual_id) {
             session.last_attached = Some(chrono::Utc::now());
-            *client_mode = if binary_mode {
-                ClientMode::FrameBinary
-            } else {
-                ClientMode::Frame
-            };
+            *client_mode = target_mode;
             session.attached_clients.push(AttachedClient {
                 writer: Arc::clone(writer),
                 mode: *client_mode,
@@ -1438,8 +1529,8 @@ impl Server {
             drop(sessions);
 
             eprintln!(
-                "[vtermrs] Attached to session: {} (binary: {})",
-                actual_id, binary_mode
+                "[vtermrs] Attached to session: {} (mode: {:?})",
+                actual_id, target_mode
             );
             Ok(ServerMessage::Attached {
                 session_id: actual_id,
@@ -1552,12 +1643,23 @@ impl Server {
                     }),
                 }
             }
-            ClientMessage::Attach { session_id, .. } => {
-                self.handle_attach(&session_id, writer, client_mode, attached_session, false)
+            ClientMessage::Attach {
+                session_id, raw, ..
+            } => {
+                let mode = if raw {
+                    ClientMode::Raw
+                } else {
+                    ClientMode::Frame
+                };
+                self.handle_attach(&session_id, writer, client_mode, attached_session, mode)
             }
-            ClientMessage::AttachBinary { session_id, .. } => {
-                self.handle_attach(&session_id, writer, client_mode, attached_session, true)
-            }
+            ClientMessage::AttachBinary { session_id, .. } => self.handle_attach(
+                &session_id,
+                writer,
+                client_mode,
+                attached_session,
+                ClientMode::FrameBinary,
+            ),
             ClientMessage::Detach { session_id } => {
                 let mut sessions = self.sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
@@ -1598,11 +1700,19 @@ impl Server {
                 }
             }
             ClientMessage::Input { session_id, data } => {
-                let sessions = self.sessions.read();
-                if let Some(session) = sessions.get(&session_id) {
-                    let mut writer = session.pty_writer.lock();
-                    if writer.write_all(&data).is_ok() {
-                        let _ = writer.flush();
+                let pty_writer_opt = {
+                    let sessions = self.sessions.read();
+                    sessions
+                        .get(&session_id)
+                        .map(|session| Arc::clone(&session.pty_writer))
+                };
+                if let Some(pty_writer) = pty_writer_opt {
+                    let mut writer = pty_writer.lock();
+                    if let Err(e) = writer.write_all(&data).and_then(|_| writer.flush()) {
+                        return Ok(ServerMessage::Error {
+                            code: "IO_ERROR".to_string(),
+                            message: format!("Failed to write to PTY: {}", e),
+                        });
                     }
                     Ok(ServerMessage::Ok)
                 } else {
@@ -1713,7 +1823,7 @@ impl Server {
 
 fn send_message(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) -> Result<()> {
     let json = serde_json::to_string(msg)?;
-    let mut stream = writer.lock().unwrap();
+    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
     stream.write_all(json.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -1723,7 +1833,7 @@ fn send_message(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) -> Result<
 fn send_binary_frame(writer: &Arc<Mutex<UnixStream>>, frame: &BinaryFrameData) -> Result<()> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(frame)?;
     let len = bytes.len() as u32;
-    let mut stream = writer.lock().unwrap();
+    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
     stream.write_all(&len.to_le_bytes())?;
     stream.write_all(&bytes)?;
     stream.flush()?;
@@ -2085,6 +2195,7 @@ fn cmd_attach(
     let response = client.send(&ClientMessage::Attach {
         session_id: session_id.clone(),
         force,
+        raw: true,
     })?;
 
     let (session_id, rows, cols) = match response {
@@ -2107,11 +2218,6 @@ fn cmd_attach(
             cols: term_cols,
         });
     }
-
-    let _ = client.send(&ClientMessage::Input {
-        session_id: session_id.clone(),
-        data: vec![b'\n'],
-    });
 
     interactive_session(client, &session_id)?;
 
@@ -2423,8 +2529,11 @@ mod tests {
                 TermEvent::DirectoryChanged(path) => {
                     Some(SerializableTermEvent::DirectoryChanged { path })
                 }
-                TermEvent::ClipboardSet { data, .. } => {
-                    Some(SerializableTermEvent::ClipboardSet { data })
+                TermEvent::ClipboardSet { selection, data } => {
+                    Some(SerializableTermEvent::ClipboardSet {
+                        selection: Some(format!("{:?}", selection).to_lowercase()),
+                        data,
+                    })
                 }
                 _ => None,
             })

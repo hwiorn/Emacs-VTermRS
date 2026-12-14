@@ -117,12 +117,48 @@ pub enum TermEvent {
 /// while preserving large legitimate bulk scrollback bursts of 10k+ lines).
 const MAX_EVENT_CHANNEL_CAPACITY: usize = 65_536;
 
+/// Owns the Emacs async notification pipe FD and closes it on replace or last drop.
+struct ChannelFd(AtomicI32);
+
+impl ChannelFd {
+    fn new(fd: i32) -> Self {
+        Self(AtomicI32::new(fd))
+    }
+
+    fn load(&self) -> i32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn replace(&self, new_fd: i32) {
+        let prev = self.0.swap(new_fd, Ordering::SeqCst);
+        #[cfg(unix)]
+        if prev >= 0 && prev != new_fd {
+            unsafe {
+                libc::close(prev);
+            }
+        }
+    }
+}
+
+impl Drop for ChannelFd {
+    fn drop(&mut self) {
+        let fd = self.0.swap(-1, Ordering::SeqCst);
+        #[cfg(unix)]
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 pub struct EventChannel {
     sender: Sender<TermEvent>,
     receiver: Receiver<TermEvent>,
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
-    channel_fd: Arc<AtomicI32>,
+    resync_needed: Arc<AtomicBool>,
+    channel_fd: Arc<ChannelFd>,
 }
 
 impl EventChannel {
@@ -133,7 +169,8 @@ impl EventChannel {
             receiver,
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
-            channel_fd: Arc::new(AtomicI32::new(-1)),
+            resync_needed: Arc::new(AtomicBool::new(false)),
+            channel_fd: Arc::new(ChannelFd::new(-1)),
         }
     }
 
@@ -142,7 +179,11 @@ impl EventChannel {
         if fd >= 0 {
             set_fd_nonblocking(fd);
         }
-        self.channel_fd.store(fd, Ordering::Release);
+        self.channel_fd.replace(fd);
+    }
+
+    pub fn take_resync_needed(&self) -> bool {
+        self.resync_needed.swap(false, Ordering::AcqRel)
     }
 
     pub fn sender(&self) -> EventSender {
@@ -150,6 +191,7 @@ impl EventChannel {
             sender: self.sender.clone(),
             signal_pending: Arc::clone(&self.signal_pending),
             damage_pending: Arc::clone(&self.damage_pending),
+            resync_needed: Arc::clone(&self.resync_needed),
             channel_fd: Arc::clone(&self.channel_fd),
         }
     }
@@ -181,7 +223,8 @@ pub struct EventSender {
     sender: Sender<TermEvent>,
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
-    channel_fd: Arc<AtomicI32>,
+    resync_needed: Arc<AtomicBool>,
+    channel_fd: Arc<ChannelFd>,
 }
 
 impl EventSender {
@@ -195,14 +238,25 @@ impl EventSender {
             return;
         }
 
+        let is_critical = matches!(
+            event,
+            TermEvent::ScrollbackClear
+                | TermEvent::AltScreenChanged(_)
+                | TermEvent::MouseModeChanged { .. }
+                | TermEvent::TitleChanged(_)
+                | TermEvent::DirectoryChanged(_)
+        );
+
         // Non-blocking try_send prevents copy-mode pauses or event floods
         // from ever blocking the producer or growing unboundedly to OOM.
-        let _ = self.sender.try_send(event);
+        if self.sender.try_send(event).is_err() && is_critical {
+            self.resync_needed.store(true, Ordering::Release);
+        }
 
         // Coalesce async pipe notifications to at most 1 byte per drain cycle.
         // Without this + O_NONBLOCK, >16KB events in one burst fills the OS
         // pipe buffer and permanently deadlocks Emacs's main thread in write(2).
-        let fd = self.channel_fd.load(Ordering::Acquire);
+        let fd = self.channel_fd.load();
         if fd >= 0
             && self
                 .signal_pending
@@ -221,7 +275,8 @@ impl EventSender {
             sender,
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
-            channel_fd: Arc::new(AtomicI32::new(-1)),
+            resync_needed: Arc::new(AtomicBool::new(false)),
+            channel_fd: Arc::new(ChannelFd::new(-1)),
         }
     }
 }
@@ -298,9 +353,54 @@ mod tests {
         let n2 = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         assert_eq!(n2, 1, "expected fresh wakeup byte after drain");
 
+        // write_fd is now owned by EventChannel (ChannelFd) and closed on drop.
         unsafe {
             libc::close(read_fd);
-            libc::close(write_fd);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn channel_fd_closes_on_replace_and_drop() {
+        let mut fds1 = [-1i32; 2];
+        let mut fds2 = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds1.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(fds2.as_mut_ptr()) }, 0);
+        let (r1, w1) = (fds1[0], fds1[1]);
+        let (r2, w2) = (fds2[0], fds2[1]);
+
+        {
+            let ch = EventChannel::new();
+            ch.set_channel_fd(w1);
+            // Replacing w1 with w2 must close w1 so r1 sees EOF (0).
+            ch.set_channel_fd(w2);
+            let mut b = [0u8; 4];
+            let n1 = unsafe { libc::read(r1, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+            assert_eq!(n1, 0, "replaced channel fd must be closed");
+        }
+        // Dropping EventChannel must close w2 so r2 sees EOF (0).
+        let mut b = [0u8; 4];
+        let n2 = unsafe { libc::read(r2, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        assert_eq!(n2, 0, "dropped channel fd must be closed");
+
+        unsafe {
+            libc::close(r1);
+            libc::close(r2);
+        }
+    }
+
+    #[test]
+    fn critical_event_drop_sets_resync_needed() {
+        let ch = EventChannel::new();
+        let tx = ch.sender();
+        assert!(!ch.take_resync_needed());
+        for _ in 0..MAX_EVENT_CHANNEL_CAPACITY {
+            tx.send(TermEvent::Bell);
+        }
+        // Channel is now full; sending a critical event sets resync_needed.
+        tx.send(TermEvent::ScrollbackClear);
+        assert!(ch.take_resync_needed());
+        // Consumed once.
+        assert!(!ch.take_resync_needed());
     }
 }

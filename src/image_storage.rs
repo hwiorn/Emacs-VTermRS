@@ -283,7 +283,15 @@ impl ChunkedImageBuilder {
         let temp_dir = self.limits.get_temp_dir();
         fs::create_dir_all(&temp_dir)?;
 
-        let path = temp_dir.join(format!("img-{}-{}.tmp", self.id, std::process::id()));
+        static NEXT_TEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = temp_dir.join(format!(
+            "img-{}-{}-{}.tmp",
+            self.id,
+            std::process::id(),
+            seq
+        ));
         let mut file = File::create(&path)?;
 
         // Write existing buffer to file

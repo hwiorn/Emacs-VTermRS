@@ -7744,5 +7744,108 @@ with foreground color and curly underline style preserved."
       (let ((kill-buffer-hook nil))
         (kill-buffer b)))))
 
+;;; 360. Codex audit S-02 & L-02: TRAMP RPC captures tunnel port before with-temp-buffer;
+;;;      async channel setup cleans up pipe process on error.
+(ert-deftest vtermrs-ref-codex-s02-l02-tramp-port-and-pipe-cleanup ()
+  ;; S-02: vtermrs--tramp-server-send-message must pass buffer-local port into make-network-process
+  (let ((captured-service nil))
+    (with-temp-buffer
+      (setq-local vtermrs--tramp-tunnel-port 45678)
+      (cl-letf (((symbol-function 'make-network-process)
+                 (lambda (&rest args)
+                   (setq captured-service (plist-get args :service))
+                   (let ((buf (plist-get args :buffer)))
+                     (with-current-buffer buf
+                       (insert "{\"type\":\"Ok\"}\n")))
+                   'fake-proc))
+                ((symbol-function 'process-send-string) (lambda (_p _s) nil))
+                ((symbol-function 'process-live-p) (lambda (_p) nil))
+                ((symbol-function 'delete-process) (lambda (_p) nil)))
+        (let ((resp (vtermrs--tramp-server-send-message '((type . "Ping")))))
+          (should (= captured-service 45678))
+          (should (equal (cdr (assoc 'type resp)) "Ok"))))))
+
+  ;; L-02: vtermrs--setup-async-channel must delete pipe if vtermrs--set-channel errors
+  (let ((deleted-pipes nil))
+    (with-temp-buffer
+      (setq-local vtermrs--term 'fake-term)
+      (cl-letf (((symbol-function 'vtermrs--async-channel-available-p) (lambda () t))
+                ((symbol-function 'make-pipe-process) (lambda (&rest _) 'fake-pipe))
+                ((symbol-function 'vtermrs--set-channel)
+                 (lambda (_t _p) (error "set-channel failed")))
+                ((symbol-function 'process-live-p) (lambda (p) (eq p 'fake-pipe)))
+                ((symbol-function 'delete-process) (lambda (p) (push p deleted-pipes))))
+        (should-not (vtermrs--setup-async-channel))
+        (should (equal deleted-pipes '(fake-pipe)))))))
+
+;;; 361. Codex audit R-01, S-09, P-06: virtual scrollback trim window math,
+;;;      server copy-mode overflow resync, and MouseModeChanged server event.
+(ert-deftest vtermrs-ref-codex-r01-s09-p06-scrollback-overflow-mouse ()
+  ;; R-01: trimming N lines advances start and decrements loaded count, preserving start+limit
+  (with-temp-buffer
+    (dotimes (i 20) (insert (format "line-%d\n" i)))
+    (setq-local vtermrs--sb-window-start 10)
+    (setq-local vtermrs--sb-window-limit 30)
+    (setq-local vtermrs-enable-virtual-scrollback nil)
+    (vtermrs--trim-old-lines 5)
+    (should (= vtermrs--sb-window-start 15))
+    (should (= vtermrs--sb-window-limit 25)))
+
+  ;; S-09 & P-06: >64 deferred frames sets overflow & triggers resize resync on copy-mode exit;
+  ;;              MouseModeChanged event toggles vtermrs--server-mouse-enabled.
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--last-size '(24 . 80))
+    (setq-local vtermrs-copy-mode t)
+    (setq-local vtermrs--server-deferred-frames nil)
+    (setq-local vtermrs--server-deferred-overflow nil)
+    (dotimes (_ 70)
+      (vtermrs--server-render-frame '((r . []) (full . :json-false)) nil))
+    (should (= (length vtermrs--server-deferred-frames) 64))
+    (should vtermrs--server-deferred-overflow)
+
+    ;; P-06: MouseModeChanged tracks multi-mode set (1000/1002/1003); disabling 1006 must not clobber 1000
+    (setq-local vtermrs--server-mouse-modes nil)
+    (vtermrs--server-render-frame
+     nil [((event_type . "MouseModeChanged") (mode . 1000) (enabled . t))
+          ((event_type . "MouseModeChanged") (mode . 1006) (enabled . t))])
+    (should vtermrs--server-mouse-enabled)
+    (vtermrs--server-render-frame
+     nil [((event_type . "MouseModeChanged") (mode . 1006) (enabled . :json-false))])
+    (should vtermrs--server-mouse-enabled)
+    (vtermrs--server-render-frame
+     nil [((event_type . "MouseModeChanged") (mode . 1000) (enabled . :json-false))])
+    (should-not vtermrs--server-mouse-enabled)))
+
+;;; 362. Codex audit S-04 & S-05: detached refuses silent local fallback on server create failure
+;;;      and refuses finalizing when server kill fails.
+(ert-deftest vtermrs-ref-codex-s04-s05-detached-server-safety ()
+  (require 'vtermrs-detached)
+  ;; S-04: server available but create fails -> user-error, no local process started
+  (let ((local-started nil))
+    (cl-letf (((symbol-function 'vtermrs-detached-initialize) (lambda () nil))
+              ((symbol-function 'vtermrs-detached--server-available-p) (lambda (_d) t))
+              ((symbol-function 'vtermrs-detached--server-create) (lambda (_c _d _l) nil))
+              ((symbol-function 'vtermrs-detached--start-local-process)
+               (lambda (_s) (setq local-started t))))
+      (should-error (vtermrs-detached-start-session "echo hi" 'shell-command "/tmp/") :type 'user-error)
+      (should-not local-started)))
+
+  ;; S-05: server kill failure -> user-error, session stays active
+  (let ((s (vtermrs-detached-session--create
+            :id "det-test-s05"
+            :command "sleep 60"
+            :working-directory "/tmp/"
+            :host "localhost"
+            :origin 'shell-command
+            :state 'active
+            :status 'unknown
+            :backend 'server
+            :server-session-id "srv-999")))
+    (cl-letf (((symbol-function 'vtermrs--session-server-running-p) (lambda () t))
+              ((symbol-function 'vtermrs--session-server-kill-session) (lambda (_id) nil)))
+      (should-error (vtermrs-detached-kill-session s) :type 'user-error)
+      (should (eq (vtermrs-detached-session-state s) 'active)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

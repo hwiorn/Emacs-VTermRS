@@ -858,9 +858,6 @@ mod imp {
         fn keyboard_unichar(&mut self, c: char, mods: Modifiers) {
             let mut inner = self.inner.lock();
             if mods.contains(Modifiers::CTRL) {
-                if mods.contains(Modifiers::ALT) {
-                    inner.output_buffer.push(0x1b);
-                }
                 let ctrl_byte = match c {
                     '@' | ' ' => Some(0x00),
                     'a'..='z' => Some((c as u8) - b'a' + 1),
@@ -874,6 +871,9 @@ mod imp {
                     _ => None,
                 };
                 if let Some(b) = ctrl_byte {
+                    if mods.contains(Modifiers::ALT) {
+                        inner.output_buffer.push(0x1b);
+                    }
                     inner.output_buffer.push(b);
                     return;
                 }

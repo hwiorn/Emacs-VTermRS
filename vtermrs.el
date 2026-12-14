@@ -1011,19 +1011,23 @@ OUTPUT is ignored; we just use this as a signal to render."
   "Set up async channel for event notification.
 Returns non-nil if successful."
   (when (vtermrs--async-channel-available-p)
-    (condition-case err
-        (let ((pipe (make-pipe-process
-                     :name "vtermrs-pipe"
-                     :buffer (current-buffer)
-                     :filter #'vtermrs--pipe-filter
-                     :noquery t)))
-          (vtermrs--set-channel vtermrs--term pipe)
-          (setq vtermrs--pipe-process pipe
-                vtermrs--use-channel t)
-          t)
-      (error
-       (message "vtermrs: async channel setup failed: %s" (error-message-string err))
-       nil))))
+    (let ((pipe nil))
+      (condition-case err
+          (progn
+            (setq pipe (make-pipe-process
+                        :name "vtermrs-pipe"
+                        :buffer (current-buffer)
+                        :filter #'vtermrs--pipe-filter
+                        :noquery t))
+            (vtermrs--set-channel vtermrs--term pipe)
+            (setq vtermrs--pipe-process pipe
+                  vtermrs--use-channel t)
+            t)
+        (error
+         (when (and pipe (process-live-p pipe))
+           (ignore-errors (delete-process pipe)))
+         (message "vtermrs: async channel setup failed: %s" (error-message-string err))
+         nil)))))
 
 ;;; ============================================================
 ;;; Frame Coalescing
@@ -1102,9 +1106,9 @@ Returns non-nil if successful."
                      (fboundp 'vtermrs--sync-scrollback-window))
             (vtermrs--sync-scrollback-window
              vtermrs--term
-             (max 0 (- vtermrs--sb-window-limit vtermrs--sb-window-start))
+             vtermrs--sb-window-limit
              vtermrs--sb-window-start
-             vtermrs--sb-window-limit))
+             (+ vtermrs--sb-window-start vtermrs--sb-window-limit)))
           ;; Keep viewport anchored at newly prepended lines only when user
           ;; is actually browsing the top of scrollback (never jump on input).
           (let ((win (get-buffer-window (current-buffer))))
@@ -1131,16 +1135,16 @@ Returns non-nil if successful."
           (remove-overlays del-start del-end 'vtermrs t)
           (delete-region del-start del-end)
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
-          (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n)))
+          (setq vtermrs--sb-window-limit (max 0 (- vtermrs--sb-window-limit n)))
           (when (and vtermrs-enable-virtual-scrollback
                      vtermrs--term
                      (> vtermrs--sb-window-limit 0)
                      (fboundp 'vtermrs--sync-scrollback-window))
             (vtermrs--sync-scrollback-window
              vtermrs--term
-             (max 0 (- vtermrs--sb-window-limit vtermrs--sb-window-start))
+             vtermrs--sb-window-limit
              vtermrs--sb-window-start
-             vtermrs--sb-window-limit)))))))
+             (+ vtermrs--sb-window-start vtermrs--sb-window-limit))))))))
 
 (defun vtermrs--setup-virtual-scrollback ()
   "Initialize virtual scrollback window tracking."
@@ -1347,7 +1351,10 @@ and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
             (vtermrs--write-input vtermrs--term input)
             (if (and (boundp 'vtermrs-enable-frame-coalescing)
                      (not vtermrs-enable-frame-coalescing))
-                (vtermrs--update vtermrs--term)
+                (progn
+                  (vtermrs--update vtermrs--term nil)
+                  (setq vtermrs--render-pending t)
+                  (vtermrs--do-render))
               ;; Flush terminal query replies (CPR/DA1 for htop/vim) immediately without
               ;; forcing a synchronous full redraw; coalesce rendering at 144fps.
               (vtermrs--update vtermrs--term nil)
@@ -1753,12 +1760,24 @@ before sending to prevent paste-escape injection."
     (setq-local cursor-type (if vtermrs--cursor-visible vtermrs--cursor-shape nil))
     (vtermrs--scroll-to-bottom)
     (cond
-     ((and vtermrs--server-mode vtermrs--server-deferred-frames
+     ((and vtermrs--server-mode
+           (or vtermrs--server-deferred-frames vtermrs--server-deferred-overflow)
            (buffer-live-p (current-buffer)))
-      (let ((pending (nreverse vtermrs--server-deferred-frames)))
-        (setq vtermrs--server-deferred-frames nil)
-        (dolist (frame pending)
-          (vtermrs--server-render-frame frame nil))))
+      (let ((overflow vtermrs--server-deferred-overflow)
+            (pending (nreverse vtermrs--server-deferred-frames)))
+        (setq vtermrs--server-deferred-frames nil
+              vtermrs--server-deferred-overflow nil)
+        (if overflow
+            (let* ((win (or (get-buffer-window (current-buffer) t) (selected-window)))
+                   (rows (or (car-safe vtermrs--last-size)
+                             (and (window-live-p win) (max (window-body-height win) 1))
+                             24))
+                   (cols (or (cdr-safe vtermrs--last-size)
+                             (and (window-live-p win) (max (window-body-width win) 2))
+                             80)))
+              (vtermrs--server-send-resize rows cols))
+          (dolist (frame pending)
+            (vtermrs--server-render-frame frame nil)))))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
       (vtermrs--do-render)))))
@@ -2053,27 +2072,33 @@ This is a TCP connection to localhost:port, not a Unix socket."
 (defun vtermrs--tramp-server-send-message (message)
   "Send MESSAGE to remote vtermrs server via SSH tunnel.
 Returns parsed JSON response or nil on error."
-  (unless vtermrs--tramp-tunnel-port
-    (error "SSH tunnel not established"))
-  (with-temp-buffer
-    (let ((proc (make-network-process
-                 :name "vtermrs-tramp-client"
-                 :buffer (current-buffer)
-                 :host "127.0.0.1"
-                 :service vtermrs--tramp-tunnel-port
-                 :family 'ipv4
-                 :coding 'utf-8-unix)))
-      (unwind-protect
-          (progn
-            (process-send-string proc (concat (json-encode message) "\n"))
-            (accept-process-output proc 5)
-            (goto-char (point-min))
-            (when (> (buffer-size) 0)
-              (condition-case nil
-                  (json-read)
-                (error nil))))
-        (when (process-live-p proc)
-          (delete-process proc))))))
+  (let ((port vtermrs--tramp-tunnel-port))
+    (unless port
+      (error "SSH tunnel not established"))
+    (with-temp-buffer
+      (let ((proc (make-network-process
+                   :name "vtermrs-tramp-client"
+                   :buffer (current-buffer)
+                   :host "127.0.0.1"
+                   :service port
+                   :family 'ipv4
+                   :coding 'utf-8-unix)))
+        (unwind-protect
+            (let ((deadline (+ (float-time) 5.0)))
+              (process-send-string proc (concat (json-encode message) "\n"))
+              (while (and (process-live-p proc)
+                          (< (float-time) deadline)
+                          (save-excursion
+                            (goto-char (point-min))
+                            (not (search-forward "\n" nil t))))
+                (accept-process-output proc 0.1))
+              (goto-char (point-min))
+              (when (> (buffer-size) 0)
+                (condition-case nil
+                    (json-read)
+                  (error nil))))
+          (when (process-live-p proc)
+            (delete-process proc)))))))
 
 ;;; ============================================================
 ;;; tmux Integration
@@ -2908,8 +2933,14 @@ continuation cells and normalizing empty cell strings to space."
 (defvar-local vtermrs--server-row-cache nil
   "Cache of rendered rows for diff-based updates.")
 
+(defvar-local vtermrs--server-mouse-modes nil
+  "Active DEC mouse tracking modes (1000/1002/1003) reported by server.")
+
 (defvar-local vtermrs--server-deferred-frames nil
   "Reverse-ordered queue of server frames received during `vtermrs-copy-mode'.")
+
+(defvar-local vtermrs--server-deferred-overflow nil
+  "Non-nil when incremental frames were evicted during `vtermrs-copy-mode'.")
 
 (defun vtermrs--server-render-frame (frame events)
   "Render FRAME data and process EVENTS from server.
@@ -2940,11 +2971,13 @@ for replay on exit while still applying non-buffer-mutating metadata."
                              (or (vectorp first-row)
                                  (and (listp first-row)
                                       (not (cdr (assoc 'i first-row))))))))
-              (setq vtermrs--server-deferred-frames nil))
+              (setq vtermrs--server-deferred-frames nil
+                    vtermrs--server-deferred-overflow nil))
             (push frame vtermrs--server-deferred-frames)
             ;; Cap deferred frames during copy-mode to prevent unbounded OOM under floods
             (when (> (length vtermrs--server-deferred-frames) 64)
-              (setcdr (nthcdr 63 vtermrs--server-deferred-frames) nil)))
+              (setcdr (nthcdr 63 vtermrs--server-deferred-frames) nil)
+              (setq vtermrs--server-deferred-overflow t)))
         (let* ((selected-win (let ((w (selected-window)))
                                (and (window-live-p w)
                                     (eq (window-buffer w) (current-buffer))
@@ -3059,7 +3092,25 @@ for replay on exit while still applying non-buffer-mutating metadata."
               ("DirectoryChanged"
                (vtermrs--handle-directory-changed (cdr (assoc 'path event))))
               ("ClipboardSet"
-               (vtermrs--handle-clipboard-set 'clipboard (cdr (assoc 'data event)))))))))))
+               (let* ((sel-raw (cdr (assoc 'selection event)))
+                      (sel (cond
+                            ((member sel-raw '("p" "primary")) 'primary)
+                            ((member sel-raw '("cp" "pc" "both")) 'both)
+                            ((member sel-raw '("c" "clipboard")) 'clipboard)
+                            (t (or (bound-and-true-p vtermrs-osc52-clipboard-selection)
+                                   'clipboard)))))
+                 (vtermrs--handle-clipboard-set sel (cdr (assoc 'data event)))))
+              ("MouseModeChanged"
+               (let* ((mode (cdr (assoc 'mode event)))
+                      (enabled (cdr (assoc 'enabled event)))
+                      (active (and enabled (not (eq enabled :json-false)))))
+                 (when (memq mode '(1000 1002 1003))
+                   (if active
+                       (cl-pushnew mode vtermrs--server-mouse-modes)
+                     (setq vtermrs--server-mouse-modes
+                           (delq mode vtermrs--server-mouse-modes)))
+                   (setq vtermrs--server-mouse-enabled
+                         (not (null vtermrs--server-mouse-modes)))))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
@@ -3510,15 +3561,16 @@ This bypasses server detection and always uses the Rust module directly."
            (width (max (window-body-width win) 1))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
-        (setq vtermrs--last-size new-size)
         (if (bound-and-true-p vtermrs--server-mode)
             (progn
               (when vtermrs--term
                 (vtermrs--set-size vtermrs--term height width))
-              (vtermrs--server-send-resize height width))
+              (vtermrs--server-send-resize height width)
+              (setq vtermrs--last-size new-size))
           (when (and vtermrs--process (process-live-p vtermrs--process))
             (set-process-window-size vtermrs--process height width)
             (vtermrs--set-size vtermrs--term height width)
+            (setq vtermrs--last-size new-size)
             (unless (bound-and-true-p vtermrs-copy-mode)
               (setq vtermrs--render-pending t)
               (vtermrs--do-render))))))))
@@ -3556,6 +3608,11 @@ METHOD should be one of: `normal', `row-diff', `char-diff'."
                                   '("normal" "row-diff" "char-diff")
                                   nil t))))
   (setq vtermrs-render-method method)
+  (when (and (derived-mode-p 'vtermrs-mode) vtermrs--term)
+    (when (fboundp 'vtermrs--invalidate)
+      (vtermrs--invalidate vtermrs--term))
+    (setq vtermrs--render-pending t)
+    (vtermrs--do-render))
   (message "vtermrs render method set to: %s" method))
 
 (defun vtermrs-set-frame-rate (fps)
@@ -3792,14 +3849,21 @@ Guards against non-string or oversized (>1MB) payloads."
   (when (and vtermrs-enable-osc52-clipboard
              (stringp data)
              (<= (length data) (* 1024 1024)))
-    (when (display-graphic-p)
-      (ignore-errors
-        (pcase selection
-          ('clipboard (gui-set-selection 'CLIPBOARD data))
-          ('primary (gui-set-selection 'PRIMARY data))
-          ('both
-           (gui-set-selection 'CLIPBOARD data)
-           (gui-set-selection 'PRIMARY data)))))
+    (let ((target (cond
+                   ((memq selection '(clipboard primary both)) selection)
+                   ((member selection '("p" "primary")) 'primary)
+                   ((member selection '("cp" "pc" "both")) 'both)
+                   ((member selection '("c" "clipboard")) 'clipboard)
+                   (t (or (bound-and-true-p vtermrs-osc52-clipboard-selection)
+                          'clipboard)))))
+      (when (display-graphic-p)
+        (ignore-errors
+          (pcase target
+            ('clipboard (gui-set-selection 'CLIPBOARD data))
+            ('primary (gui-set-selection 'PRIMARY data))
+            ('both
+             (gui-set-selection 'CLIPBOARD data)
+             (gui-set-selection 'PRIMARY data))))))
     (kill-new data)))
 
 (defun vtermrs--handle-clipboard-query (selection)

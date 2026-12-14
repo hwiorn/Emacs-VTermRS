@@ -598,7 +598,9 @@ Returns the created `vtermrs-detached-session' struct."
          (host (vtermrs-detached--host-for-directory dir))
          (use-server (vtermrs-detached--server-available-p dir))
          (server-sid (when use-server
-                       (vtermrs-detached--server-create command dir log-file)))
+                       (or (vtermrs-detached--server-create command dir log-file)
+                           (user-error
+                            "vtermrs-detached: Server session creation failed or timed out; refusing local fallback to avoid duplicate execution"))))
          (backend (if server-sid 'server 'local))
          (session (vtermrs-detached-session--create
                    :id id
@@ -848,10 +850,11 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (pcase (vtermrs-detached-session-backend session)
     ('server
      (when-let* ((sid (vtermrs-detached-session-server-session-id session)))
-       (when (and (fboundp 'vtermrs--session-server-running-p)
-                  (vtermrs--session-server-running-p)
-                  (fboundp 'vtermrs--session-server-kill-session))
-         (vtermrs--session-server-kill-session sid))))
+       (unless (and (fboundp 'vtermrs--session-server-running-p)
+                    (vtermrs--session-server-running-p)
+                    (fboundp 'vtermrs--session-server-kill-session)
+                    (vtermrs--session-server-kill-session sid))
+         (user-error "vtermrs-detached: Failed to kill server session %s" sid))))
     ('local
      (let ((proc (vtermrs-detached-session-process session)))
        (when (and (processp proc) (process-live-p proc))

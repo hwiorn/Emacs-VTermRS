@@ -21,6 +21,86 @@ mod imp {
 
     const INPUT_CHUNK_BYTES: usize = 32768;
     const HISTORY_FLUSH_THRESHOLD: usize = 512;
+    /// Generous internal staging buffer (> HISTORY_FLUSH_THRESHOLD) so WezTerm's
+    /// internal scrollback ring never saturates before `capture_scrollback_locked`
+    /// flushes lines into our unified `RingScrollback` (which enforces user max_scrollback).
+    const INTERNAL_SCROLLBACK_BUFFER: usize = 4096;
+    /// Split large bursts so at most this many newlines are fed before draining scrollback.
+    const MAX_NEWLINES_PER_CHUNK: usize = 256;
+
+    /// Returns true only when `data` may contain a terminal query sequence (DSR/CPR,
+    /// DA1/DA2/DA3, DECRQM, XTWINOPS, Kitty keyboard query, OSC color query, DCS query,
+    /// DECID, or ENQ) that causes WezTerm to asynchronously write a response to `output`.
+    /// Normal SGR color, cursor movement, erase, and title sequences return `false` so
+    /// `output_read()` never stalls for 50ms on the Emacs main thread.
+    fn may_trigger_terminal_query(data: &[u8]) -> bool {
+        let mut i = 0;
+        let len = data.len();
+        while i < len {
+            let b = data[i];
+            if b == 0x05 {
+                // ENQ
+                return true;
+            }
+            if b == 0x1b {
+                if i + 1 >= len {
+                    // Trailing ESC could be start of a split query sequence
+                    return true;
+                }
+                match data[i + 1] {
+                    b'[' => {
+                        // CSI: scan parameter/intermediate bytes until final byte 0x40..=0x7E
+                        let mut j = i + 2;
+                        while j < len && !(0x40..=0x7e).contains(&data[j]) {
+                            j += 1;
+                        }
+                        if j >= len {
+                            // Incomplete CSI at chunk boundary: be conservative
+                            return true;
+                        }
+                        if matches!(
+                            data[j],
+                            b'n' | b'c' | b't' | b'p' | b'u' | b'q' | b'x' | b'y'
+                        ) {
+                            return true;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    b']' => {
+                        // OSC: only queries containing '?' before BEL/ST trigger a reply
+                        let mut j = i + 2;
+                        while j < len {
+                            if data[j] == b'?' {
+                                return true;
+                            }
+                            if data[j] == 0x07 || data[j] == 0x9c {
+                                j += 1;
+                                break;
+                            }
+                            if data[j] == 0x1b && j + 1 < len && data[j + 1] == b'\\' {
+                                j += 2;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                    b'P' | b'Z' => {
+                        // DCS (XTGETTCAP/DECRQSS) or DECID
+                        return true;
+                    }
+                    _ => {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
 
     struct SharedWriterState {
         buf: std::collections::VecDeque<u8>,
@@ -455,20 +535,30 @@ mod imp {
         }
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
-            if data.contains(&0x1b) {
+            if may_trigger_terminal_query(data) {
                 self.pending_async_write = true;
             }
             let term_arc = self.terminal.clone();
             let mut terminal = term_arc.lock();
 
-            if data.len() <= INPUT_CHUNK_BYTES {
-                terminal.advance_bytes(data);
-                self.capture_scrollback_locked(&mut terminal);
-            } else {
-                for chunk in data.chunks(INPUT_CHUNK_BYTES) {
-                    terminal.advance_bytes(chunk);
-                    self.capture_scrollback_locked(&mut terminal);
+            let mut offset = 0;
+            while offset < data.len() {
+                let max_end = (offset + INPUT_CHUNK_BYTES).min(data.len());
+                let slice = &data[offset..max_end];
+                let mut nl_count = 0usize;
+                let mut end = max_end;
+                for (idx, &byte) in slice.iter().enumerate() {
+                    if byte == b'\n' {
+                        nl_count += 1;
+                        if nl_count >= MAX_NEWLINES_PER_CHUNK {
+                            end = offset + idx + 1;
+                            break;
+                        }
+                    }
                 }
+                terminal.advance_bytes(&data[offset..end]);
+                self.capture_scrollback_locked(&mut terminal);
+                offset = end;
             }
 
             // Detect partial dirty rows via wezterm SequenceNo (O(rows) integer compares)
@@ -756,10 +846,13 @@ mod imp {
         }
 
         fn set_max_scrollback(&mut self, max: usize) {
+            // Keep WezTerm's internal staging buffer large enough (> HISTORY_FLUSH_THRESHOLD)
+            // whenever scrollback is enabled so it never saturates before capture_scrollback_locked
+            // flushes lines into RingScrollback (which enforces the user's exact max_scrollback).
             let internal_cap = if max == 0 {
                 0
             } else {
-                max.min(HISTORY_FLUSH_THRESHOLD * 2)
+                INTERNAL_SCROLLBACK_BUFFER
             };
             self.config.0.write().scrollback_size = internal_cap;
             if internal_cap == 0 {
@@ -861,5 +954,59 @@ impl VtBackend for WeztermBackend {
     }
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+}
+
+#[cfg(all(test, feature = "backend-wezterm"))]
+mod tests {
+    use super::*;
+    use crate::event::{EventChannel, TermEvent};
+
+    #[test]
+    fn test_wezterm_b01_sgr_output_does_not_stall_output_read() {
+        let mut backend = WeztermBackend::new(24, 80).expect("wezterm backend");
+        backend
+            .process_input(b"\x1b[32mcolored text\x1b[0m\x1b[1;1H\x1b]2;title\x07")
+            .expect("process_input");
+        let start = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        let n = backend.output_read(&mut buf);
+        let elapsed = start.elapsed();
+        assert_eq!(n, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(25),
+            "output_read stalled for {:?} on non-query ANSI SGR output",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn test_wezterm_b02_large_burst_with_small_max_scrollback_no_saturation() {
+        let ch = EventChannel::new();
+        let mut backend = WeztermBackend::new(10, 80).expect("wezterm backend");
+        backend.set_event_sender(ch.sender());
+        backend.set_max_scrollback(200);
+
+        let mut payload = String::new();
+        for i in 0..1200 {
+            payload.push_str(&format!("line-{:04}\r\n", i));
+        }
+        backend
+            .process_input(payload.as_bytes())
+            .expect("process_input");
+
+        let mut pushed = 0usize;
+        for ev in ch.drain() {
+            match ev {
+                TermEvent::ScrollbackPush(_) => pushed += 1,
+                TermEvent::ScrollbackPushBatch(batch) => pushed += batch.len(),
+                _ => {}
+            }
+        }
+        assert!(
+            pushed >= 1150,
+            "expected >=1150 scrollback lines emitted without saturation, got {}",
+            pushed
+        );
     }
 }
