@@ -56,6 +56,7 @@ rkyv = { version = "0.8", features = ["bytecheck"] }
 
 # Scrollback cold-tier compression & SIMD byte scanning
 zstd = "0.13"
+flate2 = "1.1"
 memchr = "2"
 
 # Backend Options (Optional features)

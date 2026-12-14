@@ -92,6 +92,7 @@ fn init(env: &Env) -> Result<()> {
         }
         let handle_enum = unsafe { &*(term_ptr as *mut TermHandleEnum) };
 
+        let mut kitty_key_output: Vec<u8> = Vec::new();
         let has_key = nargs > 1 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[1]) };
         if has_key {
             let mut key_len: isize = 0;
@@ -149,6 +150,10 @@ fn init(env: &Env) -> Result<()> {
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
+                        } else if let Some(encoded) =
+                            encode_kitty_key(&key_str, modifiers, &term.kitty_keyboard_flags())
+                        {
+                            kitty_key_output = encoded;
                         } else {
                             let mut backend = term.backend.write();
                             process_key(&mut *backend, &key_str, modifiers);
@@ -165,6 +170,10 @@ fn init(env: &Env) -> Result<()> {
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
+                        } else if let Some(encoded) =
+                            encode_kitty_key(&key_str, modifiers, &term.kitty_keyboard_flags())
+                        {
+                            kitty_key_output = encoded;
                         } else {
                             let mut backend = term.backend.write();
                             process_key_generic(&mut *backend, &key_str, modifiers);
@@ -181,6 +190,10 @@ fn init(env: &Env) -> Result<()> {
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
+                        } else if let Some(encoded) =
+                            encode_kitty_key(&key_str, modifiers, &term.kitty_keyboard_flags())
+                        {
+                            kitty_key_output = encoded;
                         } else {
                             let mut backend = term.backend.write();
                             process_key_generic(&mut *backend, &key_str, modifiers);
@@ -197,6 +210,10 @@ fn init(env: &Env) -> Result<()> {
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
+                        } else if let Some(encoded) =
+                            encode_kitty_key(&key_str, modifiers, &term.kitty_keyboard_flags())
+                        {
+                            kitty_key_output = encoded;
                         } else {
                             let mut backend = term.backend.write();
                             process_key_generic(&mut *backend, &key_str, modifiers);
@@ -213,6 +230,10 @@ fn init(env: &Env) -> Result<()> {
                             term.event_channel
                                 .sender()
                                 .send(crate::event::TermEvent::ScrollbackClear);
+                        } else if let Some(encoded) =
+                            encode_kitty_key(&key_str, modifiers, &term.kitty_keyboard_flags())
+                        {
+                            kitty_key_output = encoded;
                         } else {
                             let mut backend = term.backend.write();
                             process_key_generic(&mut *backend, &key_str, modifiers);
@@ -228,7 +249,7 @@ fn init(env: &Env) -> Result<()> {
         let make_integer = env_ref.make_integer.unwrap();
 
         let mut buf = [0u8; 4096];
-        let mut output = Vec::new();
+        let mut output = kitty_key_output;
 
         match handle_enum {
             TermHandleEnum::Libvterm(handle) => {
@@ -558,6 +579,98 @@ fn get_vtermrs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
         .unwrap_or(default_bg);
 
     (fg, bg)
+}
+
+fn encode_kitty_key(
+    key: &str,
+    modifiers: Modifiers,
+    flags: &crate::osc_interceptor::KittyKeyboardFlags,
+) -> Option<Vec<u8>> {
+    if !flags.disambiguate_escape_codes && !flags.report_all_keys_as_escape_codes {
+        return None;
+    }
+
+    let mod_bits: u32 = (if modifiers.contains(Modifiers::SHIFT) {
+        1
+    } else {
+        0
+    }) | (if modifiers.contains(Modifiers::ALT) {
+        2
+    } else {
+        0
+    }) | (if modifiers.contains(Modifiers::CTRL) {
+        4
+    } else {
+        0
+    });
+    let report_all = flags.report_all_keys_as_escape_codes;
+
+    let format_csi_u = |codepoint: u32, effective_mod_bits: u32| -> Vec<u8> {
+        if effective_mod_bits > 0 {
+            format!("\x1b[{};{}u", codepoint, 1 + effective_mod_bits).into_bytes()
+        } else {
+            format!("\x1b[{}u", codepoint).into_bytes()
+        }
+    };
+
+    match key {
+        "<start_paste>" | "<end_paste>" | "<clear_scrollback>" | "<start>" | "<stop>" => None,
+        "<escape>" | "ESC" => Some(format_csi_u(27, mod_bits)),
+        "<tab>" | "TAB" => {
+            if mod_bits != 0 || report_all {
+                Some(format_csi_u(9, mod_bits))
+            } else {
+                None
+            }
+        }
+        "<backtab>" | "<iso-lefttab>" => Some(format_csi_u(9, mod_bits | 1)),
+        "<return>" | "RET" => {
+            if mod_bits != 0 || report_all {
+                Some(format_csi_u(13, mod_bits))
+            } else {
+                None
+            }
+        }
+        "<backspace>" | "DEL" | "backspace" => {
+            if mod_bits != 0 || report_all {
+                Some(format_csi_u(127, mod_bits))
+            } else {
+                None
+            }
+        }
+        "SPC" => {
+            if mod_bits != 0 || report_all {
+                Some(format_csi_u(32, mod_bits))
+            } else {
+                None
+            }
+        }
+        "<kp-enter>" => {
+            if mod_bits != 0 || report_all {
+                Some(format_csi_u(57414, mod_bits))
+            } else {
+                None
+            }
+        }
+        _ => {
+            let mut chars = key.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let has_ctrl_or_alt = (mod_bits & (2 | 4)) != 0;
+            if has_ctrl_or_alt || report_all {
+                let (base_c, effective_bits) = if c.is_ascii_uppercase() {
+                    (c.to_ascii_lowercase(), mod_bits | 1)
+                } else {
+                    (c, mod_bits)
+                };
+                Some(format_csi_u(base_c as u32, effective_bits))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn process_key(backend: &mut LibvtermBackend, key: &str, modifiers: Modifiers) {
@@ -1766,30 +1879,36 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             TermEvent::KittyImage(img) => {
                 use crate::image_storage::ImageSource;
                 let action_str = format!("{:?}", img.action);
-                let format_str = format!("{:?}", img.format);
 
-                let (source_type, source_data) = match &img.source {
-                    Some(ImageSource::TempFile(path)) => {
-                        ("temp-file".to_string(), path.to_string_lossy().to_string())
-                    }
-                    Some(ImageSource::LocalFile(path)) => {
-                        ("file".to_string(), path.to_string_lossy().to_string())
-                    }
-                    Some(ImageSource::Inline(data)) => {
-                        use base64_simd::STANDARD as BASE64;
-                        ("inline".to_string(), BASE64.encode_to_string(data))
-                    }
-                    None => {
-                        use base64_simd::STANDARD as BASE64;
-                        ("inline".to_string(), BASE64.encode_to_string(&img.data))
-                    }
-                    Some(ImageSource::SharedMemory { name, .. }) => {
-                        ("shm".to_string(), name.clone())
-                    }
-                    Some(ImageSource::Rejected { reason }) => {
-                        ("rejected".to_string(), reason.clone())
-                    }
-                };
+                let (format_str, source_type, source_data) =
+                    if let Some(converted) = prepare_kitty_image_payload(img) {
+                        converted
+                    } else {
+                        let format_str = format!("{:?}", img.format);
+                        let (source_type, source_data) = match &img.source {
+                            Some(ImageSource::TempFile(path)) => {
+                                ("temp-file".to_string(), path.to_string_lossy().to_string())
+                            }
+                            Some(ImageSource::LocalFile(path)) => {
+                                ("file".to_string(), path.to_string_lossy().to_string())
+                            }
+                            Some(ImageSource::Inline(data)) => {
+                                use base64_simd::STANDARD as BASE64;
+                                ("inline".to_string(), BASE64.encode_to_string(data))
+                            }
+                            None => {
+                                use base64_simd::STANDARD as BASE64;
+                                ("inline".to_string(), BASE64.encode_to_string(&img.data))
+                            }
+                            Some(ImageSource::SharedMemory { name, .. }) => {
+                                ("shm".to_string(), name.clone())
+                            }
+                            Some(ImageSource::Rejected { reason }) => {
+                                ("rejected".to_string(), reason.clone())
+                            }
+                        };
+                        (format_str, source_type, source_data)
+                    };
 
                 result_events.push(env.call(
                     "list",
@@ -3424,5 +3543,284 @@ fn flock_release(fd: i64) -> Result<bool> {
     {
         let _ = fd;
         Ok(false)
+    }
+}
+
+/// Convert Kitty `f=24` (RGB), `f=32` (RGBA), or `o=z` (zlib-compressed) payloads
+/// into an Emacs-displayable format (PPM for raw RGB/RGBA, raw PNG for compressed PNG).
+/// Returns `None` if no conversion is needed (e.g. uncompressed PNG or non-transmit action).
+fn prepare_kitty_image_payload(
+    img: &crate::osc_interceptor::KittyImage,
+) -> Option<(String, String, String)> {
+    use crate::image_storage::{ImageLimits, ImageSource};
+    use crate::osc_interceptor::{KittyCompression, KittyImageAction, KittyImageFormat};
+    use base64_simd::STANDARD as BASE64;
+    use std::io::Read;
+
+    if !matches!(
+        img.action,
+        KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay
+    ) {
+        return None;
+    }
+    if matches!(img.source, Some(ImageSource::Rejected { .. })) {
+        return None;
+    }
+
+    let needs_decompress = img.compression == KittyCompression::Zlib;
+    let needs_pixel_convert = matches!(
+        img.format,
+        KittyImageFormat::Rgb | KittyImageFormat::Rgba
+    );
+    if !needs_decompress && !needs_pixel_convert {
+        return None;
+    }
+
+    let max_bytes = ImageLimits::default().max_image_size;
+    let mut temp_file_to_cleanup = None;
+    let raw_bytes: Vec<u8> = match &img.source {
+        Some(src) => {
+            if let ImageSource::TempFile(path) = src {
+                temp_file_to_cleanup = Some(path.clone());
+            }
+            match src.read_data_with_limit(max_bytes) {
+                Ok(data) => data,
+                Err(e) => {
+                    if let Some(p) = temp_file_to_cleanup {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Some((
+                        format!("{:?}", img.format),
+                        "rejected".to_string(),
+                        format!("Failed to read Kitty image data: {}", e),
+                    ));
+                }
+            }
+        }
+        None => img.data.clone(),
+    };
+
+    if let Some(p) = temp_file_to_cleanup {
+        let _ = std::fs::remove_file(p);
+    }
+
+    let payload = if needs_decompress {
+        let decoder = flate2::read::ZlibDecoder::new(raw_bytes.as_slice());
+        let mut out = Vec::new();
+        let mut limited = decoder.take((max_bytes + 1) as u64);
+        if let Err(e) = limited.read_to_end(&mut out) {
+            return Some((
+                format!("{:?}", img.format),
+                "rejected".to_string(),
+                format!("Kitty zlib decompression failed: {}", e),
+            ));
+        }
+        if out.len() > max_bytes {
+            return Some((
+                format!("{:?}", img.format),
+                "rejected".to_string(),
+                format!(
+                    "Kitty zlib decompressed size exceeds limit ({} bytes)",
+                    max_bytes
+                ),
+            ));
+        }
+        out
+    } else {
+        raw_bytes
+    };
+
+    match img.format {
+        KittyImageFormat::Png => Some((
+            "Png".to_string(),
+            "inline".to_string(),
+            BASE64.encode_to_string(&payload),
+        )),
+        KittyImageFormat::Rgb => {
+            let w = img.width.unwrap_or(0) as usize;
+            let h = img.height.unwrap_or(0) as usize;
+            let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3)).unwrap_or(0);
+            if w == 0 || h == 0 || expected == 0 || payload.len() < expected {
+                return Some((
+                    "Rgb24".to_string(),
+                    "rejected".to_string(),
+                    format!(
+                        "Invalid Kitty RGB24 dimensions ({}x{}, {} bytes)",
+                        w,
+                        h,
+                        payload.len()
+                    ),
+                ));
+            }
+            let header = format!("P6\n{} {}\n255\n", w, h);
+            let mut ppm = Vec::with_capacity(header.len() + expected);
+            ppm.extend_from_slice(header.as_bytes());
+            ppm.extend_from_slice(&payload[..expected]);
+            Some((
+                "Rgb".to_string(),
+                "inline".to_string(),
+                BASE64.encode_to_string(&ppm),
+            ))
+        }
+        KittyImageFormat::Rgba => {
+            let w = img.width.unwrap_or(0) as usize;
+            let h = img.height.unwrap_or(0) as usize;
+            let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4)).unwrap_or(0);
+            if w == 0 || h == 0 || expected == 0 || payload.len() < expected {
+                return Some((
+                    "Rgba32".to_string(),
+                    "rejected".to_string(),
+                    format!(
+                        "Invalid Kitty RGBA32 dimensions ({}x{}, {} bytes)",
+                        w,
+                        h,
+                        payload.len()
+                    ),
+                ));
+            }
+            let header = format!("P6\n{} {}\n255\n", w, h);
+            let mut ppm = Vec::with_capacity(header.len() + w * h * 3);
+            ppm.extend_from_slice(header.as_bytes());
+            for px in payload[..expected].chunks_exact(4) {
+                let a = px[3] as u16;
+                ppm.push(((px[0] as u16 * a) / 255) as u8);
+                ppm.push(((px[1] as u16 * a) / 255) as u8);
+                ppm.push(((px[2] as u16 * a) / 255) as u8);
+            }
+            Some((
+                "Rgba".to_string(),
+                "inline".to_string(),
+                BASE64.encode_to_string(&ppm),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod protocol_unit_tests {
+    use super::*;
+    use crate::osc_interceptor::{
+        KittyCompression, KittyImage, KittyImageAction, KittyImageFormat, KittyKeyboardFlags,
+    };
+
+    #[test]
+    fn test_encode_kitty_key_disambiguate_and_report_all() {
+        let mut flags = KittyKeyboardFlags::default();
+        // Inactive -> None
+        assert_eq!(encode_kitty_key("ESC", Modifiers::empty(), &flags), None);
+        assert_eq!(encode_kitty_key("a", Modifiers::CTRL, &flags), None);
+
+        // Bit 1: disambiguate_escape_codes
+        flags.disambiguate_escape_codes = true;
+        assert_eq!(
+            encode_kitty_key("ESC", Modifiers::empty(), &flags),
+            Some(b"\x1b[27u".to_vec())
+        );
+        assert_eq!(
+            encode_kitty_key("a", Modifiers::CTRL, &flags),
+            Some(b"\x1b[97;5u".to_vec())
+        );
+        assert_eq!(
+            encode_kitty_key("A", Modifiers::CTRL | Modifiers::SHIFT, &flags),
+            Some(b"\x1b[97;6u".to_vec())
+        );
+        assert_eq!(
+            encode_kitty_key("RET", Modifiers::SHIFT, &flags),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        // Unmodified printable & RET stay legacy under bit 1 only
+        assert_eq!(encode_kitty_key("a", Modifiers::empty(), &flags), None);
+        assert_eq!(encode_kitty_key("RET", Modifiers::empty(), &flags), None);
+
+        // Bit 8: report_all_keys_as_escape_codes
+        flags.report_all_keys_as_escape_codes = true;
+        assert_eq!(
+            encode_kitty_key("a", Modifiers::empty(), &flags),
+            Some(b"\x1b[97u".to_vec())
+        );
+        assert_eq!(
+            encode_kitty_key("RET", Modifiers::empty(), &flags),
+            Some(b"\x1b[13u".to_vec())
+        );
+        assert_eq!(
+            encode_kitty_key("TAB", Modifiers::empty(), &flags),
+            Some(b"\x1b[9u".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_prepare_kitty_image_rgb24_rgba32_and_zlib() {
+        use base64_simd::STANDARD as BASE64;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let make_img = |action, format, compression, w, h, data| KittyImage {
+            action,
+            image_id: None,
+            image_number: None,
+            placement_id: None,
+            format,
+            transmission: crate::osc_interceptor::KittyTransmission::Direct,
+            compression,
+            width: Some(w),
+            height: Some(h),
+            x_offset: None,
+            y_offset: None,
+            data,
+            more_data: false,
+            source: None,
+            shm_size: None,
+            shm_offset: None,
+            frame_number: None,
+            base_frame: None,
+            frame_gap: None,
+            background_color: None,
+            compose_mode: None,
+            anim_state: None,
+            loop_count: None,
+            src_frame: None,
+            dst_frame: None,
+            compose_width: None,
+            compose_height: None,
+            src_x: None,
+            src_y: None,
+            dst_x: None,
+            dst_y: None,
+        };
+
+        // Uncompressed 2x1 RGB24 -> PPM
+        let img = make_img(
+            KittyImageAction::TransmitAndDisplay,
+            KittyImageFormat::Rgb,
+            KittyCompression::None,
+            2,
+            1,
+            vec![255, 0, 0, 0, 255, 0],
+        );
+        let (fmt, src_type, b64) = prepare_kitty_image_payload(&img).expect("rgb24 converted");
+        assert_eq!(fmt, "Rgb");
+        assert_eq!(src_type, "inline");
+        let decoded = BASE64.decode_to_vec(b64.as_bytes()).unwrap();
+        assert_eq!(decoded, b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00");
+
+        // Zlib-compressed 1x1 RGBA32 (50% alpha red) -> PPM
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[255, 0, 0, 128]).unwrap();
+        let compressed = enc.finish().unwrap();
+        let img2 = make_img(
+            KittyImageAction::Transmit,
+            KittyImageFormat::Rgba,
+            KittyCompression::Zlib,
+            1,
+            1,
+            compressed,
+        );
+        let (fmt2, src_type2, b642) =
+            prepare_kitty_image_payload(&img2).expect("zlib rgba32 converted");
+        assert_eq!(fmt2, "Rgba");
+        assert_eq!(src_type2, "inline");
+        let decoded2 = BASE64.decode_to_vec(b642.as_bytes()).unwrap();
+        assert_eq!(decoded2, b"P6\n1 1\n255\n\x80\x00\x00");
     }
 }
