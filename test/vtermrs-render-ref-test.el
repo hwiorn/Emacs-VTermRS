@@ -7642,5 +7642,107 @@ with foreground color and curly underline style preserved."
           (should (equal (upcase (or (plist-get face :foreground) "")) "#FF0000"))
           (should (plist-get face :underline)))))))
 
+;;; 356. FFI Boundary Safety: raw_update Non-User-Ptr / debug_row_cells OOB / new() Clamping
+(ert-deftest vtermrs-ref-ffi-boundary-safety-no-crash ()
+  "Ref test: Invalid FFI arguments to raw_update, debug-row-cells, set-mouse-mode, and new never crash."
+  ;; H4: non-user-ptr arg0 or non-string arg1 to vtermrs--update signals clean Lisp error (no SIGSEGV)
+  (should-error (vtermrs--update nil "a"))
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 0 -5 10 nil nil nil nil nil)))
+        (should-error (vtermrs--update term 12345))
+        ;; M6: debug-row-cells negative / 65535 returns nil safely without u16+1 overflow
+        (should (null (vtermrs--debug-row-cells term -1)))
+        (should (null (vtermrs--debug-row-cells term 65535)))
+        ;; M6: set-mouse-mode out-of-range returns nil safely
+        (should (null (vtermrs--set-mouse-mode term -1 t)))
+        (should (null (vtermrs--set-mouse-mode term 70000 t)))))))
+
+;;; 357. TRAMP Tunnel Ownership Transfer & Cleanup Detach Order
+(ert-deftest vtermrs-ref-tramp-tunnel-transfer-and-cleanup-detach-order ()
+  "Ref test: vtermrs--tramp-mode-create transfers tunnel vars across buffers and vtermrs--cleanup detaches BEFORE closing server."
+  ;; H7: tunnel port/proc transferred from caller buffer to target buffer
+  (with-temp-buffer
+    (setq vtermrs--tramp-tunnel-port 43210
+          vtermrs--tramp-tunnel-process 'dummy-tunnel)
+    (let ((connected-port nil)
+          (target-buf nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vtermrs--tramp-get-host) (lambda () "example.org"))
+                    ((symbol-function 'vtermrs--tramp-connect)
+                     (lambda (_sid) (setq connected-port vtermrs--tramp-tunnel-port)))
+                    ((symbol-function 'switch-to-buffer) #'ignore))
+            (setq target-buf (vtermrs--tramp-mode-create "sess-99"))
+            (should (= connected-port 43210))
+            (should (null vtermrs--tramp-tunnel-port))
+            (with-current-buffer target-buf
+              (should (= vtermrs--tramp-tunnel-port 43210))
+              (should (eq vtermrs--tramp-tunnel-process 'dummy-tunnel))))
+        (when (buffer-live-p target-buf)
+          (let ((kill-buffer-hook nil))
+            (kill-buffer target-buf))))))
+
+  ;; H8: vtermrs--cleanup detaches BEFORE stopping tunnel/server process
+  (with-temp-buffer
+    (let ((order nil))
+      (setq vtermrs-enable-session-management t
+            vtermrs--session-id "sess-clean"
+            vtermrs--server-process nil)
+      (cl-letf (((symbol-function 'vtermrs--detach-session)
+                 (lambda (_id) (push 'detach order)))
+                ((symbol-function 'vtermrs--tramp-stop-tunnel)
+                 (lambda () (push 'stop-tunnel order))))
+        (vtermrs--cleanup)
+        (should (equal (nreverse order) '(detach stop-tunnel)))))))
+
+;;; 358. Server Copy-Mode Deferred Frame Cap & Icon Name Percent Escape
+(ert-deftest vtermrs-ref-server-deferred-frame-cap-and-icon-name-escape ()
+  "Ref test: Server deferred frames during copy-mode are capped at 64, and OSC 1 escapes %."
+  (with-temp-buffer
+    (let ((vtermrs-copy-mode t)
+          (vtermrs--server-deferred-frames nil))
+      (dotimes (i 100)
+        (vtermrs--server-render-frame `((full . :json-false) (nr . 1) (nc . 10) (r . [])) nil))
+      (should (<= (length vtermrs--server-deferred-frames) 64)))
+    (vtermrs--handle-icon-name-changed "100% done\x07")
+    (should (equal frame-title-format "100%% done"))))
+
+;;; 359. Server Mouse SGR 1006 Mapping & TRAMP Connect-Error Tunnel Preservation
+(ert-deftest vtermrs-ref-server-mouse-sgr1006-and-tramp-error-tunnel-cleanup ()
+  "Ref test: Server-mode SGR 1006 maps buttons 1..7 -> 0,1,2,64..67, and TRAMP connect failure preserves caller tunnel for cleanup."
+  ;; 1. SGR 1006 button/wheel mapping in server mode
+  (with-temp-buffer
+    (let ((sent nil)
+          (dummy-proc (start-process "vtermrs-mouse-dummy" nil "sleep" "5")))
+      (unwind-protect
+          (progn
+            (setq vtermrs--server-mode t
+                  vtermrs--server-process dummy-proc
+                  vtermrs--server-mouse-enabled t)
+            (cl-letf (((symbol-function 'vtermrs--server-send-input)
+                       (lambda (seq) (push seq sent))))
+              ;; Left press (1 -> 0), Middle release (2 -> 1, m), WheelUp (4 -> 64), WheelDown (5 -> 65)
+              (vtermrs--send-mouse-raw 1 0 2 4 nil nil nil)
+              (vtermrs--send-mouse-raw 2 1 2 4 nil nil nil)
+              (vtermrs--send-mouse-raw 4 0 2 4 nil nil nil)
+              (vtermrs--send-mouse-raw 5 0 2 4 nil nil nil)
+              (should (equal (nreverse sent)
+                             '("\e[<0;5;3M" "\e[<1;5;3m" "\e[<64;5;3M" "\e[<65;5;3M")))))
+        (when (process-live-p dummy-proc) (delete-process dummy-proc)))))
+
+  ;; 2. TRAMP connect error leaves tunnel vars on caller buffer so unwind-protect stops it
+  (with-temp-buffer
+    (setq vtermrs--tramp-tunnel-port 44444
+          vtermrs--tramp-tunnel-process 'dummy-tunnel)
+    (cl-letf (((symbol-function 'vtermrs--tramp-get-host) (lambda () "fail.example"))
+              ((symbol-function 'vtermrs--tramp-connect)
+               (lambda (_sid) (error "connect failed"))))
+      (should-error (vtermrs--tramp-mode-create "sess-err"))
+      (should (= vtermrs--tramp-tunnel-port 44444))
+      (should (eq vtermrs--tramp-tunnel-process 'dummy-tunnel)))
+    (when-let* ((b (get-buffer "*vtermrs-remote:sess-err@fail.example*")))
+      (let ((kill-buffer-hook nil))
+        (kill-buffer b)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

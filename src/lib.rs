@@ -79,16 +79,23 @@ fn init(env: &Env) -> Result<()> {
         args: *mut emacs_value,
         _data: *mut c_void,
     ) -> emacs_value {
+        if nargs < 1 || args.is_null() {
+            return std::ptr::null_mut();
+        }
         let env_ref = unsafe { &*env };
         let args_slice = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
-
         let term_ptr = unsafe { (env_ref.get_user_ptr.unwrap())(env, args_slice[0]) };
+        if term_ptr.is_null()
+            || unsafe { (env_ref.non_local_exit_check.unwrap())(env) } != 0
+        {
+            return std::ptr::null_mut();
+        }
         let handle_enum = unsafe { &*(term_ptr as *mut TermHandleEnum) };
 
         let has_key = nargs > 1 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[1]) };
         if has_key {
             let mut key_len: isize = 0;
-            unsafe {
+            let len_ok = unsafe {
                 (env_ref.copy_string_contents.unwrap())(
                     env,
                     args_slice[1],
@@ -96,10 +103,15 @@ fn init(env: &Env) -> Result<()> {
                     &mut key_len,
                 )
             };
+            if !len_ok
+                || unsafe { (env_ref.non_local_exit_check.unwrap())(env) } != 0
+            {
+                return std::ptr::null_mut();
+            }
 
             if key_len > 1 {
                 let mut key_buf = vec![0u8; key_len as usize];
-                unsafe {
+                let copy_ok = unsafe {
                     (env_ref.copy_string_contents.unwrap())(
                         env,
                         args_slice[1],
@@ -107,6 +119,12 @@ fn init(env: &Env) -> Result<()> {
                         &mut key_len,
                     )
                 };
+                if !copy_ok
+                    || key_len <= 1
+                    || unsafe { (env_ref.non_local_exit_check.unwrap())(env) } != 0
+                {
+                    return std::ptr::null_mut();
+                }
                 let key_str = String::from_utf8_lossy(&key_buf[..key_len as usize - 1]);
 
                 let mut modifiers = Modifiers::empty();
@@ -361,8 +379,8 @@ fn new<'a>(
     _ignore_blink_cursor: Value<'a>,
     _set_bold_highbright: Value<'a>,
 ) -> Result<Value<'a>> {
-    let rows = rows as u16;
-    let cols = cols as u16;
+    let rows = rows.clamp(1, 500) as u16;
+    let cols = cols.clamp(1, 1000) as u16;
     let max_scrollback = max_scrollback.max(0) as usize;
 
     // Call vtermrs--effective-backend to get the validated backend
@@ -2267,36 +2285,40 @@ fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
 fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let Some(row_u16) = u16::try_from(row).ok().filter(|&r| r < u16::MAX) else {
+        return env.intern("nil");
+    };
+    let end_u16 = row_u16 + 1;
 
     let cells = match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
-            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+            backend.get_screen_rows_batch(row_u16, end_u16)
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
-            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+            backend.get_screen_rows_batch(row_u16, end_u16)
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
-            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+            backend.get_screen_rows_batch(row_u16, end_u16)
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
-            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+            backend.get_screen_rows_batch(row_u16, end_u16)
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
-            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+            backend.get_screen_rows_batch(row_u16, end_u16)
         }
     };
 
@@ -2369,18 +2391,17 @@ fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Val
     let spans_vec: Vec<Value> = frame
         .spans
         .iter()
-        .map(|(start, end, face_str)| {
+        .map(|(start, end, face_str)| -> Result<Value> {
             env.call(
                 "vector",
                 [
-                    (*start as i64).into_lisp(env).unwrap(),
-                    (*end as i64).into_lisp(env).unwrap(),
-                    face_str.as_str().into_lisp(env).unwrap(),
+                    (*start as i64).into_lisp(env)?,
+                    (*end as i64).into_lisp(env)?,
+                    face_str.as_str().into_lisp(env)?,
                 ],
             )
-            .unwrap()
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let spans = env.call("vector", &spans_vec)?;
 
     let cursor = env.call(
@@ -2404,6 +2425,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
+    let mut scrollback_popped = 0i64;
     let mut scrollback_cleared = false;
     let mut alt_screen_change: Option<bool> = None;
 
@@ -2420,9 +2442,19 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
+            crate::event::TermEvent::ScrollbackPop => {
+                if term.scrollback.write().pop_newest().is_some() {
+                    if scrollback_count > 0 {
+                        scrollback_count -= 1;
+                    } else {
+                        scrollback_popped += 1;
+                    }
+                }
+            }
             crate::event::TermEvent::ScrollbackClear => {
                 term.scrollback.write().clear();
                 scrollback_count = 0;
+                scrollback_popped = 0;
                 scrollback_cleared = true;
             }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
@@ -2437,7 +2469,8 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let pmax: i64 = env.call("point-max", [])?.into_rust()?;
         pmin == pmax
     };
-    let needs_render = backend.is_invalidated() || scrollback_cleared || buffer_empty;
+    let needs_render =
+        backend.is_invalidated() || scrollback_cleared || scrollback_popped > 0 || buffer_empty;
 
     if needs_render {
         let damage = if buffer_empty {
@@ -2450,6 +2483,16 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             backend.get_damage()
         };
         let mut renderer = term.renderer.lock();
+
+        if scrollback_cleared {
+            renderer.clear_scrollback();
+            renderer.clear_row_cache();
+        }
+        if scrollback_popped > 0 {
+            for _ in 0..scrollback_popped {
+                renderer.mark_scrollback_popped();
+            }
+        }
 
         if let Some(active) = alt_screen_change {
             if renderer.set_alt_screen(active, height) {
@@ -2514,6 +2557,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
+    let mut scrollback_popped = 0i64;
     let mut scrollback_cleared = false;
     let mut alt_screen_change: Option<bool> = None;
 
@@ -2530,9 +2574,19 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
+            crate::event::TermEvent::ScrollbackPop => {
+                if term.scrollback.write().pop_newest().is_some() {
+                    if scrollback_count > 0 {
+                        scrollback_count -= 1;
+                    } else {
+                        scrollback_popped += 1;
+                    }
+                }
+            }
             crate::event::TermEvent::ScrollbackClear => {
                 term.scrollback.write().clear();
                 scrollback_count = 0;
+                scrollback_popped = 0;
                 scrollback_cleared = true;
             }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
@@ -2547,7 +2601,8 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let pmax: i64 = env.call("point-max", [])?.into_rust()?;
         pmin == pmax
     };
-    let needs_render = backend.is_invalidated() || scrollback_cleared || buffer_empty;
+    let needs_render =
+        backend.is_invalidated() || scrollback_cleared || scrollback_popped > 0 || buffer_empty;
 
     if needs_render {
         let damage = if buffer_empty {
@@ -2560,6 +2615,16 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             backend.get_damage()
         };
         let mut renderer = term.renderer.lock();
+
+        if scrollback_cleared {
+            renderer.clear_scrollback();
+            renderer.clear_row_cache();
+        }
+        if scrollback_popped > 0 {
+            for _ in 0..scrollback_popped {
+                renderer.mark_scrollback_popped();
+            }
+        }
 
         if let Some(active) = alt_screen_change {
             if renderer.set_alt_screen(active, height) {
@@ -2732,8 +2797,23 @@ fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
             (raw_env as *const u8).add(open_channel_offset) as *const Option<OpenChannelFn>;
 
         if let Some(open_channel_fn) = *fn_ptr {
-            let value_ptr = &process as *const Value<'_> as *const u8;
-            let process_raw = *((value_ptr.add(8)) as *const emacs_value);
+            if std::mem::size_of::<Value<'_>>() != 2 * ptr_size {
+                return Ok(-1);
+            }
+            // `emacs::Value` stores `(raw: emacs_value, env: &Env)` in unspecified repr(Rust)
+            // order. Identify the `&Env` word dynamically and fail safely if layout changes.
+            let words = std::slice::from_raw_parts(
+                &process as *const Value<'_> as *const usize,
+                2,
+            );
+            let env_ref_addr = env as *const Env as usize;
+            let process_raw = if words[0] == env_ref_addr || words[0] == raw_env as usize {
+                words[1] as emacs_value
+            } else if words[1] == env_ref_addr || words[1] == raw_env as usize {
+                words[0] as emacs_value
+            } else {
+                return Ok(-1);
+            };
 
             let non_local_exit_clear_index = 5;
             let non_local_exit_clear_offset = ptr_size * non_local_exit_clear_index;
@@ -2948,31 +3028,34 @@ fn set_mouse_mode<'a>(
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
     let enabled = enabled.is_not_nil();
+    let Ok(mode_u16) = u16::try_from(mode) else {
+        return env.intern("nil");
+    };
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
             let term = handle.read();
-            term.set_mouse_mode(mode as u16, enabled);
+            term.set_mouse_mode(mode_u16, enabled);
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let term = handle.read();
-            term.set_mouse_mode(mode as u16, enabled);
+            term.set_mouse_mode(mode_u16, enabled);
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
-            term.set_mouse_mode(mode as u16, enabled);
+            term.set_mouse_mode(mode_u16, enabled);
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
-            term.set_mouse_mode(mode as u16, enabled);
+            term.set_mouse_mode(mode_u16, enabled);
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
-            term.set_mouse_mode(mode as u16, enabled);
+            term.set_mouse_mode(mode_u16, enabled);
         }
     }
 

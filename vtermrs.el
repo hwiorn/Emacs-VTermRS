@@ -319,21 +319,24 @@ If module is not found, prompt user to download or compile it."
 (defun vtermrs--find-server-binary (&optional remote)
   "Find vtermrs server binary.
 If REMOTE is non-nil, search on the remote host via TRAMP."
-  (let* ((binary-name (vtermrs--server-binary-name))
-         (search-paths (list
-                        (expand-file-name binary-name vtermrs-server-install-dir)
-                        (expand-file-name (concat ".local/bin/" binary-name) "~")
-                        (expand-file-name (concat ".config/bin/" binary-name) "~")
-                        (expand-file-name (concat "bin/" binary-name) "~"))))
+  (let ((binary-name (vtermrs--server-binary-name)))
     (if remote
-        ;; Search on remote host
-        (let ((tramp-prefix (file-remote-p default-directory)))
-          (cl-find-if (lambda (path)
-                        (file-exists-p (concat tramp-prefix path)))
-                      search-paths))
+        ;; Search on remote host using remote `~` (never expand `~` locally!)
+        (let* ((tramp-prefix (file-remote-p default-directory))
+               (remote-candidates
+                (list (concat tramp-prefix "~/.local/bin/" binary-name)
+                      (concat tramp-prefix "~/.config/bin/" binary-name)
+                      (concat tramp-prefix "~/bin/" binary-name)
+                      (concat tramp-prefix "/usr/local/bin/" binary-name))))
+          (cl-find-if #'file-exists-p remote-candidates))
       ;; Search locally, also check PATH
-      (or (cl-find-if #'file-exists-p search-paths)
-          (executable-find "vtermrs")))))
+      (let ((search-paths (list
+                           (expand-file-name binary-name vtermrs-server-install-dir)
+                           (expand-file-name (concat ".local/bin/" binary-name) "~")
+                           (expand-file-name (concat ".config/bin/" binary-name) "~")
+                           (expand-file-name (concat "bin/" binary-name) "~"))))
+        (or (cl-find-if #'file-exists-p search-paths)
+            (executable-find "vtermrs"))))))
 
 (defun vtermrs--remote-system-info ()
   "Get system info from remote host via TRAMP.
@@ -1808,7 +1811,10 @@ With prefix ARG, keep the region without copying."
 (defun vtermrs--process-running-p ()
   "Check if the shell process is actively running a command.
 Returns nil if just idle at prompt."
-  (when (and vtermrs--process (process-live-p vtermrs--process))
+  (when (or (and vtermrs--process (process-live-p vtermrs--process))
+            (and vtermrs--server-mode
+                 vtermrs--server-process
+                 (process-live-p vtermrs--server-process)))
     ;; Use shell integration markers if available
     (or vtermrs--command-start-marker
         ;; Fallback: assume running if recent activity
@@ -2002,20 +2008,25 @@ Returns the local port number on success, nil on failure."
   (when (vtermrs--tramp-remote-p)
     (let* ((host (vtermrs--tramp-get-host))
            (user (vtermrs--tramp-get-user))
-           (method (vtermrs--tramp-get-method))
+           (port (when (fboundp 'tramp-dissect-file-name)
+                   (ignore-errors
+                     (tramp-file-name-port (tramp-dissect-file-name default-directory)))))
            (local-port (vtermrs--tramp-find-free-port))
            (remote-socket (vtermrs--tramp-remote-socket-path)))
       (when local-port
         (let* ((ssh-target (if user (format "%s@%s" user host) host))
-               (ssh-args (list "-N" "-L"
-                               (format "%d:%s" local-port remote-socket)
-                               ssh-target))
+               (ssh-args (append (when (and port (not (string-empty-p (format "%s" port))))
+                                   (list "-p" (format "%s" port)))
+                                 (list "-N" "-L"
+                                       (format "%d:%s" local-port remote-socket)
+                                       ssh-target)))
                (proc (apply #'start-process
                             "vtermrs-ssh-tunnel"
                             nil
                             "ssh"
                             ssh-args)))
           (when (process-live-p proc)
+            (set-process-query-on-exit-flag proc nil)
             ;; Wait a bit for tunnel to establish
             (sleep-for 0.5)
             (if (process-live-p proc)
@@ -2477,26 +2488,31 @@ Otherwise, fall back to Direct mode if `vtermrs-tramp-fallback-to-direct' is non
 (defun vtermrs--tramp-with-session (&optional session-name)
   "Start vtermrs connected to remote server via SSH tunnel.
 SESSION-NAME optionally specifies which session to attach to."
-  (let ((local-port (vtermrs--tramp-start-tunnel)))
+  (let ((local-port (vtermrs--tramp-start-tunnel))
+        (transferred nil))
     (unless local-port
       (error "Failed to establish SSH tunnel to remote vtermrs server"))
-    ;; List remote sessions
-    (let* ((sessions (vtermrs--tramp-list-sessions))
-           (session-id (or session-name
-                          (and sessions
-                               (eq vtermrs-auto-reattach 'last)
-                               (plist-get (car sessions) :id))
-                          (and sessions
-                               (eq vtermrs-auto-reattach 'ask)
-                               (let ((choice (completing-read "Remote session (empty for new): "
-                                                              (mapcar (lambda (s) (plist-get s :id))
-                                                                     sessions)
-                                                              nil nil nil nil "")))
-                                 (if (string-empty-p choice) nil choice)))
-                          ;; Create new session on remote server
-                          (vtermrs--tramp-create-session))))
-      (when session-id
-        (vtermrs--tramp-mode-create session-id)))))
+    (unwind-protect
+        (let* ((sessions (vtermrs--tramp-list-sessions))
+               (session-id (or session-name
+                               (and sessions
+                                    (eq vtermrs-auto-reattach 'last)
+                                    (plist-get (car sessions) :id))
+                               (and sessions
+                                    (eq vtermrs-auto-reattach 'ask)
+                                    (let ((choice (completing-read "Remote session (empty for new): "
+                                                                   (mapcar (lambda (s) (plist-get s :id))
+                                                                           sessions)
+                                                                   nil nil nil nil "")))
+                                      (if (string-empty-p choice) nil choice)))
+                               ;; Create new session on remote server
+                               (vtermrs--tramp-create-session))))
+          (when session-id
+            (prog1 (vtermrs--tramp-mode-create session-id)
+              (setq transferred t))))
+      ;; Stop tunnel if user cancelled (C-g) or session creation failed
+      (unless transferred
+        (vtermrs--tramp-stop-tunnel)))))
 
 (defun vtermrs--tramp-list-sessions ()
   "List sessions on remote vtermrs server."
@@ -2548,6 +2564,9 @@ SESSION-NAME optionally specifies which session to attach to."
 (defun vtermrs--tramp-mode-create (session-id)
   "Create a TRAMP Server mode terminal buffer connected to remote SESSION-ID."
   (let* ((host (vtermrs--tramp-get-host))
+         ;; Capture buffer-local tunnel state from caller buffer BEFORE switching to `buf'
+         (tunnel-port vtermrs--tramp-tunnel-port)
+         (tunnel-proc vtermrs--tramp-tunnel-process)
          (buf-name (format "*vtermrs-remote:%s@%s*" session-id host))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
@@ -2555,11 +2574,15 @@ SESSION-NAME optionally specifies which session to attach to."
       (setq vtermrs--server-mode t)
       (setq vtermrs--session-id session-id)
       (setq vtermrs--term nil)
-      ;; Store tunnel info
-      (setq vtermrs--tramp-tunnel-port vtermrs--tramp-tunnel-port)
-      (setq vtermrs--tramp-tunnel-process vtermrs--tramp-tunnel-process)
-      ;; Connect to remote server via tunnel
+      ;; Store transferred tunnel info
+      (setq vtermrs--tramp-tunnel-port tunnel-port)
+      (setq vtermrs--tramp-tunnel-process tunnel-proc)
+      ;; Connect to remote server via tunnel; if this errors, caller still owns
+      ;; the tunnel so its unwind-protect cleanly stops it.
       (vtermrs--tramp-connect session-id))
+    ;; Transfer ownership out of caller buffer only AFTER connect succeeds
+    (setq vtermrs--tramp-tunnel-port nil
+          vtermrs--tramp-tunnel-process nil)
     (switch-to-buffer buf)
     buf))
 
@@ -2918,7 +2941,10 @@ for replay on exit while still applying non-buffer-mutating metadata."
                                  (and (listp first-row)
                                       (not (cdr (assoc 'i first-row))))))))
               (setq vtermrs--server-deferred-frames nil))
-            (push frame vtermrs--server-deferred-frames))
+            (push frame vtermrs--server-deferred-frames)
+            ;; Cap deferred frames during copy-mode to prevent unbounded OOM under floods
+            (when (> (length vtermrs--server-deferred-frames) 64)
+              (setcdr (nthcdr 63 vtermrs--server-deferred-frames) nil)))
         (let* ((selected-win (let ((w (selected-window)))
                                (and (window-live-p w)
                                     (eq (window-buffer w) (current-buffer))
@@ -3269,6 +3295,10 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
     (ignore-errors (set-cursor-color vtermrs--saved-cursor-color))
     (setq vtermrs--saved-cursor-color nil))
   
+  ;; Detach session BEFORE tearing down server socket / SSH tunnel
+  (when (and vtermrs-enable-session-management vtermrs--session-id)
+    (ignore-errors (vtermrs--detach-session vtermrs--session-id)))
+
   ;; Always close any live server socket connection to prevent FD/thread leaks
   (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
     (delete-process vtermrs--server-process)
@@ -3278,36 +3308,32 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   (when (fboundp 'vtermrs--tramp-stop-tunnel)
     (vtermrs--tramp-stop-tunnel))
 
-  (cond
-   ;; Session management mode: detach instead of kill
-   ((and vtermrs-enable-session-management vtermrs--session-id)
-    (vtermrs--detach-session vtermrs--session-id)
-    (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
-      (delete-process vtermrs--pipe-process)))
-   
-   ;; Direct mode: kill processes
-   (t
-    (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
-      (delete-process vtermrs--pipe-process))
+  (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
+    (delete-process vtermrs--pipe-process))
+
+  (unless (and vtermrs-enable-session-management vtermrs--session-id)
     (when (and vtermrs--process (process-live-p vtermrs--process))
-      (delete-process vtermrs--process)))))
+      (delete-process vtermrs--process))))
 
 (defun vtermrs--cleanup-temp-images ()
   "Clean up temporary image files stored in vtermrs--kitty-images."
   (when (and (hash-table-p vtermrs--kitty-images)
              (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
-    (maphash
-     (lambda (_id stored)
-       (let ((path (cond
-                    ((and (consp stored) (eq (car stored) 'file)) (cdr stored))
-                    ((stringp stored) stored)
-                    (t nil))))
-         (when (and (stringp path)
-                    (not (string-match-p "\0" path))
-                    (file-exists-p path)
-                    (string-prefix-p (temporary-file-directory) path))
-           (ignore-errors (delete-file path)))))
-     vtermrs--kitty-images)
+    (let ((tmp-root (file-name-as-directory
+                     (expand-file-name (temporary-file-directory)))))
+      (maphash
+       (lambda (_id stored)
+         (let* ((path (cond
+                       ((and (consp stored) (eq (car stored) 'file)) (cdr stored))
+                       ((stringp stored) stored)
+                       (t nil)))
+                (expanded (when (and (stringp path) (not (string-match-p "\0" path)))
+                            (expand-file-name path))))
+           (when (and expanded
+                      (file-exists-p expanded)
+                      (string-prefix-p tmp-root expanded))
+             (ignore-errors (delete-file expanded)))))
+       vtermrs--kitty-images))
     (clrhash vtermrs--kitty-images)))
 
 (defun vtermrs--sentinel (process event)
@@ -3449,7 +3475,7 @@ This bypasses server detection and always uses the Rust module directly."
            ;; iutf8 is for UTF-8 input handling (not available on BSD).
            (stty-iutf8 (if (eq system-type 'berkeley-unix) "" "iutf8"))
            (shell-command (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
-                                  stty-iutf8 height width shell)))
+                                  stty-iutf8 height width (shell-quote-argument shell))))
       (message "vtermrs: Creating terminal %dx%d (Direct mode)" width height)
       (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term
@@ -3890,8 +3916,11 @@ TRAMP remote prefix on `default-directory'."
 
 (defun vtermrs--handle-icon-name-changed (name)
   "Handle icon name change to NAME."
-  (when name
-    (setq-local frame-title-format name)))
+  (when (stringp name)
+    (let ((clean (replace-regexp-in-string
+                  "%" "%%"
+                  (replace-regexp-in-string "[\x00-\x1f\x7f]+" "" name))))
+      (setq-local frame-title-format clean))))
 
 (defun vtermrs--handle-window-title-changed (title)
   "Handle window title change to TITLE (OSC 2).
@@ -4332,9 +4361,20 @@ WIDTH and HEIGHT are dimensions, ID is image id."
              (table (vtermrs--ensure-kitty-images)))
         (pcase action
           ("Transmit"
-           (cond
-            (data (puthash (or id 0) (cons 'data data) table))
-            (file-path (puthash (or id 0) (cons 'file file-path) table))))
+           (let* ((key (or id 0))
+                  (old (gethash key table))
+                  (old-path (when (and (consp old) (eq (car old) 'file)) (cdr old)))
+                  (tmp-root (file-name-as-directory
+                             (expand-file-name (temporary-file-directory)))))
+             (when (and (stringp old-path)
+                        (not (equal old-path file-path))
+                        (not (string-match-p "\0" old-path))
+                        (file-exists-p old-path)
+                        (string-prefix-p tmp-root (expand-file-name old-path)))
+               (ignore-errors (delete-file old-path)))
+             (cond
+              (data (puthash key (cons 'data data) table))
+              (file-path (puthash key (cons 'file file-path) table)))))
           ("TransmitAndDisplay"
            (when (or data file-path)
              (vtermrs--kitty-display-image data file-path max-w max-h id t)))
@@ -4393,12 +4433,16 @@ If STORE-P is non-nil, store the image data in the hash table."
 ;;; Mouse Support
 ;;; ============================================================
 
+(defvar-local vtermrs--server-mouse-enabled nil
+  "Non-nil when mouse tracking is active for a Server-mode vtermrs buffer.")
+
 (defun vtermrs-mouse-enabled-p ()
   "Return non-nil if mouse tracking is enabled in the current buffer."
-  (and vtermrs--term
-       (not vtermrs-copy-mode)
-       (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
-         (and mode (not (null mode))))))
+  (and (not vtermrs-copy-mode)
+       (or (and vtermrs--term
+                (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
+                  (and mode (not (null mode)))))
+           (and vtermrs--server-mode vtermrs--server-mouse-enabled))))
 
 (defun vtermrs--mouse-motion-enabled-p ()
   "Return non-nil if button-event (1002) or any-event (1003) motion tracking is active."
@@ -4438,16 +4482,40 @@ If STORE-P is non-nil, store the image data in the hash table."
 
 (defun vtermrs--send-mouse-raw (button-num event-type row col shift meta ctrl)
   "Encode and transmit a single mouse event to the active terminal process."
-  (when (and vtermrs--term vtermrs--process
-             (or (not (processp vtermrs--process))
-                 (process-live-p vtermrs--process))
-             (vtermrs-mouse-enabled-p))
+  (cond
+   ((and vtermrs--term vtermrs--process
+         (or (not (processp vtermrs--process))
+             (process-live-p vtermrs--process))
+         (vtermrs-mouse-enabled-p))
     (let ((encoded (vtermrs--encode-mouse-event
                     vtermrs--term
                     button-num event-type row col
                     shift meta ctrl)))
       (when (and encoded (> (length encoded) 0))
-        (process-send-string vtermrs--process encoded)))))
+        (process-send-string vtermrs--process encoded))))
+   ((and vtermrs--server-mode vtermrs--server-process
+         (process-live-p vtermrs--server-process)
+         vtermrs--server-mouse-enabled
+         (fboundp 'vtermrs--server-send-input))
+    ;; Encode SGR 1006 mouse sequence for server-mode TUI applications.
+    ;; Map vtermrs--mouse-button-num (1=L, 2=M, 3=R, 4..7=wheel) to SGR codes (0,1,2,64..67).
+    (let* ((sgr-btn (pcase button-num
+                      (1 0)
+                      (2 1)
+                      (3 2)
+                      (4 64)
+                      (5 65)
+                      (6 66)
+                      (7 67)
+                      (_ 0)))
+           (cb (+ sgr-btn
+                  (if (= event-type 2) 32 0)
+                  (if shift 4 0)
+                  (if meta 8 0)
+                  (if ctrl 16 0)))
+           (suffix (if (= event-type 1) "m" "M"))
+           (seq (format "\e[<%d;%d;%d%s" cb (1+ (max 0 col)) (1+ (max 0 row)) suffix)))
+      (vtermrs--server-send-input seq)))))
 
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."
@@ -4509,7 +4577,9 @@ If STORE-P is non-nil, store the image data in the hash table."
                 (setq last-row row last-col col)
                 (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))))
            ((mouse-event-p ev)
-            (let* ((mods (event-modifiers ev))
+            (let* ((ev-btn (event-basic-type ev))
+                   (ev-btn-num (vtermrs--mouse-button-num ev-btn))
+                   (mods (event-modifiers ev))
                    (pos (if (and (memq 'drag mods) (consp (event-end ev)))
                             (event-end ev)
                           (event-start ev)))
@@ -4518,10 +4588,18 @@ If STORE-P is non-nil, store the image data in the hash table."
                             (car col-row) last-col))
                    (row (if (and (consp col-row) (integerp (cdr col-row)))
                             (cdr col-row) last-row)))
-              (when (or (/= row last-row) (/= col last-col))
-                (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))
-              (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl)
-              (setq done t)))
+              (cond
+               ;; Wheel scroll during drag: forward wheel without aborting drag
+               ((vtermrs--mouse-wheel-p ev-btn)
+                (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl))
+               ;; Matching button release/click/drag ends the drag
+               ((and (eq ev-btn-num button-num) (not (memq 'down mods)))
+                (when (or (/= row last-row) (/= col last-col))
+                  (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))
+                (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl)
+                (setq done t))
+               ;; Other button down/up during drag: ignore without killing active drag
+               (t nil))))
            (t
             ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
             (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl)
