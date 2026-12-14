@@ -1781,60 +1781,10 @@ impl Server {
         publish_lock: Arc<parking_lot::Mutex<()>>,
     ) {
         let sessions = Arc::clone(&self.sessions);
-
-        // On Windows ConPTY, `pty_reader.read()` stays blocked even after the
-        // child exits until `pty_master` (`ClosePseudoConsole`) is dropped.
-        // Move `child` into a dedicated waiter thread calling blocking `child.wait()`
-        // (`WaitForSingleObject`) so exit code 259 and errors are handled accurately
-        // without polling (R31-M01), and drop `pty_master` outside all locks (R30-H01).
-        // `Kill` retains `session.child_killer` to terminate the child at any time.
         #[cfg(windows)]
-        {
-            let child_opt = {
-                let mut sl = sessions.write();
-                sl.get_mut(&session_id).and_then(|s| s.child.take())
-            };
-            if let Some(mut child) = child_opt {
-                let waiter_sessions = Arc::clone(&sessions);
-                let waiter_session_id = session_id.clone();
-                if let Err(e) = thread::Builder::new()
-                    .name("vtermrs-win-child-waiter".to_string())
-                    .spawn(move || {
-                        let code = child.wait().ok().map(|status| status.exit_code() as i32);
-                        if let Some(c) = code {
-                            let mut sl = waiter_sessions.write();
-                            if let Some(s) = sl.get_mut(&waiter_session_id) {
-                                if s.exit_code.is_none() {
-                                    s.exit_code = Some(c);
-                                }
-                            }
-                        }
-                        // Allow ConPTY to flush final output bytes, then take and drop
-                        // `pty_master` OUTSIDE `sessions.write()` so `ClosePseudoConsole`
-                        // never deadlocks with `pty_reader`'s `sessions.read()` (R30-H01).
-                        thread::sleep(Duration::from_millis(50));
-                        let master_to_drop = {
-                            let mut sl = waiter_sessions.write();
-                            sl.get_mut(&waiter_session_id)
-                                .and_then(|s| s.pty_master.take())
-                        };
-                        drop(master_to_drop);
-                    })
-                {
-                    eprintln!(
-                        "[vtermrs] Failed to spawn Windows child waiter for {}: {}",
-                        session_id, e
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let master_to_drop = {
-                        let mut sl = sessions.write();
-                        sl.get_mut(&session_id).and_then(|s| s.pty_master.take())
-                    };
-                    drop(master_to_drop);
-                }
-            }
-        }
+        let win_waiter_sessions = Arc::clone(&sessions);
+        #[cfg(windows)]
+        let win_waiter_session_id = session_id.clone();
 
         thread::spawn(move || {
             let mut pty_reader = pty_reader;
@@ -2480,6 +2430,63 @@ impl Server {
                 }
             }
         });
+
+        // Spawn the Windows ConPTY child waiter AFTER the PTY reader thread is
+        // already running so any fallback `ClosePseudoConsole` drain cannot
+        // deadlock on a full output pipe (R32-H02). `child` is moved into the
+        // waiter thread (`child.wait()` handles exit code 259 accurately without
+        // polling, R31-M01); on spawn failure, `child_killer` terminates the
+        // child and `pty_master` is dropped outside all locks (R32-H01, R30-H01).
+        #[cfg(windows)]
+        {
+            let child_opt = {
+                let mut sl = win_waiter_sessions.write();
+                sl.get_mut(&win_waiter_session_id)
+                    .and_then(|s| s.child.take())
+            };
+            if let Some(mut child) = child_opt {
+                let waiter_sessions = Arc::clone(&win_waiter_sessions);
+                let waiter_session_id = win_waiter_session_id.clone();
+                if let Err(e) = thread::Builder::new()
+                    .name("vtermrs-win-child-waiter".to_string())
+                    .spawn(move || {
+                        let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                        if let Some(c) = code {
+                            let mut sl = waiter_sessions.write();
+                            if let Some(s) = sl.get_mut(&waiter_session_id) {
+                                if s.exit_code.is_none() {
+                                    s.exit_code = Some(c);
+                                }
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                        let master_to_drop = {
+                            let mut sl = waiter_sessions.write();
+                            sl.get_mut(&waiter_session_id)
+                                .and_then(|s| s.pty_master.take())
+                        };
+                        drop(master_to_drop);
+                    })
+                {
+                    eprintln!(
+                        "[vtermrs] Failed to spawn Windows child waiter for {}: {}",
+                        win_waiter_session_id, e
+                    );
+                    let (killer_opt, master_to_drop) = {
+                        let mut sl = win_waiter_sessions.write();
+                        if let Some(s) = sl.get_mut(&win_waiter_session_id) {
+                            (s.child_killer.take(), s.pty_master.take())
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    if let Some(mut killer) = killer_opt {
+                        let _ = killer.kill();
+                    }
+                    drop(master_to_drop);
+                }
+            }
+        }
     }
 
     fn cleanup_dead_sessions(&self) {
