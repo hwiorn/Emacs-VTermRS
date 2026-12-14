@@ -2541,10 +2541,6 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
-        if resync_needed {
-            renderer.set_alt_screen(backend.is_alt_screen(), height);
-            renderer.clear_row_cache();
-        }
         if scrollback_popped > 0 {
             for _ in 0..scrollback_popped {
                 renderer.mark_scrollback_popped();
@@ -2555,6 +2551,18 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             if renderer.set_alt_screen(active, height) {
                 renderer.clear_row_cache();
             }
+        }
+
+        // Apply resync AFTER queued alt_screen_change so live backend state is never
+        // overwritten by a stale pre-overflow event (H6), and clear shared scrollback
+        // if a ScrollbackClear was dropped on channel overflow (H5).
+        if term.event_channel.take_scrollback_clear_dropped() {
+            term.scrollback.write().clear();
+            renderer.clear_scrollback();
+        }
+        if resync_needed {
+            renderer.set_alt_screen(backend.is_alt_screen(), height);
+            renderer.clear_row_cache();
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {
@@ -2681,10 +2689,6 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
-        if resync_needed {
-            renderer.set_alt_screen(backend.is_alt_screen(), height);
-            renderer.clear_row_cache();
-        }
         if scrollback_popped > 0 {
             for _ in 0..scrollback_popped {
                 renderer.mark_scrollback_popped();
@@ -2695,6 +2699,18 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             if renderer.set_alt_screen(active, height) {
                 renderer.clear_row_cache();
             }
+        }
+
+        // Apply resync AFTER queued alt_screen_change so live backend state is never
+        // overwritten by a stale pre-overflow event (H6), and clear shared scrollback
+        // if a ScrollbackClear was dropped on channel overflow (H5).
+        if term.event_channel.take_scrollback_clear_dropped() {
+            term.scrollback.write().clear();
+            renderer.clear_scrollback();
+        }
+        if resync_needed {
+            renderer.set_alt_screen(backend.is_alt_screen(), height);
+            renderer.clear_row_cache();
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {
