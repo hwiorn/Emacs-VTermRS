@@ -726,7 +726,8 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
                      (let ((sock (or (vtermrs-detached-session-server-socket s) cur-socket "")))
                        (puthash sock (cons s (gethash sock by-socket)) by-socket))))
                  vtermrs-detached--sessions)
-        (when (> (hash-table-count by-socket) 0)
+        (if (= (hash-table-count by-socket) 0)
+            (vtermrs-detached--stop-poll-timer)
           (maphash
            (lambda (sock sessions-for-sock)
              (let ((effective-sock (unless (string-empty-p sock) sock)))

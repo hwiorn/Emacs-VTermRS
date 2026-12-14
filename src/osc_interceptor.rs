@@ -733,6 +733,8 @@ pub struct OscInterceptor {
     bracketed_paste: bool,
     /// DEC Mode 1 (DECCKM): application cursor keys (`\eOA` vs `\e[A`).
     application_cursor_keys: bool,
+    /// Set when stateful parser completes an OSC 1337 ClearScrollback (even split across chunks).
+    clear_scrollback_seen: bool,
     /// Active OSC 7501 Program Status reports in oldest-to-newest update order
     /// (matches Emacs `vtermrs--program-status-map` eviction & reattach order).
     program_statuses: Vec<(Option<String>, ProgramStatus)>,
@@ -776,6 +778,7 @@ impl OscInterceptor {
             focus_events: false,
             bracketed_paste: false,
             application_cursor_keys: false,
+            clear_scrollback_seen: false,
             program_statuses: Vec::new(),
         }
     }
@@ -2987,6 +2990,7 @@ impl OscInterceptor {
         }
 
         if payload.starts_with("ClearScrollback") {
+            self.clear_scrollback_seen = true;
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::ScrollbackClear);
                 return true;
@@ -4087,6 +4091,10 @@ impl OscInterceptor {
         self.kitty_image_meta.clear();
         self.active_kitty_chunk_id = None;
         self.application_cursor_keys = false;
+    }
+
+    pub fn take_clear_scrollback_seen(&mut self) -> bool {
+        std::mem::replace(&mut self.clear_scrollback_seen, false)
     }
 
     pub fn set_mouse_mode(&mut self, mode: u16, enable: bool) {

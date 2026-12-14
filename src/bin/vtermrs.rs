@@ -2414,6 +2414,15 @@ impl Server {
                                     if overflow > 0 {
                                         let to_drop = overflow.min(replay.len());
                                         replay.drain(..to_drop);
+                                        // Advance past up to 3 leading UTF-8 continuation bytes
+                                        // so replayed output never starts mid-codepoint.
+                                        let mut cont = 0;
+                                        while cont < 3
+                                            && replay.front().is_some_and(|&b| (b & 0xC0) == 0x80)
+                                        {
+                                            replay.pop_front();
+                                            cont += 1;
+                                        }
                                     }
                                     replay.extend(slice.iter().copied());
                                 }
@@ -4683,16 +4692,33 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
         }
 
         if poll_fds[1].revents & libc::POLLIN != 0 {
-            match stream.read(&mut read_buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf, &mut input_tracker)
-                    {
-                        return Ok(());
+            let mut saw_eof_or_err = false;
+            // Drain all available bytes before handling POLLHUP so >8KB trailing
+            // server output is never lost when POLLIN and POLLHUP arrive together.
+            loop {
+                match stream.read(&mut read_buf) {
+                    Ok(0) => {
+                        saw_eof_or_err = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if process_cli_server_bytes(
+                            &read_buf[..n],
+                            &mut line_buf,
+                            &mut input_tracker,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        saw_eof_or_err = true;
+                        break;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
+            }
+            if saw_eof_or_err {
+                break;
             }
         }
 
@@ -4731,6 +4757,61 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                 }
 
                 if should_detach {
+                    // Wait up to 200ms while still draining server ACKs/retries and
+                    // write_queue so preceding input (including PTY_BUSY retries) settles
+                    // before sending Detach.
+                    let settle_deadline = std::time::Instant::now() + Duration::from_millis(200);
+                    while (input_tracker.has_pending() || !write_queue.is_empty())
+                        && std::time::Instant::now() < settle_deadline
+                    {
+                        while let Some((orig_seq, retry_data)) = input_tracker.take_ready_retry() {
+                            let new_seq = input_tracker.register_retry(orig_seq, retry_data.clone());
+                            let _ = enqueue_cli_message(
+                                &mut stream,
+                                &mut write_queue,
+                                &ClientMessage::Input {
+                                    session_id: session_id_owned.clone(),
+                                    data: retry_data,
+                                    seq: Some(new_seq),
+                                },
+                            );
+                        }
+                        if !write_queue.is_empty()
+                            && flush_cli_write_queue(&mut stream, &mut write_queue).is_err()
+                        {
+                            break;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: stream.as_raw_fd(),
+                            events: libc::POLLIN
+                                | if write_queue.is_empty() {
+                                    0
+                                } else {
+                                    libc::POLLOUT
+                                },
+                            revents: 0,
+                        };
+                        let prc = unsafe { libc::poll(&mut pfd, 1, 10) };
+                        if prc > 0 && (pfd.revents & libc::POLLIN != 0) {
+                            loop {
+                                match stream.read(&mut read_buf) {
+                                    Ok(0) => break,
+                                    Ok(rn) => {
+                                        if process_cli_server_bytes(
+                                            &read_buf[..rn],
+                                            &mut line_buf,
+                                            &mut input_tracker,
+                                        ) {
+                                            return Ok(());
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+
                     let mut stdout = std::io::stdout();
                     let _ = stdout.write_all(
                         format!(
@@ -4748,8 +4829,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                             session_id: session_id_owned.clone(),
                         },
                     );
-                    // Drain any preceding input + Detach message within a 200ms budget
-                    // before closing the CLI socket so queued input is not discarded.
+                    // Drain Detach message within a 200ms budget before closing.
                     let deadline = std::time::Instant::now() + Duration::from_millis(200);
                     while !write_queue.is_empty() && std::time::Instant::now() < deadline {
                         if flush_cli_write_queue(&mut stream, &mut write_queue).is_err() {
@@ -5165,14 +5245,25 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                         }
                     }
                     if should_detach {
-                        // Wait briefly (up to 200ms) for any in-flight input ACKs before
-                        // sending Detach so preceding keystrokes are not lost.
+                        // Wait briefly (up to 200ms) for any in-flight input ACKs while
+                        // still pumping due PTY_BUSY retries on this sender thread.
                         let ack_deadline =
                             std::time::Instant::now() + Duration::from_millis(200);
                         while tracker_sender.lock().has_pending()
                             && std::time::Instant::now() < ack_deadline
                         {
-                            thread::sleep(Duration::from_millis(5));
+                            while let Some((orig_seq, retry_data)) = {
+                                let mut tr = tracker_sender.lock();
+                                tr.take_ready_retry()
+                                    .map(|(os, d)| (tr.register_retry(os, d.clone()), d))
+                            } {
+                                if !send_input_chunk(orig_seq, retry_data) {
+                                    break;
+                                }
+                            }
+                            if tracker_sender.lock().has_pending() {
+                                thread::sleep(Duration::from_millis(5));
+                            }
                         }
                         let mut stdout = std::io::stdout();
                         let _ = stdout.write_all(

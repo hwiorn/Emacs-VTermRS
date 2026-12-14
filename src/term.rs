@@ -113,7 +113,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                     } else if tail.starts_with(b"\x1b\\") {
                         after_prefix + 2
                     } else {
-                        after_prefix
+                        // Incomplete OSC 1337 prefix without terminator: let stateful
+                        // OscInterceptor buffer it until the terminator arrives.
+                        break;
                     }
                 } else {
                     pos + CSI_3J.len()
@@ -151,14 +153,25 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     fn write_input_chunk(&self, data: &[u8]) -> Result<()> {
-        let filtered = self.interceptor.lock().process(data);
+        let (filtered, osc_cleared) = {
+            let mut interceptor = self.interceptor.lock();
+            let filtered = interceptor.process(data);
+            let cleared = interceptor.take_clear_scrollback_seen();
+            (filtered, cleared)
+        };
         if filtered.is_empty() {
+            if osc_cleared {
+                self.backend.write().clear_scrollback();
+            }
             return Ok(());
         }
 
         // Fast-path: pure ASCII / escape sequences need no NFC normalization or allocation.
         if filtered.is_ascii() {
             self.backend.write().process_input(&filtered)?;
+            if osc_cleared {
+                self.backend.write().clear_scrollback();
+            }
             return Ok(());
         }
 
