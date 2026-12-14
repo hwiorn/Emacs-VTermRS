@@ -4304,6 +4304,27 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                     );
                     return Ok(());
                 }
+            } else if n < 0 {
+                let kind = std::io::Error::last_os_error().kind();
+                if kind != std::io::ErrorKind::Interrupted
+                    && kind != std::io::ErrorKind::WouldBlock
+                {
+                    if pending_ctrl_b {
+                        pending_ctrl_b = false;
+                        let trailing = vec![0x02];
+                        let seq = input_tracker.register_sent(trailing.clone());
+                        let _ = enqueue_cli_message(
+                            &mut stream,
+                            &mut write_queue,
+                            &ClientMessage::Input {
+                                session_id: session_id_owned.clone(),
+                                data: trailing,
+                                seq: Some(seq),
+                            },
+                        );
+                    }
+                    stdin_closed = true;
+                }
             } else {
                 if pending_ctrl_b {
                     pending_ctrl_b = false;
