@@ -339,22 +339,16 @@ If REMOTE is non-nil, search on the remote host via TRAMP."
             (executable-find "vtermrs"))))))
 
 (defun vtermrs--remote-system-info ()
-  "Get system info from remote host via TRAMP.
+  "Get system info from remote host via TRAMP using `process-file' directly
+in the remote `default-directory' (avoiding double-SSH) (R19-H05).
 Returns (OS . ARCH) or nil if detection fails."
   (when (vtermrs--tramp-remote-p)
-    (let* ((host (vtermrs--tramp-get-host))
-           (user (vtermrs--tramp-get-user))
-           (ssh-target (when host
-                         (if user (format "%s@%s" user host) host)))
-           (ssh-prefix (if ssh-target
-                           (concat "ssh " (shell-quote-argument ssh-target) " ")
-                         ""))
-           (uname-s (string-trim
-                     (shell-command-to-string
-                      (format "TERM=dumb %suname -s 2>/dev/null" ssh-prefix))))
-           (uname-m (string-trim
-                     (shell-command-to-string
-                      (format "TERM=dumb %suname -m 2>/dev/null" ssh-prefix))))
+    (let* ((uname-s (with-temp-buffer
+                      (when (zerop (process-file "uname" nil t nil "-s"))
+                        (string-trim (buffer-string)))))
+           (uname-m (with-temp-buffer
+                      (when (zerop (process-file "uname" nil t nil "-m"))
+                        (string-trim (buffer-string)))))
            (os (pcase uname-s
                  ("Darwin" "macos")
                  ("Linux" "linux")
@@ -396,8 +390,8 @@ Otherwise, install locally."
   (let* ((remote (or remote-dir (vtermrs--tramp-remote-p)))
          (install-dir (cond
                        (remote-dir remote-dir)
-                       (remote (concat (file-remote-p default-directory)
-                                       (expand-file-name ".local/bin" "~")))
+                       (remote (expand-file-name "~/.local/bin"
+                                                 (file-remote-p default-directory)))
                        (t vtermrs-server-install-dir)))
          (binary-name (vtermrs--server-binary-name))
          (dest (expand-file-name binary-name install-dir))
@@ -415,37 +409,28 @@ Otherwise, install locally."
        (message "vtermrs: Server installation failed: %s" (error-message-string err))))))
 
 (defun vtermrs--install-server-remote (url dest)
-  "Install server binary on remote host.
+  "Install server binary on remote host via TRAMP `process-file' (no double-SSH) (R19-H05).
 Downloads URL to DEST using curl or wget on the remote host."
-  (let* ((tramp-prefix (file-remote-p dest))
+  (let* ((default-directory (or (file-remote-p dest) default-directory))
          (local-path (file-remote-p dest 'localname))
-         (dir (file-name-directory local-path))
-         (host (vtermrs--tramp-get-host))
-         (user (vtermrs--tramp-get-user))
-         (ssh-target (if user (format "%s@%s" user host) host)))
+         (dir (file-name-directory local-path)))
     ;; Create directory
     (make-directory (file-name-directory dest) t)
-    ;; Download using curl or wget
-    (let* ((remote-cmd (format "mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s"
-                               (shell-quote-argument dir)
-                               (shell-quote-argument local-path)
-                               (shell-quote-argument url)
-                               (shell-quote-argument local-path)))
-           (cmd (format "ssh %s %s"
-                        (shell-quote-argument ssh-target)
-                        (shell-quote-argument remote-cmd)))
-           (result (shell-command-to-string cmd)))
+    ;; Download using curl directly on remote host via TRAMP process-file
+    (let ((remote-cmd (format "mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s"
+                              (shell-quote-argument dir)
+                              (shell-quote-argument local-path)
+                              (shell-quote-argument url)
+                              (shell-quote-argument local-path))))
+      (process-file "sh" nil nil nil "-c" remote-cmd)
       (if (file-exists-p dest)
           (message "vtermrs: Server installed to %s" dest)
         ;; Try wget if curl failed
-        (let* ((remote-cmd2 (format "wget -q -O %s %s && chmod +x %s"
-                                    (shell-quote-argument local-path)
-                                    (shell-quote-argument url)
-                                    (shell-quote-argument local-path)))
-               (cmd2 (format "ssh %s %s"
-                             (shell-quote-argument ssh-target)
-                             (shell-quote-argument remote-cmd2))))
-          (shell-command-to-string cmd2)
+        (let ((remote-cmd2 (format "wget -q -O %s %s && chmod +x %s"
+                                   (shell-quote-argument local-path)
+                                   (shell-quote-argument url)
+                                   (shell-quote-argument local-path))))
+          (process-file "sh" nil nil nil "-c" remote-cmd2)
           (if (file-exists-p dest)
               (message "vtermrs: Server installed to %s" dest)
             (error "Failed to download server binary")))))))
@@ -488,14 +473,11 @@ Downloads and installs the server if not found."
             (setq binary (vtermrs--find-server-binary t)))
         (error "vtermrs server not available on %s" host)))
     (when binary
-      ;; Start server on remote host (strip TRAMP prefix before passing to remote ssh)
+      ;; Start server directly on remote host via TRAMP process-file (no double-SSH) (R19-H05)
       (let* ((local-bin (if (file-remote-p binary) (file-local-name binary) binary))
-             (remote-cmd (format "nohup %s -d >/dev/null 2>&1 &"
-                                 (shell-quote-argument local-bin)))
-             (cmd (format "ssh %s %s"
-                          (shell-quote-argument ssh-target)
-                          (shell-quote-argument remote-cmd))))
-        (shell-command cmd)
+             (remote-cmd (format "nohup %s -d </dev/null >/dev/null 2>&1 &"
+                                 (shell-quote-argument local-bin))))
+        (process-file "sh" nil nil nil "-c" remote-cmd)
         (sleep-for 1)
         (if (vtermrs--tramp-check-remote-server)
             (message "vtermrs: Server started on %s" host)
@@ -3511,17 +3493,54 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
     (when (and vtermrs--process (process-live-p vtermrs--process))
       (delete-process vtermrs--process))))
 
+(defcustom vtermrs-max-image-cache-bytes (* 128 1024 1024)
+  "Maximum total bytes of cached images (owned temp files + Kitty inline store)
+retained per vtermrs buffer before FIFO eviction (R19-H02)."
+  :type 'integer
+  :group 'vtermrs)
+
 (defvar-local vtermrs--owned-temp-images nil
-  "Hash table of Rust-owned temporary image file paths for this buffer (R17-H01).")
+  "Hash table of Rust-owned temporary image file paths -> byte size for this buffer (R17-H01, R19-H02).")
+
+(defvar-local vtermrs--owned-temp-image-order nil
+  "FIFO list (oldest-first) of registered owned temp image paths for eviction (R19-H02).")
+
+(defvar-local vtermrs--owned-temp-image-bytes 0
+  "Total disk bytes of registered owned temp images in this buffer (R19-H02).")
+
+(defvar-local vtermrs--kitty-image-order nil
+  "FIFO list (oldest-first) of Kitty image IDs stored in `vtermrs--kitty-images' (R19-H02).")
+
+(defvar-local vtermrs--kitty-image-bytes 0
+  "Total in-memory bytes of inline Kitty images stored in `vtermrs--kitty-images' (R19-H02).")
 
 (defun vtermrs--register-owned-temp-image (path)
-  "Register Rust-owned temporary image PATH for cleanup on replacement or buffer kill (R17-H01)."
+  "Register Rust-owned temporary image PATH with FIFO byte-bounded eviction (R17-H01, R19-H02)."
   (when (and (stringp path) (not (string-empty-p path)) (not (string-match-p "\0" path)))
     (unless (and (hash-table-p vtermrs--owned-temp-images)
                  (not (eq vtermrs--owned-temp-images
                           (default-value 'vtermrs--owned-temp-images))))
-      (setq vtermrs--owned-temp-images (make-hash-table :test 'equal)))
-    (puthash (expand-file-name path) t vtermrs--owned-temp-images)))
+      (setq vtermrs--owned-temp-images (make-hash-table :test 'equal)
+            vtermrs--owned-temp-image-order nil
+            vtermrs--owned-temp-image-bytes 0))
+    (let* ((expanded (expand-file-name path))
+           (attrs (file-attributes expanded))
+           (size (or (and attrs (file-attribute-size attrs)) 0))
+           (prev (gethash expanded vtermrs--owned-temp-images)))
+      (when (integerp prev)
+        (setq vtermrs--owned-temp-image-bytes
+              (max 0 (- vtermrs--owned-temp-image-bytes prev)))
+        (setq vtermrs--owned-temp-image-order
+              (delete expanded vtermrs--owned-temp-image-order)))
+      (puthash expanded size vtermrs--owned-temp-images)
+      (setq vtermrs--owned-temp-image-order
+            (nconc vtermrs--owned-temp-image-order (list expanded)))
+      (setq vtermrs--owned-temp-image-bytes (+ vtermrs--owned-temp-image-bytes size))
+      ;; Evict oldest temp files when total exceeds vtermrs-max-image-cache-bytes
+      (while (and (> vtermrs--owned-temp-image-bytes vtermrs-max-image-cache-bytes)
+                  (cdr vtermrs--owned-temp-image-order))
+        (let ((oldest (pop vtermrs--owned-temp-image-order)))
+          (vtermrs--delete-owned-temp-image oldest))))))
 
 (defun vtermrs--delete-owned-temp-image (path &optional force-if-temp-source)
   "Delete PATH if it is tracked in `vtermrs--owned-temp-images' or FORCE-IF-TEMP-SOURCE is non-nil (R17-H01)."
@@ -3536,7 +3555,38 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
                    (string-prefix-p tmp-root expanded))
           (ignore-errors (delete-file expanded)))
         (when (hash-table-p vtermrs--owned-temp-images)
-          (remhash expanded vtermrs--owned-temp-images))))))
+          (when (integerp tracked)
+            (setq vtermrs--owned-temp-image-bytes
+                  (max 0 (- vtermrs--owned-temp-image-bytes tracked))))
+          (remhash expanded vtermrs--owned-temp-images)
+          (setq vtermrs--owned-temp-image-order
+                (delete expanded vtermrs--owned-temp-image-order)))))))
+
+(defun vtermrs--kitty-store-entry (table key entry)
+  "Store ENTRY under KEY in Kitty image TABLE with byte-bounded FIFO eviction (R19-H02)."
+  (let* ((old (gethash key table))
+         (old-bytes (if (and (consp old) (eq (car old) 'data) (stringp (cdr old)))
+                        (length (cdr old))
+                      0))
+         (new-bytes (if (and (consp entry) (eq (car entry) 'data) (stringp (cdr entry)))
+                        (length (cdr entry))
+                      0)))
+    (when old
+      (setq vtermrs--kitty-image-bytes (max 0 (- vtermrs--kitty-image-bytes old-bytes)))
+      (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order)))
+    (puthash key entry table)
+    (setq vtermrs--kitty-image-order (nconc vtermrs--kitty-image-order (list key)))
+    (setq vtermrs--kitty-image-bytes (+ vtermrs--kitty-image-bytes new-bytes))
+    (while (and (> vtermrs--kitty-image-bytes vtermrs-max-image-cache-bytes)
+                (cdr vtermrs--kitty-image-order))
+      (let* ((evict-key (pop vtermrs--kitty-image-order))
+             (evict-val (gethash evict-key table)))
+        (when (and (consp evict-val) (eq (car evict-val) 'data) (stringp (cdr evict-val)))
+          (setq vtermrs--kitty-image-bytes
+                (max 0 (- vtermrs--kitty-image-bytes (length (cdr evict-val))))))
+        (when (and (consp evict-val) (eq (car evict-val) 'file))
+          (vtermrs--delete-owned-temp-image (cdr evict-val)))
+        (remhash evict-key table)))))
 
 (defun vtermrs--cleanup-temp-images ()
   "Clean up Rust-owned temporary image files for this buffer (R17-H01)."
@@ -3552,7 +3602,9 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
                     (string-prefix-p tmp-root expanded))
            (ignore-errors (delete-file expanded))))
        vtermrs--owned-temp-images)
-      (clrhash vtermrs--owned-temp-images))
+      (clrhash vtermrs--owned-temp-images)
+      (setq vtermrs--owned-temp-image-order nil
+            vtermrs--owned-temp-image-bytes 0))
     (when (and (hash-table-p vtermrs--kitty-images)
                (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
       (maphash
@@ -3568,7 +3620,9 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
                       (string-prefix-p tmp-root expanded))
              (ignore-errors (delete-file expanded)))))
        vtermrs--kitty-images)
-      (clrhash vtermrs--kitty-images))))
+      (clrhash vtermrs--kitty-images)
+      (setq vtermrs--kitty-image-order nil
+            vtermrs--kitty-image-bytes 0))))
 
 (defun vtermrs--sentinel (process event)
   "Sentinel for vtermrs shell process."
@@ -4750,12 +4804,12 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                           (not (equal old-path file-path)))
                  (vtermrs--delete-owned-temp-image old-path)))
              (cond
-              (data (puthash (or id 0) (cons 'data data) table))
+              (data (vtermrs--kitty-store-entry table (or id 0) (cons 'data data)))
               (file-path
                (when is-temp
                  (vtermrs--register-owned-temp-image file-path)
                  (setq retained t))
-               (puthash (or id 0) (cons 'file file-path) table))))
+               (vtermrs--kitty-store-entry table (or id 0) (cons 'file file-path)))))
             ("TransmitAndDisplay"
              (when (and (or data file-path)
                         (if is-temp
@@ -4807,8 +4861,8 @@ Returns non-nil if the image was displayed successfully."
                            (not (equal old-path file-path)))
                   (vtermrs--delete-owned-temp-image old-path))
                 (cond
-                 (data (puthash key (cons 'data data) table))
-                 (file-path (puthash key (cons 'file file-path) table)))))
+                 (data (vtermrs--kitty-store-entry table key (cons 'data data)))
+                 (file-path (vtermrs--kitty-store-entry table key (cons 'file file-path))))))
             (let ((inhibit-read-only t)
                   (inhibit-modification-hooks t))
               (goto-char (point-max))

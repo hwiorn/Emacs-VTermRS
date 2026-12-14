@@ -163,9 +163,13 @@ impl Drop for ChannelFd {
 }
 
 /// Maximum total scrollback lines buffered inside `EventChannel` across all
-/// pending `ScrollbackBatch` / `ScrollbackPush` events (H-09). Prevents OOM
+/// pending `ScrollbackPushBatch` / `ScrollbackPush` events (H-09). Prevents OOM
 /// during copy-mode pauses when high-volume PTY output emits large batches.
 pub const MAX_BUFFERED_SCROLLBACK_LINES: usize = 16_384;
+
+/// Maximum total image/file/audio payload bytes (RAM + TempFile) buffered inside
+/// `EventChannel` while Emacs is paused (e.g., copy mode) (R19-H01).
+pub const MAX_BUFFERED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct EventChannel {
     sender: Sender<TermEvent>,
@@ -174,6 +178,7 @@ pub struct EventChannel {
     damage_pending: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
     buffered_scrollback_lines: Arc<std::sync::atomic::AtomicUsize>,
+    buffered_payload_bytes: Arc<std::sync::atomic::AtomicUsize>,
     channel_fd: Arc<ChannelFd>,
 }
 
@@ -187,6 +192,7 @@ impl EventChannel {
             damage_pending: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
             buffered_scrollback_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            buffered_payload_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             channel_fd: Arc::new(ChannelFd::new(-1)),
         }
     }
@@ -210,6 +216,7 @@ impl EventChannel {
             damage_pending: Arc::clone(&self.damage_pending),
             resync_needed: Arc::clone(&self.resync_needed),
             buffered_scrollback_lines: Arc::clone(&self.buffered_scrollback_lines),
+            buffered_payload_bytes: Arc::clone(&self.buffered_payload_bytes),
             channel_fd: Arc::clone(&self.channel_fd),
         }
     }
@@ -220,6 +227,7 @@ impl EventChannel {
 
         let mut events = Vec::new();
         let mut drained_scrollback_lines: usize = 0;
+        let mut drained_payload_bytes: usize = 0;
         while let Ok(event) = self.receiver.try_recv() {
             match &event {
                 TermEvent::ScrollbackPushBatch(lines) => {
@@ -228,7 +236,10 @@ impl EventChannel {
                 TermEvent::ScrollbackPush(_) => {
                     drained_scrollback_lines = drained_scrollback_lines.saturating_add(1);
                 }
-                _ => {}
+                _ => {
+                    drained_payload_bytes =
+                        drained_payload_bytes.saturating_add(event.estimated_payload_bytes());
+                }
             }
             events.push(event);
         }
@@ -237,6 +248,21 @@ impl EventChannel {
             loop {
                 let next = cur.saturating_sub(drained_scrollback_lines);
                 match self.buffered_scrollback_lines.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        if drained_payload_bytes > 0 {
+            let mut cur = self.buffered_payload_bytes.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(drained_payload_bytes);
+                match self.buffered_payload_bytes.compare_exchange_weak(
                     cur,
                     next,
                     Ordering::AcqRel,
@@ -256,6 +282,26 @@ impl EventChannel {
 }
 
 impl TermEvent {
+    /// Estimate payload bytes (in-memory + owned TempFile) for channel backpressure (R19-H01).
+    pub fn estimated_payload_bytes(&self) -> usize {
+        fn source_bytes(src: &Option<crate::image_storage::ImageSource>) -> usize {
+            match src {
+                Some(crate::image_storage::ImageSource::Inline(d)) => d.len(),
+                Some(crate::image_storage::ImageSource::TempFile(p)) => {
+                    std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }
+        match self {
+            TermEvent::InlineImage(img) => img.data.len().saturating_add(source_bytes(&img.source)),
+            TermEvent::KittyImage(img) => img.data.len().saturating_add(source_bytes(&img.source)),
+            TermEvent::FileTransfer(ft) => ft.data.len(),
+            TermEvent::AudioData(a) => a.data.len(),
+            _ => 0,
+        }
+    }
+
     /// Delete any Rust-owned `ImageSource::TempFile` attached to this event
     /// when discarded before reaching Emacs (R18-H01).
     pub fn cleanup_owned_temp_file(&self) {
@@ -296,6 +342,7 @@ pub struct EventSender {
     damage_pending: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
     buffered_scrollback_lines: Arc<std::sync::atomic::AtomicUsize>,
+    buffered_payload_bytes: Arc<std::sync::atomic::AtomicUsize>,
     channel_fd: Arc<ChannelFd>,
 }
 
@@ -335,6 +382,17 @@ impl EventSender {
             _ => 0,
         };
 
+        // Enforce total buffered payload byte cap (RAM + TempFile) so copy-mode
+        // pauses cannot accumulate unbounded image/file payloads (R19-H01).
+        let payload_bytes_to_add = event.estimated_payload_bytes();
+        if payload_bytes_to_add > 0 {
+            let current = self.buffered_payload_bytes.load(Ordering::Acquire);
+            if current.saturating_add(payload_bytes_to_add) > MAX_BUFFERED_PAYLOAD_BYTES {
+                event.cleanup_owned_temp_file();
+                return;
+            }
+        }
+
         let is_critical = matches!(
             event,
             TermEvent::ScrollbackClear
@@ -351,6 +409,10 @@ impl EventSender {
                 if scrollback_lines_to_add > 0 {
                     self.buffered_scrollback_lines
                         .fetch_add(scrollback_lines_to_add, Ordering::AcqRel);
+                }
+                if payload_bytes_to_add > 0 {
+                    self.buffered_payload_bytes
+                        .fetch_add(payload_bytes_to_add, Ordering::AcqRel);
                 }
             }
             Err(err) => {
@@ -385,6 +447,7 @@ impl EventSender {
             damage_pending: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
             buffered_scrollback_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            buffered_payload_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             channel_fd: Arc::new(ChannelFd::new(-1)),
         }
     }

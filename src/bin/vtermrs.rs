@@ -1644,6 +1644,8 @@ impl Server {
                                         },
                                         None,
                                     );
+                                    drop(_publish_guard);
+                                    cleanup_dead_sessions_map(&sessions_reap);
                                 });
                             break;
                         }
@@ -1678,6 +1680,7 @@ impl Server {
                                 None,
                             );
                         }
+                        cleanup_dead_sessions_map(&sessions);
                         break;
                     }
                     Ok(n) => {
@@ -2052,6 +2055,8 @@ impl Server {
                                         },
                                         None,
                                     );
+                                    drop(_publish_guard);
+                                    cleanup_dead_sessions_map(&sessions_reap);
                                 });
                             break;
                         }
@@ -2086,6 +2091,7 @@ impl Server {
                                 None,
                             );
                         }
+                        cleanup_dead_sessions_map(&sessions);
                         break;
                     }
                 }
@@ -2094,39 +2100,7 @@ impl Server {
     }
 
     fn cleanup_dead_sessions(&self) {
-        const MAX_RETAINED_DETACHED: usize = 256;
-        let mut sessions = self.sessions.write();
-        let mut dead_ids: Vec<String> = Vec::new();
-        let mut dead_detached: Vec<(i64, String)> = Vec::new();
-
-        for (id, s) in sessions.iter_mut() {
-            // Clean up only AFTER PTY EOF + final frame publish have completed (R12-H01).
-            if s.output_finished && s.attached_clients.is_empty() {
-                s.release_finished_resources();
-                if s.command.is_none() {
-                    dead_ids.push(id.clone());
-                } else {
-                    let ts = s.ended_at.unwrap_or(s.created).timestamp();
-                    dead_detached.push((ts, id.clone()));
-                }
-            }
-        }
-
-        if dead_detached.len() > MAX_RETAINED_DETACHED {
-            dead_detached.sort_by_key(|(ts, _)| *ts);
-            let overflow = dead_detached.len() - MAX_RETAINED_DETACHED;
-            for (_, id) in dead_detached.into_iter().take(overflow) {
-                dead_ids.push(id);
-            }
-        }
-
-        for id in dead_ids {
-            eprintln!("[vtermrs] Cleaning up dead session: {}", id);
-            if let Some(session) = sessions.get(&id) {
-                session.shutdown.store(true, Ordering::Relaxed);
-            }
-            sessions.remove(&id);
-        }
+        cleanup_dead_sessions_map(&self.sessions);
     }
 
     fn handle_client(&self, stream: UnixStream) -> Result<()> {
@@ -2612,6 +2586,8 @@ impl Server {
                 if attached_session.as_deref() == Some(target_id.as_str()) {
                     *attached_session = None;
                 }
+                drop(_publish_guard);
+                self.cleanup_dead_sessions();
                 eprintln!("[vtermrs] Detached from session: {}", target_id);
                 Ok(ServerMessage::Ok)
             }
@@ -2940,6 +2916,42 @@ fn broadcast_binary_frame(sessions: &Sessions, session_id: &str, frame: &BinaryF
     }
 
     remove_failed_clients(sessions, session_id, &clients, &failed_indices);
+}
+
+fn cleanup_dead_sessions_map(sessions: &Sessions) {
+    const MAX_RETAINED_DETACHED: usize = 256;
+    let mut sessions = sessions.write();
+    let mut dead_ids: Vec<String> = Vec::new();
+    let mut dead_detached: Vec<(i64, String)> = Vec::new();
+
+    for (id, s) in sessions.iter_mut() {
+        // Clean up only AFTER PTY EOF + final frame publish have completed (R12-H01).
+        if s.output_finished && s.attached_clients.is_empty() {
+            s.release_finished_resources();
+            if s.command.is_none() {
+                dead_ids.push(id.clone());
+            } else {
+                let ts = s.ended_at.unwrap_or(s.created).timestamp();
+                dead_detached.push((ts, id.clone()));
+            }
+        }
+    }
+
+    if dead_detached.len() > MAX_RETAINED_DETACHED {
+        dead_detached.sort_by_key(|(ts, _)| *ts);
+        let overflow = dead_detached.len() - MAX_RETAINED_DETACHED;
+        for (_, id) in dead_detached.into_iter().take(overflow) {
+            dead_ids.push(id);
+        }
+    }
+
+    for id in dead_ids {
+        eprintln!("[vtermrs] Cleaning up dead session: {}", id);
+        if let Some(session) = sessions.get(&id) {
+            session.shutdown.store(true, Ordering::Relaxed);
+        }
+        sessions.remove(&id);
+    }
 }
 
 fn remove_failed_clients(

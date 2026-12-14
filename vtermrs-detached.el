@@ -148,6 +148,7 @@ Set to nil to disable completion notifications."
   annotation
   backend
   server-session-id
+  server-socket
   owner-pid
   process)
 
@@ -255,6 +256,7 @@ Set to nil to disable completion notifications."
         :annotation (vtermrs-detached-session-annotation session)
         :backend (vtermrs-detached-session-backend session)
         :server-session-id (vtermrs-detached-session-server-session-id session)
+        :server-socket (vtermrs-detached-session-server-socket session)
         :owner-pid (vtermrs-detached-session-owner-pid session)))
 
 (defun vtermrs-detached--plist-to-session (plist)
@@ -277,6 +279,7 @@ Set to nil to disable completion notifications."
      :annotation (plist-get plist :annotation)
      :backend (or (plist-get plist :backend) 'local)
      :server-session-id (plist-get plist :server-session-id)
+     :server-socket (plist-get plist :server-socket)
      :owner-pid (plist-get plist :owner-pid)
      :process nil)))
 
@@ -661,24 +664,33 @@ Returns a cons cell (DATA . TRUNCATED), or nil on error."
                 (dolist (entry server-sessions)
                   (when-let* ((sid (cdr (assoc 'id entry))))
                     (puthash sid entry by-id)))
-                (maphash
-                 (lambda (_id session)
-                   (when (and (eq (vtermrs-detached-session-backend session) 'server)
-                              (vtermrs-detached-session-active-p session))
-                     (let* ((sid (vtermrs-detached-session-server-session-id session))
-                            (info (and sid (gethash sid by-id))))
-                       (cond
-                        ((null info)
-                         (vtermrs-detached--finalize-session session nil))
-                        ((eq (cdr (assoc 'alive info)) t)
-                         (setq still-active t))
-                        (t
-                         (vtermrs-detached--finalize-session
-                          session
-                          (cdr (assoc 'exit_code info))
-                          (let ((ended (cdr (assoc 'ended_at info))))
-                            (and (numberp ended) (float ended)))))))))
-                 vtermrs-detached--sessions)
+                (let ((cur-socket (and (fboundp 'vtermrs--session-socket-path)
+                                       (vtermrs--session-socket-path))))
+                  (maphash
+                   (lambda (_id session)
+                     (let ((sess-socket (vtermrs-detached-session-server-socket session)))
+                       ;; Only synchronize sessions belonging to the currently queried
+                       ;; server socket (or legacy records with nil socket) so another
+                       ;; VTERMRS_SOCKET server's active jobs are never finalized (R19-H04).
+                       (when (and (eq (vtermrs-detached-session-backend session) 'server)
+                                  (vtermrs-detached-session-active-p session)
+                                  (or (null sess-socket)
+                                      (null cur-socket)
+                                      (equal sess-socket cur-socket)))
+                         (let* ((sid (vtermrs-detached-session-server-session-id session))
+                                (info (and sid (gethash sid by-id))))
+                           (cond
+                            ((null info)
+                             (vtermrs-detached--finalize-session session nil))
+                            ((eq (cdr (assoc 'alive info)) t)
+                             (setq still-active t))
+                            (t
+                             (vtermrs-detached--finalize-session
+                              session
+                              (cdr (assoc 'exit_code info))
+                              (let ((ended (cdr (assoc 'ended_at info))))
+                                (and (numberp ended) (float ended))))))))))
+                   vtermrs-detached--sessions))
                 (unless still-active
                   (vtermrs-detached--stop-poll-timer)))))
         (error nil)))))
@@ -826,6 +838,9 @@ Returns the created `vtermrs-detached-session' struct."
                    :annotation nil
                    :backend backend
                    :server-session-id server-sid
+                   :server-socket (when (and server-sid
+                                             (fboundp 'vtermrs--session-socket-path))
+                                    (vtermrs--session-socket-path))
                    :owner-pid (emacs-pid)
                    :process nil)))
     (puthash id session vtermrs-detached--sessions)

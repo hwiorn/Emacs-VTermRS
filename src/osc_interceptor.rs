@@ -2980,18 +2980,21 @@ impl OscInterceptor {
             return false;
         }
 
-        let source = if inline {
+        let (event_data, source) = if inline {
             if data.len() > self.image_limits.inline_threshold {
                 let mut builder = ChunkedImageBuilder::new(0, self.image_limits.clone());
                 if builder.add_chunk(&data).is_err() {
                     return false;
                 }
-                Some(builder.finalize())
+                // Drop raw Vec<u8> once persisted to TempFile so large images do not
+                // occupy both RAM and disk simultaneously in copy mode (R19-H01).
+                (Vec::new(), Some(builder.finalize()))
             } else {
-                Some(ImageSource::Inline(data.clone()))
+                let src = ImageSource::Inline(data.clone());
+                (data, Some(src))
             }
         } else {
-            None
+            (data, None)
         };
 
         if let Some(ref sender) = self.event_sender {
@@ -3001,14 +3004,14 @@ impl OscInterceptor {
                     width,
                     height,
                     preserve_aspect_ratio,
-                    data,
+                    data: event_data,
                     source,
                 }));
             } else {
                 sender.send(TermEvent::FileTransfer(FileTransfer {
                     name: name.unwrap_or_else(|| "download".to_string()),
                     size,
-                    data,
+                    data: event_data,
                     inline: false,
                 }));
             }
