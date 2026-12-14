@@ -73,6 +73,53 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
+        // Split around CSI 3 J (ClearScrollback) so lines emitted BEFORE the clear
+        // are processed first, scrollback is cleared at the exact stream boundary,
+        // and lines emitted AFTER the clear are preserved in order.
+        const CSI_3J: &[u8] = b"\x1b[3J";
+        if data.len() >= CSI_3J.len() {
+            let mut rest = data;
+            let mut found_split = false;
+            while let Some(pos) = memchr::memmem::find(rest, CSI_3J) {
+                found_split = true;
+                let before = &rest[..pos];
+                if !before.is_empty() {
+                    self.write_input_chunk(before)?;
+                }
+                // Include any immediately following ED 2 (`\x1b[2J`) / CUP home (`\x1b[H`)
+                // in the clear sequence before clearing backend scrollback so terminals
+                // that scroll the old visible screen on ED 2 do not re-populate history.
+                let mut clear_end = pos + CSI_3J.len();
+                loop {
+                    let tail = &rest[clear_end..];
+                    if tail.starts_with(b"\x1b[2J") {
+                        clear_end += 4;
+                    } else if tail.starts_with(b"\x1b[H") {
+                        clear_end += 3;
+                    } else if tail.starts_with(b"\x1b[1;1H") {
+                        clear_end += 6;
+                    } else {
+                        break;
+                    }
+                }
+                self.write_input_chunk(&rest[pos..clear_end])?;
+                self.backend.write().clear_scrollback();
+                self.event_channel
+                    .sender()
+                    .send(crate::event::TermEvent::ScrollbackClear);
+                rest = &rest[clear_end..];
+            }
+            if found_split {
+                if !rest.is_empty() {
+                    self.write_input_chunk(rest)?;
+                }
+                return Ok(());
+            }
+        }
+        self.write_input_chunk(data)
+    }
+
+    fn write_input_chunk(&self, data: &[u8]) -> Result<()> {
         let filtered = self.interceptor.lock().process(data);
         if filtered.is_empty() {
             return Ok(());

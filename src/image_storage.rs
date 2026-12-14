@@ -289,6 +289,18 @@ impl ChunkedImageBuilder {
         }
     }
 
+    /// Mark this transfer as rejected (e.g. invalid base64 chunk) and clean up any temp file.
+    pub fn reject(&mut self, reason: String) {
+        if !self.rejected {
+            self.rejected = true;
+            self.reject_reason = Some(reason);
+            self.buffer.clear();
+            if let Some(path) = self.temp_file.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
     /// Add a chunk of data
     pub fn add_chunk(&mut self, data: &[u8]) -> io::Result<()> {
         if self.rejected {

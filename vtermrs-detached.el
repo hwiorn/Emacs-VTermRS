@@ -872,8 +872,8 @@ Returns cons cell (CONTENT . TRUNCATED)."
           (set-buffer-multibyte t)
           (cons (buffer-string) truncated))))))
 
-(defun vtermrs-detached-session-output (session &optional strip-ansi)
-  "Return the output string captured for SESSION.
+(defun vtermrs-detached-session-output-with-meta (session &optional strip-ansi)
+  "Return `(OUTPUT . TRUNCATED-P)' captured for SESSION.
 When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
   (let* ((log-file (vtermrs-detached-session-log-file session))
          (pair (cond
@@ -886,10 +886,14 @@ When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
                       (vtermrs-detached-session-server-socket session))
                      (cons "" nil)))
                 (t (cons "" nil))))
-         (raw (or (car pair) "")))
-    (if strip-ansi
-        (ansi-color-filter-apply raw)
-      raw)))
+         (raw (or (car pair) ""))
+         (truncated (and (cdr pair) t)))
+    (cons (if strip-ansi (ansi-color-filter-apply raw) raw) truncated)))
+
+(defun vtermrs-detached-session-output (session &optional strip-ansi)
+  "Return the output string captured for SESSION.
+When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
+  (car (vtermrs-detached-session-output-with-meta session strip-ansi)))
 
 ;;; Core Session Creation
 
@@ -1296,13 +1300,24 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
    (list (vtermrs-detached--session-at-point-or-prompt "First session to diff: ")
          (vtermrs-detached--completing-read-session "Second session to diff: ")))
   (let ((buf1 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session1))))
-        (buf2 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session2)))))
+        (buf2 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session2))))
+        (res1 (vtermrs-detached-session-output-with-meta session1 t))
+        (res2 (vtermrs-detached-session-output-with-meta session2 t)))
     (unwind-protect
         (progn
           (with-current-buffer buf1
-            (insert (vtermrs-detached-session-output session1 t)))
+            (when (cdr res1)
+              (insert (format "[vtermrs-detached: WARNING — log truncated to last %d bytes; prefix differences may not be shown]\n"
+                              vtermrs-detached-max-log-bytes)))
+            (insert (car res1)))
           (with-current-buffer buf2
-            (insert (vtermrs-detached-session-output session2 t)))
+            (when (cdr res2)
+              (insert (format "[vtermrs-detached: WARNING — log truncated to last %d bytes; prefix differences may not be shown]\n"
+                              vtermrs-detached-max-log-bytes)))
+            (insert (car res2)))
+          (when (or (cdr res1) (cdr res2))
+            (message "vtermrs-detached: Warning — one or both logs were truncated; diff compares only the trailing %d bytes"
+                     vtermrs-detached-max-log-bytes))
           (let ((diff-buf (diff-no-select buf1 buf2 nil 'noasync)))
             (pop-to-buffer diff-buf)
             diff-buf))

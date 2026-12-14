@@ -2445,7 +2445,14 @@ impl Server {
                         // slow client can never stall terminal query responses.
                         if let Some(reply_tx) = pty_reply_tx_opt {
                             if !replies.is_empty() {
-                                let _ = reply_tx.try_send(replies);
+                                if let Err(e) =
+                                    reply_tx.send_timeout(replies, Duration::from_millis(50))
+                                {
+                                    eprintln!(
+                                        "[vtermrs] Warning: failed to enqueue PTY query reply for {}: {}",
+                                        session_id, e
+                                    );
+                                }
                             }
                         }
 
@@ -4612,6 +4619,22 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                             session_id: session_id_owned.clone(),
                         },
                     );
+                    // Drain any preceding input + Detach message within a 200ms budget
+                    // before closing the CLI socket so queued input is not discarded.
+                    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+                    while !write_queue.is_empty() && std::time::Instant::now() < deadline {
+                        if flush_cli_write_queue(&mut stream, &mut write_queue).is_err() {
+                            break;
+                        }
+                        if !write_queue.is_empty() {
+                            let mut pfd = libc::pollfd {
+                                fd: stream.as_raw_fd(),
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
+                            let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
+                        }
+                    }
                     return Ok(());
                 }
             } else if n < 0 {

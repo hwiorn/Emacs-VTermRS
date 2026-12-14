@@ -3475,15 +3475,24 @@ impl OscInterceptor {
             }
         }
 
+        let mut base64_error = false;
         let decoded_data = if !base64_data.is_empty() {
-            BASE64.decode_to_vec(base64_data).ok()
+            match BASE64.decode_to_vec(base64_data) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    base64_error = true;
+                    None
+                }
+            }
         } else {
             None
         };
 
         let is_transmit_action = matches!(
             image.action,
-            KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay
+            KittyImageAction::Transmit
+                | KittyImageAction::TransmitAndDisplay
+                | KittyImageAction::TransmitAnimation
         );
 
         // Per Kitty Graphics Protocol, continuation chunks (m=1/m=0) omit `i=<id>`.
@@ -3515,6 +3524,10 @@ impl OscInterceptor {
                 .kitty_image_chunks
                 .entry(id)
                 .or_insert_with(|| ChunkedImageBuilder::new(id, self.image_limits.clone()));
+            if base64_error {
+                let _ = builder.reject("Invalid base64 in Kitty graphics chunk".to_string());
+                return true;
+            }
             if let Some(data) = decoded_data {
                 let _ = builder.add_chunk(&data);
             }
@@ -3603,7 +3616,11 @@ impl OscInterceptor {
                 }
             }
             KittyTransmission::Direct => {
-                if let Some(mut builder) = pending_builder {
+                if base64_error {
+                    ImageSource::Rejected {
+                        reason: "Invalid base64 in Kitty graphics payload".to_string(),
+                    }
+                } else if let Some(mut builder) = pending_builder {
                     if let Some(data) = decoded_data {
                         let _ = builder.add_chunk(&data);
                     }

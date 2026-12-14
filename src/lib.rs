@@ -1348,7 +1348,6 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if scrollback_cleared {
-            backend.clear_scrollback();
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
@@ -2774,7 +2773,6 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if scrollback_cleared {
-            backend.clear_scrollback();
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
@@ -2922,7 +2920,6 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if scrollback_cleared {
-            backend.clear_scrollback();
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }

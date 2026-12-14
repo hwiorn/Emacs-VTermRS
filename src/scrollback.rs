@@ -50,6 +50,12 @@ impl ScrollbackLine {
                 let fg = convert_vterm_color_with_state(&c.fg, vterm_state);
                 let bg = convert_vterm_color_with_state(&c.bg, vterm_state);
 
+                let underline_style = match (c.attrs._bitfield_1.get(1usize, 2u8)) as u8 {
+                    1 => super::backend::UnderlineStyle::Single,
+                    2 => super::backend::UnderlineStyle::Double,
+                    3 => super::backend::UnderlineStyle::Curly,
+                    _ => super::backend::UnderlineStyle::None,
+                };
                 Cell {
                     chars,
                     char_count: char_count as u8,
@@ -57,7 +63,7 @@ impl ScrollbackLine {
                     fg,
                     bg,
                     attrs: convert_vterm_attrs(&c.attrs),
-                    underline_style: super::backend::UnderlineStyle::None,
+                    underline_style,
                     underline_color: None,
                 }
             })
@@ -87,7 +93,7 @@ impl ScrollbackLine {
                 out.width = cell.width as std::os::raw::c_char;
                 out.fg = color_to_vterm(&cell.fg, false);
                 out.bg = color_to_vterm(&cell.bg, true);
-                out.attrs = attrs_to_vterm(&cell.attrs);
+                out.attrs = attrs_to_vterm(&cell.attrs, cell.underline_style);
             }
 
             for i in self.cells.len()..cols {
@@ -211,15 +217,30 @@ fn color_to_vterm(c: &Color, is_bg: bool) -> crate::backend::vterm_ffi::VTermCol
 }
 
 #[cfg(feature = "backend-libvterm")]
-fn attrs_to_vterm(a: &CellAttrs) -> crate::backend::vterm_ffi::VTermScreenCellAttrs {
+fn attrs_to_vterm(
+    a: &CellAttrs,
+    underline_style: super::backend::UnderlineStyle,
+) -> crate::backend::vterm_ffi::VTermScreenCellAttrs {
     use crate::backend::vterm_ffi::VTermScreenCellAttrs;
     let mut bits: u32 = 0;
     if a.contains(CellAttrs::BOLD) {
         bits |= 1 << 0;
     }
-    if a.contains(CellAttrs::UNDERLINE) {
-        bits |= 1 << 1;
-    }
+    let ul_bits: u32 = match underline_style {
+        super::backend::UnderlineStyle::Single
+        | super::backend::UnderlineStyle::Dotted
+        | super::backend::UnderlineStyle::Dashed => 1,
+        super::backend::UnderlineStyle::Double => 2,
+        super::backend::UnderlineStyle::Curly => 3,
+        super::backend::UnderlineStyle::None => {
+            if a.contains(CellAttrs::UNDERLINE) {
+                1
+            } else {
+                0
+            }
+        }
+    };
+    bits |= (ul_bits & 0x3) << 1;
     if a.contains(CellAttrs::ITALIC) {
         bits |= 1 << 3;
     }
