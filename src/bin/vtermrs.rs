@@ -3019,10 +3019,13 @@ impl Server {
                 };
 
                 if let Some(mut session) = removed {
-                    session.shutdown.store(true, Ordering::Release);
-                    // Closing wake pipes immediately wakes both PTY reader and writer poll loops (R24-H01, R25-H01)
-                    session.shutdown_wake_tx = None;
-                    session.writer_wake_tx = None;
+                    #[cfg(unix)]
+                    {
+                        session.shutdown.store(true, Ordering::Release);
+                        // Closing wake pipes immediately wakes both PTY reader and writer poll loops (R24-H01, R25-H01)
+                        session.shutdown_wake_tx = None;
+                        session.writer_wake_tx = None;
+                    }
                     if let Some(mut killer) = session.child_killer.take() {
                         let _ = killer.kill();
                     }
@@ -3044,6 +3047,14 @@ impl Server {
                     // Release frame_publish_lock BEFORE closing pty_master so Windows
                     // ClosePseudoConsole cannot deadlock with pty_reader waiting on publish_lock (R31-H01).
                     drop(_publish_guard);
+                    // On Windows ConPTY, close pty_master BEFORE setting shutdown=true so
+                    // pty_reader continues draining the output pipe until ClosePseudoConsole
+                    // finishes and delivers clean EOF (R33-H01).
+                    #[cfg(windows)]
+                    {
+                        drop(session.pty_master.take());
+                        session.shutdown.store(true, Ordering::Release);
+                    }
                     session.release_finished_resources();
                     eprintln!("[vtermrs] Killed session: {}", id_to_remove);
                     Ok(ServerMessage::Ok)
