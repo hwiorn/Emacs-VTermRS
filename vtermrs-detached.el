@@ -627,73 +627,82 @@ Returns the server session ID string on success, or nil on failure."
               (error-message-string err))
      nil)))
 
-(defun vtermrs-detached--server-fetch-log (server-session-id &optional max-bytes)
-  "Fetch log output from `vtermrs' server for SERVER-SESSION-ID.
+(defmacro vtermrs-detached--with-server-socket (socket &rest body)
+  "Execute BODY with `VTERMRS_SOCKET' bound to SOCKET when non-nil (R20-H03)."
+  (declare (indent 1))
+  `(let* ((sock ,socket)
+          (process-environment
+           (if (and (stringp sock) (not (string-empty-p sock)))
+               (cons (concat "VTERMRS_SOCKET=" sock) process-environment)
+             process-environment)))
+     ,@body))
+
+(defun vtermrs-detached--server-fetch-log (server-session-id &optional max-bytes server-socket)
+  "Fetch log output from `vtermrs' server for SERVER-SESSION-ID on SERVER-SOCKET.
 Returns a cons cell (DATA . TRUNCATED), or nil on error."
   (condition-case nil
-      (when (and server-session-id
-                 (fboundp 'vtermrs--session-server-running-p)
-                 (vtermrs--session-server-running-p))
-        (let ((response (vtermrs--session-server-send-message
-                         `((type . "GetLog")
-                           (session_id . ,server-session-id)
-                           (max_bytes . ,(or max-bytes vtermrs-detached-max-log-bytes))))))
-          (when (equal (cdr (assoc 'type response)) "Log")
-            (cons (or (cdr (assoc 'data response)) "")
-                  (eq (cdr (assoc 'truncated response)) t)))))
+      (vtermrs-detached--with-server-socket server-socket
+        (when (and server-session-id
+                   (fboundp 'vtermrs--session-server-running-p)
+                   (vtermrs--session-server-running-p))
+          (let ((response (vtermrs--session-server-send-message
+                           `((type . "GetLog")
+                             (session_id . ,server-session-id)
+                             (max_bytes . ,(or max-bytes vtermrs-detached-max-log-bytes))))))
+            (when (equal (cdr (assoc 'type response)) "Log")
+              (cons (or (cdr (assoc 'data response)) "")
+                    (eq (cdr (assoc 'truncated response)) t))))))
     (error nil)))
 
 (defun vtermrs-detached-sync-server-sessions ()
-  "Synchronize active server-backed detached sessions with `vtermrs' server."
-  (let ((has-active-server nil))
+  "Synchronize active server-backed detached sessions across all known `vtermrs'
+server sockets so multi-server setups never drop polling or mis-finalize jobs (R20-H03)."
+  (let* ((cur-socket (and (fboundp 'vtermrs--session-socket-path)
+                          (vtermrs--session-socket-path)))
+         (by-socket (make-hash-table :test 'equal))
+         (still-active nil))
     (maphash (lambda (_id s)
                (when (and (eq (vtermrs-detached-session-backend s) 'server)
                           (vtermrs-detached-session-active-p s))
-                 (setq has-active-server t)))
+                 (let ((sock (or (vtermrs-detached-session-server-socket s) cur-socket "")))
+                   (puthash sock (cons s (gethash sock by-socket)) by-socket))))
              vtermrs-detached--sessions)
-    (when (and has-active-server
-               (fboundp 'vtermrs--session-server-running-p)
-               (vtermrs--session-server-running-p))
-      (condition-case nil
-          (let* ((response (vtermrs--session-server-send-message '((type . "List")))))
-            (when (and (listp response)
-                       (equal (cdr (assoc 'type response)) "Sessions"))
-              (let* ((server-sessions (cdr (assoc 'sessions response)))
-                     (by-id (make-hash-table :test 'equal))
-                     (still-active nil))
-                (dolist (entry server-sessions)
-                  (when-let* ((sid (cdr (assoc 'id entry))))
-                    (puthash sid entry by-id)))
-                (let ((cur-socket (and (fboundp 'vtermrs--session-socket-path)
-                                       (vtermrs--session-socket-path))))
-                  (maphash
-                   (lambda (_id session)
-                     (let ((sess-socket (vtermrs-detached-session-server-socket session)))
-                       ;; Only synchronize sessions belonging to the currently queried
-                       ;; server socket (or legacy records with nil socket) so another
-                       ;; VTERMRS_SOCKET server's active jobs are never finalized (R19-H04).
-                       (when (and (eq (vtermrs-detached-session-backend session) 'server)
-                                  (vtermrs-detached-session-active-p session)
-                                  (or (null sess-socket)
-                                      (null cur-socket)
-                                      (equal sess-socket cur-socket)))
-                         (let* ((sid (vtermrs-detached-session-server-session-id session))
-                                (info (and sid (gethash sid by-id))))
-                           (cond
-                            ((null info)
-                             (vtermrs-detached--finalize-session session nil))
-                            ((eq (cdr (assoc 'alive info)) t)
-                             (setq still-active t))
-                            (t
-                             (vtermrs-detached--finalize-session
-                              session
-                              (cdr (assoc 'exit_code info))
-                              (let ((ended (cdr (assoc 'ended_at info))))
-                                (and (numberp ended) (float ended))))))))))
-                   vtermrs-detached--sessions))
-                (unless still-active
-                  (vtermrs-detached--stop-poll-timer)))))
-        (error nil)))))
+    (when (> (hash-table-count by-socket) 0)
+      (maphash
+       (lambda (sock sessions-for-sock)
+         (let ((effective-sock (unless (string-empty-p sock) sock)))
+           (vtermrs-detached--with-server-socket effective-sock
+             (if (not (and (fboundp 'vtermrs--session-server-running-p)
+                           (vtermrs--session-server-running-p)))
+                 ;; Keep poll timer alive if another server socket is temporarily unreachable
+                 (setq still-active t)
+               (condition-case nil
+                   (let ((response (vtermrs--session-server-send-message '((type . "List")))))
+                     (if (not (and (listp response)
+                                   (equal (cdr (assoc 'type response)) "Sessions")))
+                         (setq still-active t)
+                       (let ((by-id (make-hash-table :test 'equal)))
+                         (dolist (entry (cdr (assoc 'sessions response)))
+                           (when-let* ((sid (cdr (assoc 'id entry))))
+                             (puthash sid entry by-id)))
+                         (dolist (session sessions-for-sock)
+                           (let* ((sid (vtermrs-detached-session-server-session-id session))
+                                  (info (and sid (gethash sid by-id))))
+                             (cond
+                              ((null info)
+                               (vtermrs-detached--finalize-session session nil))
+                              ((eq (cdr (assoc 'alive info)) t)
+                               (setq still-active t))
+                              (t
+                               (vtermrs-detached--finalize-session
+                                session
+                                (cdr (assoc 'exit_code info))
+                                (let ((ended (cdr (assoc 'ended_at info))))
+                                  (and (numberp ended) (float ended)))))))))))
+                 (error (setq still-active t)))))))
+       by-socket)
+      (unless still-active
+        (vtermrs-detached--stop-poll-timer)))))
 
 (defun vtermrs-detached--ensure-poll-timer ()
   "Start the background poll timer for server-backed detached sessions."
@@ -795,7 +804,9 @@ When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
                  (vtermrs-detached--read-log-file log-file))
                 ((eq (vtermrs-detached-session-backend session) 'server)
                  (or (vtermrs-detached--server-fetch-log
-                      (vtermrs-detached-session-server-session-id session))
+                      (vtermrs-detached-session-server-session-id session)
+                      nil
+                      (vtermrs-detached-session-server-socket session))
                      (cons "" nil)))
                 (t (cons "" nil))))
          (raw (or (car pair) "")))
@@ -963,7 +974,8 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
            (vtermrs-detached-session-active-p session)
            (vtermrs-detached-session-server-session-id session)
            (fboundp 'vtermrs--server-mode-create))
-      (vtermrs--server-mode-create (vtermrs-detached-session-server-session-id session))
+      (vtermrs-detached--with-server-socket (vtermrs-detached-session-server-socket session)
+        (vtermrs--server-mode-create (vtermrs-detached-session-server-session-id session)))
     (message "vtermrs-detached: Session is %s; opening log view"
              (if (vtermrs-detached-session-active-p session) "local" "inactive"))
     (vtermrs-detached-view-session session)))
@@ -977,7 +989,8 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
            (vtermrs-detached-session-active-p session)
            (vtermrs-detached-session-server-session-id session)
            (fboundp 'vtermrs--server-mode-create))
-      (vtermrs--server-mode-create (vtermrs-detached-session-server-session-id session))
+      (vtermrs-detached--with-server-socket (vtermrs-detached-session-server-socket session)
+        (vtermrs--server-mode-create (vtermrs-detached-session-server-session-id session)))
     (vtermrs-detached-view-session session)))
 
 ;;; Log Viewer Mode
@@ -1086,11 +1099,12 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (pcase (vtermrs-detached-session-backend session)
     ('server
      (when-let* ((sid (vtermrs-detached-session-server-session-id session)))
-       (unless (and (fboundp 'vtermrs--session-server-running-p)
-                    (vtermrs--session-server-running-p)
-                    (fboundp 'vtermrs--session-server-kill-session)
-                    (vtermrs--session-server-kill-session sid))
-         (user-error "vtermrs-detached: Failed to kill server session %s" sid))))
+       (vtermrs-detached--with-server-socket (vtermrs-detached-session-server-socket session)
+         (unless (and (fboundp 'vtermrs--session-server-running-p)
+                      (vtermrs--session-server-running-p)
+                      (fboundp 'vtermrs--session-server-kill-session)
+                      (vtermrs--session-server-kill-session sid))
+           (user-error "vtermrs-detached: Failed to kill server session %s" sid)))))
     ('local
      (when (vtermrs-detached--foreign-active-local-p session)
        (user-error "vtermrs-detached: Session %s is running in another Emacs process (PID %d)"

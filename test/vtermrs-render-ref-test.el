@@ -6166,32 +6166,32 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should (= (length captured-calls) 2))
         (should (equal (nth 1 captured-calls) '("uname" "-s")))
         (should (equal (nth 0 captured-calls) '("uname" "-m")))))
-    ;; 2. vtermrs--install-server-remote uses process-file "sh" with quoted paths/URL (no double-SSH)
+    ;; 2. vtermrs--install-server-remote uses process-file "sh" with atomic tmp file, exit-code check, and quoted args
     (setq captured-calls nil)
     (cl-letf (((symbol-function 'file-remote-p)
                (lambda (_file &optional id)
                  (if (eq id 'localname) evil-path "/ssh:alice@box:")))
               ((symbol-function 'make-directory) (lambda (&rest _) nil))
-              ((symbol-function 'file-exists-p) (lambda (_) nil))
               ((symbol-function 'process-file)
                (lambda (prog _infile _buf _display &rest args)
                  (push (cons prog args) captured-calls)
-                 0)))
+                 1)))
       (should-error (vtermrs--install-server-remote evil-url "/ssh:alice@box:/home/my dir's/bin/vtermrs"))
-      (should (= (length captured-calls) 2))
-      (let* ((wget-call (nth 0 captured-calls))
-             (curl-call (nth 1 captured-calls))
+      ;; curl (fail) -> rm tmp -> wget (fail) -> rm tmp
+      (should (= (length captured-calls) 4))
+      (let* ((tmp-path (format "%s.tmp.%d" evil-path (emacs-pid)))
+             (q-dir (shell-quote-argument evil-dir))
+             (q-tmp (shell-quote-argument tmp-path))
+             (q-dest (shell-quote-argument evil-path))
+             (q-url (shell-quote-argument evil-url))
+             (curl-call (nth 3 captured-calls))
+             (wget-call (nth 1 captured-calls))
              (expected-curl
-              (format "mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s"
-                      (shell-quote-argument evil-dir)
-                      (shell-quote-argument evil-path)
-                      (shell-quote-argument evil-url)
-                      (shell-quote-argument evil-path)))
+              (format "mkdir -p %s && curl -fsSL -o %s %s && test -s %s && chmod +x %s && mv -f %s %s"
+                      q-dir q-tmp q-url q-tmp q-tmp q-tmp q-dest))
              (expected-wget
-              (format "wget -q -O %s %s && chmod +x %s"
-                      (shell-quote-argument evil-path)
-                      (shell-quote-argument evil-url)
-                      (shell-quote-argument evil-path))))
+              (format "wget -q -O %s %s && test -s %s && chmod +x %s && mv -f %s %s"
+                      q-tmp q-url q-tmp q-tmp q-tmp q-dest)))
         (should (equal curl-call (list "sh" "-c" expected-curl)))
         (should (equal wget-call (list "sh" "-c" expected-wget)))))
     ;; 3. vtermrs-start-remote-server uses process-file "sh" directly with quoted binary path

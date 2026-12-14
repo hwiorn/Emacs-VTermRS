@@ -409,30 +409,31 @@ Otherwise, install locally."
        (message "vtermrs: Server installation failed: %s" (error-message-string err))))))
 
 (defun vtermrs--install-server-remote (url dest)
-  "Install server binary on remote host via TRAMP `process-file' (no double-SSH) (R19-H05).
-Downloads URL to DEST using curl or wget on the remote host."
+  "Install server binary on remote host via TRAMP `process-file' (no double-SSH) (R19-H05, R20-H04).
+Downloads URL to a temporary file first, checks exit status, then atomically renames to DEST
+so a failed transfer never corrupts an existing binary or falsely reports success."
   (let* ((default-directory (or (file-remote-p dest) default-directory))
          (local-path (file-remote-p dest 'localname))
-         (dir (file-name-directory local-path)))
-    ;; Create directory
+         (dir (file-name-directory local-path))
+         (tmp-path (format "%s.tmp.%d" local-path (emacs-pid)))
+         (q-dir (shell-quote-argument dir))
+         (q-tmp (shell-quote-argument tmp-path))
+         (q-dest (shell-quote-argument local-path))
+         (q-url (shell-quote-argument url)))
     (make-directory (file-name-directory dest) t)
-    ;; Download using curl directly on remote host via TRAMP process-file
-    (let ((remote-cmd (format "mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s"
-                              (shell-quote-argument dir)
-                              (shell-quote-argument local-path)
-                              (shell-quote-argument url)
-                              (shell-quote-argument local-path))))
-      (process-file "sh" nil nil nil "-c" remote-cmd)
-      (if (file-exists-p dest)
+    (let* ((curl-cmd (format "mkdir -p %s && curl -fsSL -o %s %s && test -s %s && chmod +x %s && mv -f %s %s"
+                             q-dir q-tmp q-url q-tmp q-tmp q-tmp q-dest))
+           (curl-rc (process-file "sh" nil nil nil "-c" curl-cmd)))
+      (if (and (integerp curl-rc) (zerop curl-rc))
           (message "vtermrs: Server installed to %s" dest)
+        (process-file "sh" nil nil nil "-c" (format "rm -f %s" q-tmp))
         ;; Try wget if curl failed
-        (let ((remote-cmd2 (format "wget -q -O %s %s && chmod +x %s"
-                                   (shell-quote-argument local-path)
-                                   (shell-quote-argument url)
-                                   (shell-quote-argument local-path))))
-          (process-file "sh" nil nil nil "-c" remote-cmd2)
-          (if (file-exists-p dest)
+        (let* ((wget-cmd (format "wget -q -O %s %s && test -s %s && chmod +x %s && mv -f %s %s"
+                                 q-tmp q-url q-tmp q-tmp q-tmp q-dest))
+               (wget-rc (process-file "sh" nil nil nil "-c" wget-cmd)))
+          (if (and (integerp wget-rc) (zerop wget-rc))
               (message "vtermrs: Server installed to %s" dest)
+            (process-file "sh" nil nil nil "-c" (format "rm -f %s" q-tmp))
             (error "Failed to download server binary")))))))
 
 ;;;###autoload
@@ -3562,8 +3563,24 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
           (setq vtermrs--owned-temp-image-order
                 (delete expanded vtermrs--owned-temp-image-order)))))))
 
+(defcustom vtermrs-max-kitty-image-entries 256
+  "Maximum number of entries in `vtermrs--kitty-images' per buffer before FIFO eviction (R20-H02)."
+  :type 'integer
+  :group 'vtermrs)
+
+(defun vtermrs--kitty-delete-entry (table key)
+  "Remove KEY from Kitty image TABLE, updating byte accounting, FIFO order, and owned temp files (R20-H02)."
+  (when-let* ((val (gethash key table)))
+    (when (and (consp val) (eq (car val) 'data) (stringp (cdr val)))
+      (setq vtermrs--kitty-image-bytes
+            (max 0 (- vtermrs--kitty-image-bytes (length (cdr val))))))
+    (when (and (consp val) (eq (car val) 'file))
+      (vtermrs--delete-owned-temp-image (cdr val)))
+    (remhash key table))
+  (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order)))
+
 (defun vtermrs--kitty-store-entry (table key entry)
-  "Store ENTRY under KEY in Kitty image TABLE with byte-bounded FIFO eviction (R19-H02)."
+  "Store ENTRY under KEY in Kitty image TABLE with byte- and entry-bounded FIFO eviction (R19-H02, R20-H02)."
   (let* ((old (gethash key table))
          (old-bytes (if (and (consp old) (eq (car old) 'data) (stringp (cdr old)))
                         (length (cdr old))
@@ -3577,16 +3594,11 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
     (puthash key entry table)
     (setq vtermrs--kitty-image-order (nconc vtermrs--kitty-image-order (list key)))
     (setq vtermrs--kitty-image-bytes (+ vtermrs--kitty-image-bytes new-bytes))
-    (while (and (> vtermrs--kitty-image-bytes vtermrs-max-image-cache-bytes)
+    (while (and (or (> vtermrs--kitty-image-bytes vtermrs-max-image-cache-bytes)
+                    (> (hash-table-count table) vtermrs-max-kitty-image-entries))
                 (cdr vtermrs--kitty-image-order))
-      (let* ((evict-key (pop vtermrs--kitty-image-order))
-             (evict-val (gethash evict-key table)))
-        (when (and (consp evict-val) (eq (car evict-val) 'data) (stringp (cdr evict-val)))
-          (setq vtermrs--kitty-image-bytes
-                (max 0 (- vtermrs--kitty-image-bytes (length (cdr evict-val))))))
-        (when (and (consp evict-val) (eq (car evict-val) 'file))
-          (vtermrs--delete-owned-temp-image (cdr evict-val)))
-        (remhash evict-key table)))))
+      (let ((evict-key (pop vtermrs--kitty-image-order)))
+        (vtermrs--kitty-delete-entry table evict-key)))))
 
 (defun vtermrs--cleanup-temp-images ()
   "Clean up Rust-owned temporary image files for this buffer (R17-H01)."
@@ -4824,12 +4836,7 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                    (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil))
                    ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil))))))
             ("Delete"
-             (let* ((stored (gethash (or id 0) table))
-                    (path (when (and (consp stored) (eq (car stored) 'file))
-                            (cdr stored))))
-               (when path
-                 (vtermrs--delete-owned-temp-image path))
-               (remhash (or id 0) table)))
+             (vtermrs--kitty-delete-entry table (or id 0)))
             (_ nil)))))
       (when (and is-temp (not retained))
         (vtermrs--delete-owned-temp-image file-path t)))))

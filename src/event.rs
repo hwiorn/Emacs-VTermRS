@@ -282,7 +282,9 @@ impl EventChannel {
 }
 
 impl TermEvent {
-    /// Estimate payload bytes (in-memory + owned TempFile) for channel backpressure (R19-H01).
+    /// Estimate payload bytes (in-memory + owned TempFile) across ALL variable-size
+    /// events (images, files, audio, clipboard, notifications, OSC strings, etc.)
+    /// for channel backpressure in copy mode (R19-H01, R20-H01).
     pub fn estimated_payload_bytes(&self) -> usize {
         fn source_bytes(src: &Option<crate::image_storage::ImageSource>) -> usize {
             match src {
@@ -296,8 +298,43 @@ impl TermEvent {
         match self {
             TermEvent::InlineImage(img) => img.data.len().saturating_add(source_bytes(&img.source)),
             TermEvent::KittyImage(img) => img.data.len().saturating_add(source_bytes(&img.source)),
-            TermEvent::FileTransfer(ft) => ft.data.len(),
+            TermEvent::FileTransfer(ft) => ft.data.len().saturating_add(ft.name.len()),
             TermEvent::AudioData(a) => a.data.len(),
+            TermEvent::ClipboardSet { data, .. } => data.len(),
+            TermEvent::TitleChanged(s)
+            | TermEvent::DirectoryChanged(s)
+            | TermEvent::TerminalReply(s)
+            | TermEvent::BadgeChanged(s)
+            | TermEvent::IconNameChanged(s)
+            | TermEvent::WindowTitleChanged(s)
+            | TermEvent::WorkingDirectoryChanged(s)
+            | TermEvent::LocaleChanged(s)
+            | TermEvent::EmojiStyleChanged(s)
+            | TermEvent::PointerShapeChanged(s)
+            | TermEvent::PointerShapePush(s) => s.len(),
+            TermEvent::HyperlinkStart(h) => {
+                h.uri.len().saturating_add(h.id.as_ref().map_or(0, |s| s.len()))
+            }
+            TermEvent::Notification(n) => n
+                .body
+                .len()
+                .saturating_add(n.title.as_ref().map_or(0, |s| s.len())),
+            TermEvent::ProgramStatus(st) => st
+                .id
+                .as_ref()
+                .map_or(0, |s| s.len())
+                .saturating_add(st.app.as_ref().map_or(0, |s| s.len()))
+                .saturating_add(st.title.as_ref().map_or(0, |s| s.len()))
+                .saturating_add(st.msg.as_ref().map_or(0, |s| s.len())),
+            TermEvent::UserVarChanged { name, value } | TermEvent::TermProp { name, value } => {
+                name.len().saturating_add(value.len())
+            }
+            TermEvent::EmacsShellCommand { command, args } => command
+                .len()
+                .saturating_add(args.iter().map(|a| a.len()).sum::<usize>()),
+            TermEvent::WindowsTerminalAction { action, args } => action
+                .len()
+                .saturating_add(args.iter().map(|a| a.len()).sum::<usize>()),
             _ => 0,
         }
     }
