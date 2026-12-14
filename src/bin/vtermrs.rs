@@ -653,9 +653,11 @@ struct Session {
     rows: u16,
     cols: u16,
     attached_clients: Vec<AttachedClient>,
-    backend: Arc<parking_lot::RwLock<Box<dyn VtBackend + Send>>>,
+    backend: Option<Arc<parking_lot::RwLock<Box<dyn VtBackend + Send>>>>,
     interceptor: Arc<parking_lot::Mutex<OscInterceptor>>,
-    event_channel: emacs_vtermrs::event::SharedEventChannel,
+    event_channel: Option<emacs_vtermrs::event::SharedEventChannel>,
+    final_frame: Option<FrameData>,
+    final_binary_frame: Option<BinaryFrameData>,
     #[allow(dead_code)]
     scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
     pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
@@ -801,9 +803,11 @@ impl Session {
             rows,
             cols,
             attached_clients: Vec::new(),
-            backend: Arc::new(parking_lot::RwLock::new(backend)),
+            backend: Some(Arc::new(parking_lot::RwLock::new(backend))),
             interceptor: Arc::new(parking_lot::Mutex::new(interceptor)),
-            event_channel,
+            event_channel: Some(event_channel),
+            final_frame: None,
+            final_binary_frame: None,
             scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
             pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
             row_hashes: Arc::new(RowHashCache::new(rows as usize)),
@@ -898,7 +902,9 @@ impl Session {
                 .context("Failed to resize PTY")?;
         }
 
-        self.backend.write().resize(rows, cols)?;
+        if let Some(ref backend) = self.backend {
+            backend.write().resize(rows, cols)?;
+        }
         self.rows = rows;
         self.cols = cols;
         self.row_hashes = Arc::new(RowHashCache::new(rows as usize));
@@ -914,22 +920,28 @@ impl Session {
 
         let mut replies = Vec::new();
         if !filtered.is_empty() {
-            let mut backend = self.backend.write();
-            backend.process_input(&filtered)?;
-            let mut reply_buf = [0u8; 4096];
-            loop {
-                let n = backend.output_read(&mut reply_buf);
-                if n == 0 {
-                    break;
-                }
-                replies.extend_from_slice(&reply_buf[..n]);
-                if n < reply_buf.len() {
-                    break;
+            if let Some(ref backend_arc) = self.backend {
+                let mut backend = backend_arc.write();
+                backend.process_input(&filtered)?;
+                let mut reply_buf = [0u8; 4096];
+                loop {
+                    let n = backend.output_read(&mut reply_buf);
+                    if n == 0 {
+                        break;
+                    }
+                    replies.extend_from_slice(&reply_buf[..n]);
+                    if n < reply_buf.len() {
+                        break;
+                    }
                 }
             }
         }
 
-        let events = self.event_channel.drain();
+        let events = self
+            .event_channel
+            .as_ref()
+            .map(|ch| ch.drain())
+            .unwrap_or_default();
         if !events.is_empty() {
             let mut sb_opt = None;
             for ev in &events {
@@ -1058,7 +1070,20 @@ impl Session {
     }
 
     fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
-        let backend = self.backend.read();
+        let Some(ref backend_arc) = self.backend else {
+            return self.final_frame.clone().unwrap_or(FrameData {
+                rows: Vec::new(),
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: false,
+                title: None,
+                directory: None,
+                num_rows: self.rows,
+                num_cols: self.cols,
+                is_full_frame: true,
+            });
+        };
+        let backend = backend_arc.read();
         let cursor = backend.get_cursor();
 
         let (scan_start, scan_end) = if force_full {
@@ -1203,7 +1228,23 @@ impl Session {
         events: Vec<BinaryTermEvent>,
         update_hashes: bool,
     ) -> BinaryFrameData {
-        let backend = self.backend.read();
+        let Some(ref backend_arc) = self.backend else {
+            let mut frame = self.final_binary_frame.clone().unwrap_or(BinaryFrameData {
+                rows: Vec::new(),
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: false,
+                title: None,
+                directory: None,
+                num_rows: self.rows,
+                num_cols: self.cols,
+                is_full_frame: true,
+                events: Vec::new(),
+            });
+            frame.events = events;
+            return frame;
+        };
+        let backend = backend_arc.read();
         let cursor = backend.get_cursor();
 
         let (scan_start, scan_end) = if force_full {
@@ -1273,6 +1314,19 @@ impl Session {
                     });
             }
         }
+        // Snapshot final visible screen before releasing backend & event channel
+        // so retained finished detached sessions do not hold 65K-slot channels or
+        // internal backend scrollback buffers in memory (R14-H01).
+        if self.backend.is_some() {
+            if self.final_frame.is_none() {
+                self.final_frame = Some(self.get_frame_snapshot());
+            }
+            if self.final_binary_frame.is_none() {
+                self.final_binary_frame = Some(self.get_binary_frame_snapshot(Vec::new()));
+            }
+        }
+        self.backend = None;
+        self.event_channel = None;
         self.pty_master = None;
         self.pty_writer = None;
         self.pty_reply_tx = None;
@@ -2269,17 +2323,28 @@ impl Server {
             .find_session_id(session_id)
             .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", session_id))?;
 
-        let mut sessions = self.sessions.write();
-        // Detach from any previous session on this connection first (M-08)
-        if let Some(prev_id) = attached_session.as_ref() {
-            if prev_id != &actual_id {
-                if let Some(prev_sess) = sessions.get_mut(prev_id) {
+        // Serialize detaching from any previous session with that session's
+        // frame_publish_lock so no in-flight frame from prev_id can arrive after
+        // the new session's Attached/initial snapshot (R14-H02).
+        if let Some(prev_id) = attached_session.as_ref().cloned() {
+            if prev_id != actual_id {
+                let prev_lock_opt = {
+                    let sessions = self.sessions.read();
+                    sessions
+                        .get(&prev_id)
+                        .map(|s| Arc::clone(&s.frame_publish_lock))
+                };
+                let _prev_guard = prev_lock_opt.as_ref().map(|l| l.lock());
+                let mut sessions = self.sessions.write();
+                if let Some(prev_sess) = sessions.get_mut(&prev_id) {
                     prev_sess
                         .attached_clients
                         .retain(|c| !Arc::ptr_eq(&c.writer, writer));
                 }
             }
         }
+
+        let mut sessions = self.sessions.write();
         if let Some(session) = sessions.get_mut(&actual_id) {
             session.last_attached = Some(chrono::Utc::now());
             *client_mode = target_mode;
@@ -3203,7 +3268,6 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let stdin_borrowed = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
 
     let original_termios = nix::sys::termios::tcgetattr(&stdin_borrowed)?;
-    let original_stdin_flags = unsafe { libc::fcntl(stdin_fd, libc::F_GETFL) };
 
     let mut raw_termios = original_termios.clone();
     nix::sys::termios::cfmakeraw(&mut raw_termios);
@@ -3213,11 +3277,10 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         &raw_termios,
     )?;
 
-    unsafe {
-        let flags = original_stdin_flags | libc::O_NONBLOCK;
-        libc::fcntl(stdin_fd, libc::F_SETFL, flags);
-    }
-
+    // Do NOT set O_NONBLOCK on stdin_fd: on a TTY stdin and stdout share the same
+    // open file description, so setting O_NONBLOCK on stdin makes stdout non-blocking
+    // and causes stdout.write_all() to fail with WouldBlock and drop output (R14-H06).
+    // run_interactive_loop uses poll(POLLIN) before reading stdin_fd.
     let result = run_interactive_loop(client, session_id);
 
     let stdin_borrowed = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
@@ -3226,9 +3289,6 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         nix::sys::termios::SetArg::TCSANOW,
         &original_termios,
     );
-    unsafe {
-        libc::fcntl(stdin_fd, libc::F_SETFL, original_stdin_flags);
-    }
 
     result
 }
@@ -3328,11 +3388,17 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
         return Ok(());
     }
 
+    // Bound non-blocking CLI write queue and apply backpressure to stdin POLLIN (R14-H05).
+    const MAX_CLI_WRITE_QUEUE_BYTES: usize = 256 * 1024;
     loop {
         let mut poll_fds = [
             libc::pollfd {
                 fd: stdin_fd,
-                events: libc::POLLIN,
+                events: if write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES {
+                    libc::POLLIN
+                } else {
+                    0
+                },
                 revents: 0,
             },
             libc::pollfd {

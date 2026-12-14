@@ -2024,9 +2024,11 @@ Returns t if the server socket exists on the remote host."
     (let ((remote-socket (vtermrs--tramp-remote-socket-path)))
       (file-exists-p (concat (file-remote-p default-directory) remote-socket)))))
 
-(defun vtermrs--tramp-start-tunnel ()
+(defun vtermrs--tramp-start-tunnel (&optional return-handle)
   "Start SSH tunnel to remote vtermrs server.
-Returns the local port number on success, nil on failure."
+When RETURN-HANDLE is non-nil, return (LOCAL-PORT . PROC) without mutating
+buffer-local tunnel variables in the caller buffer (R14-H03).
+Otherwise store them in the current buffer and return LOCAL-PORT."
   (when (vtermrs--tramp-remote-p)
     (let* ((host (vtermrs--tramp-get-host))
            (user (vtermrs--tramp-get-user))
@@ -2052,7 +2054,8 @@ Returns the local port number on success, nil on failure."
             ;; Wait a bit for tunnel to establish
             (sleep-for 0.5)
             (if (process-live-p proc)
-                (progn
+                (if return-handle
+                    (cons local-port proc)
                   (setq vtermrs--tramp-tunnel-process proc)
                   (setq vtermrs--tramp-tunnel-port local-port)
                   local-port)
@@ -2543,13 +2546,19 @@ Otherwise, fall back to Direct mode if `vtermrs-tramp-fallback-to-direct' is non
 
 (defun vtermrs--tramp-with-session (&optional session-name)
   "Start vtermrs connected to remote server via SSH tunnel.
-SESSION-NAME optionally specifies which session to attach to."
-  (let ((local-port (vtermrs--tramp-start-tunnel))
-        (transferred nil))
+SESSION-NAME optionally specifies which session to attach to.
+Keeps the new tunnel handle independent of the caller buffer so opening a new
+remote session from inside an existing remote buffer never overwrites or leaks
+the existing buffer's tunnel (R14-H03)."
+  (let* ((handle (vtermrs--tramp-start-tunnel t))
+         (local-port (if (consp handle) (car handle) handle))
+         (tunnel-proc (and (consp handle) (cdr handle)))
+         (transferred nil))
     (unless local-port
       (error "Failed to establish SSH tunnel to remote vtermrs server"))
     (unwind-protect
-        (let* ((sessions (vtermrs--filter-interactive-sessions (vtermrs--tramp-list-sessions)))
+        (let* ((vtermrs--tramp-tunnel-port local-port)
+               (sessions (vtermrs--filter-interactive-sessions (vtermrs--tramp-list-sessions)))
                (session-id (or session-name
                                (and sessions
                                     (eq vtermrs-auto-reattach 'last)
@@ -2564,11 +2573,14 @@ SESSION-NAME optionally specifies which session to attach to."
                                ;; Create new session on remote server
                                (vtermrs--tramp-create-session))))
           (when session-id
-            (prog1 (vtermrs--tramp-mode-create session-id)
+            (prog1 (vtermrs--tramp-mode-create session-id local-port tunnel-proc)
               (setq transferred t))))
-      ;; Stop tunnel if user cancelled (C-g) or session creation failed
+      ;; Stop ONLY the newly started tunnel if cancelled or failed (never caller's tunnel)
       (unless transferred
-        (vtermrs--tramp-stop-tunnel)))))
+        (if (and tunnel-proc (process-live-p tunnel-proc))
+            (ignore-errors (delete-process tunnel-proc))
+          (unless (consp handle)
+            (vtermrs--tramp-stop-tunnel)))))))
 
 (defun vtermrs--tramp-list-sessions ()
   "List sessions on remote vtermrs server."
@@ -2633,12 +2645,15 @@ When KEEP-TUNNEL-PROC is non-nil, do not delete a tunnel process `eq' to it."
     (setq vtermrs--tramp-tunnel-process nil
           vtermrs--tramp-tunnel-port nil)))
 
-(defun vtermrs--tramp-mode-create (session-id)
-  "Create a TRAMP Server mode terminal buffer connected to remote SESSION-ID."
+(defun vtermrs--tramp-mode-create (session-id &optional explicit-port explicit-proc)
+  "Create a TRAMP Server mode terminal buffer connected to remote SESSION-ID.
+When EXPLICIT-PORT / EXPLICIT-PROC are provided, transfer them directly without
+touching caller buffer-local tunnel state (R14-H03)."
   (let* ((host (vtermrs--tramp-get-host))
+         (from-caller (and (null explicit-port) (null explicit-proc)))
          ;; Capture buffer-local tunnel state from caller buffer BEFORE switching to `buf'
-         (tunnel-port vtermrs--tramp-tunnel-port)
-         (tunnel-proc vtermrs--tramp-tunnel-process)
+         (tunnel-port (or explicit-port vtermrs--tramp-tunnel-port))
+         (tunnel-proc (or explicit-proc vtermrs--tramp-tunnel-process))
          (buf-name (format "*vtermrs-remote:%s@%s*" session-id host))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
@@ -2653,9 +2668,10 @@ When KEEP-TUNNEL-PROC is non-nil, do not delete a tunnel process `eq' to it."
       ;; Connect to remote server via tunnel; if this errors, caller still owns
       ;; the tunnel so its unwind-protect cleanly stops it.
       (vtermrs--tramp-connect session-id))
-    ;; Transfer ownership out of caller buffer only AFTER connect succeeds
-    (setq vtermrs--tramp-tunnel-port nil
-          vtermrs--tramp-tunnel-process nil)
+    ;; Transfer ownership out of caller buffer only when taken from caller AND connect succeeds
+    (when from-caller
+      (setq vtermrs--tramp-tunnel-port nil
+            vtermrs--tramp-tunnel-process nil))
     (switch-to-buffer buf)
     buf))
 
@@ -2847,15 +2863,20 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
        (vtermrs--server-render-frame (cdr (assoc 'frame msg))
                                      (cdr (assoc 'events msg))))
       ("SessionExit"
-       (let ((code (cdr (assoc 'exit_code msg))))
-         (if (integerp code)
-             (message "vtermrs: Session exited (exit %d)" code)
-           (message "vtermrs: Session exited")))
-       (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
-         (delete-process vtermrs--server-process))
-       (setq vtermrs--server-process nil)
-       (when (fboundp 'vtermrs-detached-sync-server-sessions)
-         (ignore-errors (vtermrs-detached-sync-server-sessions))))
+       (let ((msg-sid (cdr (assoc 'session_id msg)))
+             (code (cdr (assoc 'exit_code msg))))
+         ;; Ignore stale SessionExit events belonging to a previously attached session (R14-H02)
+         (when (or (null msg-sid)
+                   (null vtermrs--session-id)
+                   (equal msg-sid vtermrs--session-id))
+           (if (integerp code)
+               (message "vtermrs: Session exited (exit %d)" code)
+             (message "vtermrs: Session exited"))
+           (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
+             (delete-process vtermrs--server-process))
+           (setq vtermrs--server-process nil)
+           (when (fboundp 'vtermrs-detached-sync-server-sessions)
+             (ignore-errors (vtermrs-detached-sync-server-sessions))))))
       ("Error"
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))

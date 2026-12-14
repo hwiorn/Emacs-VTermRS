@@ -452,40 +452,64 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
 
 (defun vtermrs-detached--load-db ()
   "Load detached sessions from `vtermrs-detached-db-file'.
+Preserves live local process sessions running in this Emacs instance across
+forced reloads so their logs can never be misclassified as inactive (R14-H04).
 Handles corrupt or unreadable files gracefully without signaling."
-  (clrhash vtermrs-detached--sessions)
-  (clrhash vtermrs-detached--dirty-ids)
-  (clrhash vtermrs-detached--annotation-dirty-ids)
-  (clrhash vtermrs-detached--loaded-ids)
-  (when (and (stringp vtermrs-detached-db-file)
-             (file-readable-p vtermrs-detached-db-file))
-    (condition-case err
-        (let ((data (with-temp-buffer
-                      (insert-file-contents vtermrs-detached-db-file)
-                      (goto-char (point-min))
-                      (read (current-buffer)))))
-          (when (listp data)
-            (dolist (entry data)
-              (when-let* ((session (vtermrs-detached--plist-to-session entry)))
-                ;; Local processes cannot survive their owning Emacs exiting,
-                ;; but if another Emacs process owns this active local session
-                ;; and is still alive, preserve it as active (H-07).
-                (when (and (eq (vtermrs-detached-session-backend session) 'local)
-                           (eq (vtermrs-detached-session-state session) 'active))
-                  (let ((owner (vtermrs-detached-session-owner-pid session)))
-                    (unless (and owner
-                                 (not (= owner (emacs-pid)))
-                                 (vtermrs-detached--pid-alive-p owner))
-                      (setf (vtermrs-detached-session-state session) 'inactive)
-                      (unless (vtermrs-detached-session-ended-at session)
-                        (setf (vtermrs-detached-session-ended-at session) (float-time))))))
-                (let ((sid (vtermrs-detached-session-id session)))
-                  (puthash sid session vtermrs-detached--sessions)
-                  (puthash sid t vtermrs-detached--loaded-ids))))))
-      (error
-       (message "vtermrs-detached: Ignoring corrupt DB %s: %s"
-                vtermrs-detached-db-file
-                (error-message-string err)))))
+  (let ((live-local (make-hash-table :test 'equal)))
+    (maphash (lambda (id session)
+               (let ((proc (vtermrs-detached-session-process session)))
+                 (when (and (eq (vtermrs-detached-session-backend session) 'local)
+                            (processp proc)
+                            (process-live-p proc))
+                   (puthash id session live-local))))
+             vtermrs-detached--sessions)
+    (clrhash vtermrs-detached--sessions)
+    (clrhash vtermrs-detached--dirty-ids)
+    (clrhash vtermrs-detached--annotation-dirty-ids)
+    (clrhash vtermrs-detached--loaded-ids)
+    (when (and (stringp vtermrs-detached-db-file)
+               (file-readable-p vtermrs-detached-db-file))
+      (condition-case err
+          (let ((data (with-temp-buffer
+                        (insert-file-contents vtermrs-detached-db-file)
+                        (goto-char (point-min))
+                        (read (current-buffer)))))
+            (when (listp data)
+              (dolist (entry data)
+                (when-let* ((session (vtermrs-detached--plist-to-session entry)))
+                  (let ((sid (vtermrs-detached-session-id session)))
+                    (if-let* ((live (gethash sid live-local)))
+                        ;; Preserve live local session object & process handle,
+                        ;; while refreshing any updated annotation from disk (R14-H04).
+                        (progn
+                          (setf (vtermrs-detached-session-annotation live)
+                                (vtermrs-detached-session-annotation session))
+                          (puthash sid live vtermrs-detached--sessions)
+                          (puthash sid t vtermrs-detached--loaded-ids))
+                      ;; Local processes cannot survive their owning Emacs exiting,
+                      ;; but if another Emacs process owns this active local session
+                      ;; and is still alive, preserve it as active (H-07).
+                      (when (and (eq (vtermrs-detached-session-backend session) 'local)
+                                 (eq (vtermrs-detached-session-state session) 'active))
+                        (let ((owner (vtermrs-detached-session-owner-pid session)))
+                          (unless (and owner
+                                       (not (= owner (emacs-pid)))
+                                       (vtermrs-detached--pid-alive-p owner))
+                            (setf (vtermrs-detached-session-state session) 'inactive)
+                            (unless (vtermrs-detached-session-ended-at session)
+                              (setf (vtermrs-detached-session-ended-at session) (float-time))))))
+                      (puthash sid session vtermrs-detached--sessions)
+                      (puthash sid t vtermrs-detached--loaded-ids)))))))
+        (error
+         (message "vtermrs-detached: Ignoring corrupt DB %s: %s"
+                  vtermrs-detached-db-file
+                  (error-message-string err)))))
+    ;; Re-insert any live local session not yet present on disk
+    (maphash (lambda (id session)
+               (unless (gethash id vtermrs-detached--sessions)
+                 (puthash id session vtermrs-detached--sessions)
+                 (puthash id t vtermrs-detached--dirty-ids)))
+             live-local))
   (setq vtermrs-detached--db-loaded t))
 
 (defun vtermrs-detached-initialize (&optional force)
