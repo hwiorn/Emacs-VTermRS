@@ -1308,6 +1308,7 @@ fn bench_server_serialization() {
                     } else {
                         ' ' as u32
                     },
+                    extra_chars: Vec::new(),
                     fg: if col % 5 == 0 {
                         BinaryColor::Rgb(255, 128, 64)
                     } else {
@@ -1316,11 +1317,15 @@ fn bench_server_serialization() {
                     bg: BinaryColor::Default,
                     attrs: BinaryCellAttrs {
                         bold: col % 7 == 0,
+                        dim: false,
                         italic: false,
                         underline: false,
+                        underline_style: 0,
+                        underline_color: None,
                         blink: false,
                         reverse: false,
                         strikethrough: false,
+                        hidden: false,
                     },
                     width: 1,
                 })
@@ -1457,15 +1462,20 @@ fn bench_server_serialization() {
             let cells: Vec<BinaryCell> = (0..cols)
                 .map(|_| BinaryCell {
                     char_code: 'A' as u32,
+                    extra_chars: Vec::new(),
                     fg: BinaryColor::Default,
                     bg: BinaryColor::Default,
                     attrs: BinaryCellAttrs {
                         bold: false,
+                        dim: false,
                         italic: false,
                         underline: false,
+                        underline_style: 0,
+                        underline_color: None,
                         blink: false,
                         reverse: false,
                         strikethrough: false,
+                        hidden: false,
                     },
                     width: 1,
                 })

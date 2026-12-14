@@ -2215,9 +2215,13 @@ Returns a list of plists with session information."
                  :created (nth 3 parts))))
        lines))))
 
+(defvar vtermrs--session-name-counter 0
+  "Monotonic counter for generating unique tmux/Zellij session names.")
+
 (defun vtermrs--tmux-session-name ()
   "Generate unique tmux session name."
-  (format "%s-%d" vtermrs-tmux-session-prefix (emacs-pid)))
+  (setq vtermrs--session-name-counter (1+ vtermrs--session-name-counter))
+  (format "%s-%d-%d" vtermrs-tmux-session-prefix (emacs-pid) vtermrs--session-name-counter))
 
 (defun vtermrs--tmux-create-session (session-name)
   "Create a new tmux session with SESSION-NAME."
@@ -2231,9 +2235,9 @@ Returns a list of plists with session information."
       (vtermrs-send-string cmd))))
 
 (defun vtermrs--tmux-kill-session (session-name)
-  "Kill tmux session SESSION-NAME."
+  "Kill tmux session SESSION-NAME. Returns non-nil on success."
   (let ((cmd (format "tmux kill-session -t %s" (shell-quote-argument session-name))))
-    (shell-command cmd)))
+    (= 0 (shell-command cmd))))
 
 (defun vtermrs--tmux-has-session-p (session-name)
   "Check if tmux session SESSION-NAME exists."
@@ -2268,7 +2272,8 @@ Returns a list of plists with session information."
 
 (defun vtermrs--zellij-session-name ()
   "Generate unique Zellij session name."
-  (format "%s-%d" vtermrs-zellij-session-prefix (emacs-pid)))
+  (setq vtermrs--session-name-counter (1+ vtermrs--session-name-counter))
+  (format "%s-%d-%d" vtermrs-zellij-session-prefix (emacs-pid) vtermrs--session-name-counter))
 
 (defun vtermrs--zellij-create-session (session-name)
   "Create a new Zellij session with SESSION-NAME."
@@ -2282,9 +2287,9 @@ Returns a list of plists with session information."
       (vtermrs-send-string cmd))))
 
 (defun vtermrs--zellij-kill-session (session-name)
-  "Kill Zellij session SESSION-NAME."
+  "Kill Zellij session SESSION-NAME. Returns non-nil on success."
   (let ((cmd (format "zellij delete-session %s" (shell-quote-argument session-name))))
-    (shell-command cmd)))
+    (= 0 (shell-command cmd))))
 
 ;;; ============================================================
 ;;; vtermrs Server Communication

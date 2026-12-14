@@ -100,11 +100,6 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 let Some((pos, is_osc_1337)) = next_hit else {
                     break;
                 };
-                found_split = true;
-                let before = &rest[..pos];
-                if !before.is_empty() {
-                    self.write_input_chunk(before)?;
-                }
                 let mut clear_end = if is_osc_1337 {
                     let after_prefix = pos + OSC_1337_CLEAR.len();
                     let tail = &rest[after_prefix..];
@@ -115,11 +110,17 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                     } else {
                         // Incomplete OSC 1337 prefix without terminator: let stateful
                         // OscInterceptor buffer it until the terminator arrives.
+                        // Break BEFORE writing `before` so `before` is not duplicated.
                         break;
                     }
                 } else {
                     pos + CSI_3J.len()
                 };
+                found_split = true;
+                let before = &rest[..pos];
+                if !before.is_empty() {
+                    self.write_input_chunk(before)?;
+                }
                 // Include any immediately following ED 2 (`\x1b[2J`) / CUP home (`\x1b[H`)
                 // in the clear sequence before clearing backend scrollback so terminals
                 // that scroll the old visible screen on ED 2 do not re-populate history.

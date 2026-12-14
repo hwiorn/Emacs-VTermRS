@@ -1157,11 +1157,17 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
 (defun vtermrs-detached-view-session (session)
   "View the captured output of SESSION in a dedicated buffer."
   (interactive (list (vtermrs-detached--session-at-point-or-prompt "View session: ")))
-  (let* ((clean-cmd (replace-regexp-in-string
+  (let* ((id (or (vtermrs-detached-session-id session) ""))
+         (short-id (substring id 0 (min 8 (length id))))
+         (clean-cmd (replace-regexp-in-string
                      "[\r\n\t]+" " "
                      (or (vtermrs-detached-session-command session) "")))
-         (buf-name (format "*vtermrs-detached: %s*"
-                           (truncate-string-to-width clean-cmd 48 nil nil "...")))
+         (buf-name (if (string-empty-p short-id)
+                       (format "*vtermrs-detached: %s*"
+                               (truncate-string-to-width clean-cmd 48 nil nil "..."))
+                     (format "*vtermrs-detached[%s]: %s*"
+                             short-id
+                             (truncate-string-to-width clean-cmd 40 nil nil "..."))))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
       (vtermrs-detached-log-mode)
@@ -1447,8 +1453,9 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (vtermrs-detached--refresh-list-buffer))
 
 (defun vtermrs-detached-list-refresh ()
-  "Sync server state and refresh the detached sessions list."
+  "Reload DB, sync server state, and refresh the detached sessions list."
   (interactive)
+  (vtermrs-detached--load-db)
   (vtermrs-detached-sync-server-sessions)
   (vtermrs-detached--refresh-list-buffer))
 
@@ -1511,15 +1518,18 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
        (not (member (if (stringp val) (downcase (string-trim val)) val)
                     '("no" "nil" "false" "0" 0 no)))))
 
-(defun vtermrs-detached--org-babel-sh-advice (orig-fun session body params &rest rest)
+(defun vtermrs-detached--org-babel-sh-advice (orig-fun session body &optional params &rest rest)
   "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."
-  (if (vtermrs-detached--org-babel-enabled-arg-p (cdr (assq :detached params)))
+  (if (and (listp params)
+           (vtermrs-detached--org-babel-enabled-arg-p (cdr (assq :detached params))))
       (let* ((dir (or (cdr (assq :dir params)) default-directory))
              (s (vtermrs-detached-start-session body 'org-babel dir)))
         (format "vtermrs-detached session %s started (%s)"
                 (vtermrs-detached-session-id s)
                 (vtermrs-detached-session-log-file s)))
-    (apply orig-fun session body params rest)))
+    (if (or params rest)
+        (apply orig-fun session body params rest)
+      (funcall orig-fun session body))))
 
 ;;;###autoload
 (defun vtermrs-detached-org-babel-enable ()

@@ -89,6 +89,10 @@ enum ServerMessage {
         message: String,
     },
     Ok,
+    InputAck {
+        #[serde(default)]
+        seq: Option<u64>,
+    },
     Pong,
 }
 
@@ -181,15 +185,28 @@ impl TestClient {
         Self { stream, reader }
     }
 
+    fn read_message(&mut self) -> ServerMessage {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("Failed to parse server response")
+    }
+
     fn send(&mut self, msg: &ClientMessage) -> ServerMessage {
         let json = serde_json::to_string(msg).unwrap();
         self.stream.write_all(json.as_bytes()).unwrap();
         self.stream.write_all(b"\n").unwrap();
         self.stream.flush().unwrap();
 
-        let mut line = String::new();
-        self.reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).expect("Failed to parse server response")
+        loop {
+            let mut line = String::new();
+            self.reader.read_line(&mut line).unwrap();
+            let parsed: ServerMessage =
+                serde_json::from_str(&line).expect("Failed to parse server response");
+            match parsed {
+                ServerMessage::Frame { .. } | ServerMessage::Output { .. } => continue,
+                other => return other,
+            }
+        }
     }
 }
 
@@ -381,7 +398,10 @@ fn test_server_input() {
         data: b"echo hello\n".to_vec(),
     });
 
-    assert!(matches!(input_response, ServerMessage::Ok));
+    assert!(matches!(
+        input_response,
+        ServerMessage::Ok | ServerMessage::InputAck { .. }
+    ));
 }
 
 #[test]
@@ -489,12 +509,14 @@ fn test_server_multiple_clients() {
         force: false,
     });
     assert!(matches!(attach1, ServerMessage::Attached { .. }));
+    assert!(matches!(client1.read_message(), ServerMessage::Frame { .. }));
 
     let attach2 = client2.send(&ClientMessage::Attach {
         session_id: session_id.clone(),
         force: false,
     });
     assert!(matches!(attach2, ServerMessage::Attached { .. }));
+    assert!(matches!(client2.read_message(), ServerMessage::Frame { .. }));
 
     let list_response = client1.send(&ClientMessage::List);
     match list_response {

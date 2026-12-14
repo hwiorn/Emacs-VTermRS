@@ -877,11 +877,10 @@ impl Session {
                 }
             }
             let file = std::fs::OpenOptions::new()
-                .create(true)
                 .write(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&path)
-                .with_context(|| format!("Failed to open log file {:?}", path))?;
+                .with_context(|| format!("Failed to create new log file {:?}", path))?;
             (Some(path), Some(Arc::new(parking_lot::Mutex::new(file))))
         } else {
             (None, None)
@@ -3144,6 +3143,7 @@ impl Server {
         client_mode: &mut ClientMode,
         attached_session: &mut Option<String>,
         target_mode: ClientMode,
+        force: bool,
     ) -> Result<ServerMessage> {
         let actual_id = self
             .find_session_id(session_id)
@@ -3167,6 +3167,24 @@ impl Server {
                         .attached_clients
                         .retain(|c| !Arc::ptr_eq(&c.writer, writer));
                 }
+            }
+        }
+
+        // When force=true, detach any other clients currently attached to actual_id
+        // under its frame_publish_lock before attaching this client.
+        if force {
+            let target_lock_opt = {
+                let sessions = self.sessions.read();
+                sessions
+                    .get(&actual_id)
+                    .map(|s| Arc::clone(&s.frame_publish_lock))
+            };
+            let _target_guard = target_lock_opt.as_ref().map(|l| l.lock());
+            let mut sessions = self.sessions.write();
+            if let Some(session) = sessions.get_mut(&actual_id) {
+                session
+                    .attached_clients
+                    .retain(|c| Arc::ptr_eq(&c.writer, writer));
             }
         }
 
@@ -3345,6 +3363,10 @@ impl Server {
                         if let Some(mut c) = s.child.take() {
                             let _ = c.wait();
                         }
+                        s.log_writer.take();
+                        if let Some(lf) = s.log_file.take() {
+                            let _ = std::fs::remove_file(&lf);
+                        }
                     }
                     return Ok(ServerMessage::Error {
                         code: "SPAWN_ERROR".to_string(),
@@ -3395,29 +3417,57 @@ impl Server {
                 }
             }
             ClientMessage::Attach {
-                session_id, raw, ..
+                session_id,
+                force,
+                raw,
             } => {
                 let mode = if raw {
                     ClientMode::Raw
                 } else {
                     ClientMode::Frame
                 };
-                self.handle_attach(&session_id, writer, client_mode, attached_session, mode)
+                self.handle_attach(
+                    &session_id,
+                    writer,
+                    client_mode,
+                    attached_session,
+                    mode,
+                    force,
+                )
             }
-            ClientMessage::AttachBinary { session_id, .. } => self.handle_attach(
+            ClientMessage::AttachBinary { session_id, force } => self.handle_attach(
                 &session_id,
                 writer,
                 client_mode,
                 attached_session,
                 ClientMode::FrameBinary,
+                force,
             ),
             ClientMessage::Detach { session_id } => {
                 // Resolve canonical session ID (supporting name-based detach) and
                 // serialize client removal under frame_publish_lock (R15-H03).
-                let target_id = self
-                    .find_session_id(&session_id)
-                    .or_else(|| attached_session.clone())
-                    .unwrap_or_else(|| session_id.clone());
+                // Reject unknown non-empty session_id instead of detaching an unrelated session.
+                let target_id = if session_id.is_empty() {
+                    match attached_session.clone() {
+                        Some(id) => id,
+                        None => {
+                            return Ok(ServerMessage::Error {
+                                code: "NOT_ATTACHED".to_string(),
+                                message: "Not currently attached to any session".to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    match self.find_session_id(&session_id) {
+                        Some(id) => id,
+                        None => {
+                            return Ok(ServerMessage::Error {
+                                code: "SESSION_NOT_FOUND".to_string(),
+                                message: format!("Session '{}' not found", session_id),
+                            });
+                        }
+                    }
+                };
                 let pub_lock_opt = {
                     let sessions = self.sessions.read();
                     sessions
@@ -3768,18 +3818,23 @@ impl Server {
                     let next_id = Arc::clone(&self.next_id);
                     let default_backend = self.default_backend;
 
-                    thread::spawn(move || {
-                        let server = Server {
-                            sessions,
-                            reserved_names,
-                            socket_path,
-                            next_id,
-                            default_backend,
-                        };
-                        if let Err(e) = server.handle_client(stream) {
-                            eprintln!("[vtermrs] Client error: {}", e);
-                        }
-                    });
+                    if let Err(e) = thread::Builder::new()
+                        .name("vtermrs-client".to_string())
+                        .spawn(move || {
+                            let server = Server {
+                                sessions,
+                                reserved_names,
+                                socket_path,
+                                next_id,
+                                default_backend,
+                            };
+                            if let Err(e) = server.handle_client(stream) {
+                                eprintln!("[vtermrs] Client error: {}", e);
+                            }
+                        })
+                    {
+                        eprintln!("[vtermrs] Failed to spawn client thread: {}", e);
+                    }
                 }
                 Err(e) => {
                     eprintln!("[vtermrs] Connection error: {}", e);
@@ -4226,7 +4281,9 @@ fn cmd_new(
         shell: shell.clone(),
         args: vec![],
         cwd: cwd.clone(),
-        env: std::env::vars().collect(),
+        env: std::env::vars_os()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect(),
         rows,
         cols,
         backend: Some(backend),

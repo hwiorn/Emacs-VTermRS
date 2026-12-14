@@ -97,6 +97,14 @@ install_cross_tools() {
     local target=$1
     
     case "$target" in
+        aarch64-*-linux-musl)
+            if ! command -v aarch64-linux-musl-gcc &> /dev/null; then
+                echo "==> WARNING: aarch64-linux-musl-gcc not found for $target"
+                if [[ "$OSTYPE" == "darwin"* ]] && command -v brew &> /dev/null; then
+                    brew install filosottile/musl-cross/musl-cross
+                fi
+            fi
+            ;;
         *-linux-musl)
             if ! command -v musl-gcc &> /dev/null; then
                 echo "==> Installing musl cross-compilation tools"
@@ -170,7 +178,10 @@ build_target() {
     echo "=========================================="
     
     install_rust_target "$target"
-    install_cross_tools "$target"
+    if ! install_cross_tools "$target"; then
+        echo "WARNING: Cross-compilation prerequisites unavailable for $target; skipping."
+        return 0
+    fi
     
     local cargo_args=(
         "build"
@@ -205,32 +216,43 @@ build_target() {
     local output_dir="dist/$target"
     mkdir -p "$output_dir"
     
+    local copied=0
     if [[ -f "$binary_dir/libemacs_vtermrs.so" ]]; then
         cp "$binary_dir/libemacs_vtermrs.so" "$output_dir/"
         echo "==> Copied: $output_dir/libemacs_vtermrs.so"
+        copied=$((copied + 1))
     fi
     
     if [[ -f "$binary_dir/libemacs_vtermrs.dylib" ]]; then
         cp "$binary_dir/libemacs_vtermrs.dylib" "$output_dir/"
         echo "==> Copied: $output_dir/libemacs_vtermrs.dylib"
+        copied=$((copied + 1))
     fi
     
     if [[ -f "$binary_dir/emacs_vtermrs.dll" ]]; then
         cp "$binary_dir/emacs_vtermrs.dll" "$output_dir/"
         echo "==> Copied: $output_dir/emacs_vtermrs.dll"
+        copied=$((copied + 1))
     fi
     
-if [[ -f "$binary_dir/vtermrs" ]]; then
-cp "$binary_dir/vtermrs" "$output_dir/"
-echo "==> Copied: $output_dir/vtermrs"
-fi
+    if [[ -f "$binary_dir/vtermrs" ]]; then
+        cp "$binary_dir/vtermrs" "$output_dir/"
+        echo "==> Copied: $output_dir/vtermrs"
+        copied=$((copied + 1))
+    fi
 
-if [[ -f "$binary_dir/vtermrs.exe" ]]; then
-cp "$binary_dir/vtermrs.exe" "$output_dir/"
-echo "==> Copied: $output_dir/vtermrs.exe"
-fi
+    if [[ -f "$binary_dir/vtermrs.exe" ]]; then
+        cp "$binary_dir/vtermrs.exe" "$output_dir/"
+        echo "==> Copied: $output_dir/vtermrs.exe"
+        copied=$((copied + 1))
+    fi
+
+    if [[ "$copied" -eq 0 ]]; then
+        echo "ERROR: No build artifacts found in $binary_dir for $target" >&2
+        return 1
+    fi
     
-    echo "==> Build complete: $target"
+    echo "==> Build complete: $target ($copied artifact(s))"
 }
 
 main() {

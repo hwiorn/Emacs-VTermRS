@@ -19,10 +19,9 @@ build:
 copy:
 	cp target/debug/libemacs_vtermrs.$(EXT) $(MODULE_NAME)
 
-# Test command as requested
-# Loads vterm.el and tries to start vterm
+# Run full ERT test suite
 test: all
-	emacs -Q -L . --eval "(require 'vterm)" --eval "(vterm)"
+	./run_test.sh
 
 .PHONY: ci ci-quick
 ci:
