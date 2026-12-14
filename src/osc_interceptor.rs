@@ -713,9 +713,9 @@ pub struct OscInterceptor {
     focus_events: bool,
     /// DEC Mode 2004: bracketed paste (`\e[200~` / `\e[201~`).
     bracketed_paste: bool,
-    /// Active OSC 7501 Program Status reports keyed by optional `id`
-    /// (for per-ID selective clear, OSC 133;A auto-clear, and server reattach sync).
-    program_statuses: std::collections::HashMap<Option<String>, ProgramStatus>,
+    /// Active OSC 7501 Program Status reports in oldest-to-newest update order
+    /// (matches Emacs `vtermrs--program-status-map` eviction & reattach order).
+    program_statuses: Vec<(Option<String>, ProgramStatus)>,
 }
 
 impl Default for OscInterceptor {
@@ -753,7 +753,7 @@ impl OscInterceptor {
             cursor_visible: true,
             focus_events: false,
             bracketed_paste: false,
-            program_statuses: std::collections::HashMap::new(),
+            program_statuses: Vec::new(),
         }
     }
 
@@ -1099,7 +1099,7 @@ impl OscInterceptor {
                         1015 => if self.mouse_mode.urxvt { 1 } else { 2 },
                         1016 => if self.mouse_mode.pixel { 1 } else { 2 },
                         2004 => if self.bracketed_paste { 1 } else { 2 },
-                        2026 => if self.sync_output { 1 } else { 2 },
+                        2026 => if self.is_sync_output_active() { 1 } else { 2 },
                         _ => 0, // unrecognized
                     };
                     if status != 0 {
@@ -1945,19 +1945,19 @@ impl OscInterceptor {
             // Per OSC 7501 spec: fresh shell prompt (OSC 133;A) auto-clears stale
             // `working` or `blocked` program status records while preserving `done`/`error`.
             if matches!(mark, ShellIntegrationMark::PromptStart) {
-                let stale_ids: Vec<Option<String>> = self
-                    .program_statuses
-                    .iter()
-                    .filter(|(_, st)| {
-                        matches!(
-                            st.state,
-                            ProgramStatusState::Working | ProgramStatusState::Blocked
-                        )
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
+                let mut stale_ids = Vec::new();
+                self.program_statuses.retain(|(k, st)| {
+                    if matches!(
+                        st.state,
+                        ProgramStatusState::Working | ProgramStatusState::Blocked
+                    ) {
+                        stale_ids.push(k.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 for key in stale_ids {
-                    self.program_statuses.remove(&key);
                     sender.send(TermEvent::ProgramStatus(ProgramStatus {
                         state: ProgramStatusState::Clear,
                         kind: None,
@@ -2151,21 +2151,19 @@ impl OscInterceptor {
         };
         if state == ProgramStatusState::Clear {
             if let Some(ref target_id) = status.id {
-                self.program_statuses.remove(&Some(target_id.clone()));
+                self.program_statuses
+                    .retain(|(k, _)| k.as_deref() != Some(target_id.as_str()));
             } else {
                 self.program_statuses.clear();
             }
         } else {
             let key = status.id.clone();
-            if !self.program_statuses.contains_key(&key)
-                && self.program_statuses.len() >= MAX_PROGRAM_STATUS_ENTRIES
-            {
-                // Bounded map: drop one arbitrary stale entry to prevent unbounded growth
-                if let Some(evict_key) = self.program_statuses.keys().next().cloned() {
-                    self.program_statuses.remove(&evict_key);
-                }
+            self.program_statuses.retain(|(k, _)| k != &key);
+            if self.program_statuses.len() >= MAX_PROGRAM_STATUS_ENTRIES {
+                // Evict oldest entry (index 0) to match Emacs FIFO cap
+                self.program_statuses.remove(0);
             }
-            self.program_statuses.insert(key, status.clone());
+            self.program_statuses.push((key, status.clone()));
         }
 
         if let Some(ref sender) = self.event_sender {
@@ -2176,7 +2174,7 @@ impl OscInterceptor {
 
     /// Snapshot active terminal protocol states so newly attached clients (e.g. after
     /// detach/reattach in server mode) immediately synchronize mouse, focus, bracketed
-    /// paste, and OSC 7501 program status without waiting for a new escape sequence.
+    /// paste, and OSC 7501 program status (oldest-to-newest) without waiting for a new escape sequence.
     pub fn snapshot_protocol_events(&self) -> Vec<TermEvent> {
         let mut events = Vec::new();
         if self.mouse_mode.basic {
@@ -2203,7 +2201,7 @@ impl OscInterceptor {
         if self.bracketed_paste {
             events.push(TermEvent::BracketedPasteChanged(true));
         }
-        for st in self.program_statuses.values() {
+        for (_, st) in &self.program_statuses {
             events.push(TermEvent::ProgramStatus(st.clone()));
         }
         events
@@ -2367,19 +2365,19 @@ impl OscInterceptor {
             // Per OSC 7501 spec: fresh shell prompt (OSC 133;A) auto-clears stale
             // `working` or `blocked` program status records while preserving `done`/`error`.
             if matches!(mark, ShellIntegrationMark::PromptStart) {
-                let stale_ids: Vec<Option<String>> = self
-                    .program_statuses
-                    .iter()
-                    .filter(|(_, st)| {
-                        matches!(
-                            st.state,
-                            ProgramStatusState::Working | ProgramStatusState::Blocked
-                        )
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
+                let mut stale_ids = Vec::new();
+                self.program_statuses.retain(|(k, st)| {
+                    if matches!(
+                        st.state,
+                        ProgramStatusState::Working | ProgramStatusState::Blocked
+                    ) {
+                        stale_ids.push(k.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 for key in stale_ids {
-                    self.program_statuses.remove(&key);
                     sender.send(TermEvent::ProgramStatus(ProgramStatus {
                         state: ProgramStatusState::Clear,
                         kind: None,

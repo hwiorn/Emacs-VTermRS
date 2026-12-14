@@ -659,6 +659,8 @@ struct Session {
     #[allow(dead_code)]
     pty_cmd_tx: Sender<PtyCommand>,
     shutdown: Arc<AtomicBool>,
+    reaping: Arc<AtomicBool>,
+    sync_flush_scheduled: Arc<AtomicBool>,
     #[allow(dead_code)]
     backend_type: BackendType,
 }
@@ -781,6 +783,8 @@ impl Session {
             binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
             pty_cmd_tx,
             shutdown: Arc::new(AtomicBool::new(false)),
+            reaping: Arc::new(AtomicBool::new(false)),
+            sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
             backend_type,
         })
     }
@@ -821,6 +825,9 @@ impl Session {
     fn is_alive(&mut self) -> bool {
         if self.exit_code.is_some() {
             return false;
+        }
+        if self.reaping.load(Ordering::Acquire) {
+            return true;
         }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
@@ -1226,29 +1233,30 @@ impl Server {
     fn start_pty_reader(&self, session_id: String) {
         let sessions = Arc::clone(&self.sessions);
 
-        thread::spawn(move || {
-            let (pty_reader, shutdown_flag, log_writer) = {
-                let sessions_lock = sessions.read();
-                if let Some(session) = sessions_lock.get(&session_id) {
-                    let master = session
-                        .pty_master
-                        .as_ref()
-                        .expect("pty_master present on new session")
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    match master.try_clone_reader() {
-                        Ok(r) => (
-                            r,
-                            Arc::clone(&session.shutdown),
-                            session.log_writer.clone(),
-                        ),
-                        Err(_) => return,
-                    }
-                } else {
-                    return;
-                }
+        // Acquire pty_reader synchronously BEFORE spawning the thread so a fast-exiting
+        // session cannot race with release_finished_resources() and panic (H-03).
+        let (pty_reader, shutdown_flag, log_writer, reaping_flag, sync_flush_flag) = {
+            let sessions_lock = sessions.read();
+            let Some(session) = sessions_lock.get(&session_id) else {
+                return;
             };
+            let Some(ref pty_master) = session.pty_master else {
+                return;
+            };
+            let master = pty_master.lock().unwrap_or_else(|e| e.into_inner());
+            match master.try_clone_reader() {
+                Ok(r) => (
+                    r,
+                    Arc::clone(&session.shutdown),
+                    session.log_writer.clone(),
+                    Arc::clone(&session.reaping),
+                    Arc::clone(&session.sync_flush_scheduled),
+                ),
+                Err(_) => return,
+            }
+        };
 
+        thread::spawn(move || {
             let mut pty_reader = pty_reader;
             let mut buf = [0u8; 8192];
             let mut coalesce_buf = Vec::with_capacity(32768);
@@ -1265,7 +1273,9 @@ impl Server {
                         if let Some(ref writer) = log_writer {
                             let _ = writer.lock().flush();
                         }
-                        // Take child handle under lock, then wait/reap OUTSIDE lock (S-02, S-03)
+                        // Mark reaping=true before taking child so is_alive() does not
+                        // falsely report dead with exit_code=None during lock-free wait (H-04).
+                        reaping_flag.store(true, Ordering::Release);
                         let (mut child_opt, existing_code) = {
                             let mut sessions_lock = sessions.write();
                             if let Some(s) = sessions_lock.get_mut(&session_id) {
@@ -1293,11 +1303,40 @@ impl Server {
                             }
                         }
                         if let Some(mut remaining_child) = child_opt {
+                            let sessions_reap = Arc::clone(&sessions);
+                            let sid_reap = session_id.clone();
+                            let reap_flag_bg = Arc::clone(&reaping_flag);
                             let _ = thread::Builder::new()
                                 .name("vtermrs-reaper".to_string())
                                 .spawn(move || {
-                                    let _ = remaining_child.wait();
+                                    let bg_code = remaining_child
+                                        .wait()
+                                        .ok()
+                                        .map(|st| st.exit_code() as i32);
+                                    {
+                                        let mut sl = sessions_reap.write();
+                                        if let Some(s) = sl.get_mut(&sid_reap) {
+                                            if s.exit_code.is_none() {
+                                                s.exit_code = bg_code;
+                                            }
+                                            if s.ended_at.is_none() {
+                                                s.ended_at = Some(chrono::Utc::now());
+                                            }
+                                            s.release_finished_resources();
+                                        }
+                                    }
+                                    reap_flag_bg.store(false, Ordering::Release);
+                                    broadcast_to_session(
+                                        &sessions_reap,
+                                        &sid_reap,
+                                        &ServerMessage::SessionExit {
+                                            session_id: sid_reap.clone(),
+                                            exit_code: bg_code,
+                                        },
+                                        None,
+                                    );
                                 });
+                            break;
                         }
                         {
                             let mut sessions_lock = sessions.write();
@@ -1311,6 +1350,7 @@ impl Server {
                                 s.release_finished_resources();
                             }
                         }
+                        reaping_flag.store(false, Ordering::Release);
                         broadcast_to_session(
                             &sessions,
                             &session_id,
@@ -1358,6 +1398,87 @@ impl Server {
                                 };
 
                                 let sync_active = session.interceptor.lock().is_sync_output_active();
+                                if sync_active
+                                    && sync_flush_flag
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
+                                    // Guarantee deadline-based flush after 110ms if a TUI forgets
+                                    // to send `\e[?2026l` / `DCS =2s` (H-05).
+                                    let sessions_flush = Arc::clone(&sessions);
+                                    let sid_flush = session_id.clone();
+                                    let flag_flush = Arc::clone(&sync_flush_flag);
+                                    let _ = thread::Builder::new()
+                                        .name("vtermrs-sync-flush".to_string())
+                                        .spawn(move || {
+                                            thread::sleep(Duration::from_millis(110));
+                                            flag_flush.store(false, Ordering::Release);
+                                            let (fmsg, bfmsg) = {
+                                                let sl = sessions_flush.read();
+                                                if let Some(s) = sl.get(&sid_flush) {
+                                                    if !s.interceptor.lock().is_sync_output_active()
+                                                    {
+                                                        let has_f = s
+                                                            .attached_clients
+                                                            .iter()
+                                                            .any(|c| c.mode == ClientMode::Frame);
+                                                        let has_b = s.attached_clients.iter().any(
+                                                            |c| c.mode == ClientMode::FrameBinary,
+                                                        );
+                                                        let raw_ev = if has_f || has_b {
+                                                            s.drain_raw_events()
+                                                        } else {
+                                                            Vec::new()
+                                                        };
+                                                        let fm = if has_f {
+                                                            Some(ServerMessage::Frame {
+                                                                frame: s.get_frame(true),
+                                                                events:
+                                                                    Session::map_serializable_events(
+                                                                        &raw_ev,
+                                                                    ),
+                                                            })
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let bfm = if has_b {
+                                                            Some(s.get_binary_frame_with_events(
+                                                                true,
+                                                                Session::map_binary_events(&raw_ev),
+                                                            ))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        (fm, bfm)
+                                                    } else {
+                                                        (None, None)
+                                                    }
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            };
+                                            if let Some(m) = fmsg {
+                                                broadcast_to_session(
+                                                    &sessions_flush,
+                                                    &sid_flush,
+                                                    &m,
+                                                    Some(ClientMode::Frame),
+                                                );
+                                            }
+                                            if let Some(bm) = bfmsg {
+                                                broadcast_binary_frame(
+                                                    &sessions_flush,
+                                                    &sid_flush,
+                                                    &bm,
+                                                );
+                                            }
+                                        });
+                                }
                                 let has_frame = !sync_active
                                     && session
                                         .attached_clients

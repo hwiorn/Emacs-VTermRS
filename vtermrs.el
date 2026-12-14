@@ -2407,7 +2407,7 @@ Uses the configured session backend."
                                   (vtermrs-list-all-sessions)))))
   (let ((backend (vtermrs--get-session-backend)))
     (pcase backend
-      ('server (vtermrs--attach-to-session session-id))
+      ('server (vtermrs--server-mode-create session-id))
       ('tmux (vtermrs--tmux-attach-session session-id))
       ('zellij (vtermrs--zellij-attach-session session-id))
       (_ (error "No session backend available")))))
@@ -2644,10 +2644,11 @@ PROC is the network process, EVENT describes what happened."
   (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (message "vtermrs: Remote server connection %s" (string-trim event))
-        (setq vtermrs--server-process nil)
-        ;; Clean up SSH tunnel
-        (vtermrs--tramp-stop-tunnel)))))
+        (when (eq proc vtermrs--server-process)
+          (message "vtermrs: Remote server connection %s" (string-trim event))
+          (setq vtermrs--server-process nil)
+          ;; Clean up SSH tunnel
+          (vtermrs--tramp-stop-tunnel))))))
 
 
 
@@ -2707,7 +2708,9 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
   (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (let ((limit (* 16 1024 1024)))
+        (when (or (null vtermrs--server-process)
+                  (eq proc vtermrs--server-process))
+          (let ((limit (* 16 1024 1024)))
           (if (not (string-search "\n" output))
               (let ((new-total (+ vtermrs--server-pending-bytes (length output))))
                 (if (> new-total limit)
@@ -2740,7 +2743,7 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                         (vtermrs--server-handle-message msg))
                     (error
                      (message "vtermrs: Failed to parse server message: %s"
-                              (error-message-string err)))))))))))))
+                              (error-message-string err))))))))))))))
 
 (defun vtermrs--server-handle-message (msg)
   "Handle a message MSG from the vtermrs server."
@@ -3161,8 +3164,9 @@ PROC is the network process, EVENT describes what happened."
   (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (message "vtermrs: Server connection %s" (string-trim event))
-        (setq vtermrs--server-process nil)))))
+        (when (eq proc vtermrs--server-process)
+          (message "vtermrs: Server connection %s" (string-trim event))
+          (setq vtermrs--server-process nil))))))
 
 (defun vtermrs--server-send-input (data)
   "Send input DATA to the server.
@@ -3525,8 +3529,14 @@ To force a specific mode, use:
 
 (defun vtermrs--dwim-server-mode ()
   "Start vtermrs in Server mode with DWIM session selection.
-Reattaches to existing session or creates new one based on `vtermrs-auto-reattach'."
-  (let* ((sessions (vtermrs--session-server-list-sessions))
+Reattaches to existing active interactive session or creates new one based on `vtermrs-auto-reattach'."
+  (let* ((all-sessions (vtermrs--session-server-list-sessions))
+         ;; Only auto-reattach to live interactive sessions (exclude exited or detached command sessions)
+         (sessions (cl-remove-if-not
+                    (lambda (s)
+                      (and (eq (plist-get s :alive) t)
+                           (not (plist-get s :command))))
+                    all-sessions))
          (session-id (cond
                       ;; Reattach to last session
                       ((and sessions (eq vtermrs-auto-reattach 'last))
