@@ -1148,6 +1148,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         } else if resync_needed {
+            renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
         }
         if scrollback_popped > 0 {
@@ -1574,6 +1575,80 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         notif.title.clone().unwrap_or_default().into_lisp(env)?,
                         notif.body.clone().into_lisp(env)?,
                     ],
+                )?);
+            }
+            TermEvent::ProgramStatus(st) => {
+                let kind_val = match st.kind {
+                    Some(k) => k.as_str().into_lisp(env)?,
+                    None => env.intern("nil")?,
+                };
+                let progress_val = match st.progress {
+                    Some(p) => (p as i64).into_lisp(env)?,
+                    None => env.intern("nil")?,
+                };
+                let id_val = match st.id {
+                    Some(ref s) => s.clone().into_lisp(env)?,
+                    None => env.intern("nil")?,
+                };
+                let app_val = match st.app {
+                    Some(ref s) => s.clone().into_lisp(env)?,
+                    None => env.intern("nil")?,
+                };
+                let title_val = match st.title {
+                    Some(ref s) => s.clone().into_lisp(env)?,
+                    None => env.intern("nil")?,
+                };
+                let msg_val = match st.msg {
+                    Some(ref s) => s.clone().into_lisp(env)?,
+                    None => env.intern("nil")?,
+                };
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("program-status")?,
+                        st.state.as_str().into_lisp(env)?,
+                        kind_val,
+                        progress_val,
+                        id_val,
+                        app_val,
+                        title_val,
+                        msg_val,
+                    ],
+                )?);
+            }
+            TermEvent::ProgramStatusQuery => {
+                result_events.push(env.call("list", [env.intern("program-status-query")?])?);
+            }
+            TermEvent::FocusEventsChanged(enabled) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("focus-events-changed")?,
+                        if *enabled {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::BracketedPasteChanged(enabled) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("bracketed-paste-changed")?,
+                        if *enabled {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::TerminalReply(reply) => {
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("terminal-reply")?, reply.clone().into_lisp(env)?],
                 )?);
             }
             TermEvent::DirectoryChanged(dir) => {
@@ -2496,6 +2571,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         } else if resync_needed {
+            renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
         }
         if scrollback_popped > 0 {
@@ -2634,6 +2710,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         } else if resync_needed {
+            renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
         }
         if scrollback_popped > 0 {

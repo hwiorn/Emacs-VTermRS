@@ -496,6 +496,74 @@ impl Default for KittyKeyboardFlags {
     }
 }
 
+/// OSC 7501 Program Status Protocol state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStatusState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+    Clear,
+}
+
+impl ProgramStatusState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+/// OSC 7501 blocked subtype (`kind=...`, valid only when `state=blocked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStatusBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl ProgramStatusBlockedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+            Self::Auth => "auth",
+        }
+    }
+}
+
+/// Parsed OSC 7501 Program Status report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub state: ProgramStatusState,
+    pub kind: Option<ProgramStatusBlockedKind>,
+    pub progress: Option<u8>,
+    pub id: Option<String>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+}
+
+impl ProgramStatus {
+    pub fn clear() -> Self {
+        Self {
+            state: ProgramStatusState::Clear,
+            kind: None,
+            progress: None,
+            id: None,
+            app: None,
+            title: None,
+            msg: None,
+        }
+    }
+}
+
 impl KittyKeyboardFlags {
     fn from_bits(bits: u32) -> Self {
         Self {
@@ -641,6 +709,12 @@ pub struct OscInterceptor {
     sync_output_since: Option<std::time::Instant>,
     /// DEC Mode 25 (DECTCEM): cursor visibility (default true).
     cursor_visible: bool,
+    /// DEC Mode 1004: focus reporting (`\e[I` / `\e[O`).
+    focus_events: bool,
+    /// DEC Mode 2004: bracketed paste (`\e[200~` / `\e[201~`).
+    bracketed_paste: bool,
+    /// Last reported OSC 7501 Program Status state (for OSC 133;A auto-clear).
+    last_program_status_state: Option<ProgramStatusState>,
 }
 
 impl Default for OscInterceptor {
@@ -676,6 +750,9 @@ impl OscInterceptor {
             sync_output: false,
             sync_output_since: None,
             cursor_visible: true,
+            focus_events: false,
+            bracketed_paste: false,
+            last_program_status_state: None,
         }
     }
 
@@ -995,6 +1072,47 @@ impl OscInterceptor {
                 self.handle_move_screen_to_scrollback();
                 true
             }
+            // XTVERSION (CSI > q / CSI > 0 q) → reply `DCS > | emacs-vtermrs <ver> ST`
+            (b'q', false, true, false, false)
+                if self.csi_params.is_empty() || self.csi_params.as_slice() == [0] =>
+            {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::TerminalReply(format!(
+                        "\x1bP>|emacs-vtermrs {}\x1b\\",
+                        env!("CARGO_PKG_VERSION")
+                    )));
+                }
+                true
+            }
+            // DECRQM - Request DEC Private Mode (CSI ? Pm $ p)
+            (b'p', true, false, false, false) if self.csi_intermediate.as_slice() == b"?$" => {
+                if let Some(&mode) = self.csi_params.first() {
+                    let status = match mode {
+                        25 => if self.cursor_visible { 1 } else { 2 },
+                        1000 => if self.mouse_mode.basic { 1 } else { 2 },
+                        1002 => if self.mouse_mode.button_event { 1 } else { 2 },
+                        1003 => if self.mouse_mode.any_event { 1 } else { 2 },
+                        1004 => if self.focus_events { 1 } else { 2 },
+                        1005 => if self.mouse_mode.utf8 { 1 } else { 2 },
+                        1006 => if self.mouse_mode.sgr { 1 } else { 2 },
+                        1015 => if self.mouse_mode.urxvt { 1 } else { 2 },
+                        1016 => if self.mouse_mode.pixel { 1 } else { 2 },
+                        2004 => if self.bracketed_paste { 1 } else { 2 },
+                        2026 => if self.sync_output { 1 } else { 2 },
+                        _ => 0, // unrecognized
+                    };
+                    if status != 0 {
+                        if let Some(ref sender) = self.event_sender {
+                            sender.send(TermEvent::TerminalReply(format!(
+                                "\x1b[?{};{}$y",
+                                mode, status
+                            )));
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
             // DECSTR - Soft Terminal Reset (CSI ! p)
             (b'p', false, false, false, false) if self.csi_intermediate.as_slice() == b"!" => {
                 self.reset_terminal_modes();
@@ -1049,6 +1167,18 @@ impl OscInterceptor {
             self.cursor_visible = true;
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::CursorVisibilityChanged(true));
+            }
+        }
+        if self.focus_events {
+            self.focus_events = false;
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::FocusEventsChanged(false));
+            }
+        }
+        if self.bracketed_paste {
+            self.bracketed_paste = false;
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::BracketedPasteChanged(false));
             }
         }
         let active_mouse_modes: [(bool, u16); 7] = [
@@ -1115,6 +1245,24 @@ impl OscInterceptor {
                     self.cursor_visible = true;
                     if let Some(ref sender) = self.event_sender {
                         sender.send(TermEvent::CursorVisibilityChanged(true));
+                    }
+                }
+                return;
+            }
+            1004 => {
+                if self.focus_events != enable {
+                    self.focus_events = enable;
+                    if let Some(ref sender) = self.event_sender {
+                        sender.send(TermEvent::FocusEventsChanged(enable));
+                    }
+                }
+                return;
+            }
+            2004 => {
+                if self.bracketed_paste != enable {
+                    self.bracketed_paste = enable;
+                    if let Some(ref sender) = self.event_sender {
+                        sender.send(TermEvent::BracketedPasteChanged(enable));
                     }
                 }
                 return;
@@ -1419,6 +1567,7 @@ impl OscInterceptor {
             666 => self.handle_osc_666(),
             701 => self.handle_osc_701(),
             5522 => self.handle_osc_52(),
+            7501 => self.handle_osc_7501(),
             7750 => self.handle_osc_7750(),
             7770 => self.handle_osc_7770(),
             7777 => self.handle_osc_7777(),
@@ -1792,10 +1941,205 @@ impl OscInterceptor {
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::ShellIntegration(mark));
+            // Per OSC 7501 spec: fresh shell prompt (OSC 133;A) auto-clears stale
+            // `working` or `blocked` program status records while preserving `done`/`error`.
+            if matches!(mark, ShellIntegrationMark::PromptStart)
+                && matches!(
+                    self.last_program_status_state,
+                    Some(ProgramStatusState::Working | ProgramStatusState::Blocked)
+                )
+            {
+                self.last_program_status_state = None;
+                sender.send(TermEvent::ProgramStatus(ProgramStatus::clear()));
+            }
             true
         } else {
             false
         }
+    }
+
+    /// OSC 7501: Program Status Protocol.
+    /// Wire format: `ESC ] 7501 ; key=value:key=value... ST` or query `ESC ] 7501 ; ? ST`.
+    fn handle_osc_7501(&mut self) -> bool {
+        const MAX_OSC_7501_LEN: usize = 4096;
+        const MAX_APP_LEN: usize = 32;
+        const MAX_ID_LEN: usize = 128;
+        const MAX_ID_SEGMENTS: usize = 8;
+        const MAX_ID_SEGMENT_LEN: usize = 32;
+        const MAX_TITLE_DECODED: usize = 192;
+        const MAX_MSG_DECODED: usize = 2048;
+
+        if self.osc_payload.len() > MAX_OSC_7501_LEN {
+            return true;
+        }
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s.trim(),
+            Err(_) => return true,
+        };
+        if payload.is_empty() {
+            return true;
+        }
+
+        // Feature detection query: `OSC 7501 ; ? ST`
+        if payload == "?" {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::ProgramStatusQuery);
+            }
+            return true;
+        }
+
+        let decode_b64_utf8 = |raw: &str, max_bytes: usize| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(String::new());
+            }
+            let decoded = BASE64
+                .decode_to_vec(trimmed.as_bytes())
+                .or_else(|_| base64_simd::STANDARD_NO_PAD.decode_to_vec(trimmed.as_bytes()))
+                .ok()?;
+            if decoded.len() > max_bytes {
+                return None;
+            }
+            String::from_utf8(decoded).ok()
+        };
+
+        let mut state: Option<ProgramStatusState> = None;
+        let mut kind: Option<ProgramStatusBlockedKind> = None;
+        let mut progress: Option<u8> = None;
+        let mut id: Option<String> = None;
+        let mut app: Option<String> = None;
+        let mut title: Option<String> = None;
+        let mut msg: Option<String> = None;
+
+        for pair in payload.split(':') {
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) if !k.is_empty() => (k, v),
+                _ => return true,
+            };
+            match k {
+                "state" => {
+                    if state.is_some() {
+                        return true;
+                    }
+                    state = Some(match v {
+                        "idle" => ProgramStatusState::Idle,
+                        "working" => ProgramStatusState::Working,
+                        "blocked" => ProgramStatusState::Blocked,
+                        "done" => ProgramStatusState::Done,
+                        "error" | "failed" => ProgramStatusState::Error,
+                        "clear" => ProgramStatusState::Clear,
+                        _ => return true,
+                    });
+                }
+                "kind" => {
+                    if kind.is_some() {
+                        return true;
+                    }
+                    kind = Some(match v {
+                        "permission" => ProgramStatusBlockedKind::Permission,
+                        "question" => ProgramStatusBlockedKind::Question,
+                        "auth" => ProgramStatusBlockedKind::Auth,
+                        _ => return true,
+                    });
+                }
+                "progress" => {
+                    if progress.is_some() {
+                        return true;
+                    }
+                    let pct: u8 = match v.parse() {
+                        Ok(n) if n <= 100 => n,
+                        _ => return true,
+                    };
+                    progress = Some(pct);
+                }
+                "id" => {
+                    if id.is_some() || v.is_empty() || v.len() > MAX_ID_LEN {
+                        return true;
+                    }
+                    let mut seg_count = 0usize;
+                    for seg in v.split('/') {
+                        seg_count += 1;
+                        if seg_count > MAX_ID_SEGMENTS
+                            || seg.is_empty()
+                            || seg.len() > MAX_ID_SEGMENT_LEN
+                            || !seg
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+                        {
+                            return true;
+                        }
+                    }
+                    id = Some(v.to_string());
+                }
+                "app" => {
+                    if app.is_some()
+                        || v.is_empty()
+                        || v.len() > MAX_APP_LEN
+                        || v.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    {
+                        return true;
+                    }
+                    app = Some(v.to_string());
+                }
+                "title" => {
+                    if title.is_some() {
+                        return true;
+                    }
+                    match decode_b64_utf8(v, MAX_TITLE_DECODED) {
+                        Some(s) => title = Some(s),
+                        None => return true,
+                    }
+                }
+                "msg" => {
+                    if msg.is_some() {
+                        return true;
+                    }
+                    match decode_b64_utf8(v, MAX_MSG_DECODED) {
+                        Some(s) => msg = Some(s),
+                        None => return true,
+                    }
+                }
+                _ => {
+                    // Forward-compatible: ignore unknown optional keys
+                }
+            }
+        }
+
+        let state = match state {
+            Some(s) => s,
+            None => return true,
+        };
+
+        // Spec semantic constraints:
+        // - `kind` is only valid when `state=blocked`
+        // - `progress` is only valid when `state=working` or `state=blocked`
+        if kind.is_some() && state != ProgramStatusState::Blocked {
+            return true;
+        }
+        if progress.is_some()
+            && !matches!(state, ProgramStatusState::Working | ProgramStatusState::Blocked)
+        {
+            return true;
+        }
+
+        self.last_program_status_state = if state == ProgramStatusState::Clear {
+            None
+        } else {
+            Some(state)
+        };
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::ProgramStatus(ProgramStatus {
+                state,
+                kind,
+                progress,
+                id,
+                app,
+                title,
+                msg,
+            }));
+        }
+        true
     }
 
     fn handle_osc_51(&mut self) -> bool {
@@ -1953,6 +2297,17 @@ impl OscInterceptor {
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::ShellIntegration(mark));
+            // Per OSC 7501 spec: fresh shell prompt (OSC 133;A) auto-clears stale
+            // `working` or `blocked` program status records while preserving `done`/`error`.
+            if matches!(mark, ShellIntegrationMark::PromptStart)
+                && matches!(
+                    self.last_program_status_state,
+                    Some(ProgramStatusState::Working | ProgramStatusState::Blocked)
+                )
+            {
+                self.last_program_status_state = None;
+                sender.send(TermEvent::ProgramStatus(ProgramStatus::clear()));
+            }
             true
         } else {
             false
@@ -2487,12 +2842,18 @@ impl OscInterceptor {
             return false;
         }
 
-        let source = if data.len() > self.image_limits.inline_threshold {
-            let mut builder = ChunkedImageBuilder::new(0, self.image_limits.clone());
-            let _ = builder.add_chunk(&data);
-            Some(builder.finalize())
+        let source = if inline {
+            if data.len() > self.image_limits.inline_threshold {
+                let mut builder = ChunkedImageBuilder::new(0, self.image_limits.clone());
+                if builder.add_chunk(&data).is_err() {
+                    return false;
+                }
+                Some(builder.finalize())
+            } else {
+                Some(ImageSource::Inline(data.clone()))
+            }
         } else {
-            Some(ImageSource::Inline(data.clone()))
+            None
         };
 
         if let Some(ref sender) = self.event_sender {
@@ -3171,6 +3532,17 @@ impl OscInterceptor {
     }
 
     fn handle_dcs_complete(&mut self) {
+        // Legacy Synchronized Output (iTerm2 / Zellij): DCS =1s (begin) / DCS =2s (end)
+        if self.dcs_payload.as_slice() == b"=1s" {
+            self.sync_output = true;
+            self.sync_output_since = Some(std::time::Instant::now());
+            return;
+        }
+        if self.dcs_payload.as_slice() == b"=2s" {
+            self.sync_output = false;
+            self.sync_output_since = None;
+            return;
+        }
         if self.is_sixel_sequence() {
             self.handle_sixel();
         } else {
@@ -5663,5 +6035,120 @@ mod tests {
                 .any(|e| matches!(e, TermEvent::ClipboardSet { .. })),
             "malformed OSC 52;c must not wipe clipboard"
         );
+    }
+
+    #[test]
+    fn test_osc_7501_program_status_protocol() {
+        let ch = crate::event::EventChannel::new();
+        let mut interceptor = OscInterceptor::new();
+        interceptor.set_event_sender(ch.sender());
+
+        // 1. Feature detection query
+        let out = interceptor.process(b"\x1b]7501;?\x1b\\");
+        assert!(out.is_empty());
+        let events = ch.drain();
+        assert!(matches!(events.as_slice(), [TermEvent::ProgramStatusQuery]));
+
+        // 2. Working with progress, id, app, base64 title & msg
+        // title="Build" (QnVpbGQ=), msg="Running tests" (UnVubmluZyB0ZXN0cw==)
+        let _ = interceptor.process(
+            b"\x1b]7501;state=working:progress=42:id=ci/unit-tests:app=cargo:title=QnVpbGQ=:msg=UnVubmluZyB0ZXN0cw==\x1b\\",
+        );
+        let events = ch.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TermEvent::ProgramStatus(st) => {
+                assert_eq!(st.state, ProgramStatusState::Working);
+                assert_eq!(st.kind, None);
+                assert_eq!(st.progress, Some(42));
+                assert_eq!(st.id.as_deref(), Some("ci/unit-tests"));
+                assert_eq!(st.app.as_deref(), Some("cargo"));
+                assert_eq!(st.title.as_deref(), Some("Build"));
+                assert_eq!(st.msg.as_deref(), Some("Running tests"));
+            }
+            other => panic!("Expected ProgramStatus, got {:?}", other),
+        }
+
+        // 3. Fresh shell prompt (OSC 133;A) auto-clears stale `working` state
+        let _ = interceptor.process(b"\x1b]133;A\x07");
+        let events = ch.drain();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TermEvent::ProgramStatus(st) if st.state == ProgramStatusState::Clear
+        )));
+
+        // 4. `done` state persists across OSC 133;A
+        let _ = interceptor.process(b"\x1b]7501;state=done:app=cargo\x07");
+        let _ = ch.drain();
+        let _ = interceptor.process(b"\x1b]133;A\x07");
+        let events = ch.drain();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TermEvent::ProgramStatus(_))),
+            "done state must persist across OSC 133;A"
+        );
+
+        // 5. Blocked with kind=permission
+        let _ = interceptor
+            .process(b"\x1b]7501;state=blocked:kind=permission:app=terraform\x1b\\");
+        let events = ch.drain();
+        assert!(matches!(
+            events.as_slice(),
+            [TermEvent::ProgramStatus(ProgramStatus {
+                state: ProgramStatusState::Blocked,
+                kind: Some(ProgramStatusBlockedKind::Permission),
+                ..
+            })]
+        ));
+
+        // 6. Spec rejections: kind on non-blocked, progress on done, >100 progress, unknown state, bad id
+        let _ = interceptor.process(b"\x1b]7501;state=working:kind=permission\x07");
+        let _ = interceptor.process(b"\x1b]7501;state=done:progress=50\x07");
+        let _ = interceptor.process(b"\x1b]7501;state=working:progress=101\x07");
+        let _ = interceptor.process(b"\x1b]7501;state=bogus\x07");
+        let _ = interceptor.process(b"\x1b]7501;state=working:id=bad/seg/with spaces\x07");
+        assert!(ch.drain().is_empty(), "invalid OSC 7501 reports must be discarded");
+    }
+
+    #[test]
+    fn test_zellij_protocols_focus_paste_sync_decrqm_xtversion() {
+        let ch = crate::event::EventChannel::new();
+        let mut interceptor = OscInterceptor::new();
+        interceptor.set_event_sender(ch.sender());
+
+        // 1. DEC ?1004 (Focus Events) & DEC ?2004 (Bracketed Paste)
+        let _ = interceptor.process(b"\x1b[?1004h\x1b[?2004h");
+        let evs = ch.drain();
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::FocusEventsChanged(true))));
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::BracketedPasteChanged(true))));
+
+        // 2. DECRQM (CSI ? Pm $ p) reports status=1 (set) for 1004/2004 and status=2 (reset) for 2026
+        let _ = interceptor.process(b"\x1b[?1004$p\x1b[?2004$p\x1b[?2026$p");
+        let evs = ch.drain();
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s == "\x1b[?1004;1$y")));
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s == "\x1b[?2004;1$y")));
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s == "\x1b[?2026;2$y")));
+
+        // 3. Legacy DCS =1s / =2s Synchronized Output
+        assert!(!interceptor.is_sync_output_active());
+        let _ = interceptor.process(b"\x1bP=1s\x1b\\");
+        assert!(interceptor.is_sync_output_active());
+        let _ = interceptor.process(b"\x1bP=2s\x1b\\");
+        assert!(!interceptor.is_sync_output_active());
+
+        // 4. XTVERSION (CSI > q)
+        let _ = interceptor.process(b"\x1b[>q");
+        let evs = ch.drain();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            TermEvent::TerminalReply(s) if s.starts_with("\x1bP>|emacs-vtermrs ") && s.ends_with("\x1b\\")
+        )));
+
+        // 5. DECSTR resets focus_events & bracketed_paste
+        let _ = interceptor.process(b"\x1b[!p");
+        let evs = ch.drain();
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::FocusEventsChanged(false))));
+        assert!(evs.iter().any(|e| matches!(e, TermEvent::BracketedPasteChanged(false))));
     }
 }

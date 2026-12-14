@@ -16,7 +16,7 @@ pub use crate::osc_interceptor::{
     ContextMetadata, ContextType, CursorShape, DesktopNotification, FileTransfer, Hyperlink,
     ImageDimension, InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
     KittyKeyboardFlags, KittyTransmission, MouseButton, MouseEvent, MouseEventType, MouseMode,
-    NotificationUrgency, ProgressState, ShellIntegrationMark, SixelImage,
+    NotificationUrgency, ProgramStatus, ProgressState, ShellIntegrationMark, SixelImage,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +52,16 @@ pub enum TermEvent {
         enabled: bool,
     },
     Notification(DesktopNotification),
+    /// OSC 7501 Program Status Protocol report
+    ProgramStatus(ProgramStatus),
+    /// OSC 7501 feature detection query (`ESC ] 7501 ; ? ST`)
+    ProgramStatusQuery,
+    /// DEC Mode 1004 (Focus Events) toggled (`\e[?1004h` / `\e[?1004l`)
+    FocusEventsChanged(bool),
+    /// DEC Mode 2004 (Bracketed Paste) toggled (`\e[?2004h` / `\e[?2004l`)
+    BracketedPasteChanged(bool),
+    /// Raw terminal query reply to write back to PTY (e.g. DECRQM, XTVERSION)
+    TerminalReply(String),
     InlineImage(InlineImage),
     FileTransfer(FileTransfer),
     AudioData(AudioData),

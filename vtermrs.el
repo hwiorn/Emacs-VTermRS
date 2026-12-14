@@ -488,9 +488,10 @@ Downloads and installs the server if not found."
             (setq binary (vtermrs--find-server-binary t)))
         (error "vtermrs server not available on %s" host)))
     (when binary
-      ;; Start server on remote host
-      (let* ((remote-cmd (format "nohup %s -d >/dev/null 2>&1 &"
-                                 (shell-quote-argument binary)))
+      ;; Start server on remote host (strip TRAMP prefix before passing to remote ssh)
+      (let* ((local-bin (if (file-remote-p binary) (file-local-name binary) binary))
+             (remote-cmd (format "nohup %s -d >/dev/null 2>&1 &"
+                                 (shell-quote-argument local-bin)))
              (cmd (format "ssh %s %s"
                           (shell-quote-argument ssh-target)
                           (shell-quote-argument remote-cmd))))
@@ -1730,7 +1731,9 @@ before sending to prevent paste-escape injection."
          ((bound-and-true-p vtermrs--server-mode)
           (when vtermrs-scroll-to-bottom-on-input
             (vtermrs--scroll-to-bottom))
-          (vtermrs--server-send-input safe-text))
+          (if (bound-and-true-p vtermrs--server-bracketed-paste)
+              (vtermrs--server-send-input (concat "\e[200~" safe-text "\e[201~"))
+            (vtermrs--server-send-input safe-text)))
          (vtermrs--term
           (vtermrs-send-key "<start_paste>")
           (let ((output (vtermrs--send-string vtermrs--term safe-text)))
@@ -2936,6 +2939,22 @@ continuation cells and normalizing empty cell strings to space."
 (defvar-local vtermrs--server-mouse-modes nil
   "Active DEC mouse tracking modes (1000/1002/1003) reported by server.")
 
+(defvar-local vtermrs--focus-events-enabled nil
+  "Non-nil when DEC Mode 1004 (focus reporting) is enabled.")
+
+(defvar-local vtermrs--server-bracketed-paste nil
+  "Non-nil when DEC Mode 2004 (bracketed paste) is enabled in server mode.")
+
+(defvar-local vtermrs--program-status nil
+  "Latest OSC 7501 Program Status plist for this buffer, or nil when cleared.
+Keys: `:state', `:kind', `:progress', `:id', `:app', `:title', `:msg'.")
+
+(defcustom vtermrs-program-status-hook nil
+  "Hook run when an OSC 7501 Program Status report is received.
+Each function is called with one argument: the status plist, or nil on clear."
+  :type 'hook
+  :group 'vtermrs)
+
 (defvar-local vtermrs--server-deferred-frames nil
   "Reverse-ordered queue of server frames received during `vtermrs-copy-mode'.")
 
@@ -3110,7 +3129,24 @@ for replay on exit while still applying non-buffer-mutating metadata."
                      (setq vtermrs--server-mouse-modes
                            (delq mode vtermrs--server-mouse-modes)))
                    (setq vtermrs--server-mouse-enabled
-                         (not (null vtermrs--server-mouse-modes)))))))))))))
+                         (not (null vtermrs--server-mouse-modes))))))
+              ("ProgramStatus"
+               (vtermrs--handle-program-status
+                (cdr (assoc 'state event))
+                (cdr (assoc 'kind event))
+                (cdr (assoc 'progress event))
+                (cdr (assoc 'id event))
+                (cdr (assoc 'app event))
+                (cdr (assoc 'title event))
+                (cdr (assoc 'msg event))))
+              ("FocusEventsChanged"
+               (let ((en (cdr (assoc 'enabled event))))
+                 (setq vtermrs--focus-events-enabled
+                       (and en (not (eq en :json-false))))))
+              ("BracketedPasteChanged"
+               (let ((en (cdr (assoc 'enabled event))))
+                 (setq vtermrs--server-bracketed-paste
+                       (and en (not (eq en :json-false)))))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
@@ -3408,6 +3444,11 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
               (if (fboundp 'vtermrs--redraw-force)
                   (vtermrs--redraw-force vtermrs--term)
                 (vtermrs--redraw vtermrs--term))))
+          ;; Per OSC 7501 spec: clear stale `working`/`blocked' status on process exit
+          ;; while preserving terminal `done`/`error' states.
+          (when (member (plist-get vtermrs--program-status :state)
+                        '("working" "blocked"))
+            (vtermrs--handle-program-status "clear" nil nil nil nil nil nil))
           (setq-local cursor-type t)
           (goto-char (point-max))
           (insert (format "\n\nProcess %s\n" (string-trim-right event))))))))
@@ -3610,7 +3651,7 @@ METHOD should be one of: `normal', `row-diff', `char-diff'."
   (setq vtermrs-render-method method)
   (when (and (derived-mode-p 'vtermrs-mode) vtermrs--term)
     (when (fboundp 'vtermrs--invalidate)
-      (vtermrs--invalidate vtermrs--term))
+      (vtermrs--invalidate))
     (setq vtermrs--render-pending t)
     (vtermrs--do-render))
   (message "vtermrs render method set to: %s" method))
@@ -3668,6 +3709,18 @@ The function receives the URL as its argument.")
            (vtermrs--handle-cursor-visibility (nth 1 event)))
           ('notification
            (vtermrs--handle-notification (nth 1 event) (nth 2 event)))
+          ('program-status
+           (vtermrs--handle-program-status
+            (nth 1 event) (nth 2 event) (nth 3 event)
+            (nth 4 event) (nth 5 event) (nth 6 event) (nth 7 event)))
+          ('program-status-query
+           (vtermrs--handle-program-status-query))
+          ('focus-events-changed
+           (setq vtermrs--focus-events-enabled (nth 1 event)))
+          ('bracketed-paste-changed
+           (setq vtermrs--server-bracketed-paste (nth 1 event)))
+          ('terminal-reply
+           (vtermrs--handle-terminal-reply (nth 1 event)))
           ('directory-changed
            (vtermrs--handle-directory-changed (nth 1 event)))
           ('title-changed
@@ -3968,6 +4021,75 @@ TRAMP remote prefix on `default-directory'."
            (capped (if (> (length clean) 80) (substring clean 0 80) clean))
            (escaped (replace-regexp-in-string "%" "%%" capped t t)))
       (setq mode-line-process (format " [%s]" escaped)))))
+
+(defun vtermrs--handle-program-status (state kind progress id app title msg)
+  "Handle OSC 7501 Program Status Protocol report.
+STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear\"."
+  (if (or (null state) (equal state "clear"))
+      (progn
+        (setq vtermrs--program-status nil
+              mode-line-process nil)
+        (force-mode-line-update)
+        (run-hook-with-args 'vtermrs-program-status-hook nil))
+    (let* ((status (list :state state
+                         :kind kind
+                         :progress progress
+                         :id id
+                         :app app
+                         :title title
+                         :msg msg))
+           (label (concat
+                   (if (and (stringp app) (not (string-empty-p app)))
+                       (concat app ":")
+                     "")
+                   state
+                   (if (and (stringp kind) (not (string-empty-p kind)))
+                       (concat ":" kind)
+                     "")
+                   (if (integerp progress)
+                       (format " %d%%" progress)
+                     "")))
+           (clean (replace-regexp-in-string "[\0-\x1f\x7f]" "" label))
+           (capped (if (> (length clean) 80) (substring clean 0 80) clean))
+           (escaped (replace-regexp-in-string "%" "%%" capped t t)))
+      (setq vtermrs--program-status status
+            mode-line-process (format " [%s]" escaped))
+      (force-mode-line-update)
+      (run-hook-with-args 'vtermrs-program-status-hook status))))
+
+(defun vtermrs--handle-program-status-query ()
+  "Reply to OSC 7501 feature-detection query (`ESC ] 7501 ; ? ST')."
+  (when (and vtermrs--process (process-live-p vtermrs--process))
+    (process-send-string vtermrs--process "\e]7501;ok\e\\")))
+
+(defun vtermrs--handle-terminal-reply (reply)
+  "Write raw terminal query REPLY (e.g. DECRQM, XTVERSION) back to PTY."
+  (when (and (stringp reply) (not (string-empty-p reply))
+             vtermrs--process (process-live-p vtermrs--process))
+    (process-send-string vtermrs--process reply)))
+
+(defun vtermrs-send-focus-event (focused)
+  "Send DEC 1004 focus-in (`ESC[I') or focus-out (`ESC[O') when enabled."
+  (when (bound-and-true-p vtermrs--focus-events-enabled)
+    (let ((seq (if focused "\e[I" "\e[O")))
+      (cond
+       ((bound-and-true-p vtermrs--server-mode)
+        (vtermrs--server-send-input seq))
+       ((and vtermrs--process (process-live-p vtermrs--process))
+        (process-send-string vtermrs--process seq))))))
+
+(defun vtermrs--on-focus-change ()
+  "Forward Emacs frame focus changes to visible `vtermrs-mode' buffers."
+  (when (fboundp 'frame-focus-state)
+    (let ((focused (frame-focus-state)))
+      (dolist (win (window-list nil 'no-minibuf))
+        (with-current-buffer (window-buffer win)
+          (when (and (derived-mode-p 'vtermrs-mode)
+                     vtermrs--focus-events-enabled)
+            (vtermrs-send-focus-event focused)))))))
+
+(when (boundp 'after-focus-change-function)
+  (add-function :after after-focus-change-function #'vtermrs--on-focus-change))
 
 (defun vtermrs--handle-user-var-changed (name value)
   "Handle user variable change: NAME = VALUE."

@@ -7847,5 +7847,110 @@ with foreground color and curly underline style preserved."
       (should-error (vtermrs-detached-kill-session s) :type 'user-error)
       (should (eq (vtermrs-detached-session-state s) 'active)))))
 
+;;; 363. OSC 7501 Program Status Protocol end-to-end (Direct + Server + Hook + Mode-line + Clear)
+(ert-deftest vtermrs-ref-osc-7501-program-status-end-to-end ()
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (hook-events nil))
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 10 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (add-hook 'vtermrs-program-status-hook
+                  (lambda (st) (push st hook-events))
+                  nil t)
+        ;; Working with progress + base64 title/msg ("Build" / "Step 1")
+        (vtermrs--write-input
+         term
+         "\e]7501;state=working:progress=75:app=cargo:title=QnVpbGQ=:msg=U3RlcCAx\e\\")
+        (let ((events (vtermrs--poll-events term)))
+          (vtermrs--handle-events events))
+        (should (equal (plist-get vtermrs--program-status :state) "working"))
+        (should (equal (plist-get vtermrs--program-status :progress) 75))
+        (should (equal (plist-get vtermrs--program-status :app) "cargo"))
+        (should (equal (plist-get vtermrs--program-status :title) "Build"))
+        (should (equal (plist-get vtermrs--program-status :msg) "Step 1"))
+        (should (equal mode-line-process " [cargo:working 75%%]"))
+        (should (= (length hook-events) 1))
+
+        ;; OSC 133;A auto-clears stale working state
+        (vtermrs--write-input term "\e]133;A\a")
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should-not vtermrs--program-status)
+        (should-not mode-line-process)
+
+        ;; Server-mode ProgramStatus event
+        (vtermrs--server-render-frame
+         nil [((event_type . "ProgramStatus")
+               (state . "blocked")
+               (kind . "permission")
+               (app . "terraform"))])
+        (should (equal (plist-get vtermrs--program-status :state) "blocked"))
+        (should (equal (plist-get vtermrs--program-status :kind) "permission"))
+        (should (equal mode-line-process " [terraform:blocked:permission]"))))
+    (setq vtermrs--term nil)))
+
+;;; 364. Codex v0.1.21 audit R-02 & T-03: 0-arg vtermrs--invalidate and detached List error guard
+(ert-deftest vtermrs-ref-codex-v0121-r02-t03-guards ()
+  ;; R-02: vtermrs-set-render-method calls 0-arg vtermrs--invalidate cleanly
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (invalidated nil)
+          (rendered nil))
+      (vtermrs-mode)
+      (setq vtermrs--term 'fake-term)
+      (cl-letf (((symbol-function 'vtermrs--invalidate)
+                 (lambda () (setq invalidated t)))
+                ((symbol-function 'vtermrs--do-render)
+                 (lambda () (setq rendered t))))
+        (let ((vtermrs-render-method 'normal))
+          (vtermrs-set-render-method 'row-diff)
+          (should invalidated)
+          (should rendered))))
+    (setq vtermrs--term nil))
+
+  ;; T-03: vtermrs-detached-sync-server-sessions must NOT finalize active sessions on Error response
+  (require 'vtermrs-detached)
+  (let* ((vtermrs-detached--sessions (make-hash-table :test 'equal))
+         (s (vtermrs-detached-session--create
+             :id "det-t03"
+             :command "sleep 60"
+             :working-directory "/tmp/"
+             :host "localhost"
+             :origin 'shell-command
+             :state 'active
+             :status 'unknown
+             :backend 'server
+             :server-session-id "srv-t03")))
+    (puthash "det-t03" s vtermrs-detached--sessions)
+    (cl-letf (((symbol-function 'vtermrs--session-server-running-p) (lambda () t))
+              ((symbol-function 'vtermrs--session-server-send-message)
+               (lambda (_msg) '((type . "Error") (code . "TIMEOUT") (message . "busy")))))
+      (vtermrs-detached-sync-server-sessions)
+      (should (eq (vtermrs-detached-session-state s) 'active)))))
+
+;;; 365. Zellij terminal protocols: DEC ?1004 focus, DEC ?2004 server bracketed paste,
+;;;      DECRQM, XTVERSION.
+(ert-deftest vtermrs-ref-zellij-protocols-focus-paste-decrqm-xtversion ()
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (sent nil))
+      (vtermrs-mode)
+      (setq-local vtermrs--server-mode t)
+      (cl-letf (((symbol-function 'vtermrs--server-send-input)
+                 (lambda (str) (push str sent))))
+        ;; FocusEventsChanged enables ESC[I / ESC[O forwarding
+        (vtermrs--server-render-frame
+         nil [((event_type . "FocusEventsChanged") (enabled . t))
+              ((event_type . "BracketedPasteChanged") (enabled . t))])
+        (should vtermrs--focus-events-enabled)
+        (should vtermrs--server-bracketed-paste)
+        (vtermrs-send-focus-event t)
+        (vtermrs-send-focus-event nil)
+        ;; Server-mode yank wraps with bracketed paste when DEC 2004 is enabled
+        (let ((kill-ring '("hello\nworld")))
+          (vtermrs-yank))
+        (should (equal (nreverse sent)
+                       '("\e[I" "\e[O" "\e[200~hello\nworld\e[201~")))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

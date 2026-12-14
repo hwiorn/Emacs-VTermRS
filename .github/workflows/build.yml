@@ -181,7 +181,7 @@ jobs:
             cp "$BIN_SRC" "dist/bundle/vtermrs${{ matrix.bin_ext }}"
           fi
 
-          cp vtermrs.el vtermrs-compat.el README.md LICENSE "dist/bundle/" 2>/dev/null || true
+          cp vtermrs.el vtermrs-compat.el vtermrs-detached.el README.md LICENSE "dist/bundle/"
 
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
             tar -czvf "dist/assets/emacs-vtermrs-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C dist/bundle .

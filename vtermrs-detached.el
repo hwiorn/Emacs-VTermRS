@@ -329,7 +329,15 @@ Handles corrupt or unreadable files gracefully without signaling."
 When FORCE is non-nil, reload from disk even if already loaded."
   (when (or force (not vtermrs-detached--db-loaded))
     (vtermrs-detached--load-db))
-  (vtermrs-detached-sync-server-sessions))
+  (vtermrs-detached-sync-server-sessions)
+  (let ((has-active-server nil))
+    (maphash (lambda (_id s)
+               (when (and (eq (vtermrs-detached-session-backend s) 'server)
+                          (vtermrs-detached-session-active-p s))
+                 (setq has-active-server t)))
+             vtermrs-detached--sessions)
+    (when has-active-server
+      (vtermrs-detached--ensure-poll-timer))))
 
 (defun vtermrs-detached-get-session (id)
   "Return the detached session for ID, or nil if not found."
@@ -455,33 +463,35 @@ Returns a cons cell (DATA . TRUNCATED), or nil on error."
                (fboundp 'vtermrs--session-server-running-p)
                (vtermrs--session-server-running-p))
       (condition-case nil
-          (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
-                 (server-sessions (cdr (assoc 'sessions response)))
-                 (by-id (make-hash-table :test 'equal))
-                 (still-active nil))
-            (dolist (entry server-sessions)
-              (when-let* ((sid (cdr (assoc 'id entry))))
-                (puthash sid entry by-id)))
-            (maphash
-             (lambda (_id session)
-               (when (and (eq (vtermrs-detached-session-backend session) 'server)
-                          (vtermrs-detached-session-active-p session))
-                 (let* ((sid (vtermrs-detached-session-server-session-id session))
-                        (info (and sid (gethash sid by-id))))
-                   (cond
-                    ((null info)
-                     (vtermrs-detached--finalize-session session nil))
-                    ((eq (cdr (assoc 'alive info)) t)
-                     (setq still-active t))
-                    (t
-                     (vtermrs-detached--finalize-session
-                      session
-                      (cdr (assoc 'exit_code info))
-                      (let ((ended (cdr (assoc 'ended_at info))))
-                        (and (numberp ended) (float ended)))))))))
-             vtermrs-detached--sessions)
-            (unless still-active
-              (vtermrs-detached--stop-poll-timer)))
+          (let* ((response (vtermrs--session-server-send-message '((type . "List")))))
+            (when (and (listp response)
+                       (equal (cdr (assoc 'type response)) "Sessions"))
+              (let* ((server-sessions (cdr (assoc 'sessions response)))
+                     (by-id (make-hash-table :test 'equal))
+                     (still-active nil))
+                (dolist (entry server-sessions)
+                  (when-let* ((sid (cdr (assoc 'id entry))))
+                    (puthash sid entry by-id)))
+                (maphash
+                 (lambda (_id session)
+                   (when (and (eq (vtermrs-detached-session-backend session) 'server)
+                              (vtermrs-detached-session-active-p session))
+                     (let* ((sid (vtermrs-detached-session-server-session-id session))
+                            (info (and sid (gethash sid by-id))))
+                       (cond
+                        ((null info)
+                         (vtermrs-detached--finalize-session session nil))
+                        ((eq (cdr (assoc 'alive info)) t)
+                         (setq still-active t))
+                        (t
+                         (vtermrs-detached--finalize-session
+                          session
+                          (cdr (assoc 'exit_code info))
+                          (let ((ended (cdr (assoc 'ended_at info))))
+                            (and (numberp ended) (float ended)))))))))
+                 vtermrs-detached--sessions)
+                (unless still-active
+                  (vtermrs-detached--stop-poll-timer)))))
         (error nil)))))
 
 (defun vtermrs-detached--ensure-poll-timer ()

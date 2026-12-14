@@ -488,6 +488,27 @@ enum SerializableTermEvent {
         mode: u16,
         enabled: bool,
     },
+    ProgramStatus {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
+    },
+    FocusEventsChanged {
+        enabled: bool,
+    },
+    BracketedPasteChanged {
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -846,7 +867,7 @@ impl Session {
         Ok(())
     }
 
-    fn process_pty_output(&self, data: &[u8]) -> Result<()> {
+    fn process_pty_output(&self, data: &[u8]) -> Result<Vec<u8>> {
         const MAX_PENDING_EVENTS: usize = 2048;
 
         let filtered = self.interceptor.lock().process(data);
@@ -868,15 +889,19 @@ impl Session {
             }
         }
 
-        if !replies.is_empty() {
-            let mut pty_writer = self.pty_writer.lock();
-            if pty_writer.write_all(&replies).is_ok() {
-                let _ = pty_writer.flush();
-            }
-        }
-
         let events = self.event_channel.drain();
         if !events.is_empty() {
+            for ev in &events {
+                match ev {
+                    TermEvent::ProgramStatusQuery => {
+                        replies.extend_from_slice(b"\x1b]7501;ok\x1b\\");
+                    }
+                    TermEvent::TerminalReply(reply) => {
+                        replies.extend_from_slice(reply.as_bytes());
+                    }
+                    _ => {}
+                }
+            }
             let mut pending = self.pending_events.lock();
             pending.extend(events);
             if pending.len() > MAX_PENDING_EVENTS {
@@ -885,7 +910,7 @@ impl Session {
             }
         }
 
-        Ok(())
+        Ok(replies)
     }
 
     fn get_frame(&self, force_full: bool) -> FrameData {
@@ -955,6 +980,21 @@ impl Session {
                         mode: *mode,
                         enabled: *enabled,
                     })
+                }
+                TermEvent::ProgramStatus(st) => Some(SerializableTermEvent::ProgramStatus {
+                    state: st.state.as_str().to_string(),
+                    kind: st.kind.map(|k| k.as_str().to_string()),
+                    progress: st.progress,
+                    id: st.id.clone(),
+                    app: st.app.clone(),
+                    title: st.title.clone(),
+                    msg: st.msg.clone(),
+                }),
+                TermEvent::FocusEventsChanged(enabled) => {
+                    Some(SerializableTermEvent::FocusEventsChanged { enabled: *enabled })
+                }
+                TermEvent::BracketedPasteChanged(enabled) => {
+                    Some(SerializableTermEvent::BracketedPasteChanged { enabled: *enabled })
                 }
                 _ => None,
             })
@@ -1188,12 +1228,21 @@ impl Server {
                         let now = std::time::Instant::now();
                         let _ = FRAME_INTERVAL;
 
-                        let (raw_msg, frame_msg, binary_frame) = {
+                        let (raw_msg, frame_msg, binary_frame, replies, pty_writer_opt) = {
                             let sessions_lock = sessions.read();
                             if let Some(session) = sessions_lock.get(&session_id) {
-                                if let Err(e) = session.process_pty_output(&coalesce_buf) {
-                                    eprintln!("[vtermrs] Error processing PTY output: {}", e);
-                                }
+                                let replies = match session.process_pty_output(&coalesce_buf) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        eprintln!("[vtermrs] Error processing PTY output: {}", e);
+                                        Vec::new()
+                                    }
+                                };
+                                let pty_w = if !replies.is_empty() {
+                                    Some(Arc::clone(&session.pty_writer))
+                                } else {
+                                    None
+                                };
 
                                 let raw = ServerMessage::Output {
                                     data: coalesce_buf.clone(),
@@ -1229,11 +1278,21 @@ impl Server {
                                     None
                                 };
 
-                                (Some(raw), frame, bframe)
+                                (Some(raw), frame, bframe, replies, pty_w)
                             } else {
-                                (None, None, None)
+                                (None, None, None, Vec::new(), None)
                             }
                         };
+
+                        // Write terminal query replies AFTER dropping sessions.read() (S-01)
+                        if let Some(pty_w) = pty_writer_opt {
+                            if !replies.is_empty() {
+                                let mut w = pty_w.lock();
+                                if w.write_all(&replies).is_ok() {
+                                    let _ = w.flush();
+                                }
+                            }
+                        }
 
                         coalesce_buf.clear();
 
@@ -1682,14 +1741,27 @@ impl Server {
             }
             ClientMessage::Kill { session_id } => {
                 let actual_id = self.find_session_id(&session_id);
-
-                let mut sessions = self.sessions.write();
                 let id_to_remove = actual_id.unwrap_or(session_id.clone());
 
-                if let Some(session) = sessions.get(&id_to_remove) {
+                let removed = {
+                    let mut sessions = self.sessions.write();
+                    sessions.remove(&id_to_remove)
+                };
+
+                if let Some(mut session) = removed {
                     session.shutdown.store(true, Ordering::Relaxed);
-                }
-                if sessions.remove(&id_to_remove).is_some() {
+                    if let Some(mut child) = session.child.take() {
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                    }
+                    let exit_msg = ServerMessage::SessionExit {
+                        session_id: id_to_remove.clone(),
+                        exit_code: None,
+                    };
+                    for client in &session.attached_clients {
+                        let _ = send_message(&client.writer, &exit_msg);
+                    }
+                    session.release_finished_resources();
                     eprintln!("[vtermrs] Killed session: {}", id_to_remove);
                     Ok(ServerMessage::Ok)
                 } else {
@@ -1727,42 +1799,54 @@ impl Server {
                 rows,
                 cols,
             } => {
-                let mut sessions = self.sessions.write();
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    session.resize(rows.max(1), cols.max(2))?;
-                    // Immediately push a full frame to all attached Frame/FrameBinary
-                    // clients so idle shells/TUIs reflect the new dimensions at once.
-                    let has_json = session
-                        .attached_clients
-                        .iter()
-                        .any(|c| c.mode == ClientMode::Frame);
-                    let has_binary = session
-                        .attached_clients
-                        .iter()
-                        .any(|c| c.mode == ClientMode::FrameBinary);
-                    let json_frame = if has_json {
-                        Some(ServerMessage::Frame {
-                            frame: session.get_frame(true),
-                            events: Vec::new(),
-                        })
+                let push_payload = {
+                    let mut sessions = self.sessions.write();
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.resize(rows.max(1), cols.max(2))?;
+                        let has_json = session
+                            .attached_clients
+                            .iter()
+                            .any(|c| c.mode == ClientMode::Frame);
+                        let has_binary = session
+                            .attached_clients
+                            .iter()
+                            .any(|c| c.mode == ClientMode::FrameBinary);
+                        let json_frame = if has_json {
+                            Some(ServerMessage::Frame {
+                                frame: session.get_frame(true),
+                                events: Vec::new(),
+                            })
+                        } else {
+                            None
+                        };
+                        let bin_frame = if has_binary {
+                            Some(session.get_binary_frame(true))
+                        } else {
+                            None
+                        };
+                        let clients: Vec<(ClientMode, Arc<Mutex<UnixStream>>)> = session
+                            .attached_clients
+                            .iter()
+                            .map(|c| (c.mode, Arc::clone(&c.writer)))
+                            .collect();
+                        Some((json_frame, bin_frame, clients))
                     } else {
                         None
-                    };
-                    let bin_frame = if has_binary {
-                        Some(session.get_binary_frame(true))
-                    } else {
-                        None
-                    };
-                    for client in &session.attached_clients {
-                        match client.mode {
+                    }
+                };
+
+                // Send frames AFTER dropping sessions write lock (S-03)
+                if let Some((json_frame, bin_frame, clients)) = push_payload {
+                    for (mode, writer) in &clients {
+                        match mode {
                             ClientMode::Frame => {
                                 if let Some(ref msg) = json_frame {
-                                    let _ = send_message(&client.writer, msg);
+                                    let _ = send_message(writer, msg);
                                 }
                             }
                             ClientMode::FrameBinary => {
                                 if let Some(ref bframe) = bin_frame {
-                                    let _ = send_binary_frame(&client.writer, bframe);
+                                    let _ = send_binary_frame(writer, bframe);
                                 }
                             }
                             ClientMode::Raw => {}

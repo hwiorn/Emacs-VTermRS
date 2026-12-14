@@ -50,6 +50,7 @@ mod imp {
                 match data[i + 1] {
                     b'[' => {
                         // CSI: scan parameter/intermediate bytes until final byte 0x40..=0x7E
+                        let first_param = data.get(i + 2).copied();
                         let mut j = i + 2;
                         while j < len && !(0x40..=0x7e).contains(&data[j]) {
                             j += 1;
@@ -58,10 +59,18 @@ mod imp {
                             // Incomplete CSI at chunk boundary: be conservative
                             return true;
                         }
-                        if matches!(
-                            data[j],
-                            b'n' | b'c' | b't' | b'p' | b'u' | b'q' | b'x' | b'y'
-                        ) {
+                        let final_byte = data[j];
+                        let is_query = match final_byte {
+                            b'n' | b'c' | b't' | b'x' | b'y' => true,
+                            // DECRQM (`CSI ... $ p`) has '$' intermediate
+                            b'p' => j > i + 2 && data[j - 1] == b'$',
+                            // Kitty keyboard query (`CSI ? u`)
+                            b'u' => first_param == Some(b'?'),
+                            // XTVERSION (`CSI > q`) — do NOT match DECSCUSR (`CSI N SP q`)
+                            b'q' => first_param == Some(b'>'),
+                            _ => false,
+                        };
+                        if is_query {
                             return true;
                         }
                         i = j + 1;
@@ -541,9 +550,14 @@ mod imp {
             let term_arc = self.terminal.clone();
             let mut terminal = term_arc.lock();
 
+            // Bound each chunk both by explicit newlines AND by soft-wrapped line capacity
+            // (`cols * MAX_NEWLINES_PER_CHUNK`) so narrow terminals receiving long LF-free
+            // bursts never saturate WezTerm's internal 4096-line staging buffer.
+            let max_chunk_bytes = INPUT_CHUNK_BYTES
+                .min((self.cols as usize).saturating_mul(MAX_NEWLINES_PER_CHUNK).max(256));
             let mut offset = 0;
             while offset < data.len() {
-                let max_end = (offset + INPUT_CHUNK_BYTES).min(data.len());
+                let max_end = (offset + max_chunk_bytes).min(data.len());
                 let slice = &data[offset..max_end];
                 let mut nl_count = 0usize;
                 let mut end = max_end;
@@ -966,7 +980,7 @@ mod tests {
     fn test_wezterm_b01_sgr_output_does_not_stall_output_read() {
         let mut backend = WeztermBackend::new(24, 80).expect("wezterm backend");
         backend
-            .process_input(b"\x1b[32mcolored text\x1b[0m\x1b[1;1H\x1b]2;title\x07")
+            .process_input(b"\x1b[32mcolored text\x1b[0m\x1b[1;1H\x1b[5 q\x1b]2;title\x07")
             .expect("process_input");
         let start = std::time::Instant::now();
         let mut buf = [0u8; 64];
