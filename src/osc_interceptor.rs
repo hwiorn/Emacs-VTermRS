@@ -2281,10 +2281,11 @@ impl OscInterceptor {
             .strip_prefix("E;")
             .or_else(|| payload.strip_prefix("e;"))
         {
-            let cmd_parts: Vec<&str> = rest.split(';').collect();
-            if !cmd_parts.is_empty() && !cmd_parts[0].is_empty() {
-                let command = cmd_parts[0].to_string();
-                let args: Vec<String> = cmd_parts[1..].iter().map(|s| s.to_string()).collect();
+            const MAX_OSC_ARGS: usize = 64;
+            let mut parts = rest.split(';');
+            if let Some(cmd) = parts.next().filter(|s| !s.is_empty()) {
+                let command = cmd.to_string();
+                let args: Vec<String> = parts.take(MAX_OSC_ARGS).map(|s| s.to_string()).collect();
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::EmacsShellCommand { command, args });
                     return true;
@@ -2490,13 +2491,14 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
-        let parts: Vec<&str> = payload.split(';').collect();
-        if parts.is_empty() {
+        const MAX_OSC_ARGS: usize = 64;
+        let mut parts = payload.split(';');
+        let Some(first) = parts.next() else {
             return false;
-        }
+        };
 
-        let action = parts[0].to_string();
-        let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+        let action = first.to_string();
+        let args: Vec<String> = parts.take(MAX_OSC_ARGS).map(|s| s.to_string()).collect();
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::WindowsTerminalAction { action, args });

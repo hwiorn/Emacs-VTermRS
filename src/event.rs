@@ -282,25 +282,62 @@ impl EventChannel {
 }
 
 impl TermEvent {
-    /// Estimate payload bytes (in-memory + owned TempFile) across ALL variable-size
-    /// events (images, files, audio, clipboard, notifications, OSC strings, etc.)
-    /// for channel backpressure in copy mode (R19-H01, R20-H01).
+    /// Estimate payload bytes (heap allocations + owned TempFile) across ALL
+    /// variable-size events (images, files, audio, clipboard, notifications,
+    /// context metadata, color stacks, string vectors, OSC strings) for channel
+    /// backpressure in copy mode (R19-H01, R20-H01, R21-H01, R21-H02).
     pub fn estimated_payload_bytes(&self) -> usize {
+        fn opt_str_bytes(s: &Option<String>) -> usize {
+            s.as_ref().map_or(0, |v| v.capacity())
+        }
+        fn str_vec_bytes(v: &Vec<String>) -> usize {
+            v.capacity()
+                .saturating_mul(std::mem::size_of::<String>())
+                .saturating_add(v.iter().map(|s| s.capacity()).sum::<usize>())
+        }
         fn source_bytes(src: &Option<crate::image_storage::ImageSource>) -> usize {
             match src {
-                Some(crate::image_storage::ImageSource::Inline(d)) => d.len(),
+                Some(crate::image_storage::ImageSource::Inline(d)) => d.capacity(),
                 Some(crate::image_storage::ImageSource::TempFile(p)) => {
                     std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0)
                 }
                 _ => 0,
             }
         }
+        fn context_bytes(ctx: &Context) -> usize {
+            let m = &ctx.metadata;
+            ctx.id
+                .capacity()
+                .saturating_add(opt_str_bytes(&m.user))
+                .saturating_add(opt_str_bytes(&m.hostname))
+                .saturating_add(opt_str_bytes(&m.machine_id))
+                .saturating_add(opt_str_bytes(&m.boot_id))
+                .saturating_add(opt_str_bytes(&m.comm))
+                .saturating_add(opt_str_bytes(&m.cwd))
+                .saturating_add(opt_str_bytes(&m.cmdline))
+                .saturating_add(opt_str_bytes(&m.vm))
+                .saturating_add(opt_str_bytes(&m.container))
+                .saturating_add(opt_str_bytes(&m.target_user))
+                .saturating_add(opt_str_bytes(&m.target_host))
+                .saturating_add(opt_str_bytes(&m.session_id))
+                .saturating_add(opt_str_bytes(&m.signal))
+        }
         match self {
-            TermEvent::InlineImage(img) => img.data.len().saturating_add(source_bytes(&img.source)),
-            TermEvent::KittyImage(img) => img.data.len().saturating_add(source_bytes(&img.source)),
-            TermEvent::FileTransfer(ft) => ft.data.len().saturating_add(ft.name.len()),
-            TermEvent::AudioData(a) => a.data.len(),
-            TermEvent::ClipboardSet { data, .. } => data.len(),
+            TermEvent::InlineImage(img) => img
+                .data
+                .capacity()
+                .saturating_add(opt_str_bytes(&img.name))
+                .saturating_add(source_bytes(&img.source)),
+            TermEvent::KittyImage(img) => {
+                img.data.capacity().saturating_add(source_bytes(&img.source))
+            }
+            TermEvent::FileTransfer(ft) => ft.data.capacity().saturating_add(ft.name.capacity()),
+            TermEvent::AudioData(a) => a
+                .data
+                .capacity()
+                .saturating_add(opt_str_bytes(&a.name))
+                .saturating_add(opt_str_bytes(&a.mime_type)),
+            TermEvent::ClipboardSet { data, .. } => data.capacity(),
             TermEvent::TitleChanged(s)
             | TermEvent::DirectoryChanged(s)
             | TermEvent::TerminalReply(s)
@@ -311,30 +348,30 @@ impl TermEvent {
             | TermEvent::LocaleChanged(s)
             | TermEvent::EmojiStyleChanged(s)
             | TermEvent::PointerShapeChanged(s)
-            | TermEvent::PointerShapePush(s) => s.len(),
+            | TermEvent::PointerShapePush(s) => s.capacity(),
             TermEvent::HyperlinkStart(h) => {
-                h.uri.len().saturating_add(h.id.as_ref().map_or(0, |s| s.len()))
+                h.uri.capacity().saturating_add(opt_str_bytes(&h.id))
             }
-            TermEvent::Notification(n) => n
-                .body
-                .len()
-                .saturating_add(n.title.as_ref().map_or(0, |s| s.len())),
-            TermEvent::ProgramStatus(st) => st
-                .id
-                .as_ref()
-                .map_or(0, |s| s.len())
-                .saturating_add(st.app.as_ref().map_or(0, |s| s.len()))
-                .saturating_add(st.title.as_ref().map_or(0, |s| s.len()))
-                .saturating_add(st.msg.as_ref().map_or(0, |s| s.len())),
+            TermEvent::Notification(n) => {
+                n.body.capacity().saturating_add(opt_str_bytes(&n.title))
+            }
+            TermEvent::ProgramStatus(st) => opt_str_bytes(&st.id)
+                .saturating_add(opt_str_bytes(&st.app))
+                .saturating_add(opt_str_bytes(&st.title))
+                .saturating_add(opt_str_bytes(&st.msg)),
+            TermEvent::ContextStart(ctx) | TermEvent::ContextEnd(ctx) => context_bytes(ctx),
+            TermEvent::ColorStackPush(entries) => entries
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(ColorTarget, Option<ColorSpec>)>()),
             TermEvent::UserVarChanged { name, value } | TermEvent::TermProp { name, value } => {
-                name.len().saturating_add(value.len())
+                name.capacity().saturating_add(value.capacity())
             }
-            TermEvent::EmacsShellCommand { command, args } => command
-                .len()
-                .saturating_add(args.iter().map(|a| a.len()).sum::<usize>()),
-            TermEvent::WindowsTerminalAction { action, args } => action
-                .len()
-                .saturating_add(args.iter().map(|a| a.len()).sum::<usize>()),
+            TermEvent::EmacsShellCommand { command, args } => {
+                command.capacity().saturating_add(str_vec_bytes(args))
+            }
+            TermEvent::WindowsTerminalAction { action, args } => {
+                action.capacity().saturating_add(str_vec_bytes(args))
+            }
             _ => 0,
         }
     }
