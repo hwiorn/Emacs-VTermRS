@@ -839,7 +839,8 @@ impl BatchRenderer {
             let mut last_ul_color: Option<Color> = None;
             let mut first_cell = true;
 
-            let max_col = cells.len().min(cols as usize);
+            // Preserve full historical cell width for scrollback rows instead of truncating to cols
+            let max_col = cells.len();
             let mut col = 0;
             while col < max_col {
                 let cell = &cells[col];

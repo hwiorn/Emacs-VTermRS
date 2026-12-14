@@ -105,15 +105,26 @@ Used for both local and remote installations."
   "Find the vtermrs dynamic module file.
 Returns the path to the module or nil if not found."
   (let* ((ext (vtermrs--module-extension))
-         (candidates (list
-                      ;; Installed location
-                      (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir)
-                      ;; Development: symlink or direct dylib/so in source dir
-                      (expand-file-name "vtermrs-module.so" vtermrs--source-dir)
-                      (expand-file-name "vtermrs-module.dylib" vtermrs--source-dir)
-                      ;; Build output in source dir
-                      (expand-file-name (concat "target/release/libemacs_vtermrs" ext) vtermrs--source-dir)
-                      (expand-file-name (concat "target/debug/libemacs_vtermrs" ext) vtermrs--source-dir))))
+         (is-win (eq system-type 'windows-nt))
+         (cargo-names (if is-win
+                          (list (concat "emacs_vtermrs" ext)
+                                (concat "libemacs_vtermrs" ext))
+                        (list (concat "libemacs_vtermrs" ext))))
+         (candidates
+          (append
+           ;; Installed location
+           (list (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir))
+           ;; Development / release bundle in source dir
+           (when vtermrs--source-dir
+             (append
+              (list (expand-file-name (concat "vtermrs-module" ext) vtermrs--source-dir)
+                    (expand-file-name "vtermrs-module.so" vtermrs--source-dir)
+                    (expand-file-name "vtermrs-module.dylib" vtermrs--source-dir)
+                    (expand-file-name "vtermrs-module.dll" vtermrs--source-dir))
+              (mapcar (lambda (n) (expand-file-name (concat "target/release/" n) vtermrs--source-dir))
+                      cargo-names)
+              (mapcar (lambda (n) (expand-file-name (concat "target/debug/" n) vtermrs--source-dir))
+                      cargo-names))))))
     (cl-find-if #'file-exists-p candidates)))
 
 (defun vtermrs--release-download-base-url ()
@@ -1790,10 +1801,14 @@ With prefix ARG, keep the region without copying."
   (deactivate-mark)
   (vtermrs-copy-mode -1))
 
+(defvar vtermrs--entering-server-mode nil
+  "Dynamically bound non-nil when entering `vtermrs-mode' for pure-Elisp server/TRAMP mode.")
+
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
   "Major mode for vtermrs terminal emulator."
   :group 'vtermrs
-  (vtermrs--load-module)
+  (unless vtermrs--entering-server-mode
+    (vtermrs--load-module))
   (vtermrs--sync-theme-palette)
   (font-lock-mode -1)
   (buffer-disable-undo)
@@ -2726,7 +2741,8 @@ touching caller buffer-local tunnel state (R14-H03)."
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
       (vtermrs--cleanup-existing-server-connection tunnel-proc)
-      (vtermrs-mode)
+      (let ((vtermrs--entering-server-mode t))
+        (vtermrs-mode))
       (setq vtermrs--server-mode t)
       (setq vtermrs--session-id session-id)
       (setq vtermrs--term nil)
@@ -2790,7 +2806,8 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
       (vtermrs--cleanup-existing-server-connection)
-      (vtermrs-mode)
+      (let ((vtermrs--entering-server-mode t))
+        (vtermrs-mode))
       (setq vtermrs--server-mode t)
       (setq vtermrs--session-id session-id)
       ;; Server mode doesn't need a local term handle - VT parsing is on server
@@ -2854,14 +2871,14 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
             ;; If discarding the remainder of an oversized line, drop bytes up to
             ;; the next newline and then request a full-frame resync (R12-H05).
             (when vtermrs--server-discarding-line
-              (let ((nl (string-search "\n" output)))
+              (let ((nl (string-match-p "\n" output)))
                 (if (not nl)
                     (setq output "")
                   (setq vtermrs--server-discarding-line nil
                         output (substring output (1+ nl)))
                   (vtermrs--server-request-resync))))
             (when (> (length output) 0)
-              (if (not (string-search "\n" output))
+              (if (not (string-match-p "\n" output))
                   (let ((new-total (+ vtermrs--server-pending-bytes (length output))))
                     (if (> new-total limit)
                         (progn

@@ -324,10 +324,29 @@ Never unlinks LOCK-FILE, eliminating stale-lock deletion races."
                    :connection-type 'pipe
                    :noquery t
                    :command (list py "-u" "-c"
-                                  "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); sys.stdout.write('OK\\n'); sys.stdout.flush(); sys.stdin.read()"
+                                  (concat
+                                   "import os,sys,time\n"
+                                   "f=open(sys.argv[1],'a+b')\n"
+                                   "if os.name=='nt':\n"
+                                   "    import msvcrt\n"
+                                   "    if f.tell()==0:\n"
+                                   "        f.write(b' '); f.flush()\n"
+                                   "    f.seek(0)\n"
+                                   "    deadline=time.monotonic()+2.0\n"
+                                   "    while True:\n"
+                                   "        try:\n"
+                                   "            msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)\n"
+                                   "            break\n"
+                                   "        except OSError:\n"
+                                   "            if time.monotonic()>=deadline: sys.exit(1)\n"
+                                   "            time.sleep(0.02)\n"
+                                   "else:\n"
+                                   "    import fcntl\n"
+                                   "    fcntl.flock(f,fcntl.LOCK_EX)\n"
+                                   "sys.stdout.write('OK\\n'); sys.stdout.flush(); sys.stdin.read()\n")
                                   lock-file)
                    :filter (lambda (_p chunk)
-                             (when (string-search "OK" chunk)
+                             (when (string-match-p "OK" chunk)
                                (setq ready t)))))
             (let ((deadline (+ (float-time) 2.0)))
               (while (and (not ready)
@@ -732,11 +751,17 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
 Creates the log file BEFORE spawning the process and terminates the process if
 any post-spawn initialization step fails so no untracked command can run (R15-H04)."
   (let* ((default-directory (vtermrs-detached-session-working-directory session))
-         (shell (vtermrs-detached--effective-shell))
+         (raw-shell (vtermrs-detached--effective-shell))
+         ;; On TRAMP remote directories, avoid passing local Windows or macOS-Homebrew paths
+         (shell (if (and (file-remote-p default-directory)
+                         (string-match-p "\\`[A-Za-z]:\\|cmd\\(\\.exe\\)?\\'\\|\\`/opt/homebrew/" raw-shell))
+                    "/bin/sh"
+                  raw-shell))
          (log-file (vtermrs-detached-session-log-file session))
          (proc-name (format "vtermrs-detached-%s" (vtermrs-detached-session-id session)))
          (process-environment (append '("TERM=xterm-256color" "INSIDE_EMACS=vterm")
-                                      process-environment)))
+                                      process-environment))
+         (log-write-failed nil))
     ;; Create empty log file BEFORE starting the command so permission/disk errors
     ;; fail cleanly without spawning an untracked process (R15-H04).
     (write-region "" nil log-file nil 'silent)
@@ -757,15 +782,22 @@ any post-spawn initialization step fails so no untracked command can run (R15-H0
              (lambda (_p chunk)
                (when (and (stringp chunk) (> (length chunk) 0))
                  (let ((coding-system-for-write 'no-conversion))
-                   (condition-case nil
+                   (condition-case err
                        (write-region chunk nil log-file 'append 'silent)
-                     (error nil))))))
+                     (error
+                      (unless log-write-failed
+                        (setq log-write-failed t)
+                        (message "vtermrs-detached: Log write failed for %s: %s"
+                                 (vtermrs-detached-session-id session)
+                                 (error-message-string err)))))))))
             (set-process-sentinel
              proc
              (lambda (p _event)
                (when (memq (process-status p) '(exit signal))
                  (let ((code (process-exit-status p)))
-                   (vtermrs-detached--finalize-session session code)))))
+                   (vtermrs-detached--finalize-session
+                    session
+                    (if (and log-write-failed (eql code 0)) -1 code))))))
             (setf (vtermrs-detached-session-process session) proc)
             (setq setup-ok t)
             proc)

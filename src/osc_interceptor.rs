@@ -712,6 +712,7 @@ pub struct OscInterceptor {
     csi_raw: Vec<u8>,
     apc_payload: Vec<u8>,
     dcs_payload: Vec<u8>,
+    dcs_overflowed: bool,
     passthrough: Vec<u8>,
     event_sender: Option<EventSender>,
     mouse_mode: MouseMode,
@@ -757,6 +758,7 @@ impl OscInterceptor {
             csi_raw: Vec::with_capacity(32),
             apc_payload: Vec::with_capacity(65536),
             dcs_payload: Vec::with_capacity(65536),
+            dcs_overflowed: false,
             passthrough: Vec::with_capacity(8192),
             event_sender: None,
             mouse_mode: MouseMode::default(),
@@ -3653,6 +3655,7 @@ impl OscInterceptor {
             }
             _ => {
                 self.dcs_payload.push(byte);
+                self.dcs_overflowed = false;
                 self.state = ParserState::DcsParam;
             }
         }
@@ -3682,18 +3685,25 @@ impl OscInterceptor {
             0x1B => self.state = ParserState::DcsEscape,
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress DCS sequence
+                self.dcs_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 self.state = ParserState::Ground;
             }
             0x9C if !Self::is_utf8_continuation_in(&self.dcs_payload) => {
-                self.handle_dcs_complete();
+                if !self.dcs_overflowed {
+                    self.handle_dcs_complete();
+                }
+                self.dcs_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 self.state = ParserState::Ground;
             }
             _ => {
-                if self.dcs_payload.len() >= MAX_DCS_PAYLOAD_LEN {
+                if self.dcs_overflowed {
+                    // Stay in DcsPayload discarding until ST/CAN/SUB so oversized
+                    // Sixel/DCS data never leaks onto the terminal screen.
+                } else if self.dcs_payload.len() >= MAX_DCS_PAYLOAD_LEN {
+                    self.dcs_overflowed = true;
                     Self::clear_and_shrink_payload(&mut self.dcs_payload);
-                    self.state = ParserState::Ground;
                 } else {
                     self.dcs_payload.push(byte);
                 }
@@ -3703,19 +3713,27 @@ impl OscInterceptor {
 
     fn handle_dcs_escape(&mut self, byte: u8) {
         if byte == b'\\' {
-            self.handle_dcs_complete();
+            if !self.dcs_overflowed {
+                self.handle_dcs_complete();
+            }
+            self.dcs_overflowed = false;
             Self::clear_and_shrink_payload(&mut self.dcs_payload);
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
-            if self.dcs_payload.len() + 1 > MAX_DCS_PAYLOAD_LEN {
+            if self.dcs_overflowed {
+                // Stay in DcsEscape waiting for '\\'
+            } else if self.dcs_payload.len() + 1 > MAX_DCS_PAYLOAD_LEN {
+                self.dcs_overflowed = true;
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
-                self.state = ParserState::Ground;
             } else {
                 self.dcs_payload.push(0x1B);
             }
+        } else if self.dcs_overflowed {
+            self.state = ParserState::DcsPayload;
         } else if self.dcs_payload.len() + 2 > MAX_DCS_PAYLOAD_LEN {
+            self.dcs_overflowed = true;
             Self::clear_and_shrink_payload(&mut self.dcs_payload);
-            self.state = ParserState::Ground;
+            self.state = ParserState::DcsPayload;
         } else {
             self.dcs_payload.push(0x1B);
             self.dcs_payload.push(byte);
