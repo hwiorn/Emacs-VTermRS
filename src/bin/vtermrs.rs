@@ -985,8 +985,8 @@ impl Session {
                 }
             }
             let mut pending = self.pending_events.lock();
-            pending.extend(events.into_iter().filter(|ev| {
-                matches!(
+            for ev in events {
+                let keep = matches!(
                     ev,
                     TermEvent::Bell
                         | TermEvent::TitleChanged(_)
@@ -997,15 +997,51 @@ impl Session {
                         | TermEvent::ProgramStatus(_)
                         | TermEvent::FocusEventsChanged(_)
                         | TermEvent::BracketedPasteChanged(_)
-                )
-            }));
-            if pending.len() > MAX_PENDING_EVENTS {
-                let excess = pending.len() - MAX_PENDING_EVENTS;
-                pending.drain(..excess);
+                );
+                if !keep {
+                    continue;
+                }
+                // Coalesce older stateful events of the same kind so stateful
+                // input/title/directory modes are never crowded out (R13-H03).
+                match &ev {
+                    TermEvent::TitleChanged(_) | TermEvent::WindowTitleChanged(_) => {
+                        pending.retain(|e| {
+                            !matches!(
+                                e,
+                                TermEvent::TitleChanged(_) | TermEvent::WindowTitleChanged(_)
+                            )
+                        });
+                    }
+                    TermEvent::DirectoryChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::DirectoryChanged(_)));
+                    }
+                    TermEvent::FocusEventsChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::FocusEventsChanged(_)));
+                    }
+                    TermEvent::BracketedPasteChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::BracketedPasteChanged(_)));
+                    }
+                    TermEvent::MouseModeChanged { mode, .. } => {
+                        let m = *mode;
+                        pending.retain(|e| !matches!(e, TermEvent::MouseModeChanged { mode: em, .. } if *em == m));
+                    }
+                    _ => {}
+                }
+                pending.push(ev);
             }
+            // Prefer evicting non-stateful/large events (Bell, ClipboardSet) before
+            // ever touching stateful protocol transitions (R13-H03).
             let mut total_bytes: usize = pending.iter().map(event_byte_size).sum();
-            while total_bytes > MAX_PENDING_EVENT_BYTES && !pending.is_empty() {
-                let removed = pending.remove(0);
+            while (pending.len() > MAX_PENDING_EVENTS || total_bytes > MAX_PENDING_EVENT_BYTES)
+                && !pending.is_empty()
+            {
+                let evict_idx = pending
+                    .iter()
+                    .position(|e| {
+                        matches!(e, TermEvent::ClipboardSet { .. } | TermEvent::Bell)
+                    })
+                    .unwrap_or(0);
+                let removed = pending.remove(evict_idx);
                 total_bytes = total_bytes.saturating_sub(event_byte_size(&removed));
             }
         }
@@ -1250,7 +1286,9 @@ impl Session {
     }
 
     fn to_info(&mut self) -> SessionInfo {
-        let alive = self.is_alive();
+        // Report session alive until PTY EOF + final log/frame flush complete
+        // so detached polling never declares completion before final logs flush (R13-H01).
+        let alive = !self.output_finished;
         SessionInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -1261,9 +1299,17 @@ impl Session {
             attached_clients: self.attached_clients.len(),
             alive,
             command: self.command.clone(),
-            exit_code: self.exit_code,
+            exit_code: if self.output_finished {
+                self.exit_code
+            } else {
+                None
+            },
             started_at: self.created.timestamp(),
-            ended_at: self.ended_at.map(|t| t.timestamp()),
+            ended_at: if self.output_finished {
+                self.ended_at.map(|t| t.timestamp())
+            } else {
+                None
+            },
             log_file: self
                 .log_file
                 .as_ref()
@@ -2285,19 +2331,28 @@ impl Server {
                 let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
                 let snapshot = {
                     let sessions = self.sessions.read();
-                    sessions.get(&lookup_id).map(|session| match *client_mode {
-                        ClientMode::Frame => (
-                            Some(ServerMessage::Frame {
-                                frame: session.get_frame_snapshot(),
-                                events: Vec::new(),
-                            }),
-                            None,
-                        ),
-                        ClientMode::FrameBinary => (
-                            None,
-                            Some(session.get_binary_frame_snapshot(Vec::new())),
-                        ),
-                        ClientMode::Raw => (None, None),
+                    sessions.get(&lookup_id).map(|session| {
+                        // Include complete protocol mode snapshot (both enabled and disabled
+                        // states) so Resync restores mouse/focus/bracketed-paste accurately (R13-H03).
+                        let full_proto = session.interceptor.lock().snapshot_full_protocol_events();
+                        match *client_mode {
+                            ClientMode::Frame => (
+                                Some(ServerMessage::Frame {
+                                    frame: session.get_frame_snapshot(),
+                                    events: Session::map_serializable_events(&full_proto),
+                                }),
+                                None,
+                            ),
+                            ClientMode::FrameBinary => (
+                                None,
+                                Some(
+                                    session.get_binary_frame_snapshot(
+                                        Session::map_binary_events(&full_proto),
+                                    ),
+                                ),
+                            ),
+                            ClientMode::Raw => (None, None),
+                        }
                     })
                 };
                 if let Some((json_opt, bin_opt)) = snapshot {
@@ -3211,6 +3266,40 @@ fn process_cli_server_bytes(bytes: &[u8], line_buf: &mut Vec<u8>) -> bool {
     false
 }
 
+fn flush_cli_write_queue(
+    stream: &mut UnixStream,
+    queue: &mut std::collections::VecDeque<u8>,
+) -> Result<()> {
+    while !queue.is_empty() {
+        let (front, _) = queue.as_slices();
+        if front.is_empty() {
+            queue.make_contiguous();
+            continue;
+        }
+        match stream.write(front) {
+            Ok(0) => bail!("Server socket closed during write"),
+            Ok(n) => {
+                queue.drain(..n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_cli_message(
+    stream: &mut UnixStream,
+    queue: &mut std::collections::VecDeque<u8>,
+    msg: &ClientMessage,
+) -> Result<()> {
+    let json = serde_json::to_string(msg)?;
+    queue.extend(json.as_bytes());
+    queue.push_back(b'\n');
+    flush_cli_write_queue(stream, queue)
+}
+
 fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     use std::os::unix::io::AsRawFd;
 
@@ -3229,6 +3318,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
 
     let mut read_buf = [0u8; 8192];
     let mut line_buf = Vec::with_capacity(4096);
+    let mut write_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
     let mut input_buf = [0u8; 1024];
     let mut escape_state = 0u8;
 
@@ -3247,7 +3337,12 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             },
             libc::pollfd {
                 fd: stream_fd,
-                events: libc::POLLIN,
+                events: libc::POLLIN
+                    | if !write_queue.is_empty() {
+                        libc::POLLOUT
+                    } else {
+                        0
+                    },
                 revents: 0,
             },
         ];
@@ -3259,18 +3354,25 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 if RESIZE_FLAG.swap(false, Ordering::SeqCst) {
                     let (cols, rows) = get_terminal_size();
-                    let json = serde_json::to_string(&ClientMessage::Resize {
-                        session_id: session_id_owned.clone(),
-                        rows,
-                        cols,
-                    })?;
-                    stream.write_all(json.as_bytes())?;
-                    stream.write_all(b"\n")?;
-                    stream.flush()?;
+                    enqueue_cli_message(
+                        &mut stream,
+                        &mut write_queue,
+                        &ClientMessage::Resize {
+                            session_id: session_id_owned.clone(),
+                            rows,
+                            cols,
+                        },
+                    )?;
                 }
                 continue;
             }
             break;
+        }
+
+        if poll_fds[1].revents & libc::POLLOUT != 0 {
+            if flush_cli_write_queue(&mut stream, &mut write_queue).is_err() {
+                break;
+            }
         }
 
         if poll_fds[1].revents & libc::POLLIN != 0 {
@@ -3327,22 +3429,24 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                     );
                     let _ = stdout.flush();
 
-                    let json = serde_json::to_string(&ClientMessage::Detach {
-                        session_id: session_id_owned.clone(),
-                    })?;
-                    let _ = stream.write_all(json.as_bytes());
-                    let _ = stream.write_all(b"\n");
-                    let _ = stream.flush();
+                    let _ = enqueue_cli_message(
+                        &mut stream,
+                        &mut write_queue,
+                        &ClientMessage::Detach {
+                            session_id: session_id_owned.clone(),
+                        },
+                    );
                     return Ok(());
                 }
 
-                let json = serde_json::to_string(&ClientMessage::Input {
-                    session_id: session_id_owned.clone(),
-                    data: data.to_vec(),
-                })?;
-                stream.write_all(json.as_bytes())?;
-                stream.write_all(b"\n")?;
-                stream.flush()?;
+                enqueue_cli_message(
+                    &mut stream,
+                    &mut write_queue,
+                    &ClientMessage::Input {
+                        session_id: session_id_owned.clone(),
+                        data: data.to_vec(),
+                    },
+                )?;
             } else if n == 0 {
                 break;
             }

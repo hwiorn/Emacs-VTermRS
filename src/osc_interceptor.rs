@@ -2207,6 +2207,37 @@ impl OscInterceptor {
         events
     }
 
+    /// Return a complete protocol state snapshot emitting BOTH enabled and disabled
+    /// states for stateful input modes (mouse 1000/1002/1003/1006, focus 1004,
+    /// bracketed paste 2004) plus active program statuses so Resync restores exact
+    /// client input state even when a disable sequence was dropped (R13-H03).
+    pub fn snapshot_full_protocol_events(&self) -> Vec<TermEvent> {
+        let mut events = vec![
+            TermEvent::MouseModeChanged {
+                mode: 1000,
+                enabled: self.mouse_mode.basic,
+            },
+            TermEvent::MouseModeChanged {
+                mode: 1002,
+                enabled: self.mouse_mode.button_event,
+            },
+            TermEvent::MouseModeChanged {
+                mode: 1003,
+                enabled: self.mouse_mode.any_event,
+            },
+            TermEvent::MouseModeChanged {
+                mode: 1006,
+                enabled: self.mouse_mode.sgr,
+            },
+            TermEvent::FocusEventsChanged(self.focus_events),
+            TermEvent::BracketedPasteChanged(self.bracketed_paste),
+        ];
+        for (_, st) in &self.program_statuses {
+            events.push(TermEvent::ProgramStatus(st.clone()));
+        }
+        events
+    }
+
     fn handle_osc_51(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,

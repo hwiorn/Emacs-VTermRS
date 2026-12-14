@@ -37,6 +37,8 @@
 
 (declare-function dired-get-marked-files "dired")
 (declare-function org-babel-sh-evaluate "ob-shell")
+(declare-function vtermrs--flock-acquire "vtermrs-module")
+(declare-function vtermrs--flock-release "vtermrs-module")
 
 ;;; Customization
 
@@ -297,75 +299,70 @@ Set to nil to disable completion notifications."
        (or (= pid (emacs-pid))
            (not (null (process-attributes pid))))))
 
-(defun vtermrs-detached--lock-stale-p (lock-file)
-  "Return non-nil if LOCK-FILE belongs to a dead PID, or has no valid PID and is older than 10s (R11-H04)."
-  (when (file-exists-p lock-file)
-    (let* ((attrs (file-attributes lock-file))
-           (mtime (and attrs (float-time (file-attribute-modification-time attrs))))
-           (age (if mtime (- (float-time) mtime) 0.0))
-           (pid (condition-case nil
-                    (with-temp-buffer
-                      (insert-file-contents lock-file)
-                      (let* ((raw (string-trim (buffer-string)))
-                             (head (car (split-string raw ":")))
-                             (n (string-to-number (or head ""))))
-                        (and (> n 0) n)))
-                  (error nil))))
-      (if pid
-          ;; Never expire a lock owned by a still-living process
-          (not (vtermrs-detached--pid-alive-p pid))
-        (> age 10.0)))))
-
-(defun vtermrs-detached--try-reclaim-stale-lock (lock-file)
-  "Serialize stale lock reclamation via an exclusive `.reclaim' guard so two
-waiters can never delete a newly-acquired owner's lock (R12-H02)."
-  (let ((reclaim-file (concat lock-file ".reclaim"))
-        (reclaim-acquired nil))
-    (condition-case nil
+(defun vtermrs-detached--with-python-flock (lock-file fn)
+  "Acquire an OS-level `fcntl.flock' on LOCK-FILE via a python3 helper process
+when native `vtermrs--flock-acquire' is unavailable (R13-H02).
+Never unlinks LOCK-FILE, eliminating stale-lock deletion races."
+  (let* ((py (executable-find "python3"))
+         (ready nil)
+         (proc nil))
+    (if (not py)
         (progn
-          (write-region (format "%d\n" (emacs-pid)) nil reclaim-file nil 'silent nil 'excl)
-          (setq reclaim-acquired t))
-      (file-already-exists
-       ;; Clear an orphaned .reclaim file if its owner died or is >5s old
-       (when (vtermrs-detached--lock-stale-p reclaim-file)
-         (ignore-errors (delete-file reclaim-file)))))
-    (when reclaim-acquired
-      (unwind-protect
-          (when (vtermrs-detached--lock-stale-p lock-file)
-            (ignore-errors (delete-file lock-file)))
-        (ignore-errors (delete-file reclaim-file))))))
-
-(defun vtermrs-detached--with-db-lock (db-file fn)
-  "Execute FN while holding an exclusive cross-process lockfile for DB-FILE (H-06, R11-H04, R12-H02).
-Returns nil without calling FN if the lock cannot be acquired."
-  (let* ((lock-file (concat db-file ".lock"))
-         (token (format "%d:%s\n" (emacs-pid) (vtermrs-detached--generate-id)))
-         (deadline (+ (float-time) 2.0))
-         (acquired nil))
-    (while (and (not acquired) (< (float-time) deadline))
-      (condition-case nil
-          (progn
-            (write-region token nil lock-file nil 'silent nil 'excl)
-            (setq acquired t))
-        (file-already-exists
-         (when (vtermrs-detached--lock-stale-p lock-file)
-           (vtermrs-detached--try-reclaim-stale-lock lock-file))
-         (sleep-for 0.02))))
-    (if (not acquired)
-        (progn
-          (message "vtermrs-detached: Timed out waiting for DB lock %s; skipping save" lock-file)
+          (message "vtermrs-detached: No OS flock provider available; skipping DB save")
           nil)
       (unwind-protect
-          (funcall fn)
-        ;; Verify ownership token before deleting lockfile (R12-H02)
-        (when (and (file-readable-p lock-file)
-                   (condition-case nil
-                       (string= token
-                                (with-temp-buffer
-                                  (insert-file-contents lock-file)
-                                  (buffer-string)))
-                     (error nil)))
-          (ignore-errors (delete-file lock-file)))))))
+          (progn
+            (setq proc
+                  (make-process
+                   :name "vtermrs-detached-flock"
+                   :buffer nil
+                   :connection-type 'pipe
+                   :noquery t
+                   :command (list py "-u" "-c"
+                                  "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); sys.stdout.write('OK\\n'); sys.stdout.flush(); sys.stdin.read()"
+                                  lock-file)
+                   :filter (lambda (_p chunk)
+                             (when (string-search "OK" chunk)
+                               (setq ready t)))))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (not ready)
+                          (process-live-p proc)
+                          (< (float-time) deadline))
+                (accept-process-output proc 0.02)))
+            (if ready
+                (funcall fn)
+              (message "vtermrs-detached: Timed out waiting for OS flock on %s; skipping save"
+                       lock-file)
+              nil))
+        (when (and proc (process-live-p proc))
+          (ignore-errors (process-send-eof proc))
+          (ignore-errors (delete-process proc)))))))
+
+(defun vtermrs-detached--with-db-lock (db-file fn)
+  "Execute FN while holding an OS-level advisory exclusive `flock' on DB-FILE.lock (R13-H02).
+Uses native `vtermrs--flock-acquire' when the Rust module is loaded, falling back
+to an OS `fcntl.flock' helper otherwise. Never deletes the lockfile so stale-lock
+reclaim races cannot occur."
+  (let ((lock-file (concat db-file ".lock")))
+    (if (and (fboundp 'vtermrs--flock-acquire)
+             (fboundp 'vtermrs--flock-release))
+        (let ((deadline (+ (float-time) 2.0))
+              (fd nil))
+          (while (and (null fd) (< (float-time) deadline))
+            (setq fd (condition-case nil
+                         (vtermrs--flock-acquire lock-file)
+                       (error nil)))
+            (unless fd
+              (sleep-for 0.02)))
+          (if (null fd)
+              (progn
+                (message "vtermrs-detached: Timed out waiting for OS flock on %s; skipping save"
+                         lock-file)
+                nil)
+            (unwind-protect
+                (funcall fn)
+              (ignore-errors (vtermrs--flock-release fd)))))
+      (vtermrs-detached--with-python-flock lock-file fn))))
 
 (defun vtermrs-detached--save-db ()
   "Persist detached sessions atomically to `vtermrs-detached-db-file' under
@@ -407,12 +404,21 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
                        vtermrs-detached-db-file
                        (error-message-string err)))))
          (when read-ok
-           ;; Overlay ONLY sessions created or lifecycle-mutated by this Emacs instance
-           ;; (unmodified loaded-from-disk sessions defer to the latest on-disk state)
+           ;; Overlay ONLY sessions created or lifecycle-mutated by this Emacs instance.
+           ;; For existing on-disk records whose annotation was NOT locally modified,
+           ;; preserve the latest on-disk `:annotation' so lifecycle finalization in
+           ;; Emacs A never wipes an annotation saved concurrently by Emacs B (R13-H04).
            (maphash (lambda (id session)
                       (when (or (gethash id vtermrs-detached--dirty-ids)
                                 (not (gethash id vtermrs-detached--loaded-ids)))
-                        (puthash id (vtermrs-detached--session-to-plist session) merged)))
+                        (let ((plist (vtermrs-detached--session-to-plist session))
+                              (disk-entry (gethash id merged)))
+                          (when (and disk-entry
+                                     (not (gethash id vtermrs-detached--annotation-dirty-ids)))
+                            (let ((disk-ann (plist-get disk-entry :annotation)))
+                              (setq plist (plist-put plist :annotation disk-ann))
+                              (setf (vtermrs-detached-session-annotation session) disk-ann)))
+                          (puthash id plist merged))))
                     vtermrs-detached--sessions)
            ;; Apply annotation-only updates field-by-field onto the latest on-disk
            ;; record so concurrent lifecycle transitions (state/exit-code/ended-at)

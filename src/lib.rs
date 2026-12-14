@@ -3352,3 +3352,55 @@ fn default_backend<'a>(env: &'a Env) -> Result<Value<'a>> {
     #[cfg(not(any(unix, windows)))]
     return Err(anyhow::anyhow!("Unsupported operating system"));
 }
+
+/// Acquire a non-blocking OS advisory exclusive lock (`flock(LOCK_EX | LOCK_NB)`)
+/// on `path`, returning the open file descriptor on success or `nil` if busy.
+/// Kernel automatically releases the lock if the owning Emacs process exits (R13-H02).
+#[defun]
+fn flock_acquire(path: String) -> Result<Option<i64>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::IntoRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let fd = file.into_raw_fd();
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(fd as i64))
+        } else {
+            unsafe {
+                libc::close(fd);
+            }
+            Ok(None)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// Release an OS advisory lock acquired by `vtermrs--flock-acquire` by closing `fd`.
+#[defun]
+fn flock_release(fd: i64) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd as libc::c_int);
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        Ok(false)
+    }
+}
