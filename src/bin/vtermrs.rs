@@ -4192,7 +4192,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
         };
         let mut poll_fds = [
             libc::pollfd {
-                fd: stdin_fd,
+                fd: if can_read_stdin { stdin_fd } else { -1 },
                 events: if can_read_stdin { libc::POLLIN } else { 0 },
                 revents: 0,
             },
@@ -4254,13 +4254,17 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             break;
         }
 
-        if poll_fds[0].revents & libc::POLLIN != 0 {
-            let n = unsafe {
-                libc::read(
-                    stdin_fd,
-                    input_buf.as_mut_ptr() as *mut libc::c_void,
-                    input_buf.len(),
-                )
+        if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let n = if poll_fds[0].revents & libc::POLLIN != 0 {
+                unsafe {
+                    libc::read(
+                        stdin_fd,
+                        input_buf.as_mut_ptr() as *mut libc::c_void,
+                        input_buf.len(),
+                    )
+                }
+            } else {
+                0
             };
 
             if n > 0 {
@@ -4300,7 +4304,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                     );
                     return Ok(());
                 }
-            } else if n == 0 {
+            } else {
                 if pending_ctrl_b {
                     pending_ctrl_b = false;
                     let trailing = vec![0x02];
