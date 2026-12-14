@@ -1798,7 +1798,7 @@ impl Server {
                     if waiter_shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    let exited_code: Option<i32> = {
+                    let exited: bool = {
                         let mut sl = waiter_sessions.write();
                         let Some(s) = sl.get_mut(&waiter_session_id) else {
                             break;
@@ -1813,21 +1813,26 @@ impl Server {
                                     if s.exit_code.is_none() {
                                         s.exit_code = Some(code);
                                     }
-                                    Some(code)
+                                    true
                                 }
-                                _ => None,
+                                Ok(None) => false,
+                                Err(_) => true,
                             }
                         } else {
                             break;
                         }
                     };
-                    if exited_code.is_some() {
-                        // Allow ConPTY to flush final output bytes before closing the pseudoconsole.
+                    if exited {
+                        // Allow ConPTY to flush final output bytes, then take and drop
+                        // `pty_master` OUTSIDE `sessions.write()` so `ClosePseudoConsole`
+                        // never deadlocks with `pty_reader`'s `sessions.read()` (R30-H01).
                         thread::sleep(Duration::from_millis(50));
-                        let mut sl = waiter_sessions.write();
-                        if let Some(s) = sl.get_mut(&waiter_session_id) {
-                            s.pty_master = None;
-                        }
+                        let master_to_drop = {
+                            let mut sl = waiter_sessions.write();
+                            sl.get_mut(&waiter_session_id)
+                                .and_then(|s| s.pty_master.take())
+                        };
+                        drop(master_to_drop);
                         break;
                     }
                     thread::sleep(Duration::from_millis(25));
