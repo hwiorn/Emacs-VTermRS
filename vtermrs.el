@@ -412,6 +412,9 @@ Otherwise, install locally."
                        (remote-dir remote-dir)
                        (remote (concat (file-remote-p default-directory) "~/.local/bin"))
                        (t vtermrs-server-install-dir)))
+         (default-directory (if (and remote-dir (file-remote-p remote-dir))
+                                (file-remote-p remote-dir)
+                              default-directory))
          (binary-name (vtermrs--server-binary-name remote))
          (dest (expand-file-name binary-name install-dir))
          (url (vtermrs--server-download-url remote)))
@@ -2540,13 +2543,15 @@ Uses the configured session backend."
                           (mapcar (lambda (s) (plist-get s :id))
                                   (vtermrs-list-all-sessions)))))
   (when (yes-or-no-p (format "Kill session %s? " session-id))
-    (let ((backend (vtermrs--get-session-backend)))
-      (pcase backend
-        ('server (vtermrs--session-server-kill-session session-id))
-        ('tmux (vtermrs--tmux-kill-session session-id))
-        ('zellij (vtermrs--zellij-kill-session session-id))
-        (_ (error "No session backend available")))
-      (message "Killed session: %s" session-id))))
+    (let* ((backend (vtermrs--get-session-backend))
+           (ok (pcase backend
+                 ('server (vtermrs--session-server-kill-session session-id))
+                 ('tmux (vtermrs--tmux-kill-session session-id))
+                 ('zellij (vtermrs--zellij-kill-session session-id))
+                 (_ (error "No session backend available")))))
+      (if ok
+          (message "Killed session: %s" session-id)
+        (message "vtermrs: Failed to kill session: %s" session-id)))))
 
 ;;; ============================================================
 ;;; High-level Session Commands
@@ -4002,8 +4007,16 @@ To force a specific mode, use:
    ;; Case 1: TRAMP remote directory
    ((vtermrs--tramp-remote-p)
     (if (vtermrs--tramp-check-remote-server)
-        ;; Remote server available - use it
-        (vtermrs--tramp-with-session)
+        ;; Remote server available - use it (fallback to Direct on connect error)
+        (condition-case err
+            (vtermrs--tramp-with-session)
+          (error
+           (if vtermrs-tramp-fallback-to-direct
+               (progn
+                 (message "vtermrs: Remote server connection failed (%s), using Direct mode"
+                          (error-message-string err))
+                 (vtermrs-direct arg))
+             (signal (car err) (cdr err)))))
       ;; No remote server - fall back to Direct mode
       (if vtermrs-tramp-fallback-to-direct
           (progn
@@ -5292,11 +5305,15 @@ Returns non-nil if the image was displayed successfully."
   "Non-nil when mouse tracking is active for a Server-mode vtermrs buffer.")
 
 (defun vtermrs-mouse-enabled-p ()
-  "Return non-nil if mouse tracking is enabled in the current buffer."
+  "Return non-nil if mouse tracking is enabled in the current buffer.
+Only checks actual tracking modes (basic/button-event/any-event), not pure
+encoding flags like sgr/utf8 alone."
   (and (not vtermrs-copy-mode)
        (or (and vtermrs--term
                 (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
-                  (and mode (not (null mode)))))
+                  (or (memq 'basic mode)
+                      (memq 'button-event mode)
+                      (memq 'any-event mode))))
            (and vtermrs--server-mode vtermrs--server-mouse-enabled))))
 
 (defun vtermrs--mouse-motion-enabled-p ()

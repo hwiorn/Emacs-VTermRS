@@ -1619,7 +1619,11 @@ impl Session {
         let backend = backend_arc.read();
         let cursor = backend.get_cursor();
 
-        let palette_dirty = self.json_palette_dirty.swap(false, Ordering::AcqRel);
+        let palette_dirty = if update_hashes {
+            self.json_palette_dirty.swap(false, Ordering::AcqRel)
+        } else {
+            self.json_palette_dirty.load(Ordering::Acquire)
+        };
         let (scan_start, scan_end) = if force_full || palette_dirty {
             (0u16, self.rows)
         } else {
@@ -1822,7 +1826,11 @@ impl Session {
         let backend = backend_arc.read();
         let cursor = backend.get_cursor();
 
-        let palette_dirty = self.binary_palette_dirty.swap(false, Ordering::AcqRel);
+        let palette_dirty = if update_hashes {
+            self.binary_palette_dirty.swap(false, Ordering::AcqRel)
+        } else {
+            self.binary_palette_dirty.load(Ordering::Acquire)
+        };
         let (scan_start, scan_end) = if force_full || palette_dirty {
             (0u16, self.rows)
         } else {
@@ -3927,8 +3935,10 @@ fn get_socket_path() -> PathBuf {
         }
     }
     let username = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USERNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string());
     let socket_name = format!("vtermrs-{}.sock", username);
     if let Ok(dir) = std::env::var("VTERMRS_SOCKET_DIR") {
         if !dir.is_empty() {

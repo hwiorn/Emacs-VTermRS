@@ -41,12 +41,7 @@ With prefix ARG, prompt for shell command."
   (defalias 'vterm--new 'vtermrs--new))
 
 (unless (fboundp 'vterm--write-input)
-  (defun vterm--write-input (term input)
-    "Wrapper for vtermrs--write-input that also ensures buffer content for tests."
-    (vtermrs--write-input term input)
-    ;; For benchmarks/tests that expect buffer content to exist after write
-    (let ((inhibit-read-only t))
-      (insert input))))
+  (defalias 'vterm--write-input 'vtermrs--write-input))
 
 (unless (fboundp 'vterm--update)
   (defalias 'vterm--update 'vtermrs--update))

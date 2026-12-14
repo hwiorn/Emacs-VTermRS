@@ -430,6 +430,8 @@ impl Drop for ChunkedImageBuilder {
 pub struct ImageMetadata {
     pub id: u64,
     pub source: ImageSource,
+    /// Exact byte size accounted in `ImageStorage::total_size` at registration time.
+    pub byte_size: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub format: ImageFormat,
@@ -508,6 +510,7 @@ impl ImageStorage {
         let metadata = ImageMetadata {
             id,
             source,
+            byte_size: size,
             width,
             height,
             format,
@@ -531,9 +534,8 @@ impl ImageStorage {
         if let Some(metadata) = self.images.remove(&id) {
             self.insertion_order.retain(|&x| x != id);
 
-            if let Ok(size) = metadata.source.size() {
-                self.total_size.fetch_sub(size, Ordering::SeqCst);
-            }
+            self.total_size
+                .fetch_sub(metadata.byte_size, Ordering::SeqCst);
 
             // Clean up temp file
             if let ImageSource::TempFile(ref path) = metadata.source {

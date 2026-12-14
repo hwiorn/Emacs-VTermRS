@@ -4085,6 +4085,7 @@ impl OscInterceptor {
         self.kitty_image_chunks.clear();
         self.kitty_image_meta.clear();
         self.active_kitty_chunk_id = None;
+        self.application_cursor_keys = false;
     }
 
     pub fn set_mouse_mode(&mut self, mode: u16, enable: bool) {
