@@ -1711,7 +1711,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 
                 let (source_type, source_data) = match &img.source {
                     Some(ImageSource::TempFile(path)) => {
-                        ("file".to_string(), path.to_string_lossy().to_string())
+                        ("temp-file".to_string(), path.to_string_lossy().to_string())
                     }
                     Some(ImageSource::LocalFile(path)) => {
                         ("file".to_string(), path.to_string_lossy().to_string())
@@ -1787,7 +1787,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 
                 let (source_type, source_data) = match &img.source {
                     Some(ImageSource::TempFile(path)) => {
-                        ("file".to_string(), path.to_string_lossy().to_string())
+                        ("temp-file".to_string(), path.to_string_lossy().to_string())
                     }
                     Some(ImageSource::LocalFile(path)) => {
                         ("file".to_string(), path.to_string_lossy().to_string())

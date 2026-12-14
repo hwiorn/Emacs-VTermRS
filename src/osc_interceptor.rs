@@ -791,6 +791,26 @@ impl OscInterceptor {
         self.event_sender = None;
     }
 
+    /// Drop in-progress image upload builders and parser scratch buffers on
+    /// session finish so unfinished Kitty chunks delete their TempFiles via
+    /// `ChunkedImageBuilder::drop()`, while preserving protocol mode flags for
+    /// final screen resync (R17-H02).
+    pub fn clear_transient_resources(&mut self) {
+        self.kitty_image_chunks.clear();
+        self.kitty_image_chunks.shrink_to_fit();
+        self.kitty_image_meta.clear();
+        self.kitty_image_meta.shrink_to_fit();
+        self.active_kitty_chunk_id = None;
+        self.osc_payload.clear();
+        self.osc_payload.shrink_to_fit();
+        self.apc_payload.clear();
+        self.apc_payload.shrink_to_fit();
+        self.dcs_payload.clear();
+        self.dcs_payload.shrink_to_fit();
+        self.passthrough.clear();
+        self.passthrough.shrink_to_fit();
+    }
+
     pub fn mouse_mode(&self) -> &MouseMode {
         &self.mouse_mode
     }

@@ -1358,7 +1358,11 @@ impl Session {
         }
         self.backend = None;
         self.event_channel = None;
-        self.interceptor.lock().clear_event_sender();
+        {
+            let mut interceptor = self.interceptor.lock();
+            interceptor.clear_event_sender();
+            interceptor.clear_transient_resources();
+        }
         self.pty_master = None;
         self.pty_writer = None;
         self.pty_reply_tx = None;

@@ -3511,12 +3511,50 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
     (when (and vtermrs--process (process-live-p vtermrs--process))
       (delete-process vtermrs--process))))
 
+(defvar-local vtermrs--owned-temp-images nil
+  "Hash table of Rust-owned temporary image file paths for this buffer (R17-H01).")
+
+(defun vtermrs--register-owned-temp-image (path)
+  "Register Rust-owned temporary image PATH for cleanup on replacement or buffer kill (R17-H01)."
+  (when (and (stringp path) (not (string-empty-p path)) (not (string-match-p "\0" path)))
+    (unless (and (hash-table-p vtermrs--owned-temp-images)
+                 (not (eq vtermrs--owned-temp-images
+                          (default-value 'vtermrs--owned-temp-images))))
+      (setq vtermrs--owned-temp-images (make-hash-table :test 'equal)))
+    (puthash (expand-file-name path) t vtermrs--owned-temp-images)))
+
+(defun vtermrs--delete-owned-temp-image (path &optional force-if-temp-source)
+  "Delete PATH if it is tracked in `vtermrs--owned-temp-images' or FORCE-IF-TEMP-SOURCE is non-nil (R17-H01)."
+  (when (and (stringp path) (not (string-empty-p path)) (not (string-match-p "\0" path)))
+    (let* ((expanded (expand-file-name path))
+           (tracked (and (hash-table-p vtermrs--owned-temp-images)
+                         (gethash expanded vtermrs--owned-temp-images)))
+           (tmp-root (file-name-as-directory
+                      (expand-file-name (temporary-file-directory)))))
+      (when (or tracked force-if-temp-source)
+        (when (and (file-exists-p expanded)
+                   (string-prefix-p tmp-root expanded))
+          (ignore-errors (delete-file expanded)))
+        (when (hash-table-p vtermrs--owned-temp-images)
+          (remhash expanded vtermrs--owned-temp-images))))))
+
 (defun vtermrs--cleanup-temp-images ()
-  "Clean up temporary image files stored in vtermrs--kitty-images."
-  (when (and (hash-table-p vtermrs--kitty-images)
-             (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
-    (let ((tmp-root (file-name-as-directory
-                     (expand-file-name (temporary-file-directory)))))
+  "Clean up Rust-owned temporary image files for this buffer (R17-H01)."
+  (let ((tmp-root (file-name-as-directory
+                   (expand-file-name (temporary-file-directory)))))
+    (when (and (hash-table-p vtermrs--owned-temp-images)
+               (not (eq vtermrs--owned-temp-images
+                        (default-value 'vtermrs--owned-temp-images))))
+      (maphash
+       (lambda (expanded _v)
+         (when (and (stringp expanded)
+                    (file-exists-p expanded)
+                    (string-prefix-p tmp-root expanded))
+           (ignore-errors (delete-file expanded))))
+       vtermrs--owned-temp-images)
+      (clrhash vtermrs--owned-temp-images))
+    (when (and (hash-table-p vtermrs--kitty-images)
+               (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
       (maphash
        (lambda (_id stored)
          (let* ((path (cond
@@ -3529,8 +3567,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
                       (file-exists-p expanded)
                       (string-prefix-p tmp-root expanded))
              (ignore-errors (delete-file expanded)))))
-       vtermrs--kitty-images))
-    (clrhash vtermrs--kitty-images)))
+       vtermrs--kitty-images)
+      (clrhash vtermrs--kitty-images))))
 
 (defun vtermrs--sentinel (process event)
   "Sentinel for vtermrs shell process."
@@ -4565,41 +4603,49 @@ Returns clamped pixel value (1..4096) or nil. Supports: N, Npx, N%, auto."
 
 (defun vtermrs--handle-inline-image (name source-type source-data width height preserve-aspect)
   "Handle inline image with NAME, SOURCE-TYPE, SOURCE-DATA, WIDTH, HEIGHT, PRESERVE-ASPECT.
-SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
-\"shm\" (shared memory name), \"rejected\" (error reason)."
-  (when vtermrs-enable-inline-images
-    (condition-case err
-        (let* ((data (pcase source-type
-                       ("inline" (base64-decode-string source-data))
-                       ("file" nil)
-                       (_ nil)))
-               (file-path (when (string= source-type "file") source-data))
-               (parsed-width (vtermrs--parse-image-dimension width))
-               (parsed-height (vtermrs--parse-image-dimension height))
-               (max-w (or parsed-width (window-body-width nil t)))
-               (max-h (or parsed-height (/ (window-body-height nil t) 2)))
-               (image (cond
-                       (data (create-image data nil t
-                                           :max-width max-w
-                                           :max-height max-h
-                                           :scale 1.0))
-                       (file-path (create-image file-path nil nil
-                                                :max-width max-w
-                                                :max-height max-h
-                                                :scale 1.0))
-                       ((string= source-type "rejected")
-                        (message "vtermrs: Image rejected: %s" source-data)
-                        nil))))
-          (when image
-            (let ((inhibit-read-only t)
-                  (inhibit-modification-hooks t))
-              (goto-char (point-max))
-              (insert-image image (or name "[image]"))
-              (insert "\n")
-              (when file-path
-                (put-text-property (1- (point)) (point)
-                                   'vtermrs-image-file file-path)))))
-      (error (message "vtermrs: Failed to display image: %s" (error-message-string err))))))
+SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp file),
+\"file\" (user file path), \"shm\" (shared memory name), \"rejected\" (error reason)."
+  (let* ((is-temp (string= source-type "temp-file"))
+         (file-path (when (or is-temp (string= source-type "file")) source-data))
+         (displayed nil))
+    (if (not vtermrs-enable-inline-images)
+        (when is-temp
+          (vtermrs--delete-owned-temp-image file-path t))
+      (condition-case err
+          (let* ((data (pcase source-type
+                         ("inline" (base64-decode-string source-data))
+                         (_ nil)))
+                 (parsed-width (vtermrs--parse-image-dimension width))
+                 (parsed-height (vtermrs--parse-image-dimension height))
+                 (max-w (or parsed-width (window-body-width nil t)))
+                 (max-h (or parsed-height (/ (window-body-height nil t) 2)))
+                 (image (cond
+                         (data (create-image data nil t
+                                             :max-width max-w
+                                             :max-height max-h
+                                             :scale 1.0))
+                         (file-path (create-image file-path nil nil
+                                                  :max-width max-w
+                                                  :max-height max-h
+                                                  :scale 1.0))
+                         ((string= source-type "rejected")
+                          (message "vtermrs: Image rejected: %s" source-data)
+                          nil))))
+            (when image
+              (when is-temp
+                (vtermrs--register-owned-temp-image file-path))
+              (setq displayed t)
+              (let ((inhibit-read-only t)
+                    (inhibit-modification-hooks t))
+                (goto-char (point-max))
+                (insert-image image (or name "[image]"))
+                (insert "\n")
+                (when file-path
+                  (put-text-property (1- (point)) (point)
+                                     'vtermrs-image-file file-path)))))
+        (error (message "vtermrs: Failed to display image: %s" (error-message-string err))))
+      (when (and is-temp (not displayed))
+        (vtermrs--delete-owned-temp-image file-path t)))))
 
 (defun vtermrs--handle-file-transfer (name data-b64 size inline)
   "Handle file transfer with NAME, DATA-B64, SIZE, INLINE flag."
@@ -4668,74 +4714,78 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
 (defun vtermrs--handle-kitty-image (action format source-type source-data width height id)
   "Handle Kitty graphics protocol image.
 ACTION is the action type, FORMAT is the image format,
-SOURCE-TYPE is \"inline\", \"file\", \"shm\", or \"rejected\",
+SOURCE-TYPE is \"inline\", \"temp-file\", \"file\", \"shm\", or \"rejected\",
 SOURCE-DATA is base64 data, file path, shm name, or error reason,
 WIDTH and HEIGHT are dimensions, ID is image id."
-  (when vtermrs-enable-inline-images
-    (cond
-     ((equal source-type "rejected")
-      (message "vtermrs: Kitty image rejected: %s" source-data))
-     (t
-      (let* ((data (pcase source-type
-                     ("inline" (when (stringp source-data)
-                                 (condition-case nil
-                                     (base64-decode-string source-data)
-                                   (error nil))))
-                     (_ nil)))
-             (file-path (when (and (equal source-type "file") (stringp source-data))
-                          source-data))
-             (max-w (if (and (integerp width) (> width 0))
-                        width
-                      (window-body-width nil t)))
-             (max-h (if (and (integerp height) (> height 0))
-                        height
-                      (/ (window-body-height nil t) 2)))
-             (table (vtermrs--ensure-kitty-images)))
-        (pcase action
-          ("Transmit"
-           (let* ((key (or id 0))
-                  (old (gethash key table))
-                  (old-path (when (and (consp old) (eq (car old) 'file)) (cdr old)))
-                  (tmp-root (file-name-as-directory
-                             (expand-file-name (temporary-file-directory)))))
-             (when (and (stringp old-path)
-                        (not (equal old-path file-path))
-                        (not (string-match-p "\0" old-path))
-                        (file-exists-p old-path)
-                        (string-prefix-p tmp-root (expand-file-name old-path)))
-               (ignore-errors (delete-file old-path)))
+  (let* ((is-temp (equal source-type "temp-file"))
+         (file-path (when (and (or is-temp (equal source-type "file")) (stringp source-data))
+                      source-data))
+         (retained nil))
+    (if (not vtermrs-enable-inline-images)
+        (when is-temp
+          (vtermrs--delete-owned-temp-image file-path t))
+      (cond
+       ((equal source-type "rejected")
+        (message "vtermrs: Kitty image rejected: %s" source-data))
+       (t
+        (let* ((data (pcase source-type
+                       ("inline" (when (stringp source-data)
+                                   (condition-case nil
+                                       (base64-decode-string source-data)
+                                     (error nil))))
+                       (_ nil)))
+               (max-w (if (and (integerp width) (> width 0))
+                          width
+                        (window-body-width nil t)))
+               (max-h (if (and (integerp height) (> height 0))
+                          height
+                        (/ (window-body-height nil t) 2)))
+               (table (vtermrs--ensure-kitty-images)))
+          (pcase action
+            ("Transmit"
+             (let* ((key (or id 0))
+                    (old (gethash key table))
+                    (old-path (when (and (consp old) (eq (car old) 'file)) (cdr old))))
+               (when (and (stringp old-path)
+                          (not (equal old-path file-path)))
+                 (vtermrs--delete-owned-temp-image old-path)))
              (cond
-              (data (puthash key (cons 'data data) table))
-              (file-path (puthash key (cons 'file file-path) table)))))
-          ("TransmitAndDisplay"
-           (when (or data file-path)
-             (vtermrs--kitty-display-image data file-path max-w max-h id t)))
-          ("Display"
-           (let ((stored (gethash (or id 0) table)))
-             (when stored
-               (pcase stored
-                 (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil))
-                 (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil))
-                 ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil))))))
-          ("Delete"
-           (let* ((stored (gethash (or id 0) table))
-                  (path (when (and (consp stored) (eq (car stored) 'file))
-                          (cdr stored)))
-                  (tmp-root (file-name-as-directory
-                             (expand-file-name (temporary-file-directory))))
-                  (expanded (when (and (stringp path) (not (string-match-p "\0" path)))
-                              (expand-file-name path))))
-             (when (and expanded
-                        (file-exists-p expanded)
-                        (string-prefix-p tmp-root expanded))
-               (ignore-errors (delete-file expanded)))
-             (remhash (or id 0) table)))
-          (_ nil)))))))
+              (data (puthash (or id 0) (cons 'data data) table))
+              (file-path
+               (when is-temp
+                 (vtermrs--register-owned-temp-image file-path)
+                 (setq retained t))
+               (puthash (or id 0) (cons 'file file-path) table))))
+            ("TransmitAndDisplay"
+             (when (and (or data file-path)
+                        (if is-temp
+                            (vtermrs--kitty-display-image data file-path max-w max-h id t t)
+                          (vtermrs--kitty-display-image data file-path max-w max-h id t)))
+               (setq retained t)))
+            ("Display"
+             (let ((stored (gethash (or id 0) table)))
+               (when stored
+                 (pcase stored
+                   (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil))
+                   (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil))
+                   ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil))))))
+            ("Delete"
+             (let* ((stored (gethash (or id 0) table))
+                    (path (when (and (consp stored) (eq (car stored) 'file))
+                            (cdr stored))))
+               (when path
+                 (vtermrs--delete-owned-temp-image path))
+               (remhash (or id 0) table)))
+            (_ nil)))))
+      (when (and is-temp (not retained))
+        (vtermrs--delete-owned-temp-image file-path t)))))
 
-(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p)
+(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p &optional is-temp)
   "Display a Kitty image with DATA or FILE-PATH.
 MAX-W and MAX-H are maximum dimensions, ID is image id.
-If STORE-P is non-nil, store the image data in the hash table."
+If STORE-P is non-nil, store the image data in the hash table.
+If IS-TEMP is non-nil, register FILE-PATH in `vtermrs--owned-temp-images' on success.
+Returns non-nil if the image was displayed successfully."
   (when (or data file-path)
     (condition-case err
         (let ((image (cond
@@ -4746,11 +4796,19 @@ If STORE-P is non-nil, store the image data in the hash table."
                                                :max-width max-w
                                                :max-height max-h)))))
           (when image
+            (when (and is-temp file-path)
+              (vtermrs--register-owned-temp-image file-path))
             (when store-p
-              (let ((table (vtermrs--ensure-kitty-images)))
+              (let* ((table (vtermrs--ensure-kitty-images))
+                     (key (or id 0))
+                     (old (gethash key table))
+                     (old-path (when (and (consp old) (eq (car old) 'file)) (cdr old))))
+                (when (and (stringp old-path)
+                           (not (equal old-path file-path)))
+                  (vtermrs--delete-owned-temp-image old-path))
                 (cond
-                 (data (puthash (or id 0) (cons 'data data) table))
-                 (file-path (puthash (or id 0) (cons 'file file-path) table)))))
+                 (data (puthash key (cons 'data data) table))
+                 (file-path (puthash key (cons 'file file-path) table)))))
             (let ((inhibit-read-only t)
                   (inhibit-modification-hooks t))
               (goto-char (point-max))
@@ -4758,8 +4816,11 @@ If STORE-P is non-nil, store the image data in the hash table."
               (insert "\n")
               (when file-path
                 (put-text-property (1- (point)) (point)
-                                   'vtermrs-image-file file-path)))))
-      (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))))))
+                                   'vtermrs-image-file file-path)))
+            t))
+      (error
+       (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))
+       nil))))
 
 ;;; ============================================================
 ;;; Mouse Support
