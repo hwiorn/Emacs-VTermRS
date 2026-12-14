@@ -1431,6 +1431,12 @@ impl Server {
                                         .wait()
                                         .ok()
                                         .map(|st| st.exit_code() as i32);
+                                    // Serialize exit transition + SessionExit broadcast with Attach (H-02)
+                                    let pub_lock_opt = {
+                                        let sl = sessions_reap.read();
+                                        sl.get(&sid_reap).map(|s| Arc::clone(&s.frame_publish_lock))
+                                    };
+                                    let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
                                     {
                                         let mut sl = sessions_reap.write();
                                         if let Some(s) = sl.get_mut(&sid_reap) {
@@ -1457,27 +1463,35 @@ impl Server {
                             break;
                         }
                         {
-                            let mut sessions_lock = sessions.write();
-                            if let Some(s) = sessions_lock.get_mut(&session_id) {
-                                if s.exit_code.is_none() {
-                                    s.exit_code = exit_code;
+                            // Serialize exit transition + SessionExit broadcast with Attach (H-02)
+                            let pub_lock_opt = {
+                                let sl = sessions.read();
+                                sl.get(&session_id).map(|s| Arc::clone(&s.frame_publish_lock))
+                            };
+                            let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
+                            {
+                                let mut sessions_lock = sessions.write();
+                                if let Some(s) = sessions_lock.get_mut(&session_id) {
+                                    if s.exit_code.is_none() {
+                                        s.exit_code = exit_code;
+                                    }
+                                    if s.ended_at.is_none() {
+                                        s.ended_at = Some(chrono::Utc::now());
+                                    }
+                                    s.release_finished_resources();
                                 }
-                                if s.ended_at.is_none() {
-                                    s.ended_at = Some(chrono::Utc::now());
-                                }
-                                s.release_finished_resources();
                             }
+                            reaping_flag.store(false, Ordering::Release);
+                            broadcast_to_session(
+                                &sessions,
+                                &session_id,
+                                &ServerMessage::SessionExit {
+                                    session_id: session_id.clone(),
+                                    exit_code,
+                                },
+                                None,
+                            );
                         }
-                        reaping_flag.store(false, Ordering::Release);
-                        broadcast_to_session(
-                            &sessions,
-                            &session_id,
-                            &ServerMessage::SessionExit {
-                                session_id: session_id.clone(),
-                                exit_code,
-                            },
-                            None,
-                        );
                         break;
                     }
                     Ok(n) => {
@@ -1820,6 +1834,12 @@ impl Server {
                                         .wait()
                                         .ok()
                                         .map(|st| st.exit_code() as i32);
+                                    // Serialize exit transition + SessionExit broadcast with Attach (H-02)
+                                    let pub_lock_opt = {
+                                        let sl = sessions_reap.read();
+                                        sl.get(&sid_reap).map(|s| Arc::clone(&s.frame_publish_lock))
+                                    };
+                                    let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
                                     {
                                         let mut sl = sessions_reap.write();
                                         if let Some(s) = sl.get_mut(&sid_reap) {
@@ -1846,27 +1866,35 @@ impl Server {
                             break;
                         }
                         {
-                            let mut sessions_lock = sessions.write();
-                            if let Some(s) = sessions_lock.get_mut(&session_id) {
-                                if s.exit_code.is_none() {
-                                    s.exit_code = exit_code;
+                            // Serialize exit transition + SessionExit broadcast with Attach (H-02)
+                            let pub_lock_opt = {
+                                let sl = sessions.read();
+                                sl.get(&session_id).map(|s| Arc::clone(&s.frame_publish_lock))
+                            };
+                            let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
+                            {
+                                let mut sessions_lock = sessions.write();
+                                if let Some(s) = sessions_lock.get_mut(&session_id) {
+                                    if s.exit_code.is_none() {
+                                        s.exit_code = exit_code;
+                                    }
+                                    if s.ended_at.is_none() {
+                                        s.ended_at = Some(chrono::Utc::now());
+                                    }
+                                    s.release_finished_resources();
                                 }
-                                if s.ended_at.is_none() {
-                                    s.ended_at = Some(chrono::Utc::now());
-                                }
-                                s.release_finished_resources();
                             }
+                            reaping_flag.store(false, Ordering::Release);
+                            broadcast_to_session(
+                                &sessions,
+                                &session_id,
+                                &ServerMessage::SessionExit {
+                                    session_id: session_id.clone(),
+                                    exit_code,
+                                },
+                                None,
+                            );
                         }
-                        reaping_flag.store(false, Ordering::Release);
-                        broadcast_to_session(
-                            &sessions,
-                            &session_id,
-                            &ServerMessage::SessionExit {
-                                session_id: session_id.clone(),
-                                exit_code,
-                            },
-                            None,
-                        );
                         break;
                     }
                 }
@@ -1992,7 +2020,11 @@ impl Server {
                         let initial = {
                             let sessions = self.sessions.read();
                             sessions.get(session_id).map(|session| {
-                                let is_first = session.attached_clients.is_empty();
+                                // Check first-subscriber per frame-diff mode so Raw clients
+                                // never suppress hash baseline initialization for Frame/FrameBinary (H-04).
+                                let is_first = !session.attached_clients.iter().any(|c| {
+                                    matches!(c.mode, ClientMode::Frame | ClientMode::FrameBinary)
+                                });
                                 match client_mode {
                                     ClientMode::FrameBinary => {
                                         let snap =
@@ -2037,18 +2069,38 @@ impl Server {
                             }
                         }
 
-                        // Register client ONLY AFTER Attached + Initial Snapshot are sent (H-02)
-                        {
+                        // Register client ONLY AFTER Attached + Initial Snapshot are sent (H-02).
+                        // If the session already exited (either previously preserved or raced before
+                        // we acquired frame_publish_lock), skip registration and immediately send
+                        // SessionExit so the client never hangs waiting for an exit event.
+                        let already_exited: Option<Option<i32>> = {
                             let mut sessions = self.sessions.write();
                             if let Some(session) = sessions.get_mut(session_id) {
-                                session
-                                    .attached_clients
-                                    .retain(|c| !Arc::ptr_eq(&c.writer, &writer));
-                                session.attached_clients.push(AttachedClient {
-                                    writer: Arc::clone(&writer),
-                                    mode: client_mode,
-                                });
+                                if session.is_alive() {
+                                    session
+                                        .attached_clients
+                                        .retain(|c| !Arc::ptr_eq(&c.writer, &writer));
+                                    session.attached_clients.push(AttachedClient {
+                                        writer: Arc::clone(&writer),
+                                        mode: client_mode,
+                                    });
+                                    None
+                                } else {
+                                    Some(session.exit_code)
+                                }
+                            } else {
+                                Some(None)
                             }
+                        };
+                        if let Some(exit_code) = already_exited {
+                            attached_session = None;
+                            let _ = send_message(
+                                &writer,
+                                &ServerMessage::SessionExit {
+                                    session_id: session_id.clone(),
+                                    exit_code,
+                                },
+                            );
                         }
                     } else if send_message(&writer, &response).is_err() {
                         break;
@@ -2446,6 +2498,30 @@ impl Server {
     }
 
     fn run(&self) -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+
+        // Acquire an exclusive non-blocking flock on `<socket_path>.lock` for the
+        // entire lifetime of this server so a second server instance can never
+        // unlink an active server's live Unix socket (H-01).
+        let lock_path = {
+            let mut os = self.socket_path.as_os_str().to_os_string();
+            os.push(".lock");
+            PathBuf::from(os)
+        };
+        let _lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open server lock file {}", lock_path.display()))?;
+        let flock_rc = unsafe { libc::flock(_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc != 0 {
+            bail!(
+                "Another vtermrs server is already running for socket {}",
+                self.socket_path.display()
+            );
+        }
+
         if self.socket_path.exists() {
             std::fs::remove_file(&self.socket_path).context("Failed to remove old socket")?;
         }
@@ -2574,16 +2650,25 @@ fn remove_failed_clients(
     failed_indices: &[usize],
 ) {
     if !failed_indices.is_empty() {
-        let mut sessions_lock = sessions.write();
-        if let Some(session) = sessions_lock.get_mut(session_id) {
-            let failed_writers: Vec<_> = failed_indices
-                .iter()
-                .filter_map(|&idx| clients.get(idx).map(|c| Arc::clone(&c.writer)))
-                .collect();
-
-            session
-                .attached_clients
-                .retain(|c| !failed_writers.iter().any(|fw| Arc::ptr_eq(&c.writer, fw)));
+        let failed_writers: Vec<_> = failed_indices
+            .iter()
+            .filter_map(|&idx| clients.get(idx).map(|c| Arc::clone(&c.writer)))
+            .collect();
+        {
+            let mut sessions_lock = sessions.write();
+            if let Some(session) = sessions_lock.get_mut(session_id) {
+                session
+                    .attached_clients
+                    .retain(|c| !failed_writers.iter().any(|fw| Arc::ptr_eq(&c.writer, fw)));
+            }
+        }
+        // Shut down failed sockets in both directions so the client's read loop
+        // immediately observes disconnection instead of silently continuing to
+        // send keystrokes to a frozen screen (H-05).
+        for fw in failed_writers {
+            if let Ok(stream) = fw.lock() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 }
@@ -2704,14 +2789,19 @@ impl Client {
     }
 
     fn send(&mut self, msg: &ClientMessage) -> Result<ServerMessage> {
-        let json = serde_json::to_string(msg)?;
-        self.stream.write_all(json.as_bytes())?;
-        self.stream.write_all(b"\n")?;
-        self.stream.flush()?;
+        self.send_no_wait(msg)?;
 
         let mut line = String::new();
         self.reader.read_line(&mut line)?;
         serde_json::from_str(&line).context("Failed to parse server response")
+    }
+
+    fn send_no_wait(&mut self, msg: &ClientMessage) -> Result<()> {
+        let json = serde_json::to_string(msg)?;
+        self.stream.write_all(json.as_bytes())?;
+        self.stream.write_all(b"\n")?;
+        self.stream.flush()?;
+        Ok(())
     }
 }
 
@@ -2895,7 +2985,9 @@ fn cmd_attach(
 
     let (term_cols, term_rows) = get_terminal_size();
     if term_rows != rows || term_cols != cols {
-        let _ = client.send(&ClientMessage::Resize {
+        // Use send_no_wait so we do not consume an asynchronous Output or
+        // SessionExit message while waiting for Resize's Ok response (H-03).
+        let _ = client.send_no_wait(&ClientMessage::Resize {
             session_id: session_id.clone(),
             rows: term_rows,
             cols: term_cols,
@@ -2949,10 +3041,48 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     result
 }
 
+fn process_cli_server_bytes(bytes: &[u8], line_buf: &mut Vec<u8>) -> bool {
+    for &byte in bytes {
+        if byte == b'\n' {
+            if let Ok(line) = std::str::from_utf8(line_buf) {
+                if let Ok(msg) = serde_json::from_str::<ServerMessage>(line) {
+                    match msg {
+                        ServerMessage::Output { data } => {
+                            let mut stdout = std::io::stdout();
+                            let _ = stdout.write_all(&data);
+                            let _ = stdout.flush();
+                        }
+                        ServerMessage::SessionExit { .. } => {
+                            let mut stdout = std::io::stdout();
+                            let _ = stdout.write_all(b"\r\n[vtermrs] Session exited.\r\n");
+                            let _ = stdout.flush();
+                            line_buf.clear();
+                            return true;
+                        }
+                        ServerMessage::Frame { .. } => {
+                            // CLI doesn't use Frame messages
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            line_buf.clear();
+        } else {
+            line_buf.push(byte);
+        }
+    }
+    false
+}
+
 fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     use std::os::unix::io::AsRawFd;
 
     let session_id_owned = session_id.to_string();
+    // Preserve any unread bytes already buffered inside BufReader (e.g. early
+    // Output or SessionExit arriving right after Attached) before switching to
+    // raw non-blocking reads on `stream` (H-03).
+    let buffered_initial = client.reader.buffer().to_vec();
+    drop(client.reader);
     let mut stream = client.stream;
 
     stream.set_nonblocking(true)?;
@@ -2966,6 +3096,10 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let mut escape_state = 0u8;
 
     setup_sigwinch_handler_simple(&session_id_owned);
+
+    if !buffered_initial.is_empty() && process_cli_server_bytes(&buffered_initial, &mut line_buf) {
+        return Ok(());
+    }
 
     loop {
         let mut poll_fds = [
@@ -3006,34 +3140,8 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             match stream.read(&mut read_buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    for &byte in &read_buf[..n] {
-                        if byte == b'\n' {
-                            if let Ok(line) = std::str::from_utf8(&line_buf) {
-                                if let Ok(msg) = serde_json::from_str::<ServerMessage>(line) {
-                                    match msg {
-                                        ServerMessage::Output { data } => {
-                                            let mut stdout = std::io::stdout();
-                                            let _ = stdout.write_all(&data);
-                                            let _ = stdout.flush();
-                                        }
-                                        ServerMessage::SessionExit { .. } => {
-                                            let mut stdout = std::io::stdout();
-                                            let _ = stdout
-                                                .write_all(b"\r\n[vtermrs] Session exited.\r\n");
-                                            let _ = stdout.flush();
-                                            return Ok(());
-                                        }
-                                        ServerMessage::Frame { .. } => {
-                                            // CLI doesn't use Frame messages
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            line_buf.clear();
-                        } else {
-                            line_buf.push(byte);
-                        }
+                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf) {
+                        return Ok(());
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}

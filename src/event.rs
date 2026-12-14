@@ -162,12 +162,18 @@ impl Drop for ChannelFd {
     }
 }
 
+/// Maximum total scrollback lines buffered inside `EventChannel` across all
+/// pending `ScrollbackBatch` / `ScrollbackPush` events (H-09). Prevents OOM
+/// during copy-mode pauses when high-volume PTY output emits large batches.
+pub const MAX_BUFFERED_SCROLLBACK_LINES: usize = 16_384;
+
 pub struct EventChannel {
     sender: Sender<TermEvent>,
     receiver: Receiver<TermEvent>,
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
+    buffered_scrollback_lines: Arc<std::sync::atomic::AtomicUsize>,
     channel_fd: Arc<ChannelFd>,
 }
 
@@ -180,6 +186,7 @@ impl EventChannel {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
+            buffered_scrollback_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             channel_fd: Arc::new(ChannelFd::new(-1)),
         }
     }
@@ -202,6 +209,7 @@ impl EventChannel {
             signal_pending: Arc::clone(&self.signal_pending),
             damage_pending: Arc::clone(&self.damage_pending),
             resync_needed: Arc::clone(&self.resync_needed),
+            buffered_scrollback_lines: Arc::clone(&self.buffered_scrollback_lines),
             channel_fd: Arc::clone(&self.channel_fd),
         }
     }
@@ -211,8 +219,33 @@ impl EventChannel {
         self.damage_pending.store(false, Ordering::Release);
 
         let mut events = Vec::new();
+        let mut drained_scrollback_lines: usize = 0;
         while let Ok(event) = self.receiver.try_recv() {
+            match &event {
+                TermEvent::ScrollbackPushBatch(lines) => {
+                    drained_scrollback_lines = drained_scrollback_lines.saturating_add(lines.len());
+                }
+                TermEvent::ScrollbackPush(_) => {
+                    drained_scrollback_lines = drained_scrollback_lines.saturating_add(1);
+                }
+                _ => {}
+            }
             events.push(event);
+        }
+        if drained_scrollback_lines > 0 {
+            let mut cur = self.buffered_scrollback_lines.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(drained_scrollback_lines);
+                match self.buffered_scrollback_lines.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         events
     }
@@ -234,11 +267,12 @@ pub struct EventSender {
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
+    buffered_scrollback_lines: Arc<std::sync::atomic::AtomicUsize>,
     channel_fd: Arc<ChannelFd>,
 }
 
 impl EventSender {
-    pub fn send(&self, event: TermEvent) {
+    pub fn send(&self, mut event: TermEvent) {
         // Coalesce redundant Damage events per drain cycle: backends already
         // track exact damage bounds in get_damage(), so spamming 10+ Damage
         // events per line wastes CPU and crowds out scrollback events.
@@ -247,6 +281,31 @@ impl EventSender {
         {
             return;
         }
+
+        // Enforce a total line cap on buffered scrollback events so copy-mode
+        // pauses cannot accumulate unbounded Vec<Vec<Cell>> payloads (H-09).
+        let scrollback_lines_to_add = match &mut event {
+            TermEvent::ScrollbackPushBatch(lines) => {
+                let current = self.buffered_scrollback_lines.load(Ordering::Acquire);
+                let remaining = MAX_BUFFERED_SCROLLBACK_LINES.saturating_sub(current);
+                if remaining == 0 {
+                    return;
+                }
+                if lines.len() > remaining {
+                    let drop_count = lines.len() - remaining;
+                    lines.drain(..drop_count);
+                }
+                lines.len()
+            }
+            TermEvent::ScrollbackPush(_) => {
+                let current = self.buffered_scrollback_lines.load(Ordering::Acquire);
+                if current >= MAX_BUFFERED_SCROLLBACK_LINES {
+                    return;
+                }
+                1
+            }
+            _ => 0,
+        };
 
         let is_critical = matches!(
             event,
@@ -259,8 +318,18 @@ impl EventSender {
 
         // Non-blocking try_send prevents copy-mode pauses or event floods
         // from ever blocking the producer or growing unboundedly to OOM.
-        if self.sender.try_send(event).is_err() && is_critical {
-            self.resync_needed.store(true, Ordering::Release);
+        match self.sender.try_send(event) {
+            Ok(()) => {
+                if scrollback_lines_to_add > 0 {
+                    self.buffered_scrollback_lines
+                        .fetch_add(scrollback_lines_to_add, Ordering::AcqRel);
+                }
+            }
+            Err(_) => {
+                if is_critical {
+                    self.resync_needed.store(true, Ordering::Release);
+                }
+            }
         }
 
         // Coalesce async pipe notifications to at most 1 byte per drain cycle.
@@ -286,6 +355,7 @@ impl EventSender {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
+            buffered_scrollback_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             channel_fd: Arc::new(ChannelFd::new(-1)),
         }
     }

@@ -2617,6 +2617,22 @@ SESSION-NAME optionally specifies which session to attach to."
        (message "vtermrs: Failed to create remote session: %s" (error-message-string err))
        nil))))
 
+(defun vtermrs--cleanup-existing-server-connection (&optional keep-tunnel-proc)
+  "Clean up any existing server socket or SSH tunnel in the current buffer
+before re-initializing `vtermrs-mode' (H-08).
+When KEEP-TUNNEL-PROC is non-nil, do not delete a tunnel process `eq' to it."
+  (when (and vtermrs--server-process
+             (process-live-p vtermrs--server-process))
+    (ignore-errors (delete-process vtermrs--server-process)))
+  (setq vtermrs--server-process nil)
+  (when (and vtermrs--tramp-tunnel-process
+             (not (eq vtermrs--tramp-tunnel-process keep-tunnel-proc))
+             (process-live-p vtermrs--tramp-tunnel-process))
+    (ignore-errors (delete-process vtermrs--tramp-tunnel-process)))
+  (unless (eq vtermrs--tramp-tunnel-process keep-tunnel-proc)
+    (setq vtermrs--tramp-tunnel-process nil
+          vtermrs--tramp-tunnel-port nil)))
+
 (defun vtermrs--tramp-mode-create (session-id)
   "Create a TRAMP Server mode terminal buffer connected to remote SESSION-ID."
   (let* ((host (vtermrs--tramp-get-host))
@@ -2626,6 +2642,7 @@ SESSION-NAME optionally specifies which session to attach to."
          (buf-name (format "*vtermrs-remote:%s@%s*" session-id host))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
+      (vtermrs--cleanup-existing-server-connection tunnel-proc)
       (vtermrs-mode)
       (setq vtermrs--server-mode t)
       (setq vtermrs--session-id session-id)
@@ -2687,6 +2704,7 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
   (let* ((buf-name (format "*vtermrs-server:%s*" session-id))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
+      (vtermrs--cleanup-existing-server-connection)
       (vtermrs-mode)
       (setq vtermrs--server-mode t)
       (setq vtermrs--session-id session-id)
