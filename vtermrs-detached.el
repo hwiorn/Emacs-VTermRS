@@ -275,18 +275,39 @@ Set to nil to disable completion notifications."
      :server-session-id (plist-get plist :server-session-id)
      :process nil)))
 
+(defvar vtermrs-detached--deleted-ids (make-hash-table :test 'equal)
+  "Session IDs explicitly deleted in this Emacs process (preserved during DB merge).")
+
 (defun vtermrs-detached--save-db ()
-  "Persist all detached sessions atomically to `vtermrs-detached-db-file'."
+  "Persist all detached sessions atomically to `vtermrs-detached-db-file',
+merging sessions written by other concurrent Emacs processes (H-04)."
   (when (and (stringp vtermrs-detached-db-file)
              (not (string-empty-p vtermrs-detached-db-file)))
     (let* ((dir (file-name-directory vtermrs-detached-db-file))
-           (tmp-file (concat vtermrs-detached-db-file ".tmp"))
+           (tmp-file (format "%s.tmp.%d" vtermrs-detached-db-file (emacs-pid)))
+           (merged (make-hash-table :test 'equal))
            (records nil))
       (when (and dir (not (file-directory-p dir)))
         (make-directory dir t))
-      (maphash (lambda (_id session)
-                 (push (vtermrs-detached--session-to-plist session) records))
+      ;; Merge on-disk entries not present in memory and not explicitly deleted
+      (when (file-readable-p vtermrs-detached-db-file)
+        (condition-case nil
+            (let ((disk-data (with-temp-buffer
+                               (insert-file-contents vtermrs-detached-db-file)
+                               (goto-char (point-min))
+                               (read (current-buffer)))))
+              (when (listp disk-data)
+                (dolist (entry disk-data)
+                  (let ((id (and (listp entry) (plist-get entry :id))))
+                    (when (and (stringp id)
+                               (not (gethash id vtermrs-detached--deleted-ids)))
+                      (puthash id entry merged))))))
+          (error nil)))
+      ;; Overlay in-memory sessions (authoritative for this Emacs instance)
+      (maphash (lambda (id session)
+                 (puthash id (vtermrs-detached--session-to-plist session) merged))
                vtermrs-detached--sessions)
+      (maphash (lambda (_id plist) (push plist records)) merged)
       (with-temp-file tmp-file
         (let ((print-length nil)
               (print-level nil))
@@ -881,7 +902,9 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (let ((log-file (vtermrs-detached-session-log-file session)))
     (when (and log-file (file-exists-p log-file))
       (ignore-errors (delete-file log-file))))
-  (remhash (vtermrs-detached-session-id session) vtermrs-detached--sessions)
+  (let ((sid (vtermrs-detached-session-id session)))
+    (puthash sid t vtermrs-detached--deleted-ids)
+    (remhash sid vtermrs-detached--sessions))
   (vtermrs-detached--save-db)
   (when vtermrs-detached-list-auto-refresh
     (vtermrs-detached--refresh-list-buffer))

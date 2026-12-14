@@ -644,6 +644,7 @@ struct Session {
     ended_at: Option<chrono::DateTime<chrono::Utc>>,
     pty_master: Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>,
     pty_writer: Option<Arc<parking_lot::Mutex<Box<dyn Write + Send>>>>,
+    pty_reply_tx: Option<Sender<Vec<u8>>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
@@ -759,6 +760,21 @@ impl Session {
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
 
+        let pty_writer_arc = Arc::new(parking_lot::Mutex::new(pty_writer));
+        // Dedicated non-blocking reply queue so PTY reader never stalls on a blocked PTY write (H-01)
+        let (pty_reply_tx, pty_reply_rx) = bounded::<Vec<u8>>(256);
+        let pty_writer_bg = Arc::clone(&pty_writer_arc);
+        let _ = thread::Builder::new()
+            .name("vtermrs-pty-reply".to_string())
+            .spawn(move || {
+                while let Ok(bytes) = pty_reply_rx.recv() {
+                    let mut w = pty_writer_bg.lock();
+                    if w.write_all(&bytes).is_ok() {
+                        let _ = w.flush();
+                    }
+                }
+            });
+
         Ok(Self {
             id,
             name,
@@ -772,7 +788,8 @@ impl Session {
             exit_code: None,
             ended_at: None,
             pty_master: Some(Arc::new(Mutex::new(pty_pair.master))),
-            pty_writer: Some(Arc::new(parking_lot::Mutex::new(pty_writer))),
+            pty_writer: Some(pty_writer_arc),
+            pty_reply_tx: Some(pty_reply_tx),
             child: Some(child),
             child_killer,
             rows,
@@ -1172,6 +1189,7 @@ impl Session {
         }
         self.pty_master = None;
         self.pty_writer = None;
+        self.pty_reply_tx = None;
         self.child_killer = None;
         self.scrollback.lock().clear();
         self.row_hashes.clear_all();
@@ -1479,7 +1497,7 @@ impl Server {
                         // Serialize frame generation + hash update + broadcast with sync-flush watchdog (H-02)
                         let _publish_guard = publish_lock.lock();
 
-                        let (raw_msg, frame_msg, binary_frame, replies, pty_writer_opt) = {
+                        let (raw_msg, frame_msg, binary_frame, replies, pty_reply_tx_opt) = {
                             let sessions_lock = sessions.read();
                             if let Some(session) = sessions_lock.get(&session_id) {
                                 let replies = match session.process_pty_output(&coalesce_buf) {
@@ -1489,8 +1507,8 @@ impl Server {
                                         Vec::new()
                                     }
                                 };
-                                let pty_w = if !replies.is_empty() {
-                                    session.pty_writer.as_ref().map(Arc::clone)
+                                let reply_tx = if !replies.is_empty() {
+                                    session.pty_reply_tx.clone()
                                 } else {
                                     None
                                 };
@@ -1623,7 +1641,7 @@ impl Server {
                                     None
                                 };
 
-                                (Some(raw), frame, bframe, replies, pty_w)
+                                (Some(raw), frame, bframe, replies, reply_tx)
                             } else {
                                 (None, None, None, Vec::new(), None)
                             }
@@ -1654,14 +1672,11 @@ impl Server {
                             broadcast_binary_frame(&sessions, &session_id, &bf);
                         }
 
-                        // Drop frame_publish_lock BEFORE blocking PTY reply write (H-03)
+                        // Drop frame_publish_lock & enqueue reply non-blockingly (H-01 / H-03)
                         drop(_publish_guard);
-                        if let Some(pty_w) = pty_writer_opt {
+                        if let Some(reply_tx) = pty_reply_tx_opt {
                             if !replies.is_empty() {
-                                let mut w = pty_w.lock();
-                                if w.write_all(&replies).is_ok() {
-                                    let _ = w.flush();
-                                }
+                                let _ = reply_tx.try_send(replies);
                             }
                         }
                     }
@@ -1958,44 +1973,85 @@ impl Server {
                             continue;
                         }
                     };
-                    if send_message(&writer, &response).is_err() {
-                        break;
-                    }
                     if let ServerMessage::Attached { ref session_id, .. } = response {
-                        // Send an immediate full-screen snapshot so attaching to an
-                        // existing/idle session never shows a blank screen.
+                        // Serialize `Attached -> Initial Snapshot -> Client Registration` under
+                        // frame_publish_lock so live frames/output can never precede Attached
+                        // or overwrite the initial snapshot (H-02, M-06).
+                        let pub_lock_opt = {
+                            let sessions = self.sessions.read();
+                            sessions
+                                .get(session_id)
+                                .map(|s| Arc::clone(&s.frame_publish_lock))
+                        };
+                        let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
+
+                        if send_message(&writer, &response).is_err() {
+                            break;
+                        }
+
                         let initial = {
                             let sessions = self.sessions.read();
-                            sessions.get(session_id).map(|session| match client_mode {
-                                ClientMode::FrameBinary => {
-                                    let snap = session.interceptor.lock().snapshot_protocol_events();
-                                    (
-                                        None,
-                                        Some(session.get_binary_frame_snapshot(
-                                            Session::map_binary_events(&snap),
-                                        )),
-                                    )
+                            sessions.get(session_id).map(|session| {
+                                let is_first = session.attached_clients.is_empty();
+                                match client_mode {
+                                    ClientMode::FrameBinary => {
+                                        let snap =
+                                            session.interceptor.lock().snapshot_protocol_events();
+                                        let bev = Session::map_binary_events(&snap);
+                                        let bf = if is_first {
+                                            session.get_binary_frame_with_events(true, bev)
+                                        } else {
+                                            session.get_binary_frame_snapshot(bev)
+                                        };
+                                        (None, Some(bf))
+                                    }
+                                    ClientMode::Frame => {
+                                        let snap =
+                                            session.interceptor.lock().snapshot_protocol_events();
+                                        let f = if is_first {
+                                            session.get_frame(true)
+                                        } else {
+                                            session.get_frame_snapshot()
+                                        };
+                                        (
+                                            Some(ServerMessage::Frame {
+                                                frame: f,
+                                                events: Session::map_serializable_events(&snap),
+                                            }),
+                                            None,
+                                        )
+                                    }
+                                    ClientMode::Raw => (None, None),
                                 }
-                                ClientMode::Frame => {
-                                    let snap = session.interceptor.lock().snapshot_protocol_events();
-                                    (
-                                        Some(ServerMessage::Frame {
-                                            frame: session.get_frame_snapshot(),
-                                            events: Session::map_serializable_events(&snap),
-                                        }),
-                                        None,
-                                    )
-                                }
-                                ClientMode::Raw => (None, None),
                             })
                         };
                         if let Some((frame_opt, bframe_opt)) = initial {
                             if let Some(frame_msg) = frame_opt {
-                                let _ = send_message(&writer, &frame_msg);
+                                if send_message(&writer, &frame_msg).is_err() {
+                                    break;
+                                }
                             } else if let Some(bframe) = bframe_opt {
-                                let _ = send_binary_frame(&writer, &bframe);
+                                if send_binary_frame(&writer, &bframe).is_err() {
+                                    break;
+                                }
                             }
                         }
+
+                        // Register client ONLY AFTER Attached + Initial Snapshot are sent (H-02)
+                        {
+                            let mut sessions = self.sessions.write();
+                            if let Some(session) = sessions.get_mut(session_id) {
+                                session
+                                    .attached_clients
+                                    .retain(|c| !Arc::ptr_eq(&c.writer, &writer));
+                                session.attached_clients.push(AttachedClient {
+                                    writer: Arc::clone(&writer),
+                                    mode: client_mode,
+                                });
+                            }
+                        }
+                    } else if send_message(&writer, &response).is_err() {
+                        break;
                     }
                 }
                 Err(e) => {
@@ -2048,13 +2104,19 @@ impl Server {
             .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", session_id))?;
 
         let mut sessions = self.sessions.write();
+        // Detach from any previous session on this connection first (M-08)
+        if let Some(prev_id) = attached_session.as_ref() {
+            if prev_id != &actual_id {
+                if let Some(prev_sess) = sessions.get_mut(prev_id) {
+                    prev_sess
+                        .attached_clients
+                        .retain(|c| !Arc::ptr_eq(&c.writer, writer));
+                }
+            }
+        }
         if let Some(session) = sessions.get_mut(&actual_id) {
             session.last_attached = Some(chrono::Utc::now());
             *client_mode = target_mode;
-            session.attached_clients.push(AttachedClient {
-                writer: Arc::clone(writer),
-                mode: *client_mode,
-            });
             *attached_session = Some(actual_id.clone());
 
             let rows = session.rows;
