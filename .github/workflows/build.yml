@@ -134,34 +134,19 @@ jobs:
         if: ${{ matrix.run_tests }}
         shell: bash
         run: |
-          if [ "${{ matrix.platform }}" = "windows" ]; then
-            cargo test --target ${{ matrix.target }} \
-              --no-default-features \
-              --features "${{ matrix.features }}" \
-              --lib -- --test-threads=4
-          else
-            cargo test --target ${{ matrix.target }} \
-              --no-default-features \
-              --features "${{ matrix.features }}" \
-              --lib --bin vtermrs -- --test-threads=4
-          fi
+          cargo test --target ${{ matrix.target }} \
+            --no-default-features \
+            --features "${{ matrix.features }}" \
+            --lib --bin vtermrs -- --test-threads=4
 
       - name: Build Emacs module and vtermrs server binary
         shell: bash
         run: |
-          if [ "${{ matrix.platform }}" = "windows" ]; then
-            cargo build --release \
-              --target ${{ matrix.target }} \
-              --no-default-features \
-              --features "${{ matrix.features }}" \
-              --lib
-          else
-            cargo build --release \
-              --target ${{ matrix.target }} \
-              --no-default-features \
-              --features "${{ matrix.features }}" \
-              --lib --bin vtermrs
-          fi
+          cargo build --release \
+            --target ${{ matrix.target }} \
+            --no-default-features \
+            --features "${{ matrix.features }}" \
+            --lib --bin vtermrs
 
       - name: Stage direct-download binaries and release archive
         shell: bash
@@ -174,12 +159,10 @@ jobs:
           cp "$MOD_SRC" "dist/assets/$MOD_ASSET"
           cp "$MOD_SRC" "dist/bundle/vtermrs-module.${{ matrix.lib_ext }}"
 
-          if [ "${{ matrix.platform }}" != "windows" ]; then
-            BIN_SRC="target/${{ matrix.target }}/release/vtermrs${{ matrix.bin_ext }}"
-            BIN_ASSET="vtermrs-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.bin_ext }}"
-            cp "$BIN_SRC" "dist/assets/$BIN_ASSET"
-            cp "$BIN_SRC" "dist/bundle/vtermrs${{ matrix.bin_ext }}"
-          fi
+          BIN_SRC="target/${{ matrix.target }}/release/vtermrs${{ matrix.bin_ext }}"
+          BIN_ASSET="vtermrs-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.bin_ext }}"
+          cp "$BIN_SRC" "dist/assets/$BIN_ASSET"
+          cp "$BIN_SRC" "dist/bundle/vtermrs${{ matrix.bin_ext }}"
 
           cp vtermrs.el vtermrs-compat.el vtermrs-detached.el README.md "dist/bundle/"
           if [ -f LICENSE ]; then cp LICENSE "dist/bundle/"; fi

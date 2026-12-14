@@ -2190,13 +2190,50 @@ Returns a list of plists with session information."
 ;;; vtermrs Server Communication
 
 (defun vtermrs--session-socket-path ()
-  "Get Unix socket path for vtermrs server.
+  "Get IPC socket/endpoint path for vtermrs server.
 Matches Rust `get_socket_path()`: respects `VTERMRS_SOCKET', then
-`VTERMRS_SOCKET_DIR', defaulting to `/tmp/vtermrs-<user>.sock'."
+`VTERMRS_SOCKET_DIR', defaulting to `/tmp/vtermrs-<user>.sock' on Unix
+or `<temp-dir>/vtermrs-<user>.sock' on Windows."
   (or (getenv "VTERMRS_SOCKET")
-      (let ((username (or (getenv "USER") "unknown"))
-            (dir (or (getenv "VTERMRS_SOCKET_DIR") "/tmp")))
+      (let ((username (or (getenv "USER") (getenv "USERNAME") "unknown"))
+            (dir (or (getenv "VTERMRS_SOCKET_DIR")
+                     (if (eq system-type 'windows-nt)
+                         (or (getenv "TEMP") (getenv "TMP") temporary-file-directory)
+                       "/tmp"))))
         (expand-file-name (format "vtermrs-%s.sock" username) dir))))
+
+(defun vtermrs--make-local-server-process (name buffer socket-path &optional filter sentinel)
+  "Create a network process connected to local vtermrs server at SOCKET-PATH.
+On Unix, connects via a local Unix domain socket.
+On Windows, reads the `host:port' loopback endpoint written into SOCKET-PATH."
+  (if (eq system-type 'windows-nt)
+      (let* ((raw (string-trim
+                   (with-temp-buffer
+                     (insert-file-contents socket-path)
+                     (buffer-string))))
+             (parts (split-string raw ":"))
+             (host (car parts))
+             (port (and (cadr parts) (string-to-number (cadr parts)))))
+        (unless (and (stringp host) (not (string-empty-p host))
+                     (integerp port) (> port 0))
+          (error "Invalid vtermrs Windows server endpoint in %s: %S" socket-path raw))
+        (apply #'make-network-process
+               (append (list :name name
+                             :buffer buffer
+                             :family 'ipv4
+                             :host host
+                             :service port
+                             :coding 'utf-8-unix)
+                       (when filter (list :filter filter))
+                       (when sentinel (list :sentinel sentinel)))))
+    (apply #'make-network-process
+           (append (list :name name
+                         :buffer buffer
+                         :family 'local
+                         :service socket-path
+                         :coding 'utf-8-unix)
+                   (when filter (list :filter filter))
+                   (when sentinel (list :sentinel sentinel))))))
 
 (defun vtermrs--session-server-send-message (message)
   "Send MESSAGE to vtermrs server and return response.
@@ -2207,12 +2244,10 @@ Returns parsed JSON response or nil on error."
       (error "vtermrs server not running (socket not found: %s)" socket-path))
     
     (with-temp-buffer
-      (let ((proc (make-network-process
-                   :name "vtermrs-session-client"
-                   :buffer (current-buffer)
-                   :family 'local
-                   :service socket-path
-                   :coding 'utf-8-unix)))
+      (let ((proc (vtermrs--make-local-server-process
+                   "vtermrs-session-client"
+                   (current-buffer)
+                   socket-path)))
         (unwind-protect
             (progn
               (process-send-string proc (concat (json-encode message) "\n"))
@@ -2718,14 +2753,12 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
   (let ((socket-path (vtermrs--session-socket-path)))
     (unless (file-exists-p socket-path)
       (error "vtermrs server not running"))
-    (let ((proc (make-network-process
-                 :name (format "vtermrs-server-%s" session-id)
-                 :buffer (current-buffer)
-                 :family 'local
-                 :service socket-path
-                 :coding 'utf-8-unix
-                 :filter #'vtermrs--server-filter
-                 :sentinel #'vtermrs--server-sentinel)))
+    (let ((proc (vtermrs--make-local-server-process
+                 (format "vtermrs-server-%s" session-id)
+                 (current-buffer)
+                 socket-path
+                 #'vtermrs--server-filter
+                 #'vtermrs--server-sentinel)))
       (setq vtermrs--server-process proc)
       (process-send-string proc
                            (concat (json-encode `((type . "Attach")

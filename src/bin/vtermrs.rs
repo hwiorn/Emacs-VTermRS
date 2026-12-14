@@ -16,7 +16,15 @@ use portable_pty::{CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as IpcListener, UnixStream as IpcStream};
+#[cfg(windows)]
+use std::net::{TcpListener as IpcListener, TcpStream as IpcStream};
+
+#[cfg(unix)]
+type PtyReaderHandle = std::fs::File;
+#[cfg(windows)]
+type PtyReaderHandle = Box<dyn Read + Send>;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +59,22 @@ enum BackendType {
     Ghostty,
     #[cfg(feature = "backend-alacritty")]
     Alacritty,
+}
+
+impl BackendType {
+    #[cfg(windows)]
+    fn as_cli_name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "backend-wezterm")]
+            BackendType::Wezterm => "wezterm",
+            #[cfg(feature = "backend-libvtermrs")]
+            BackendType::Libvtermrs => "libvtermrs",
+            #[cfg(feature = "backend-ghostty")]
+            BackendType::Ghostty => "ghostty",
+            #[cfg(feature = "backend-alacritty")]
+            BackendType::Alacritty => "alacritty",
+        }
+    }
 }
 
 impl Default for BackendType {
@@ -589,7 +613,7 @@ enum ClientMode {
 }
 
 struct AttachedClient {
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<Mutex<IpcStream>>,
     mode: ClientMode,
 }
 
@@ -690,7 +714,7 @@ impl Session {
         backend_type: BackendType,
         command: Option<String>,
         log_file: Option<String>,
-    ) -> Result<(Self, std::fs::File, std::fs::File)> {
+    ) -> Result<(Self, PtyReaderHandle, Option<std::fs::File>)> {
         // Cap dimensions so worst-case full JSON frame stays well within the
         // Elisp client's 32 MiB receive limit (R12-H05).
         let rows = rows.clamp(1, 200);
@@ -707,7 +731,17 @@ impl Session {
 
         let effective_args = if args.is_empty() {
             if let Some(ref cmd_str) = command {
-                vec!["-c".to_string(), cmd_str.clone()]
+                let shell_base = std::path::Path::new(&shell)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let flag = if shell_base == "cmd" || shell_base == "cmd.exe" {
+                    "/C"
+                } else {
+                    "-c"
+                };
+                vec![flag.to_string(), cmd_str.clone()]
             } else {
                 args
             }
@@ -737,7 +771,7 @@ impl Session {
         let effective_cwd = if cwd.trim().is_empty() {
             std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "/tmp".to_string())
+                .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned())
         } else {
             cwd
         };
@@ -763,10 +797,9 @@ impl Session {
             .master
             .take_writer()
             .context("Failed to get PTY writer")?;
-        // Duplicate the PTY master FD for non-blocking reader + writer threads and
-        // create shutdown wake pipes so Kill wakes and reaps BOTH threads immediately
-        // even if a descendant process holds the PTY slave open or PTY buffer is full (R24-H01, R25-H01).
-        let (pty_read_file, pty_write_file, shutdown_wake_rx, shutdown_wake_tx, writer_wake_rx, writer_wake_tx) = {
+
+        #[cfg(unix)]
+        let (pty_read_handle, pty_write_file_opt, shutdown_wake_rx, shutdown_wake_tx, writer_wake_rx_opt, writer_wake_tx) = {
             use std::os::unix::io::FromRawFd;
             let raw_master = pty_pair
                 .master
@@ -802,7 +835,23 @@ impl Session {
             }
             let w_wake_rx = unsafe { std::fs::File::from_raw_fd(wpipe[0]) };
             let w_wake_tx = unsafe { std::fs::File::from_raw_fd(wpipe[1]) };
-            (pty_read_file, pty_write_file, wake_rx, wake_tx, w_wake_rx, w_wake_tx)
+            (
+                pty_read_file,
+                Some(pty_write_file),
+                Some(wake_rx),
+                Some(wake_tx),
+                Some(w_wake_rx),
+                Some(w_wake_tx),
+            )
+        };
+
+        #[cfg(windows)]
+        let (pty_read_handle, shutdown_wake_rx, shutdown_wake_tx, writer_wake_tx) = {
+            let reader = pty_pair
+                .master
+                .try_clone_reader()
+                .context("Failed to clone PTY reader")?;
+            (reader, None, None, None)
         };
 
         let mut interceptor = OscInterceptor::new();
@@ -816,70 +865,90 @@ impl Session {
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let pty_writer_arc = Arc::new(parking_lot::Mutex::new(pty_writer));
-        // Dedicated non-blocking shutdown-aware PTY writer thread so neither
-        // PTY replies nor client Input can ever block or leak FDs after Kill (H-01, R24-H02, R25-H01).
+        // Dedicated bounded PTY writer thread so neither PTY replies nor client Input
+        // can ever block the client handler thread (H-01, R24-H02, R25-H01).
         let (pty_reply_tx, pty_reply_rx) = bounded::<Vec<u8>>(256);
         let writer_shutdown = Arc::clone(&shutdown_flag);
-        let _ = thread::Builder::new()
-            .name("vtermrs-pty-writer".to_string())
-            .spawn(move || {
-                use std::os::unix::io::AsRawFd;
-                let mut write_file = pty_write_file;
-                let _wake_rx = writer_wake_rx;
-                let write_fd = write_file.as_raw_fd();
-                let wake_fd = _wake_rx.as_raw_fd();
-                while let Ok(bytes) = pty_reply_rx.recv() {
-                    let mut offset = 0usize;
-                    while offset < bytes.len() {
+        #[cfg(unix)]
+        {
+            let mut write_file = pty_write_file_opt.unwrap();
+            let _wake_rx = writer_wake_rx_opt.unwrap();
+            let _ = thread::Builder::new()
+                .name("vtermrs-pty-writer".to_string())
+                .spawn(move || {
+                    use std::os::unix::io::AsRawFd;
+                    let write_fd = write_file.as_raw_fd();
+                    let wake_fd = _wake_rx.as_raw_fd();
+                    while let Ok(bytes) = pty_reply_rx.recv() {
+                        let mut offset = 0usize;
+                        while offset < bytes.len() {
+                            if writer_shutdown.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: write_fd,
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: wake_fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 200) };
+                            if rc < 0 {
+                                if std::io::Error::last_os_error().kind()
+                                    == std::io::ErrorKind::Interrupted
+                                {
+                                    continue;
+                                }
+                                return;
+                            }
+                            if writer_shutdown.load(Ordering::Acquire) || pfds[1].revents != 0 {
+                                return;
+                            }
+                            if rc == 0 || (pfds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0 {
+                                continue;
+                            }
+                            if pfds[0].revents & (libc::POLLERR | libc::POLLHUP) != 0
+                                && (pfds[0].revents & libc::POLLOUT) == 0
+                            {
+                                return;
+                            }
+                            match write_file.write(&bytes[offset..]) {
+                                Ok(0) => return,
+                                Ok(n) => offset += n,
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                });
+        }
+        #[cfg(windows)]
+        {
+            let pty_writer_bg = Arc::clone(&pty_writer_arc);
+            let _ = thread::Builder::new()
+                .name("vtermrs-pty-writer".to_string())
+                .spawn(move || {
+                    while let Ok(bytes) = pty_reply_rx.recv() {
                         if writer_shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        let mut pfds = [
-                            libc::pollfd {
-                                fd: write_fd,
-                                events: libc::POLLOUT,
-                                revents: 0,
-                            },
-                            libc::pollfd {
-                                fd: wake_fd,
-                                events: libc::POLLIN,
-                                revents: 0,
-                            },
-                        ];
-                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 200) };
-                        if rc < 0 {
-                            if std::io::Error::last_os_error().kind()
-                                == std::io::ErrorKind::Interrupted
-                            {
-                                continue;
-                            }
+                        let mut w = pty_writer_bg.lock();
+                        if w.write_all(&bytes).is_err() || w.flush().is_err() {
                             return;
-                        }
-                        if writer_shutdown.load(Ordering::Acquire) || pfds[1].revents != 0 {
-                            return;
-                        }
-                        if rc == 0 || (pfds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0 {
-                            continue;
-                        }
-                        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP) != 0
-                            && (pfds[0].revents & libc::POLLOUT) == 0
-                        {
-                            return;
-                        }
-                        match write_file.write(&bytes[offset..]) {
-                            Ok(0) => return,
-                            Ok(n) => offset += n,
-                            Err(e)
-                                if e.kind() == std::io::ErrorKind::WouldBlock
-                                    || e.kind() == std::io::ErrorKind::Interrupted =>
-                            {
-                                continue;
-                            }
-                            Err(_) => return,
                         }
                     }
-                }
-            });
+                });
+        }
 
         Ok((
             Self {
@@ -913,15 +982,15 @@ impl Session {
                 binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
                 pty_cmd_tx,
                 shutdown: shutdown_flag,
-                shutdown_wake_tx: Some(shutdown_wake_tx),
-                writer_wake_tx: Some(writer_wake_tx),
+                shutdown_wake_tx,
+                writer_wake_tx,
                 reaping: Arc::new(AtomicBool::new(false)),
                 output_finished: false,
                 sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
                 frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
                 backend_type,
             },
-            pty_read_file,
+            pty_read_handle,
             shutdown_wake_rx,
         ))
     }
@@ -1556,8 +1625,7 @@ impl Server {
     }
 
     fn start_pty_reader(&self, session_id: String) {
-        use std::os::unix::io::FromRawFd;
-        let (pty_file, wake_rx, shutdown_flag, log_writer, reaping_flag, sync_flush_flag, publish_lock) = {
+        let (pty_handle, wake_rx, shutdown_flag, log_writer, reaping_flag, sync_flush_flag, publish_lock) = {
             let mut sessions_lock = self.sessions.write();
             let Some(session) = sessions_lock.get_mut(&session_id) else {
                 return;
@@ -1566,24 +1634,36 @@ impl Server {
                 return;
             };
             let master = pty_master.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(raw_fd) = master.as_raw_fd() else {
-                return;
+            #[cfg(unix)]
+            let (pty_handle, wake_rx) = {
+                use std::os::unix::io::FromRawFd;
+                let Some(raw_fd) = master.as_raw_fd() else {
+                    return;
+                };
+                let dup_fd = unsafe { libc::dup(raw_fd) };
+                if dup_fd < 0 {
+                    return;
+                }
+                let mut pipe_fds = [0i32; 2];
+                if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                    unsafe { libc::close(dup_fd) };
+                    return;
+                }
+                let pty_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+                let wake_rx = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
+                let wake_tx = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
+                session.shutdown_wake_tx = Some(wake_tx);
+                (pty_file, Some(wake_rx))
             };
-            let dup_fd = unsafe { libc::dup(raw_fd) };
-            if dup_fd < 0 {
-                return;
-            }
-            let mut pipe_fds = [0i32; 2];
-            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-                unsafe { libc::close(dup_fd) };
-                return;
-            }
-            let pty_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
-            let wake_rx = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
-            let wake_tx = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
-            session.shutdown_wake_tx = Some(wake_tx);
+            #[cfg(windows)]
+            let (pty_handle, wake_rx) = {
+                let Ok(reader) = master.try_clone_reader() else {
+                    return;
+                };
+                (reader, None)
+            };
             (
-                pty_file,
+                pty_handle,
                 wake_rx,
                 Arc::clone(&session.shutdown),
                 session.log_writer.clone(),
@@ -1594,7 +1674,7 @@ impl Server {
         };
         self.spawn_pty_reader_thread(
             session_id,
-            pty_file,
+            pty_handle,
             wake_rx,
             shutdown_flag,
             log_writer,
@@ -1608,8 +1688,8 @@ impl Server {
     fn spawn_pty_reader_thread(
         &self,
         session_id: String,
-        pty_reader: std::fs::File,
-        shutdown_wake_rx: std::fs::File,
+        pty_reader: PtyReaderHandle,
+        shutdown_wake_rx: Option<std::fs::File>,
         shutdown_flag: Arc<AtomicBool>,
         log_writer: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
         reaping_flag: Arc<AtomicBool>,
@@ -1619,11 +1699,8 @@ impl Server {
         let sessions = Arc::clone(&self.sessions);
 
         thread::spawn(move || {
-            use std::os::unix::io::AsRawFd;
             let mut pty_reader = pty_reader;
             let _wake_rx = shutdown_wake_rx;
-            let pty_fd = pty_reader.as_raw_fd();
-            let wake_fd = _wake_rx.as_raw_fd();
             let mut buf = [0u8; 8192];
             let mut coalesce_buf = Vec::with_capacity(32768);
             let mut last_frame_time = std::time::Instant::now();
@@ -1637,37 +1714,45 @@ impl Server {
                     break;
                 }
 
-                // Poll PTY master FD alongside the shutdown wake pipe so Kill
-                // wakes and reaps this reader thread immediately even if a
-                // descendant process still holds the PTY slave open (R24-H01).
-                let mut poll_fds = [
-                    libc::pollfd {
-                        fd: pty_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: wake_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 200) };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let pty_fd = pty_reader.as_raw_fd();
+                    if let Some(ref wake_file) = _wake_rx {
+                        let wake_fd = wake_file.as_raw_fd();
+                        // Poll PTY master FD alongside the shutdown wake pipe so Kill
+                        // wakes and reaps this reader thread immediately even if a
+                        // descendant process still holds the PTY slave open (R24-H01).
+                        let mut poll_fds = [
+                            libc::pollfd {
+                                fd: pty_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 200) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if shutdown_flag.load(Ordering::Acquire) || poll_fds[1].revents != 0 {
+                            if let Some(ref writer) = log_writer {
+                                let _ = writer.lock().flush();
+                            }
+                            break;
+                        }
+                        if rc == 0 || poll_fds[0].revents == 0 {
+                            continue;
+                        }
                     }
-                    break;
-                }
-                if shutdown_flag.load(Ordering::Acquire) || poll_fds[1].revents != 0 {
-                    if let Some(ref writer) = log_writer {
-                        let _ = writer.lock().flush();
-                    }
-                    break;
-                }
-                if rc == 0 || poll_fds[0].revents == 0 {
-                    continue;
                 }
 
                 match pty_reader.read(&mut buf) {
@@ -2259,7 +2344,7 @@ impl Server {
         cleanup_dead_sessions_map(&self.sessions);
     }
 
-    fn handle_client(&self, stream: UnixStream) -> Result<()> {
+    fn handle_client(&self, stream: IpcStream) -> Result<()> {
         let peer_id = format!("{:?}", stream.peer_addr());
         eprintln!("[vtermrs] Client connected: {}", peer_id);
 
@@ -2467,7 +2552,7 @@ impl Server {
     fn handle_attach(
         &self,
         session_id: &str,
-        writer: &Arc<Mutex<UnixStream>>,
+        writer: &Arc<Mutex<IpcStream>>,
         client_mode: &mut ClientMode,
         attached_session: &mut Option<String>,
         target_mode: ClientMode,
@@ -2528,7 +2613,7 @@ impl Server {
     fn handle_message(
         &self,
         msg: ClientMessage,
-        writer: &Arc<Mutex<UnixStream>>,
+        writer: &Arc<Mutex<IpcStream>>,
         attached_session: &mut Option<String>,
         client_mode: &mut ClientMode,
     ) -> Result<ServerMessage> {
@@ -2939,36 +3024,67 @@ impl Server {
     }
 
     fn run(&self) -> Result<()> {
-        use std::os::unix::io::AsRawFd;
-
-        // Acquire an exclusive non-blocking flock on `<socket_path>.lock` for the
-        // entire lifetime of this server so a second server instance can never
-        // unlink an active server's live Unix socket (H-01).
         let lock_path = {
             let mut os = self.socket_path.as_os_str().to_os_string();
             os.push(".lock");
             PathBuf::from(os)
         };
-        let _lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open server lock file {}", lock_path.display()))?;
-        let flock_rc = unsafe { libc::flock(_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if flock_rc != 0 {
-            bail!(
-                "Another vtermrs server is already running for socket {}",
-                self.socket_path.display()
-            );
-        }
 
-        if self.socket_path.exists() {
-            std::fs::remove_file(&self.socket_path).context("Failed to remove old socket")?;
-        }
+        #[cfg(unix)]
+        let (_lock_file, listener) = {
+            use std::os::unix::io::AsRawFd;
+            // Acquire an exclusive non-blocking flock on `<socket_path>.lock` for the
+            // entire lifetime of this server so a second server instance can never
+            // unlink an active server's live Unix socket (H-01).
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| {
+                    format!("Failed to open server lock file {}", lock_path.display())
+                })?;
+            let flock_rc =
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if flock_rc != 0 {
+                bail!(
+                    "Another vtermrs server is already running for socket {}",
+                    self.socket_path.display()
+                );
+            }
+            if self.socket_path.exists() {
+                std::fs::remove_file(&self.socket_path).context("Failed to remove old socket")?;
+            }
+            let listener =
+                IpcListener::bind(&self.socket_path).context("Failed to bind Unix socket")?;
+            (lock_file, listener)
+        };
 
-        let listener =
-            UnixListener::bind(&self.socket_path).context("Failed to bind Unix socket")?;
+        #[cfg(windows)]
+        let (_lock_file, listener) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .with_context(|| {
+                    format!(
+                        "Another vtermrs server is already running for {}",
+                        self.socket_path.display()
+                    )
+                })?;
+            let listener =
+                IpcListener::bind("127.0.0.1:0").context("Failed to bind Windows loopback IPC")?;
+            let addr = listener.local_addr()?.to_string();
+            if let Some(parent) = self.socket_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&self.socket_path, &addr)
+                .context("Failed to write Windows IPC endpoint file")?;
+            (lock_file, listener)
+        };
 
         eprintln!("[vtermrs] Listening on: {}", self.socket_path.display());
         eprintln!("[vtermrs] Default backend: {:?}", self.default_backend);
@@ -3006,7 +3122,7 @@ impl Server {
     }
 }
 
-fn send_message(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) -> Result<()> {
+fn send_message(writer: &Arc<Mutex<IpcStream>>, msg: &ServerMessage) -> Result<()> {
     let json = serde_json::to_string(msg)?;
     let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
     stream.write_all(json.as_bytes())?;
@@ -3015,7 +3131,7 @@ fn send_message(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) -> Result<
     Ok(())
 }
 
-fn send_binary_frame(writer: &Arc<Mutex<UnixStream>>, frame: &BinaryFrameData) -> Result<()> {
+fn send_binary_frame(writer: &Arc<Mutex<IpcStream>>, frame: &BinaryFrameData) -> Result<()> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(frame)?;
     let len = bytes.len() as u32;
     let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -3158,7 +3274,9 @@ fn get_socket_path() -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
-    let username = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown".to_string());
     let socket_name = format!("vtermrs-{}.sock", username);
     if let Ok(dir) = std::env::var("VTERMRS_SOCKET_DIR") {
         if !dir.is_empty() {
@@ -3180,7 +3298,7 @@ fn server_is_running(socket_path: &PathBuf) -> bool {
         return false;
     }
 
-    match UnixStream::connect(socket_path) {
+    match connect_to_server(socket_path) {
         Ok(mut stream) => {
             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
@@ -3213,51 +3331,86 @@ fn ensure_server_running(socket_path: &PathBuf, backend: BackendType) -> Result<
         return Ok(());
     }
 
-    let socket_path_clone = socket_path.clone();
+    #[cfg(unix)]
+    {
+        let socket_path_clone = socket_path.clone();
 
-    match unsafe { libc::fork() } {
-        -1 => bail!("Failed to fork"),
-        0 => {
-            unsafe {
-                libc::setsid();
+        match unsafe { libc::fork() } {
+            -1 => bail!("Failed to fork"),
+            0 => {
+                unsafe {
+                    libc::setsid();
 
-                let dev_null = libc::open(
-                    b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
-                    libc::O_RDWR,
-                );
-                if dev_null >= 0 {
-                    libc::dup2(dev_null, 0);
-                    libc::dup2(dev_null, 1);
-                    libc::dup2(dev_null, 2);
-                    if dev_null > 2 {
-                        libc::close(dev_null);
+                    let dev_null = libc::open(
+                        b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
+                        libc::O_RDWR,
+                    );
+                    if dev_null >= 0 {
+                        libc::dup2(dev_null, 0);
+                        libc::dup2(dev_null, 1);
+                        libc::dup2(dev_null, 2);
+                        if dev_null > 2 {
+                            libc::close(dev_null);
+                        }
                     }
                 }
-            }
 
-            let server = Server::new(socket_path_clone, backend);
-            let _ = server.run();
-            std::process::exit(0);
-        }
-        _pid => {
-            for _ in 0..50 {
-                thread::sleep(Duration::from_millis(100));
-                if server_is_running(socket_path) {
-                    return Ok(());
-                }
+                let server = Server::new(socket_path_clone, backend);
+                let _ = server.run();
+                std::process::exit(0);
             }
-            bail!("Server failed to start within 5 seconds");
+            _pid => {
+                for _ in 0..50 {
+                    thread::sleep(Duration::from_millis(100));
+                    if server_is_running(socket_path) {
+                        return Ok(());
+                    }
+                }
+                bail!("Server failed to start within 5 seconds");
+            }
         }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::current_exe().context("Failed to locate current vtermrs executable")?;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        std::process::Command::new(exe)
+            .arg("--backend")
+            .arg(backend.as_cli_name())
+            .arg("server")
+            .env("VTERMRS_SOCKET", socket_path)
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .context("Failed to spawn detached vtermrs server on Windows")?;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(100));
+            if server_is_running(socket_path) {
+                return Ok(());
+            }
+        }
+        bail!("Server failed to start within 5 seconds");
     }
 }
 
-fn connect_to_server(socket_path: &PathBuf) -> Result<UnixStream> {
-    UnixStream::connect(socket_path).context("Failed to connect to server")
+fn connect_to_server(socket_path: &PathBuf) -> Result<IpcStream> {
+    #[cfg(unix)]
+    {
+        IpcStream::connect(socket_path).context("Failed to connect to server")
+    }
+    #[cfg(windows)]
+    {
+        let addr = std::fs::read_to_string(socket_path)
+            .with_context(|| format!("Failed to read Windows IPC endpoint {}", socket_path.display()))?;
+        IpcStream::connect(addr.trim()).context("Failed to connect to Windows vtermrs server")
+    }
 }
 
 struct Client {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: IpcStream,
+    reader: BufReader<IpcStream>,
 }
 
 impl Client {
@@ -3285,11 +3438,25 @@ impl Client {
 }
 
 fn get_terminal_size() -> (u16, u16) {
-    termion::terminal_size().unwrap_or((80, 24))
+    #[cfg(unix)]
+    {
+        termion::terminal_size().unwrap_or((80, 24))
+    }
+    #[cfg(not(unix))]
+    {
+        (80, 24)
+    }
 }
 
 fn get_default_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+    #[cfg(unix)]
+    {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+    }
 }
 
 fn cmd_list(socket_path: &PathBuf, backend: BackendType) -> Result<()> {
@@ -3478,6 +3645,7 @@ fn cmd_attach(
     Ok(())
 }
 
+#[cfg(unix)]
 fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     use std::os::fd::BorrowedFd;
 
@@ -3564,8 +3732,9 @@ fn process_cli_server_bytes(
     false
 }
 
+#[cfg(unix)]
 fn flush_cli_write_queue(
-    stream: &mut UnixStream,
+    stream: &mut IpcStream,
     queue: &mut std::collections::VecDeque<u8>,
 ) -> Result<()> {
     while !queue.is_empty() {
@@ -3587,8 +3756,9 @@ fn flush_cli_write_queue(
     Ok(())
 }
 
+#[cfg(unix)]
 fn enqueue_cli_message(
-    stream: &mut UnixStream,
+    stream: &mut IpcStream,
     queue: &mut std::collections::VecDeque<u8>,
     msg: &ClientMessage,
 ) -> Result<()> {
@@ -3598,6 +3768,7 @@ fn enqueue_cli_message(
     flush_cli_write_queue(stream, queue)
 }
 
+#[cfg(unix)]
 fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     use std::os::unix::io::AsRawFd;
 
@@ -3770,6 +3941,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn setup_sigwinch_handler_simple(session_id: &str) {
     unsafe {
         RESIZE_SESSION_ID = Some(session_id.to_string());
@@ -3777,11 +3949,68 @@ fn setup_sigwinch_handler_simple(session_id: &str) {
     }
 }
 
+#[cfg(unix)]
 static RESIZE_FLAG: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static mut RESIZE_SESSION_ID: Option<String> = None;
 
+#[cfg(unix)]
 extern "C" fn handle_sigwinch(_: i32) {
     RESIZE_FLAG.store(true, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+fn interactive_session(client: Client, session_id: &str) -> Result<()> {
+    let buffered_initial = client.reader.buffer().to_vec();
+    drop(client.reader);
+    let mut read_stream = client.stream.try_clone()?;
+    let mut write_stream = client.stream;
+    let session_id_owned = session_id.to_string();
+
+    let reader_handle = thread::spawn(move || {
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut in_flight = 0usize;
+        if !buffered_initial.is_empty()
+            && process_cli_server_bytes(&buffered_initial, &mut line_buf, &mut in_flight)
+        {
+            return;
+        }
+        let mut read_buf = [0u8; 8192];
+        loop {
+            match read_stream.read(&mut read_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf, &mut in_flight) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut stdin = std::io::stdin();
+    let mut input_buf = [0u8; 1024];
+    loop {
+        match stdin.read(&mut input_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let json = serde_json::to_string(&ClientMessage::Input {
+                    session_id: session_id_owned.clone(),
+                    data: input_buf[..n].to_vec(),
+                })?;
+                if write_stream.write_all(json.as_bytes()).is_err()
+                    || write_stream.write_all(b"\n").is_err()
+                    || write_stream.flush().is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = write_stream.shutdown(std::net::Shutdown::Both);
+    let _ = reader_handle.join();
+    Ok(())
 }
 
 fn run_server_foreground(socket_path: PathBuf, backend: BackendType) -> Result<()> {
@@ -3803,20 +4032,29 @@ fn run_server_daemon(socket_path: PathBuf, backend: BackendType) -> Result<()> {
         return Ok(());
     }
 
-    use daemonize::Daemonize;
+    #[cfg(unix)]
+    {
+        use daemonize::Daemonize;
 
-    let daemonize = Daemonize::new().working_directory("/tmp").umask(0o077);
+        let daemonize = Daemonize::new().working_directory("/tmp").umask(0o077);
 
-    match daemonize.start() {
-        Ok(_) => {
-            let server = Server::new(socket_path, backend);
-            server.run()
+        match daemonize.start() {
+            Ok(_) => {
+                let server = Server::new(socket_path, backend);
+                server.run()
+            }
+            Err(e) => bail!("Failed to daemonize: {}", e),
         }
-        Err(e) => bail!("Failed to daemonize: {}", e),
+    }
+
+    #[cfg(windows)]
+    {
+        ensure_server_running(&socket_path, backend)
     }
 }
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -4061,17 +4299,31 @@ mod tests {
             std::env::temp_dir().join("vtermrs-unused-test.sock"),
             BackendType::default(),
         );
-        let (session, _pty_reader, _wake_rx) = Session::new(
-            "detached-1".to_string(),
-            Some("build".to_string()),
+        #[cfg(unix)]
+        let (shell, args, cwd, cmd_str) = (
             "/bin/sh".to_string(),
             vec![],
             "/tmp".to_string(),
+            Some("echo DETACHED_OK && exit 7".to_string()),
+        );
+        #[cfg(windows)]
+        let (shell, args, cwd, cmd_str) = (
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            vec![],
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            Some("echo DETACHED_OK && exit 7".to_string()),
+        );
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "detached-1".to_string(),
+            Some("build".to_string()),
+            shell,
+            args,
+            cwd,
             HashMap::new(),
             24,
             80,
             BackendType::default(),
-            Some("echo DETACHED_OK && exit 7".to_string()),
+            cmd_str,
             Some(log_path.to_string_lossy().into_owned()),
         )
         .expect("spawn detached session");
