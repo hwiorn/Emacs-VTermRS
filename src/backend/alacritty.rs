@@ -379,6 +379,18 @@ mod imp {
                 }
             }
 
+            // Flush alacritty_terminal's internal DEC 2026 sync buffer if its
+            // deadline expired so a missing ?2026l can never freeze rendering (H7).
+            if self
+                .parser
+                .sync_timeout()
+                .sync_timeout()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                self.parser.stop_sync(&mut *term);
+                self.capture_scrollback_locked(&mut term);
+            }
+
             // Collect real partial row damage from alacritty_terminal and union into self.damage
             match term.damage() {
                 TermDamage::Full => {
@@ -485,13 +497,15 @@ mod imp {
                 cols: safe_cols as usize,
                 lines: safe_rows as usize,
             };
-            let mut term = self.term.write();
+            let term_arc = self.term.clone();
+            let mut term = term_arc.write();
             term.resize(size);
             term.reset_damage();
             self.rows = safe_rows;
             self.cols = safe_cols;
             if !term.mode().contains(TermMode::ALT_SCREEN) {
-                self.prev_scrollback_len = term.grid().history_size();
+                // Capture any lines pushed into history by shrinking instead of skipping them (H8).
+                self.capture_scrollback_locked(&mut term);
             }
             self.damage = DamageRegion {
                 start_row: 0,

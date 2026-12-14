@@ -227,7 +227,9 @@ so local source builds succeed out of the box."
 (defun vtermrs--install-compiled-module ()
   "Install compiled module to `vtermrs-install-dir'."
   (let* ((ext (vtermrs--module-extension))
-         (src (expand-file-name (concat "target/release/libemacs_vtermrs" ext) vtermrs--source-dir))
+         (lib-prefix (if (eq system-type 'windows-nt) "" "lib"))
+         (src (expand-file-name (concat "target/release/" lib-prefix "emacs_vtermrs" ext)
+                                vtermrs--source-dir))
          (dest (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir)))
     (when (file-exists-p src)
       (make-directory vtermrs-install-dir t)
@@ -1126,7 +1128,11 @@ Returns non-nil if successful."
           (remove-overlays del-start del-end 'vtermrs t)
           (delete-region del-start del-end)
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
-          (setq vtermrs--sb-window-limit (max 0 (- vtermrs--sb-window-limit n)))
+          (setq vtermrs--sb-window-limit
+                (if (> vtermrs--sb-window-limit 0)
+                    (max 0 (- vtermrs--sb-window-limit n))
+                  (max 0 (- (count-lines (point-min) (point-max))
+                            (window-body-height)))))
           (when (and vtermrs-enable-virtual-scrollback
                      vtermrs--term
                      (> vtermrs--sb-window-limit 0)
@@ -2324,6 +2330,7 @@ Returns t if the Unix socket exists."
                                    (cdr (assoc 'name session))
                                    "")
                         :attached-clients (or (cdr (assoc 'attached_clients session)) 0)
+                        :last-attached (cdr (assoc 'last_attached session))
                         :alive (eq (cdr (assoc 'alive session)) t)
                         :command (cdr (assoc 'command session))
                         :exit-code (cdr (assoc 'exit_code session))
@@ -2649,6 +2656,7 @@ the existing buffer's tunnel (R14-H03)."
                                    (cdr (assoc 'name session))
                                    "")
                         :attached-clients (or (cdr (assoc 'attached_clients session)) 0)
+                        :last-attached (cdr (assoc 'last_attached session))
                         :alive (eq (cdr (assoc 'alive session)) t)
                         :command (cdr (assoc 'command session))
                         :exit-code (cdr (assoc 'exit_code session))

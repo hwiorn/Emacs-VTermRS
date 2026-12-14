@@ -617,7 +617,8 @@ mod imp {
             if row >= self.rows || col >= self.cols {
                 return Cell::new(' ');
             }
-            let mut terminal = self.terminal.lock();
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
             let screen = terminal.screen_mut();
             let phys_row = screen.scrollback_or_visible_row(row as i32);
             let line = screen.line_mut(phys_row);
@@ -695,7 +696,8 @@ mod imp {
         fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
             let safe_rows = rows.max(1);
             let safe_cols = cols.max(1);
-            let mut terminal = self.terminal.lock();
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
             let size = wezterm_term::TerminalSize {
                 rows: safe_rows as usize,
                 cols: safe_cols as usize,
@@ -707,8 +709,8 @@ mod imp {
             self.rows = safe_rows;
             self.cols = safe_cols;
             if !terminal.is_alt_screen_active() {
-                let current = terminal.screen().scrollback_rows();
-                self.prev_scrollback_len = current.saturating_sub(safe_rows as usize);
+                // Capture lines pushed into scrollback by shrinking instead of skipping them (H8).
+                self.capture_scrollback_locked(&mut terminal);
             }
             self.last_render_seqno = terminal.current_seqno();
             self.damage = DamageRegion {
@@ -733,7 +735,8 @@ mod imp {
             if row >= self.rows || col >= self.cols {
                 return true;
             }
-            let mut terminal = self.terminal.lock();
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
             let screen = terminal.screen_mut();
             let phys_row = screen.scrollback_or_visible_row(row as i32);
             let line = screen.line_mut(phys_row);
@@ -788,7 +791,8 @@ mod imp {
             if let Some(kc) = Self::map_key(key) {
                 let prev_gen = self.output.0.lock().flush_gen;
                 {
-                    let mut terminal = self.terminal.lock();
+                    let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
                     let _ = terminal.key_down(kc, Self::map_mods(modifiers));
                 }
                 // Wait for wezterm's ThreadedWriter to flush the encoded key.
@@ -854,7 +858,8 @@ mod imp {
         }
 
         fn clear_scrollback(&mut self) {
-            let mut terminal = self.terminal.lock();
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
             terminal.erase_scrollback();
             self.prev_scrollback_len = 0;
         }
@@ -870,7 +875,8 @@ mod imp {
             };
             self.config.0.write().scrollback_size = internal_cap;
             if internal_cap == 0 {
-                let mut terminal = self.terminal.lock();
+                let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
                 terminal.erase_scrollback();
                 self.prev_scrollback_len = 0;
             }
@@ -884,7 +890,8 @@ mod imp {
             }
 
             let cols = self.cols as usize;
-            let mut terminal = self.terminal.lock();
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
             let screen = terminal.screen_mut();
 
             (clamped_start..clamped_end)

@@ -621,7 +621,7 @@ mod imp {
                 }
 
                 if let Ok(mut rows_view) = row_iter.update(&snapshot) {
-                    let mut grapheme_buf = ['\0'; 6];
+                    let mut grapheme_buf = ['\0'; 32];
                     let mut current_row: u16 = 0;
 
                     while let Some(row) = rows_view.next() {
@@ -656,12 +656,19 @@ mod imp {
                                                 raw_cell.content_tag(),
                                                 Ok(CellContentTag::CodepointGrapheme)
                                             ) {
-                                            let n = cell_handle.graphemes_len().unwrap_or(0).min(6);
-                                            if n > 0 {
-                                                let _ = cell_handle
-                                                    .graphemes_buf(&mut grapheme_buf[..n]);
+                                            let n = cell_handle
+                                                .graphemes_len()
+                                                .unwrap_or(0)
+                                                .min(grapheme_buf.len());
+                                            if n > 0
+                                                && cell_handle
+                                                    .graphemes_buf(&mut grapheme_buf[..n])
+                                                    .is_ok()
+                                            {
+                                                n
+                                            } else {
+                                                0
                                             }
-                                            n
                                         } else {
                                             0
                                         };

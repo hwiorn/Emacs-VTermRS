@@ -703,6 +703,11 @@ struct Session {
     event_channel: Option<emacs_vtermrs::event::SharedEventChannel>,
     final_frame: Option<FrameData>,
     final_binary_frame: Option<BinaryFrameData>,
+    /// Bounded ring of recent raw PTY output (64 KiB) replayed to newly attached
+    /// Raw CLI clients so initial prompts and TUI screens are never missed (H12).
+    raw_replay_buf: parking_lot::Mutex<std::collections::VecDeque<u8>>,
+    /// Set to true if writing to the detached session log file failed (H11).
+    log_write_failed: AtomicBool,
     #[allow(dead_code)]
     scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
     pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
@@ -1060,6 +1065,8 @@ impl Session {
                 event_channel: Some(event_channel),
                 final_frame: None,
                 final_binary_frame: None,
+                raw_replay_buf: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+                log_write_failed: AtomicBool::new(false),
                 scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
                 pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
                 row_hashes: Arc::new(RowHashCache::new(rows as usize)),
@@ -2013,8 +2020,38 @@ impl Server {
                         let data = &buf[..n];
                         if let Some(ref writer) = log_writer {
                             let mut guard = writer.lock();
-                            let _ = guard.write_all(data);
-                            let _ = guard.flush();
+                            if let Err(e) = guard.write_all(data).and_then(|_| guard.flush()) {
+                                let sessions_lock = sessions.read();
+                                if let Some(s) = sessions_lock.get(&session_id) {
+                                    if !s.log_write_failed.swap(true, Ordering::AcqRel) {
+                                        eprintln!(
+                                            "[vtermrs] Detached log write failed for session {}: {}",
+                                            session_id, e
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        {
+                            const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
+                            let sessions_lock = sessions.read();
+                            if let Some(s) = sessions_lock.get(&session_id) {
+                                let mut replay = s.raw_replay_buf.lock();
+                                let slice = if data.len() > MAX_RAW_REPLAY_BYTES {
+                                    &data[data.len() - MAX_RAW_REPLAY_BYTES..]
+                                } else {
+                                    data
+                                };
+                                let overflow = replay
+                                    .len()
+                                    .saturating_add(slice.len())
+                                    .saturating_sub(MAX_RAW_REPLAY_BYTES);
+                                if overflow > 0 {
+                                    let to_drop = overflow.min(replay.len());
+                                    replay.drain(..to_drop);
+                                }
+                                replay.extend(slice.iter().copied());
+                            }
                         }
                         coalesce_buf.extend_from_slice(data);
 
@@ -2621,7 +2658,15 @@ impl Server {
                                             None,
                                         )
                                     }
-                                    ClientMode::Raw => (None, None),
+                                    ClientMode::Raw => {
+                                        let replay: Vec<u8> =
+                                            session.raw_replay_buf.lock().iter().copied().collect();
+                                        if replay.is_empty() {
+                                            (None, None)
+                                        } else {
+                                            (Some(ServerMessage::Output { data: replay }), None)
+                                        }
+                                    }
                                 }
                             })
                         };
