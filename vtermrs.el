@@ -3455,14 +3455,21 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
               (if (fboundp 'vtermrs--redraw-force)
                   (vtermrs--redraw-force vtermrs--term)
                 (vtermrs--redraw vtermrs--term))))
-          ;; Per OSC 7501 spec: clear stale `working`/`blocked' status entries on
-          ;; process exit while preserving terminal `done`/`error' states.
-          (let ((stale-ids nil))
-            (dolist (pair vtermrs--program-status-map)
-              (when (member (plist-get (cdr pair) :state) '("working" "blocked"))
-                (push (car pair) stale-ids)))
-            (dolist (sid stale-ids)
-              (vtermrs--handle-program-status "clear" nil nil sid nil nil nil)))
+          ;; Per OSC 7501 spec: clear only stale `working`/`blocked' status entries
+          ;; on process exit without triggering a global clear that wipes named `done`/`error' entries.
+          (when vtermrs--program-status-map
+            (let ((filtered (cl-remove-if
+                             (lambda (pair)
+                               (member (plist-get (cdr pair) :state)
+                                       '("working" "blocked")))
+                             vtermrs--program-status-map)))
+              (unless (= (length filtered) (length vtermrs--program-status-map))
+                (setq vtermrs--program-status-map filtered)
+                (let ((active (cdar vtermrs--program-status-map)))
+                  (setq vtermrs--program-status active
+                        mode-line-process (vtermrs--format-program-status-badge active))
+                  (force-mode-line-update)
+                  (run-hook-with-args 'vtermrs-program-status-hook active)))))
           (setq-local cursor-type t)
           (goto-char (point-max))
           (insert (format "\n\nProcess %s\n" (string-trim-right event))))))))

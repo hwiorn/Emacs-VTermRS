@@ -942,6 +942,14 @@ impl Session {
     }
 
     fn get_frame(&self, force_full: bool) -> FrameData {
+        self.get_frame_inner(force_full, true)
+    }
+
+    fn get_frame_snapshot(&self) -> FrameData {
+        self.get_frame_inner(true, false)
+    }
+
+    fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
         let backend = self.backend.read();
         let cursor = backend.get_cursor();
 
@@ -970,7 +978,9 @@ impl Session {
                 let old_hash = self.row_hashes.get(row_idx as usize);
 
                 if force_full || new_hash != old_hash {
-                    self.row_hashes.set(row_idx as usize, new_hash);
+                    if update_hashes {
+                        self.row_hashes.set(row_idx as usize, new_hash);
+                    }
                     changed_rows.push(RowData {
                         index: row_idx,
                         hash: new_hash,
@@ -1064,13 +1074,26 @@ impl Session {
 
     fn get_binary_frame(&self, force_full: bool) -> BinaryFrameData {
         let raw = self.drain_raw_events();
-        self.get_binary_frame_with_events(force_full, Self::map_binary_events(&raw))
+        self.get_binary_frame_inner(force_full, Self::map_binary_events(&raw), true)
+    }
+
+    fn get_binary_frame_snapshot(&self, events: Vec<BinaryTermEvent>) -> BinaryFrameData {
+        self.get_binary_frame_inner(true, events, false)
     }
 
     fn get_binary_frame_with_events(
         &self,
         force_full: bool,
         events: Vec<BinaryTermEvent>,
+    ) -> BinaryFrameData {
+        self.get_binary_frame_inner(force_full, events, true)
+    }
+
+    fn get_binary_frame_inner(
+        &self,
+        force_full: bool,
+        events: Vec<BinaryTermEvent>,
+        update_hashes: bool,
     ) -> BinaryFrameData {
         let backend = self.backend.read();
         let cursor = backend.get_cursor();
@@ -1100,7 +1123,9 @@ impl Session {
                 let old_hash = self.binary_row_hashes.get(row_idx as usize);
 
                 if force_full || new_hash != old_hash {
-                    self.binary_row_hashes.set(row_idx as usize, new_hash);
+                    if update_hashes {
+                        self.binary_row_hashes.set(row_idx as usize, new_hash);
+                    }
                     changed_rows.push(BinaryRowData {
                         index: row_idx,
                         hash: new_hash,
@@ -1273,6 +1298,55 @@ impl Server {
                         if let Some(ref writer) = log_writer {
                             let _ = writer.lock().flush();
                         }
+                        // Flush final frame (ignoring sync_output) BEFORE SessionExit (H-03)
+                        let (final_fmsg, final_bfmsg) = {
+                            let sl = sessions.read();
+                            if let Some(s) = sl.get(&session_id) {
+                                let has_f = s
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::Frame);
+                                let has_b = s
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::FrameBinary);
+                                let raw_ev = if has_f || has_b {
+                                    s.drain_raw_events()
+                                } else {
+                                    Vec::new()
+                                };
+                                let fm = if has_f {
+                                    Some(ServerMessage::Frame {
+                                        frame: s.get_frame(true),
+                                        events: Session::map_serializable_events(&raw_ev),
+                                    })
+                                } else {
+                                    None
+                                };
+                                let bfm = if has_b {
+                                    Some(s.get_binary_frame_with_events(
+                                        true,
+                                        Session::map_binary_events(&raw_ev),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                (fm, bfm)
+                            } else {
+                                (None, None)
+                            }
+                        };
+                        if let Some(m) = final_fmsg {
+                            broadcast_to_session(
+                                &sessions,
+                                &session_id,
+                                &m,
+                                Some(ClientMode::Frame),
+                            );
+                        }
+                        if let Some(bm) = final_bfmsg {
+                            broadcast_binary_frame(&sessions, &session_id, &bm);
+                        }
                         // Mark reaping=true before taking child so is_alive() does not
                         // falsely report dead with exit_code=None during lock-free wait (H-04).
                         reaping_flag.store(true, Ordering::Release);
@@ -1416,48 +1490,55 @@ impl Server {
                                     let _ = thread::Builder::new()
                                         .name("vtermrs-sync-flush".to_string())
                                         .spawn(move || {
-                                            thread::sleep(Duration::from_millis(110));
+                                            // Re-arm up to 10x if sync_output deadline was extended (H-01)
+                                            for _ in 0..10 {
+                                                thread::sleep(Duration::from_millis(110));
+                                                let still_active = {
+                                                    let sl = sessions_flush.read();
+                                                    sl.get(&sid_flush).is_some_and(|s| {
+                                                        s.interceptor.lock().is_sync_output_active()
+                                                    })
+                                                };
+                                                if !still_active {
+                                                    break;
+                                                }
+                                            }
                                             flag_flush.store(false, Ordering::Release);
                                             let (fmsg, bfmsg) = {
                                                 let sl = sessions_flush.read();
                                                 if let Some(s) = sl.get(&sid_flush) {
-                                                    if !s.interceptor.lock().is_sync_output_active()
-                                                    {
-                                                        let has_f = s
-                                                            .attached_clients
-                                                            .iter()
-                                                            .any(|c| c.mode == ClientMode::Frame);
-                                                        let has_b = s.attached_clients.iter().any(
-                                                            |c| c.mode == ClientMode::FrameBinary,
-                                                        );
-                                                        let raw_ev = if has_f || has_b {
-                                                            s.drain_raw_events()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
-                                                        let fm = if has_f {
-                                                            Some(ServerMessage::Frame {
-                                                                frame: s.get_frame(true),
-                                                                events:
-                                                                    Session::map_serializable_events(
-                                                                        &raw_ev,
-                                                                    ),
-                                                            })
-                                                        } else {
-                                                            None
-                                                        };
-                                                        let bfm = if has_b {
-                                                            Some(s.get_binary_frame_with_events(
-                                                                true,
-                                                                Session::map_binary_events(&raw_ev),
-                                                            ))
-                                                        } else {
-                                                            None
-                                                        };
-                                                        (fm, bfm)
+                                                    let has_f = s
+                                                        .attached_clients
+                                                        .iter()
+                                                        .any(|c| c.mode == ClientMode::Frame);
+                                                    let has_b = s.attached_clients.iter().any(
+                                                        |c| c.mode == ClientMode::FrameBinary,
+                                                    );
+                                                    let raw_ev = if has_f || has_b {
+                                                        s.drain_raw_events()
                                                     } else {
-                                                        (None, None)
-                                                    }
+                                                        Vec::new()
+                                                    };
+                                                    let fm = if has_f {
+                                                        Some(ServerMessage::Frame {
+                                                            frame: s.get_frame(true),
+                                                            events:
+                                                                Session::map_serializable_events(
+                                                                    &raw_ev,
+                                                                ),
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let bfm = if has_b {
+                                                        Some(s.get_binary_frame_with_events(
+                                                            true,
+                                                            Session::map_binary_events(&raw_ev),
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (fm, bfm)
                                                 } else {
                                                     (None, None)
                                                 }
@@ -1598,18 +1679,138 @@ impl Server {
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        continue;
+                    }
                     Err(_) => {
+                        // On Linux, PTY slave close yields EIO; handle identically to EOF
                         if let Some(ref writer) = log_writer {
                             let _ = writer.lock().flush();
                         }
-                        let exit_code = {
-                            let mut sessions_lock = sessions.write();
-                            sessions_lock.get_mut(&session_id).and_then(|s| {
-                                let code = s.poll_exit_status(true);
-                                s.release_finished_resources();
-                                code
-                            })
+                        let (final_fmsg, final_bfmsg) = {
+                            let sl = sessions.read();
+                            if let Some(s) = sl.get(&session_id) {
+                                let has_f = s
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::Frame);
+                                let has_b = s
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::FrameBinary);
+                                let raw_ev = if has_f || has_b {
+                                    s.drain_raw_events()
+                                } else {
+                                    Vec::new()
+                                };
+                                let fm = if has_f {
+                                    Some(ServerMessage::Frame {
+                                        frame: s.get_frame(true),
+                                        events: Session::map_serializable_events(&raw_ev),
+                                    })
+                                } else {
+                                    None
+                                };
+                                let bfm = if has_b {
+                                    Some(s.get_binary_frame_with_events(
+                                        true,
+                                        Session::map_binary_events(&raw_ev),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                (fm, bfm)
+                            } else {
+                                (None, None)
+                            }
                         };
+                        if let Some(m) = final_fmsg {
+                            broadcast_to_session(
+                                &sessions,
+                                &session_id,
+                                &m,
+                                Some(ClientMode::Frame),
+                            );
+                        }
+                        if let Some(bm) = final_bfmsg {
+                            broadcast_binary_frame(&sessions, &session_id, &bm);
+                        }
+                        reaping_flag.store(true, Ordering::Release);
+                        let (mut child_opt, existing_code) = {
+                            let mut sessions_lock = sessions.write();
+                            if let Some(s) = sessions_lock.get_mut(&session_id) {
+                                (s.child.take(), s.exit_code)
+                            } else {
+                                (None, None)
+                            }
+                        };
+                        let mut exit_code = existing_code;
+                        if exit_code.is_none() {
+                            if let Some(ref mut child) = child_opt {
+                                for attempt in 0..15 {
+                                    match child.try_wait() {
+                                        Ok(Some(status)) => {
+                                            exit_code = Some(status.exit_code() as i32);
+                                            child_opt = None;
+                                            break;
+                                        }
+                                        Ok(None) if attempt + 1 < 15 => {
+                                            thread::sleep(Duration::from_millis(10));
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(mut remaining_child) = child_opt {
+                            let sessions_reap = Arc::clone(&sessions);
+                            let sid_reap = session_id.clone();
+                            let reap_flag_bg = Arc::clone(&reaping_flag);
+                            let _ = thread::Builder::new()
+                                .name("vtermrs-reaper".to_string())
+                                .spawn(move || {
+                                    let bg_code = remaining_child
+                                        .wait()
+                                        .ok()
+                                        .map(|st| st.exit_code() as i32);
+                                    {
+                                        let mut sl = sessions_reap.write();
+                                        if let Some(s) = sl.get_mut(&sid_reap) {
+                                            if s.exit_code.is_none() {
+                                                s.exit_code = bg_code;
+                                            }
+                                            if s.ended_at.is_none() {
+                                                s.ended_at = Some(chrono::Utc::now());
+                                            }
+                                            s.release_finished_resources();
+                                        }
+                                    }
+                                    reap_flag_bg.store(false, Ordering::Release);
+                                    broadcast_to_session(
+                                        &sessions_reap,
+                                        &sid_reap,
+                                        &ServerMessage::SessionExit {
+                                            session_id: sid_reap.clone(),
+                                            exit_code: bg_code,
+                                        },
+                                        None,
+                                    );
+                                });
+                            break;
+                        }
+                        {
+                            let mut sessions_lock = sessions.write();
+                            if let Some(s) = sessions_lock.get_mut(&session_id) {
+                                if s.exit_code.is_none() {
+                                    s.exit_code = exit_code;
+                                }
+                                if s.ended_at.is_none() {
+                                    s.ended_at = Some(chrono::Utc::now());
+                                }
+                                s.release_finished_resources();
+                            }
+                        }
+                        reaping_flag.store(false, Ordering::Release);
                         broadcast_to_session(
                             &sessions,
                             &session_id,
@@ -1735,13 +1936,19 @@ impl Server {
                             let sessions = self.sessions.read();
                             sessions.get(session_id).map(|session| match client_mode {
                                 ClientMode::FrameBinary => {
-                                    (None, Some(session.get_binary_frame(true)))
+                                    let snap = session.interceptor.lock().snapshot_protocol_events();
+                                    (
+                                        None,
+                                        Some(session.get_binary_frame_snapshot(
+                                            Session::map_binary_events(&snap),
+                                        )),
+                                    )
                                 }
                                 ClientMode::Frame => {
                                     let snap = session.interceptor.lock().snapshot_protocol_events();
                                     (
                                         Some(ServerMessage::Frame {
-                                            frame: session.get_frame(true),
+                                            frame: session.get_frame_snapshot(),
                                             events: Session::map_serializable_events(&snap),
                                         }),
                                         None,
@@ -3084,7 +3291,8 @@ mod tests {
             let mut sessions = server.sessions.write();
             if let Some(s) = sessions.get_mut("detached-1") {
                 let current = s.to_info();
-                if !current.alive && current.exit_code.is_some() {
+                // Wait until PTY reader has drained & flushed log_writer (s.log_writer.is_none())
+                if !current.alive && current.exit_code.is_some() && s.log_writer.is_none() {
                     info = Some(current);
                     break;
                 }
