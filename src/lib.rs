@@ -3339,9 +3339,9 @@ fn default_backend<'a>(env: &'a Env) -> Result<Value<'a>> {
 }
 
 #[cfg(windows)]
-static WINDOWS_FLOCK_HANDLES: once_cell::sync::Lazy<
+static WINDOWS_FLOCK_HANDLES: std::sync::LazyLock<
     parking_lot::Mutex<(i64, std::collections::HashMap<i64, std::fs::File>)>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new((1, std::collections::HashMap::new())));
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new((1, std::collections::HashMap::new())));
 
 /// Acquire a non-blocking OS advisory exclusive lock (`flock(LOCK_EX | LOCK_NB)`
 /// on Unix, `share_mode(0)` exclusive file open on Windows) on `path`, returning

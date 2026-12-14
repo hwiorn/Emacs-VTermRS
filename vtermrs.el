@@ -1870,18 +1870,23 @@ Returns t to proceed, nil to abort exit."
     (if (null running-buffers)
         t  ; No running processes
       
-      (if vtermrs-enable-session-management
-          ;; Session management: inform about detach
-          (yes-or-no-p
-           (format "%d vtermrs session(s) running. Detach and exit? "
-                   (length running-buffers)))
-        
-        ;; No session management: warn about kill
-        (if vtermrs-confirm-kill-processes
+      (let ((direct-count
+             (cl-count-if
+              (lambda (buf)
+                (with-current-buffer buf
+                  (not (bound-and-true-p vtermrs--server-mode))))
+              running-buffers)))
+        (if (and vtermrs-enable-session-management (= direct-count 0))
+            ;; All running buffers are server-backed: safe to detach
             (yes-or-no-p
-             (format "%d vtermrs process(es) running. Kill and exit? "
+             (format "%d vtermrs session(s) running. Detach and exit? "
                      (length running-buffers)))
-          t)))))  ; No confirmation needed
+          ;; At least one Direct-mode buffer will be terminated on exit
+          (if vtermrs-confirm-kill-processes
+              (yes-or-no-p
+               (format "%d vtermrs process(es) running (%d local will be killed). Kill and exit? "
+                       (length running-buffers) direct-count))
+            t))))))  ; No confirmation needed
 
 (defun vtermrs--mode-line-indicator ()
   "Return mode-line indicator for session status."
@@ -4841,7 +4846,6 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
 
 (defun vtermrs--handle-shell-integration (mark &optional exit-code)
   "Handle shell integration MARK with optional EXIT-CODE."
-  (setq vtermrs--osc133-seen t)
   (pcase mark
     ('prompt-start
      (setq vtermrs--command-start-marker nil)
@@ -4849,8 +4853,10 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
     ('prompt-end
      nil)
     ('command-start
+     (setq vtermrs--osc133-seen t)
      (setq vtermrs--command-start-marker (point-marker)))
     ('command-finished
+     (setq vtermrs--osc133-seen t)
      (setq vtermrs--command-start-marker nil)  ; Clear marker when command finishes
      (setq vtermrs--last-command-exit-code (and (integerp exit-code) exit-code))
      (when (and (integerp exit-code) (not (zerop exit-code)))
