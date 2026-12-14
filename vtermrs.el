@@ -3914,29 +3914,36 @@ The function receives the URL as its argument.")
   "List of hyperlink overlays in the buffer.")
 
 (defun vtermrs--cleanup-unhandled-image-event (event)
-  "Delete any Rust-owned temporary image file carried by an unhandled EVENT (R24-H03)."
+  "Delete any Rust-owned temporary image file carried by an unhandled EVENT
+if ownership has not already been registered in `vtermrs--owned-temp-images' (R24-H03, R25-M01)."
   (when (listp event)
-    (pcase (car event)
-      ('inline-image
-       (when (equal (nth 2 event) "temp-file")
-         (vtermrs--delete-owned-temp-image (nth 3 event) t)))
-      ('kitty-image
-       (when (equal (nth 3 event) "temp-file")
-         (vtermrs--delete-owned-temp-image (nth 4 event) t))))))
+    (let ((path (pcase (car event)
+                  ('inline-image
+                   (when (equal (nth 2 event) "temp-file") (nth 3 event)))
+                  ('kitty-image
+                   (when (equal (nth 3 event) "temp-file") (nth 4 event))))))
+      (when (and (stringp path) (not (string-empty-p path)) (not (string-match-p "\0" path)))
+        (let ((expanded (expand-file-name path)))
+          (unless (and (hash-table-p vtermrs--owned-temp-images)
+                       (gethash expanded vtermrs--owned-temp-images))
+            (vtermrs--delete-owned-temp-image path t)))))))
 
 (defun vtermrs--handle-events (events)
   "Handle EVENTS returned from `vtermrs--poll-events'.
 Isolates errors per event and cleans up any unhanded-over Rust-owned image
-temp files via `unwind-protect' if interrupted by an error or quit (R24-H03)."
+temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H03, R25-M01)."
   (when (and events (listp events))
     (let ((rang-bell nil)
           (remaining events))
       (unwind-protect
           (while remaining
-            (let ((event (pop remaining)))
+            (let ((event (pop remaining))
+                  (event-done nil))
               (when (listp event)
-                (condition-case err
-                    (pcase (car event)
+                (unwind-protect
+                    (condition-case err
+                        (progn
+                          (pcase (car event)
           ('clipboard-set
            (vtermrs--handle-clipboard-set (nth 1 event) (nth 2 event)))
           ('clipboard-query
@@ -4045,10 +4052,12 @@ temp files via `unwind-protect' if interrupted by an error or quit (R24-H03)."
           ('windows-terminal-action
            (run-hook-with-args 'vtermrs-windows-terminal-action-hook
                                (nth 1 event) (nth 2 event))))
-                  (error
-                   (message "vtermrs: Event %S error: %s"
-                            (car event) (error-message-string err))
-                   (vtermrs--cleanup-unhandled-image-event event))))))
+                          (setq event-done t))
+                      (error
+                       (message "vtermrs: Event %S error: %s"
+                                (car event) (error-message-string err))))
+                  (unless event-done
+                    (vtermrs--cleanup-unhandled-image-event event))))))
         (dolist (ev remaining)
           (vtermrs--cleanup-unhandled-image-event ev))))))
 

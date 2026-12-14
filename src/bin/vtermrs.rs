@@ -667,6 +667,7 @@ struct Session {
     pty_cmd_tx: Sender<PtyCommand>,
     shutdown: Arc<AtomicBool>,
     shutdown_wake_tx: Option<std::fs::File>,
+    writer_wake_tx: Option<std::fs::File>,
     reaping: Arc<AtomicBool>,
     output_finished: bool,
     sync_flush_scheduled: Arc<AtomicBool>,
@@ -762,26 +763,46 @@ impl Session {
             .master
             .take_writer()
             .context("Failed to get PTY writer")?;
-        // Duplicate the PTY master FD into an owned File so the reader thread
-        // can poll(2) it alongside a shutdown wake pipe and exit immediately on Kill (R24-H01).
-        let (pty_read_file, shutdown_wake_rx, shutdown_wake_tx) = {
+        // Duplicate the PTY master FD for non-blocking reader + writer threads and
+        // create shutdown wake pipes so Kill wakes and reaps BOTH threads immediately
+        // even if a descendant process holds the PTY slave open or PTY buffer is full (R24-H01, R25-H01).
+        let (pty_read_file, pty_write_file, shutdown_wake_rx, shutdown_wake_tx, writer_wake_rx, writer_wake_tx) = {
             use std::os::unix::io::FromRawFd;
             let raw_master = pty_pair
                 .master
                 .as_raw_fd()
                 .ok_or_else(|| anyhow::anyhow!("PTY master raw fd unavailable"))?;
-            let dup_fd = unsafe { libc::dup(raw_master) };
-            if dup_fd < 0 {
-                return Err(std::io::Error::last_os_error()).context("Failed to dup PTY master fd");
+            // Set O_NONBLOCK on the PTY master open file description so neither
+            // reader nor writer can ever block indefinitely after Kill (R25-H01).
+            unsafe {
+                let flags = libc::fcntl(raw_master, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(raw_master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
             }
-            let pty_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
-            let mut pipe_fds = [0i32; 2];
-            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-                return Err(std::io::Error::last_os_error()).context("Failed to create shutdown wake pipe");
+            let dup_read_fd = unsafe { libc::dup(raw_master) };
+            if dup_read_fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("Failed to dup PTY read fd");
             }
-            let wake_rx = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
-            let wake_tx = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
-            (pty_file, wake_rx, wake_tx)
+            let pty_read_file = unsafe { std::fs::File::from_raw_fd(dup_read_fd) };
+            let dup_write_fd = unsafe { libc::dup(raw_master) };
+            if dup_write_fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("Failed to dup PTY write fd");
+            }
+            let pty_write_file = unsafe { std::fs::File::from_raw_fd(dup_write_fd) };
+            let mut rpipe = [0i32; 2];
+            if unsafe { libc::pipe(rpipe.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("Failed to create reader wake pipe");
+            }
+            let wake_rx = unsafe { std::fs::File::from_raw_fd(rpipe[0]) };
+            let wake_tx = unsafe { std::fs::File::from_raw_fd(rpipe[1]) };
+            let mut wpipe = [0i32; 2];
+            if unsafe { libc::pipe(wpipe.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("Failed to create writer wake pipe");
+            }
+            let w_wake_rx = unsafe { std::fs::File::from_raw_fd(wpipe[0]) };
+            let w_wake_tx = unsafe { std::fs::File::from_raw_fd(wpipe[1]) };
+            (pty_read_file, pty_write_file, wake_rx, wake_tx, w_wake_rx, w_wake_tx)
         };
 
         let mut interceptor = OscInterceptor::new();
@@ -793,17 +814,69 @@ impl Session {
             .context("Failed to spawn shell")?;
         let child_killer = Some(child.clone_killer());
 
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let pty_writer_arc = Arc::new(parking_lot::Mutex::new(pty_writer));
-        // Dedicated non-blocking reply queue so PTY reader never stalls on a blocked PTY write (H-01)
+        // Dedicated non-blocking shutdown-aware PTY writer thread so neither
+        // PTY replies nor client Input can ever block or leak FDs after Kill (H-01, R24-H02, R25-H01).
         let (pty_reply_tx, pty_reply_rx) = bounded::<Vec<u8>>(256);
-        let pty_writer_bg = Arc::clone(&pty_writer_arc);
+        let writer_shutdown = Arc::clone(&shutdown_flag);
         let _ = thread::Builder::new()
-            .name("vtermrs-pty-reply".to_string())
+            .name("vtermrs-pty-writer".to_string())
             .spawn(move || {
+                use std::os::unix::io::AsRawFd;
+                let mut write_file = pty_write_file;
+                let _wake_rx = writer_wake_rx;
+                let write_fd = write_file.as_raw_fd();
+                let wake_fd = _wake_rx.as_raw_fd();
                 while let Ok(bytes) = pty_reply_rx.recv() {
-                    let mut w = pty_writer_bg.lock();
-                    if w.write_all(&bytes).is_ok() {
-                        let _ = w.flush();
+                    let mut offset = 0usize;
+                    while offset < bytes.len() {
+                        if writer_shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: write_fd,
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 200) };
+                        if rc < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            return;
+                        }
+                        if writer_shutdown.load(Ordering::Acquire) || pfds[1].revents != 0 {
+                            return;
+                        }
+                        if rc == 0 || (pfds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0 {
+                            continue;
+                        }
+                        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP) != 0
+                            && (pfds[0].revents & libc::POLLOUT) == 0
+                        {
+                            return;
+                        }
+                        match write_file.write(&bytes[offset..]) {
+                            Ok(0) => return,
+                            Ok(n) => offset += n,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                            {
+                                continue;
+                            }
+                            Err(_) => return,
+                        }
                     }
                 }
             });
@@ -839,8 +912,9 @@ impl Session {
                 row_hashes: Arc::new(RowHashCache::new(rows as usize)),
                 binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
                 pty_cmd_tx,
-                shutdown: Arc::new(AtomicBool::new(false)),
+                shutdown: shutdown_flag,
                 shutdown_wake_tx: Some(shutdown_wake_tx),
+                writer_wake_tx: Some(writer_wake_tx),
                 reaping: Arc::new(AtomicBool::new(false)),
                 output_finished: false,
                 sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
@@ -1367,6 +1441,7 @@ impl Session {
         self.pty_writer = None;
         self.pty_reply_tx = None;
         self.shutdown_wake_tx = None;
+        self.writer_wake_tx = None;
         self.child_killer = None;
         self.scrollback.lock().clear();
         self.row_hashes.clear_all();
@@ -2007,7 +2082,10 @@ impl Server {
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::Interrupted
+                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
                         continue;
                     }
                     Err(_) => {
@@ -2701,8 +2779,9 @@ impl Server {
 
                 if let Some(mut session) = removed {
                     session.shutdown.store(true, Ordering::Release);
-                    // Closing shutdown_wake_tx immediately wakes the PTY reader poll loop (R24-H01)
+                    // Closing wake pipes immediately wakes both PTY reader and writer poll loops (R24-H01, R25-H01)
                     session.shutdown_wake_tx = None;
+                    session.writer_wake_tx = None;
                     if let Some(mut killer) = session.child_killer.take() {
                         let _ = killer.kill();
                     }
@@ -3436,7 +3515,11 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     result
 }
 
-fn process_cli_server_bytes(bytes: &[u8], line_buf: &mut Vec<u8>) -> bool {
+fn process_cli_server_bytes(
+    bytes: &[u8],
+    line_buf: &mut Vec<u8>,
+    in_flight_inputs: &mut usize,
+) -> bool {
     for &byte in bytes {
         if byte == b'\n' {
             if let Ok(line) = std::str::from_utf8(line_buf) {
@@ -3446,6 +3529,18 @@ fn process_cli_server_bytes(bytes: &[u8], line_buf: &mut Vec<u8>) -> bool {
                             let mut stdout = std::io::stdout();
                             let _ = stdout.write_all(&data);
                             let _ = stdout.flush();
+                        }
+                        ServerMessage::Ok => {
+                            *in_flight_inputs = in_flight_inputs.saturating_sub(1);
+                        }
+                        ServerMessage::Error { code, message } => {
+                            *in_flight_inputs = in_flight_inputs.saturating_sub(1);
+                            let mut stderr = std::io::stderr();
+                            let _ = stderr.write_all(
+                                format!("\r\n[vtermrs] Server error [{}]: {}\r\n", code, message)
+                                    .as_bytes(),
+                            );
+                            let _ = stderr.flush();
                         }
                         ServerMessage::SessionExit { .. } => {
                             let mut stdout = std::io::stdout();
@@ -3522,22 +3617,30 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let mut read_buf = [0u8; 8192];
     let mut line_buf = Vec::with_capacity(4096);
     let mut write_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut in_flight_inputs: usize = 0;
     let mut input_buf = [0u8; 1024];
     let mut escape_state = 0u8;
 
     setup_sigwinch_handler_simple(&session_id_owned);
 
-    if !buffered_initial.is_empty() && process_cli_server_bytes(&buffered_initial, &mut line_buf) {
+    if !buffered_initial.is_empty()
+        && process_cli_server_bytes(&buffered_initial, &mut line_buf, &mut in_flight_inputs)
+    {
         return Ok(());
     }
 
-    // Bound non-blocking CLI write queue and apply backpressure to stdin POLLIN (R14-H05).
+    // Bound non-blocking CLI write queue AND in-flight unacknowledged Input
+    // messages (credit window 64 < server's 256-slot PTY queue) so stdin
+    // backpressure prevents PTY_BUSY drops and preserves input order (R14-H05, R25-H02).
     const MAX_CLI_WRITE_QUEUE_BYTES: usize = 256 * 1024;
+    const MAX_CLI_IN_FLIGHT_INPUTS: usize = 64;
     loop {
         let mut poll_fds = [
             libc::pollfd {
                 fd: stdin_fd,
-                events: if write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES {
+                events: if write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES
+                    && in_flight_inputs < MAX_CLI_IN_FLIGHT_INPUTS
+                {
                     libc::POLLIN
                 } else {
                     0
@@ -3588,7 +3691,8 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             match stream.read(&mut read_buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf) {
+                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf, &mut in_flight_inputs)
+                    {
                         return Ok(());
                     }
                 }
@@ -3656,6 +3760,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                         data: data.to_vec(),
                     },
                 )?;
+                in_flight_inputs = in_flight_inputs.saturating_add(1);
             } else if n == 0 {
                 break;
             }
