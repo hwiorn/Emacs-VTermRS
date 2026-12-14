@@ -331,6 +331,7 @@ impl TermEvent {
             TermEvent::KittyImage(img) => {
                 img.data.capacity().saturating_add(source_bytes(&img.source))
             }
+            TermEvent::SixelImage(img) => img.data.capacity(),
             TermEvent::FileTransfer(ft) => ft.data.capacity().saturating_add(ft.name.capacity()),
             TermEvent::AudioData(a) => a
                 .data

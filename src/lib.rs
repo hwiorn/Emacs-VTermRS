@@ -2049,35 +2049,21 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
-            TermEvent::ColorStackPush(colors) => {
-                let mut color_list: Vec<Value<'a>> = Vec::new();
-                for (target, color) in colors {
-                    let target_sym = match target {
-                        crate::event::ColorTarget::Foreground => "foreground",
-                        crate::event::ColorTarget::Background => "background",
-                        crate::event::ColorTarget::Cursor => "cursor",
-                        crate::event::ColorTarget::SelectionForeground => "selection-fg",
-                        crate::event::ColorTarget::SelectionBackground => "selection-bg",
-                        _ => continue,
-                    };
-                    let color_str = color
-                        .as_ref()
-                        .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
-                        .unwrap_or_default();
-                    color_list.push(
-                        env.call("cons", [env.intern(target_sym)?, color_str.into_lisp(env)?])?,
-                    );
-                }
-                let colors_val = env.call("list", &color_list)?;
-                result_events
-                    .push(env.call("list", [env.intern("color-stack-push")?, colors_val])?);
+            TermEvent::ColorStackPush(_colors) => {
+                // Elisp `vtermrs--handle-color-stack-push' snapshots the current buffer
+                // palette directly and ignores the argument; avoid allocating Lisp
+                // strings/cons cells for unused color lists (R22-H04).
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("color-stack-push")?, env.intern("nil")?],
+                )?);
             }
             TermEvent::ColorStackPop(count) => {
                 result_events.push(env.call(
                     "list",
                     [
                         env.intern("color-stack-pop")?,
-                        (count.unwrap_or(1) as i64).into_lisp(env)?,
+                        (count.unwrap_or(1).clamp(1, 16) as i64).into_lisp(env)?,
                     ],
                 )?);
             }

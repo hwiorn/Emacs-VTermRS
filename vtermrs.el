@@ -4076,14 +4076,16 @@ The function receives the URL as its argument.")
 
 (defun vtermrs--handle-color-stack-pop (count)
   "Pop COUNT saved palette snapshots from `vtermrs--color-stack'.
-Restores `nil' when the saved snapshot had no custom OSC 4 overrides."
-  (let ((n (max 1 (if (integerp count) count 1)))
+Restores `nil' when the saved snapshot had no custom OSC 4 overrides.
+Clamps iterations to the actual stack depth so huge COUNT cannot freeze Emacs (R22-H03)."
+  (let ((n (min (max 1 (if (integerp count) count 1))
+                (length vtermrs--color-stack)))
         (did-pop nil)
         (popped nil))
-    (dotimes (_ n)
-      (when vtermrs--color-stack
-        (setq popped (pop vtermrs--color-stack))
-        (setq did-pop t)))
+    (while (and (> n 0) vtermrs--color-stack)
+      (setq popped (pop vtermrs--color-stack)
+            did-pop t
+            n (1- n)))
     (when did-pop
       (setq vtermrs--custom-palette popped))))
 

@@ -2298,9 +2298,9 @@ impl OscInterceptor {
             .or_else(|| payload.strip_prefix('e'))
         {
             let tokens = Self::parse_osc51_tokens(rest.trim());
-            if !tokens.is_empty() {
-                let command = tokens[0].clone();
-                let args = tokens[1..].to_vec();
+            let mut iter = tokens.into_iter();
+            if let Some(command) = iter.next() {
+                let args: Vec<String> = iter.collect();
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::EmacsShellCommand { command, args });
                     return true;
@@ -2552,31 +2552,25 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
-        let parts: Vec<&str> = payload.split(';').collect();
+        // Cap parsed color entries (at most 16) without collecting unbounded split slices (R22-H04).
+        const MAX_COLOR_STACK_ENTRIES: usize = 16;
         let mut colors = Vec::new();
-
-        let mut i = 0;
-        while i < parts.len() {
-            let target = match parts[i] {
+        let mut iter = payload.split(';');
+        while colors.len() < MAX_COLOR_STACK_ENTRIES {
+            let Some(part) = iter.next() else {
+                break;
+            };
+            let target = match part {
                 "10" => ColorTarget::Foreground,
                 "11" => ColorTarget::Background,
                 "12" => ColorTarget::Cursor,
                 "17" => ColorTarget::SelectionForeground,
                 "19" => ColorTarget::SelectionBackground,
-                _ => {
-                    i += 1;
-                    continue;
-                }
+                _ => continue,
             };
 
-            let color = if i + 1 < parts.len() {
-                ColorSpec::from_rgb_str(parts[i + 1])
-            } else {
-                None
-            };
-
+            let color = iter.next().and_then(ColorSpec::from_rgb_str);
             colors.push((target, color));
-            i += 2;
         }
 
         if !colors.is_empty() {
@@ -2597,7 +2591,7 @@ impl OscInterceptor {
         let count = if payload.is_empty() {
             None
         } else {
-            payload.parse().ok()
+            payload.parse::<u32>().ok().map(|n| n.clamp(1, 16))
         };
 
         if let Some(ref sender) = self.event_sender {
@@ -2773,6 +2767,8 @@ impl OscInterceptor {
     }
 
     fn parse_osc51_tokens(input: &str) -> Vec<String> {
+        // Bound parsed tokens to 1 command + 64 args during tokenization (R22-H02).
+        const MAX_OSC51_TOKENS: usize = 65;
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_quotes = false;
@@ -2780,6 +2776,9 @@ impl OscInterceptor {
         let mut has_token = false;
 
         for ch in input.chars() {
+            if tokens.len() >= MAX_OSC51_TOKENS {
+                break;
+            }
             if escape {
                 current.push(ch);
                 escape = false;
@@ -2799,7 +2798,7 @@ impl OscInterceptor {
                 has_token = true;
             }
         }
-        if has_token {
+        if has_token && tokens.len() < MAX_OSC51_TOKENS {
             tokens.push(current);
         }
         tokens
