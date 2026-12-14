@@ -60,6 +60,8 @@ pub enum TermEvent {
     FocusEventsChanged(bool),
     /// DEC Mode 2004 (Bracketed Paste) toggled (`\e[?2004h` / `\e[?2004l`)
     BracketedPasteChanged(bool),
+    /// DEC Mode 1 (DECCKM Application Cursor Keys) toggled (`\e[?1h` / `\e[?1l`)
+    ApplicationCursorKeysChanged(bool),
     /// Raw terminal query reply to write back to PTY (e.g. DECRQM, XTVERSION)
     TerminalReply(String),
     InlineImage(InlineImage),

@@ -455,7 +455,7 @@ fn new<'a>(
     _set_bold_highbright: Value<'a>,
 ) -> Result<Value<'a>> {
     let rows = rows.clamp(1, 500) as u16;
-    let cols = cols.clamp(1, 1000) as u16;
+    let cols = cols.clamp(2, 1000) as u16;
     let max_scrollback = max_scrollback.max(0) as usize;
 
     // Call vtermrs--effective-backend to get the validated backend
@@ -934,6 +934,11 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
             let fg = archived_color_to_lisp(env, &cell.fg)?;
             let bg = archived_color_to_lisp(env, &cell.bg)?;
 
+            let ul_color = if let Some(c) = cell.attrs.underline_color.as_ref() {
+                archived_color_to_lisp(env, c)?
+            } else {
+                env.intern("nil")?
+            };
             let attrs = env.call(
                 "list",
                 &[
@@ -945,6 +950,10 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     (cell.attrs.italic).into_lisp(env)?,
                     env.intern(":underline")?,
                     (cell.attrs.underline).into_lisp(env)?,
+                    env.intern(":underline-style")?,
+                    (cell.attrs.underline_style as i64).into_lisp(env)?,
+                    env.intern(":underline-color")?,
+                    ul_color,
                     env.intern(":blink")?,
                     (cell.attrs.blink).into_lisp(env)?,
                     env.intern(":reverse")?,
@@ -1016,11 +1025,13 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     path.as_str().into_lisp(env)?,
                 ],
             )?,
-            ArchivedBinaryTermEvent::ClipboardSet(data) => env.call(
+            ArchivedBinaryTermEvent::ClipboardSet { selection, data } => env.call(
                 "list",
                 [
                     env.intern(":type")?,
                     env.intern("clipboard-set")?,
+                    env.intern(":selection")?,
+                    selection.as_str().into_lisp(env)?,
                     env.intern(":data")?,
                     data.as_str().into_lisp(env)?,
                 ],
@@ -1096,6 +1107,15 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                 [
                     env.intern(":type")?,
                     env.intern("bracketed-paste-changed")?,
+                    env.intern(":enabled")?,
+                    (*enabled).into_lisp(env)?,
+                ],
+            )?,
+            ArchivedBinaryTermEvent::ApplicationCursorKeysChanged(enabled) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("application-cursor-keys-changed")?,
                     env.intern(":enabled")?,
                     (*enabled).into_lisp(env)?,
                 ],

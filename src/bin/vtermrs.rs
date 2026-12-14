@@ -278,6 +278,10 @@ struct SerializableCellAttrs {
     italic: bool,
     #[serde(rename = "U", default, skip_serializing_if = "is_false")]
     underline: bool,
+    #[serde(rename = "US", default, skip_serializing_if = "is_zero_u8")]
+    underline_style: u8,
+    #[serde(rename = "UC", default, skip_serializing_if = "Option::is_none")]
+    underline_color: Option<SerializableColor>,
     #[serde(rename = "K", default, skip_serializing_if = "is_false")]
     blink: bool,
     #[serde(rename = "R", default, skip_serializing_if = "is_false")]
@@ -292,13 +296,20 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 impl From<CellAttrs> for SerializableCellAttrs {
     fn from(attrs: CellAttrs) -> Self {
+        let underline = attrs.contains(CellAttrs::UNDERLINE);
         Self {
             bold: attrs.contains(CellAttrs::BOLD),
             dim: attrs.contains(CellAttrs::DIM),
             italic: attrs.contains(CellAttrs::ITALIC),
-            underline: attrs.contains(CellAttrs::UNDERLINE),
+            underline,
+            underline_style: if underline { 1 } else { 0 },
+            underline_color: None,
             blink: attrs.contains(CellAttrs::BLINK),
             reverse: attrs.contains(CellAttrs::REVERSE),
             strikethrough: attrs.contains(CellAttrs::STRIKE),
@@ -367,11 +378,18 @@ impl From<Cell> for SerializableCell {
                 .collect();
             if s.is_empty() { " ".to_string() } else { s }
         };
+        let mut attrs: SerializableCellAttrs = cell.attrs.into();
+        attrs.underline_style = emacs_vtermrs::frame_protocol::underline_style_to_u8(
+            cell.underline_style,
+            attrs.underline,
+        );
+        attrs.underline = attrs.underline || attrs.underline_style > 0;
+        attrs.underline_color = cell.underline_color.map(Into::into);
         Self {
             char: text,
             fg: cell.fg.into(),
             bg: cell.bg.into(),
-            attrs: cell.attrs.into(),
+            attrs,
             width: cell.width,
         }
     }
@@ -417,6 +435,19 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
             | ((cell.attrs.dim as u8) << 6)
             | ((cell.attrs.hidden as u8) << 7);
         buf.push(attrs_byte);
+        buf.push(cell.attrs.underline_style);
+        match &cell.attrs.underline_color {
+            None => buf.push(0),
+            Some(SerializableColor::Default) => buf.push(1),
+            Some(SerializableColor::Indexed { index }) => {
+                buf.push(2);
+                buf.push(*index);
+            }
+            Some(SerializableColor::Rgb { r, g, b }) => {
+                buf.push(3);
+                buf.extend_from_slice(&[*r, *g, *b]);
+            }
+        }
     }
     xxh3_64(&buf)
 }
@@ -463,6 +494,19 @@ fn hash_binary_row(cells: &[BinaryCell]) -> u64 {
             | ((cell.attrs.dim as u8) << 6)
             | ((cell.attrs.hidden as u8) << 7);
         buf.push(attrs_byte);
+        buf.push(cell.attrs.underline_style);
+        match &cell.attrs.underline_color {
+            None => buf.push(0),
+            Some(BinaryColor::Default) => buf.push(1),
+            Some(BinaryColor::Indexed(i)) => {
+                buf.push(2);
+                buf.push(*i);
+            }
+            Some(BinaryColor::Rgb(r, g, b)) => {
+                buf.push(3);
+                buf.extend_from_slice(&[*r, *g, *b]);
+            }
+        }
     }
     xxh3_64(&buf)
 }
@@ -540,6 +584,9 @@ enum SerializableTermEvent {
         enabled: bool,
     },
     BracketedPasteChanged {
+        enabled: bool,
+    },
+    ApplicationCursorKeysChanged {
         enabled: bool,
     },
 }
@@ -706,6 +753,8 @@ struct Session {
     cursor_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     current_directory: parking_lot::Mutex<Option<String>>,
     current_title: parking_lot::Mutex<Option<String>>,
+    json_palette_dirty: AtomicBool,
+    binary_palette_dirty: AtomicBool,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
@@ -1148,6 +1197,8 @@ impl Session {
                 cursor_color: parking_lot::Mutex::new(None),
                 current_directory: parking_lot::Mutex::new(None),
                 current_title: parking_lot::Mutex::new(None),
+                json_palette_dirty: AtomicBool::new(false),
+                binary_palette_dirty: AtomicBool::new(false),
                 child: Some(child),
                 child_killer,
                 rows,
@@ -1333,16 +1384,22 @@ impl Session {
                                 self.palette.lock()[*idx as usize] = rgb;
                                 self.row_hashes.clear_all();
                                 self.binary_row_hashes.clear_all();
+                                self.json_palette_dirty.store(true, Ordering::Release);
+                                self.binary_palette_dirty.store(true, Ordering::Release);
                             }
                             ColorTarget::Foreground => {
                                 *self.fg_color.lock() = rgb;
                                 self.row_hashes.clear_all();
                                 self.binary_row_hashes.clear_all();
+                                self.json_palette_dirty.store(true, Ordering::Release);
+                                self.binary_palette_dirty.store(true, Ordering::Release);
                             }
                             ColorTarget::Background => {
                                 *self.bg_color.lock() = rgb;
                                 self.row_hashes.clear_all();
                                 self.binary_row_hashes.clear_all();
+                                self.json_palette_dirty.store(true, Ordering::Release);
+                                self.binary_palette_dirty.store(true, Ordering::Release);
                             }
                             ColorTarget::Cursor => {
                                 *self.cursor_color.lock() = rgb;
@@ -1423,7 +1480,8 @@ impl Session {
                     TermEvent::Bell
                     | TermEvent::MouseModeChanged { .. }
                     | TermEvent::FocusEventsChanged(_)
-                    | TermEvent::BracketedPasteChanged(_) => 32,
+                    | TermEvent::BracketedPasteChanged(_)
+                    | TermEvent::ApplicationCursorKeysChanged(_) => 32,
                     TermEvent::TitleChanged(s)
                     | TermEvent::WindowTitleChanged(s)
                     | TermEvent::DirectoryChanged(s) => 32 + s.len(),
@@ -1450,6 +1508,7 @@ impl Session {
                         | TermEvent::ProgramStatus(_)
                         | TermEvent::FocusEventsChanged(_)
                         | TermEvent::BracketedPasteChanged(_)
+                        | TermEvent::ApplicationCursorKeysChanged(_)
                 );
                 if !keep {
                     ev.cleanup_owned_temp_file();
@@ -1474,6 +1533,9 @@ impl Session {
                     }
                     TermEvent::BracketedPasteChanged(_) => {
                         pending.retain(|e| !matches!(e, TermEvent::BracketedPasteChanged(_)));
+                    }
+                    TermEvent::ApplicationCursorKeysChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::ApplicationCursorKeysChanged(_)));
                     }
                     TermEvent::MouseModeChanged { mode, .. } => {
                         let m = *mode;
@@ -1557,7 +1619,8 @@ impl Session {
         let backend = backend_arc.read();
         let cursor = backend.get_cursor();
 
-        let (scan_start, scan_end) = if force_full {
+        let palette_dirty = self.json_palette_dirty.swap(false, Ordering::AcqRel);
+        let (scan_start, scan_end) = if force_full || palette_dirty {
             (0u16, self.rows)
         } else {
             let dmg = backend.get_damage();
@@ -1664,6 +1727,9 @@ impl Session {
                 TermEvent::BracketedPasteChanged(enabled) => {
                     Some(SerializableTermEvent::BracketedPasteChanged { enabled: *enabled })
                 }
+                TermEvent::ApplicationCursorKeysChanged(enabled) => {
+                    Some(SerializableTermEvent::ApplicationCursorKeysChanged { enabled: *enabled })
+                }
                 _ => None,
             })
             .collect()
@@ -1679,8 +1745,11 @@ impl Session {
                 TermEvent::DirectoryChanged(path) => {
                     Some(BinaryTermEvent::DirectoryChanged(path.clone()))
                 }
-                TermEvent::ClipboardSet { data, .. } => {
-                    Some(BinaryTermEvent::ClipboardSet(data.clone()))
+                TermEvent::ClipboardSet { selection, data } => {
+                    Some(BinaryTermEvent::ClipboardSet {
+                        selection: format!("{:?}", selection).to_lowercase(),
+                        data: data.clone(),
+                    })
                 }
                 TermEvent::MouseModeChanged { mode, enabled } => {
                     Some(BinaryTermEvent::MouseModeChanged {
@@ -1702,6 +1771,9 @@ impl Session {
                 }
                 TermEvent::BracketedPasteChanged(enabled) => {
                     Some(BinaryTermEvent::BracketedPasteChanged(*enabled))
+                }
+                TermEvent::ApplicationCursorKeysChanged(enabled) => {
+                    Some(BinaryTermEvent::ApplicationCursorKeysChanged(*enabled))
                 }
                 _ => None,
             })
@@ -1750,7 +1822,8 @@ impl Session {
         let backend = backend_arc.read();
         let cursor = backend.get_cursor();
 
-        let (scan_start, scan_end) = if force_full {
+        let palette_dirty = self.binary_palette_dirty.swap(false, Ordering::AcqRel);
+        let (scan_start, scan_end) = if force_full || palette_dirty {
             (0u16, self.rows)
         } else {
             let dmg = backend.get_damage();

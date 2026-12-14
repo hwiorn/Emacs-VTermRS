@@ -731,6 +731,8 @@ pub struct OscInterceptor {
     focus_events: bool,
     /// DEC Mode 2004: bracketed paste (`\e[200~` / `\e[201~`).
     bracketed_paste: bool,
+    /// DEC Mode 1 (DECCKM): application cursor keys (`\eOA` vs `\e[A`).
+    application_cursor_keys: bool,
     /// Active OSC 7501 Program Status reports in oldest-to-newest update order
     /// (matches Emacs `vtermrs--program-status-map` eviction & reattach order).
     program_statuses: Vec<(Option<String>, ProgramStatus)>,
@@ -773,6 +775,7 @@ impl OscInterceptor {
             cursor_visible: true,
             focus_events: false,
             bracketed_paste: false,
+            application_cursor_keys: false,
             program_statuses: Vec::new(),
         }
     }
@@ -1281,6 +1284,16 @@ impl OscInterceptor {
                     self.cursor_visible = enable;
                     if let Some(ref sender) = self.event_sender {
                         sender.send(TermEvent::CursorVisibilityChanged(enable));
+                    }
+                }
+                return;
+            }
+            1 => {
+                // DECCKM: Application Cursor Keys mode (?1h / ?1l)
+                if self.application_cursor_keys != enable {
+                    self.application_cursor_keys = enable;
+                    if let Some(ref sender) = self.event_sender {
+                        sender.send(TermEvent::ApplicationCursorKeysChanged(enable));
                     }
                 }
                 return;
@@ -2307,6 +2320,7 @@ impl OscInterceptor {
             },
             TermEvent::FocusEventsChanged(self.focus_events),
             TermEvent::BracketedPasteChanged(self.bracketed_paste),
+            TermEvent::ApplicationCursorKeysChanged(self.application_cursor_keys),
         ];
         for (_, st) in &self.program_statuses {
             events.push(TermEvent::ProgramStatus(st.clone()));

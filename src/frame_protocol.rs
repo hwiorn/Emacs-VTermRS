@@ -1,6 +1,6 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use crate::backend::{Cell, CellAttrs, Color};
+use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Debug, Clone, PartialEq, Eq)]
 #[rkyv(compare(PartialEq))]
@@ -9,6 +9,9 @@ pub struct BinaryCellAttrs {
     pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Underline style: 0=None, 1=Single, 2=Double, 3=Curly, 4=Dotted, 5=Dashed
+    pub underline_style: u8,
+    pub underline_color: Option<BinaryColor>,
     pub blink: bool,
     pub reverse: bool,
     pub strikethrough: bool,
@@ -17,16 +20,36 @@ pub struct BinaryCellAttrs {
 
 impl From<CellAttrs> for BinaryCellAttrs {
     fn from(attrs: CellAttrs) -> Self {
+        let underline = attrs.contains(CellAttrs::UNDERLINE);
         Self {
             bold: attrs.contains(CellAttrs::BOLD),
             dim: attrs.contains(CellAttrs::DIM),
             italic: attrs.contains(CellAttrs::ITALIC),
-            underline: attrs.contains(CellAttrs::UNDERLINE),
+            underline,
+            underline_style: if underline { 1 } else { 0 },
+            underline_color: None,
             blink: attrs.contains(CellAttrs::BLINK),
             reverse: attrs.contains(CellAttrs::REVERSE),
             strikethrough: attrs.contains(CellAttrs::STRIKE),
             hidden: attrs.contains(CellAttrs::CONCEAL),
         }
+    }
+}
+
+pub fn underline_style_to_u8(style: UnderlineStyle, underline_attr: bool) -> u8 {
+    match style {
+        UnderlineStyle::None => {
+            if underline_attr {
+                1
+            } else {
+                0
+            }
+        }
+        UnderlineStyle::Single => 1,
+        UnderlineStyle::Double => 2,
+        UnderlineStyle::Curly => 3,
+        UnderlineStyle::Dotted => 4,
+        UnderlineStyle::Dashed => 5,
     }
 }
 
@@ -74,12 +97,16 @@ impl From<Cell> for BinaryCell {
         } else {
             Vec::new()
         };
+        let mut attrs: BinaryCellAttrs = cell.attrs.into();
+        attrs.underline_style = underline_style_to_u8(cell.underline_style, attrs.underline);
+        attrs.underline = attrs.underline || attrs.underline_style > 0;
+        attrs.underline_color = cell.underline_color.map(Into::into);
         Self {
             char_code: ch as u32,
             extra_chars,
             fg: cell.fg.into(),
             bg: cell.bg.into(),
-            attrs: cell.attrs.into(),
+            attrs,
             width: cell.width,
         }
     }
@@ -97,7 +124,10 @@ pub enum BinaryTermEvent {
     Bell,
     TitleChanged(String),
     DirectoryChanged(String),
-    ClipboardSet(String),
+    ClipboardSet {
+        selection: String,
+        data: String,
+    },
     MouseModeChanged {
         mode: u16,
         enabled: bool,
@@ -113,6 +143,7 @@ pub enum BinaryTermEvent {
     },
     FocusEventsChanged(bool),
     BracketedPasteChanged(bool),
+    ApplicationCursorKeysChanged(bool),
 }
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Debug, Clone)]

@@ -1378,6 +1378,9 @@ and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
 ;;; Key Handling
 ;;; ============================================================
 
+(defvar-local vtermrs--server-app-cursor nil
+  "Non-nil when DECCKM (application cursor keys, ?1h) is active in server mode.")
+
 (defun vtermrs--key-to-bytes (key &optional shift meta ctrl)
   "Convert KEY with modifiers to terminal byte sequence.
 Supports xterm modifier encoding (Shift/Meta/Ctrl) for arrows, Home/End,
@@ -1411,19 +1414,32 @@ Returns a string suitable for sending to the terminal."
                     (ctrl "\0")
                     (meta "\e ")
                     (t " "))))
-     ;; Arrow & Home/End keys (xterm CSI 1;<mod><letter> when modified)
+     ;; Arrow & Home/End keys (xterm CSI 1;<mod><letter> when modified;
+     ;; SS3 `\eO<letter>` when unmodified and DECCKM application cursor mode is active)
      ((member key '("up" "<up>"))
-      (setq result (if (> mod 1) (format "\e[1;%dA" mod) "\e[A")))
+      (setq result (cond ((> mod 1) (format "\e[1;%dA" mod))
+                         (vtermrs--server-app-cursor "\eOA")
+                         (t "\e[A"))))
      ((member key '("down" "<down>"))
-      (setq result (if (> mod 1) (format "\e[1;%dB" mod) "\e[B")))
+      (setq result (cond ((> mod 1) (format "\e[1;%dB" mod))
+                         (vtermrs--server-app-cursor "\eOB")
+                         (t "\e[B"))))
      ((member key '("right" "<right>"))
-      (setq result (if (> mod 1) (format "\e[1;%dC" mod) "\e[C")))
+      (setq result (cond ((> mod 1) (format "\e[1;%dC" mod))
+                         (vtermrs--server-app-cursor "\eOC")
+                         (t "\e[C"))))
      ((member key '("left" "<left>"))
-      (setq result (if (> mod 1) (format "\e[1;%dD" mod) "\e[D")))
+      (setq result (cond ((> mod 1) (format "\e[1;%dD" mod))
+                         (vtermrs--server-app-cursor "\eOD")
+                         (t "\e[D"))))
      ((member key '("home" "<home>"))
-      (setq result (if (> mod 1) (format "\e[1;%dH" mod) "\e[H")))
+      (setq result (cond ((> mod 1) (format "\e[1;%dH" mod))
+                         (vtermrs--server-app-cursor "\eOH")
+                         (t "\e[H"))))
      ((member key '("end" "<end>"))
-      (setq result (if (> mod 1) (format "\e[1;%dF" mod) "\e[F")))
+      (setq result (cond ((> mod 1) (format "\e[1;%dF" mod))
+                         (vtermrs--server-app-cursor "\eOF")
+                         (t "\e[F"))))
      ;; Tilde navigation keys (xterm CSI <code>;<mod>~ when modified)
      ((member key '("prior" "<prior>"))
       (setq result (if (> mod 1) (format "\e[5;%d~" mod) "\e[5~")))
@@ -2936,7 +2952,11 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                   (dolist (line complete-lines)
                     (when (> (length line) 0)
                       (condition-case err
-                          (let ((msg (json-read-from-string line)))
+                          (let* ((json-object-type 'alist)
+                                 (json-array-type 'list)
+                                 (json-key-type 'symbol)
+                                 (json-false :json-false)
+                                 (msg (json-read-from-string line)))
                             (vtermrs--server-handle-message msg))
                         (error
                          (setq need-resync t)
@@ -3095,8 +3115,23 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
       (push '(:weight light) face-props)))
     (when (eq (or (cdr (assoc 'I attrs)) (cdr (assoc 'italic attrs))) t)
       (push '(:slant italic) face-props))
-    (when (eq (or (cdr (assoc 'U attrs)) (cdr (assoc 'underline attrs))) t)
-      (push '(:underline t) face-props))
+    (let ((ul (eq (or (cdr (assoc 'U attrs)) (cdr (assoc 'underline attrs))) t))
+          (ul-style (or (cdr (assoc 'US attrs)) (cdr (assoc 'underline_style attrs)) 0))
+          (ul-color (or (cdr (assoc 'UC attrs)) (cdr (assoc 'underline_color attrs)))))
+      (when (or ul (and (integerp ul-style) (> ul-style 0)))
+        (let* ((style-sym (pcase ul-style
+                            (2 'double-line)
+                            (3 'wave)
+                            (4 'dots)
+                            (5 'dashes)
+                            (_ 'line)))
+               (color-hex (when ul-color
+                            (cadr (vtermrs--server-color-to-face-spec ul-color :foreground)))))
+          (if (or (not (eq style-sym 'line)) color-hex)
+              (push `(:underline ,(append (list :style style-sym)
+                                          (when color-hex (list :color color-hex))))
+                    face-props)
+            (push '(:underline t) face-props)))))
     (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
     (let ((is-hidden (eq (or (cdr (assoc 'H attrs)) (cdr (assoc 'hidden attrs))) t))
@@ -3398,6 +3433,10 @@ for replay on exit while still applying non-buffer-mutating metadata."
               ("BracketedPasteChanged"
                (let ((en (cdr (assoc 'enabled event))))
                  (setq vtermrs--server-bracketed-paste
+                       (and en (not (eq en :json-false))))))
+              ("ApplicationCursorKeysChanged"
+               (let ((en (cdr (assoc 'enabled event))))
+                 (setq vtermrs--server-app-cursor
                        (and en (not (eq en :json-false)))))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
@@ -3957,6 +3996,9 @@ To force a specific mode, use:
 - `vtermrs-remote' for remote server only"
   (interactive "P")
   (cond
+   ;; Explicit prefix arg (C-u M-x vtermrs) always prompts for custom shell in Direct mode
+   (arg
+    (vtermrs-direct arg))
    ;; Case 1: TRAMP remote directory
    ((vtermrs--tramp-remote-p)
     (if (vtermrs--tramp-check-remote-server)
@@ -4030,8 +4072,8 @@ This bypasses server detection and always uses the Rust module directly."
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
-    (let* ((width (min 1000 (max 1 (window-body-width))))
-           (height (min 1000 (max 1 (window-body-height))))
+    (let* ((width (min 1000 (max 2 (window-body-width))))
+           (height (min 500 (max 1 (window-body-height))))
            (is-remote (file-remote-p default-directory))
            ;; When running over TRAMP on a Unix remote host from Windows Emacs,
            ;; do not treat the remote target as Windows (avoid cmd.exe + pipe).
@@ -4049,9 +4091,18 @@ This bypasses server detection and always uses the Rust module directly."
            ;; proper newline handling in the terminal.
            ;; iutf8 is for UTF-8 input handling (not available on BSD).
            (stty-iutf8 (if (and (not is-remote) (eq system-type 'berkeley-unix)) "" "iutf8"))
+           (shell-exec-str
+            (if (and (not is-windows)
+                     (stringp effective-shell)
+                     (string-match-p "[ \t]" effective-shell)
+                     (not (file-exists-p effective-shell)))
+                (mapconcat #'shell-quote-argument
+                           (split-string-and-unquote effective-shell)
+                           " ")
+              (shell-quote-argument effective-shell)))
            (shell-command (unless is-windows
                             (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
-                                    stty-iutf8 height width (shell-quote-argument effective-shell))))
+                                    stty-iutf8 height width shell-exec-str)))
            (proc-command (if is-windows
                              (list effective-shell)
                            (list "/bin/sh" "-c" shell-command)))
@@ -4088,8 +4139,8 @@ This bypasses server detection and always uses the Rust module directly."
   "Resize terminal to WINDOW (default selected window) if dimensions changed."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
     (let* ((win (or window (selected-window)))
-           (height (min 1000 (max (window-body-height win) 1)))
-           (width (min 1000 (max (window-body-width win) 1)))
+           (height (min 500 (max (window-body-height win) 1)))
+           (width (min 1000 (max (window-body-width win) 2)))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
         (if (bound-and-true-p vtermrs--server-mode)
