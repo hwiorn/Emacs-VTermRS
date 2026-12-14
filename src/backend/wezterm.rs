@@ -24,7 +24,7 @@ mod imp {
     /// Generous internal staging buffer (> HISTORY_FLUSH_THRESHOLD) so WezTerm's
     /// internal scrollback ring never saturates before `capture_scrollback_locked`
     /// flushes lines into our unified `RingScrollback` (which enforces user max_scrollback).
-    const INTERNAL_SCROLLBACK_BUFFER: usize = 4096;
+    const INTERNAL_SCROLLBACK_BUFFER: usize = 12288;
     /// Split large bursts so at most this many newlines are fed before draining scrollback.
     const MAX_NEWLINES_PER_CHUNK: usize = 256;
 
