@@ -152,6 +152,7 @@ pub struct BatchRenderer {
     prev_rows: Vec<Option<RowHash>>,
     sb_window_start: usize,
     sb_window_limit: usize,
+    sb_window_trimmed: bool,
     needs_full_rebuild: bool,
 }
 
@@ -224,6 +225,7 @@ impl BatchRenderer {
             prev_rows: Vec::new(),
             sb_window_start: 0,
             sb_window_limit: 0,
+            sb_window_trimmed: false,
             needs_full_rebuild: false,
         }
     }
@@ -270,6 +272,7 @@ impl BatchRenderer {
         self.saved_sb_current = 0;
         self.sb_window_start = 0;
         self.sb_window_limit = 0;
+        self.sb_window_trimmed = false;
         self.needs_full_rebuild = true;
     }
 
@@ -293,7 +296,21 @@ impl BatchRenderer {
         self.sb_current = sb_current.max(0);
         self.sb_window_start = window_start;
         self.sb_window_limit = window_limit;
+        self.sb_window_trimmed = window_start > 0 || window_limit > 0;
         self.linenum = self.sb_current + height.max(0);
+    }
+
+    /// Compute the active virtual scrollback window `(start, count)` inside `scrollback`.
+    /// When `sb_window_limit > 0`, Elisp virtual scrollback trimming is active and
+    /// only `[start..start+count]` should be compared against `sb_current` / rebuilt.
+    fn effective_sb_window(&self, sb_len: usize) -> (usize, usize) {
+        if self.sb_window_trimmed && self.sb_window_limit > 0 {
+            let start = self.sb_window_start.min(sb_len);
+            let count = (sb_len - start).min(self.sb_window_limit);
+            (start, count)
+        } else {
+            (0, sb_len)
+        }
     }
 
     fn row_to_linenr(&self, row: i32) -> i64 {
@@ -498,9 +515,10 @@ impl BatchRenderer {
             return Ok(());
         }
 
+        let (_, expected_sb) = self.effective_sb_window(scrollback.len());
         if self.needs_full_rebuild
             || self.is_buffer_scrollback_desynced(env)?
-            || (self.sb_pending == 0 && self.sb_current != scrollback.len() as i64)
+            || (self.sb_pending == 0 && self.sb_current != expected_sb as i64)
         {
             self.rebuild_buffer_batched(env, backend, scrollback, height, cols)?;
             self.prev_rows.clear();
@@ -609,7 +627,7 @@ impl BatchRenderer {
             }
         } else if self.needs_full_rebuild
             || self.is_buffer_scrollback_desynced(env)?
-            || self.sb_current != scrollback.len() as i64
+            || self.sb_current != self.effective_sb_window(scrollback.len()).1 as i64
         {
             // Structural rebuild only (initial scrollback, alt-screen exit, resize, or clear).
             self.rebuild_buffer_batched(env, backend, scrollback, height, cols)?;
@@ -744,7 +762,8 @@ impl BatchRenderer {
         cols: u16,
     ) -> Result<()> {
         let sb_len = scrollback.len();
-        let sb_lines = scrollback.get_oldest_range(0, sb_len);
+        let (sb_start, sb_count) = self.effective_sb_window(sb_len);
+        let sb_lines = scrollback.get_oldest_range(sb_start, sb_count);
         let screen_rows = backend.get_screen_rows_batch(0, height.max(0) as u16);
 
         let mut all_rows: Vec<Vec<Cell>> = Vec::with_capacity(sb_lines.len() + screen_rows.len());
@@ -782,11 +801,15 @@ impl BatchRenderer {
             }
         }
 
-        self.sb_current = sb_len as i64;
+        self.sb_current = sb_count as i64;
         self.linenum = self.sb_current + height;
         self.sb_pending = 0;
-        self.sb_window_start = 0;
-        self.sb_window_limit = sb_len;
+        self.sb_window_start = sb_start;
+        self.sb_window_limit = if self.sb_window_trimmed {
+            self.sb_window_limit
+        } else {
+            sb_count
+        };
         self.needs_full_rebuild = false;
 
         let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
@@ -1311,6 +1334,7 @@ impl BatchRenderer {
             // Skip continuation cells: width=0 only (preserve NFD Hangul jamo)
             let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
             if !is_jamo && cell.width == 0 {
+                skip_next = false;
                 col += 1;
                 continue;
             }
@@ -1605,6 +1629,7 @@ impl BatchRenderer {
             // Skip continuation cells: width=0 only (preserve NFD Hangul jamo)
             let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
             if !is_jamo && cell.width == 0 {
+                skip_next = false;
                 col += 1;
                 continue;
             }

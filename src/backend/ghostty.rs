@@ -724,6 +724,12 @@ mod imp {
             let safe_rows = rows.max(1);
             let safe_cols = cols.max(1);
             let mut inner = self.inner.lock();
+            let is_alt = matches!(inner.terminal.active_screen(), Ok(Screen::Alternate));
+            let sb_before = if is_alt {
+                0
+            } else {
+                inner.terminal.scrollback_rows().unwrap_or(0)
+            };
             inner
                 .terminal
                 .resize(safe_cols, safe_rows, 0, 0)
@@ -739,10 +745,21 @@ mod imp {
                 inner.dirty_rows.insert(r);
             }
 
-            // Capture any lines pushed into scrollback by shrinking before re-pinning ref.
-            let is_alt = matches!(inner.terminal.active_screen(), Ok(Screen::Alternate));
+            // Synchronize shared scrollback after resize:
+            // - If growing pulled history back onto the visible screen, emit ScrollbackPop
+            //   for the restored lines and re-pin last_sb_ref so remaining history isn't duplicated.
+            // - Otherwise capture any lines pushed into scrollback by shrinking/reflow.
             if !is_alt {
-                inner.capture_scrollback();
+                let sb_after = inner.terminal.scrollback_rows().unwrap_or(0);
+                if sb_before > sb_after {
+                    if let Some(ref tx) = inner.event_tx {
+                        for _ in 0..(sb_before - sb_after) {
+                            let _ = tx.send(TermEvent::ScrollbackPop);
+                        }
+                    }
+                } else {
+                    inner.capture_scrollback();
+                }
                 let sb_len = inner.terminal.scrollback_rows().unwrap_or(0);
                 inner.last_sb_ref = if sb_len > 0 {
                     inner

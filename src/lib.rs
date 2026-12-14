@@ -969,6 +969,81 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     data.as_str().into_lisp(env)?,
                 ],
             )?,
+            ArchivedBinaryTermEvent::MouseModeChanged { mode, enabled } => {
+                let mode_val: u16 = (*mode).into();
+                env.call(
+                    "list",
+                    [
+                        env.intern(":type")?,
+                        env.intern("mouse-mode-changed")?,
+                        env.intern(":mode")?,
+                        (mode_val as i64).into_lisp(env)?,
+                        env.intern(":enabled")?,
+                        (*enabled).into_lisp(env)?,
+                    ],
+                )?
+            }
+            ArchivedBinaryTermEvent::ProgramStatus {
+                state,
+                kind,
+                progress,
+                id,
+                app,
+                title,
+                msg,
+            } => {
+                let opt_str = |o: &rkyv::option::ArchivedOption<rkyv::string::ArchivedString>| {
+                    if let Some(s) = o.as_ref() {
+                        s.as_str().into_lisp(env)
+                    } else {
+                        env.intern("nil")
+                    }
+                };
+                let prog_val = if let Some(p) = progress.as_ref() {
+                    (*p as i64).into_lisp(env)?
+                } else {
+                    env.intern("nil")?
+                };
+                env.call(
+                    "list",
+                    &[
+                        env.intern(":type")?,
+                        env.intern("program-status")?,
+                        env.intern(":state")?,
+                        state.as_str().into_lisp(env)?,
+                        env.intern(":kind")?,
+                        opt_str(kind)?,
+                        env.intern(":progress")?,
+                        prog_val,
+                        env.intern(":id")?,
+                        opt_str(id)?,
+                        env.intern(":app")?,
+                        opt_str(app)?,
+                        env.intern(":title")?,
+                        opt_str(title)?,
+                        env.intern(":msg")?,
+                        opt_str(msg)?,
+                    ],
+                )?
+            }
+            ArchivedBinaryTermEvent::FocusEventsChanged(enabled) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("focus-events-changed")?,
+                    env.intern(":enabled")?,
+                    (*enabled).into_lisp(env)?,
+                ],
+            )?,
+            ArchivedBinaryTermEvent::BracketedPasteChanged(enabled) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("bracketed-paste-changed")?,
+                    env.intern(":enabled")?,
+                    (*enabled).into_lisp(env)?,
+                ],
+            )?,
         };
         events_list.push(event_plist);
     }

@@ -104,8 +104,23 @@ mod imp {
             *self.event_tx.write() = Some(tx);
         }
 
+        /// Flush expired DEC 2026 synchronized output before render gating or frame reads.
+        fn flush_expired_sync(&self) -> bool {
+            let mut parser = self.parser.lock();
+            if parser
+                .sync_timeout()
+                .sync_timeout()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                let mut term = self.term.write();
+                parser.stop_sync(&mut *term);
+                return true;
+            }
+            false
+        }
+
         pub fn is_invalidated(&self) -> bool {
-            self.is_invalidated
+            self.flush_expired_sync() || self.is_invalidated
         }
 
         pub fn clear_invalidated(&mut self) {
@@ -479,6 +494,7 @@ mod imp {
         }
 
         fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+            self.flush_expired_sync();
             let clamped_start = start_row.min(self.rows);
             let clamped_end = end_row.min(self.rows);
             if clamped_start >= clamped_end {
@@ -538,6 +554,7 @@ mod imp {
         }
 
         fn get_cursor(&self) -> CursorPos {
+            self.flush_expired_sync();
             let term = self.term.read();
             let cursor = term.grid().cursor.point;
             CursorPos {
@@ -577,21 +594,12 @@ mod imp {
         fn get_damage(&self) -> DamageRegion {
             // Also check DEC 2026 sync expiry on redraw poll even when no further
             // PTY input arrives so an unclosed ?2026h never freezes the final screen.
-            {
-                let mut parser = self.parser.lock();
-                if parser
-                    .sync_timeout()
-                    .sync_timeout()
-                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                {
-                    let mut term = self.term.write();
-                    parser.stop_sync(&mut *term);
-                    return DamageRegion {
-                        start_row: 0,
-                        end_row: self.rows,
-                        is_full_redraw: true,
-                    };
-                }
+            if self.flush_expired_sync() {
+                return DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
             }
             if self.is_invalidated {
                 self.damage.clone()

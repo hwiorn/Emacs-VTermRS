@@ -3212,6 +3212,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
            (cursor-col (or (cdr (assoc 'cc frame)) (cdr (assoc 'cursor_col frame))))
            (cursor-visible (or (cdr (assoc 'cv frame)) (cdr (assoc 'cursor_visible frame))))
            (title (or (cdr (assoc 't frame)) (cdr (assoc 'title frame))))
+           (directory (or (cdr (assoc 'd frame)) (cdr (assoc 'directory frame))))
            (num-rows (or (cdr (assoc 'nr frame)) (cdr (assoc 'num_rows frame))))
            (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
            (is-full-frame (cdr (assoc 'full frame)))
@@ -3219,6 +3220,8 @@ for replay on exit while still applying non-buffer-mutating metadata."
            (visible-p (and cursor-visible (not (eq cursor-visible :json-false)))))
       (when title
         (vtermrs--handle-window-title-changed title))
+      (when (and directory (stringp directory) (> (length directory) 0))
+        (vtermrs--handle-directory-changed directory))
       (when has-cv
         (vtermrs--handle-cursor-visibility visible-p))
       (if vtermrs-copy-mode
@@ -4023,17 +4026,28 @@ This bypasses server detection and always uses the Rust module directly."
     (switch-to-buffer buf)
     (let* ((width (window-body-width))
            (height (window-body-height))
-           (is-windows (eq system-type 'windows-nt))
+           (is-remote (file-remote-p default-directory))
+           ;; When running over TRAMP on a Unix remote host from Windows Emacs,
+           ;; do not treat the remote target as Windows (avoid cmd.exe + pipe).
+           (is-windows (and (not is-remote) (eq system-type 'windows-nt)))
+           (effective-shell
+            (if (and is-remote
+                     (stringp shell)
+                     (string-match-p
+                      "\\(?:\\`[A-Za-z]:[/\\\\]\\|\\(?:cmd\\|powershell\\|pwsh\\)\\.exe\\'\\)"
+                      shell))
+                "/bin/sh"
+              shell))
            ;; stty options: sane sets reasonable defaults including onlcr
            ;; (translate LF to CR-LF on output), which is essential for
            ;; proper newline handling in the terminal.
            ;; iutf8 is for UTF-8 input handling (not available on BSD).
-           (stty-iutf8 (if (eq system-type 'berkeley-unix) "" "iutf8"))
+           (stty-iutf8 (if (and (not is-remote) (eq system-type 'berkeley-unix)) "" "iutf8"))
            (shell-command (unless is-windows
                             (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
-                                    stty-iutf8 height width (shell-quote-argument shell))))
+                                    stty-iutf8 height width (shell-quote-argument effective-shell))))
            (proc-command (if is-windows
-                             (list shell)
+                             (list effective-shell)
                            (list "/bin/sh" "-c" shell-command)))
            (conn-type (if is-windows 'pipe 'pty)))
       (message "vtermrs: Creating terminal %dx%d (Direct mode)" width height)
@@ -4217,7 +4231,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
           ('terminal-reply
            (vtermrs--handle-terminal-reply (nth 1 event)))
           ('directory-changed
-           (vtermrs--handle-directory-changed (nth 1 event)))
+           (vtermrs--handle-directory-changed (nth 1 event) t))
           ('title-changed
            (vtermrs--handle-title-changed (nth 1 event)))
           ('badge-changed
@@ -4525,10 +4539,12 @@ Falls back cleanly to `message' on macOS, headless, or non-D-Bus Emacs."
            (message "vtermrs notification: %s - %s" safe-title safe-body)))
       (message "vtermrs notification: %s - %s" safe-title safe-body))))
 
-(defun vtermrs--handle-directory-changed (dir)
+(defun vtermrs--handle-directory-changed (dir &optional already-decoded)
   "Handle OSC 7 directory change to DIR.
-Avoids double URL-decoding literal `%' directories when DIR already exists,
-decodes UTF-8 percent-encoded paths if needed, and preserves any active
+When ALREADY-DECODED is non-nil (e.g. from Rust OscInterceptor), skips
+re-decoding `%XX' escapes so literal `%20' directory names are preserved.
+Otherwise avoids double URL-decoding literal `%' directories when DIR already
+exists, decodes UTF-8 percent-encoded paths if needed, and preserves any active
 TRAMP remote prefix on `default-directory'."
   (when (and (stringp dir) (not (string-empty-p dir)))
     (let* ((remote (file-remote-p default-directory))
@@ -4538,9 +4554,11 @@ TRAMP remote prefix on `default-directory'."
                   (concat remote p)
                 p)))
            (direct (funcall apply-remote (file-name-as-directory dir)))
-           (has-hex-escape (string-match-p "%[0-9a-fA-F][0-9a-fA-F]" dir))
+           (has-hex-escape (and (not already-decoded)
+                                (string-match-p "%[0-9a-fA-F][0-9a-fA-F]" dir)))
            (normalized
             (cond
+             (already-decoded direct)
              (remote
               (if has-hex-escape
                   (funcall apply-remote

@@ -98,6 +98,21 @@ pub enum BinaryTermEvent {
     TitleChanged(String),
     DirectoryChanged(String),
     ClipboardSet(String),
+    MouseModeChanged {
+        mode: u16,
+        enabled: bool,
+    },
+    ProgramStatus {
+        state: String,
+        kind: Option<String>,
+        progress: Option<u8>,
+        id: Option<String>,
+        app: Option<String>,
+        title: Option<String>,
+        msg: Option<String>,
+    },
+    FocusEventsChanged(bool),
+    BracketedPasteChanged(bool),
 }
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Debug, Clone)]

@@ -189,14 +189,26 @@ impl ImageSource {
                 ));
             }
 
+            // Align mmap offset down to OS page boundary (POSIX mmap requires
+            // offset to be a multiple of _SC_PAGESIZE or fails with EINVAL).
+            let page_size_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page_size = if page_size_raw > 0 {
+                page_size_raw as u64
+            } else {
+                4096
+            };
+            let aligned_offset = offset - (offset % page_size);
+            let delta = (offset - aligned_offset) as usize;
+            let map_len = (read_size as usize).saturating_add(delta);
+
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
-                    read_size as usize,
+                    map_len,
                     libc::PROT_READ,
                     libc::MAP_SHARED,
                     fd,
-                    offset as libc::off_t,
+                    aligned_offset as libc::off_t,
                 )
             };
 
@@ -204,11 +216,11 @@ impl ImageSource {
                 return Err(io::Error::last_os_error());
             }
 
-            let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, read_size as usize) }
-                .to_vec();
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, map_len) };
+            let data = slice[delta..delta + read_size as usize].to_vec();
 
             unsafe {
-                libc::munmap(ptr, read_size as usize);
+                libc::munmap(ptr, map_len);
             }
 
             Ok(data)

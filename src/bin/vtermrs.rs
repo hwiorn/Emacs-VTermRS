@@ -699,6 +699,7 @@ struct Session {
     pty_reply_tx: Option<Sender<PtyWriteItem>>,
     pty_query_reply_tx: Option<Sender<Vec<u8>>>,
     palette: parking_lot::Mutex<[Option<(u8, u8, u8)>; 256]>,
+    current_directory: parking_lot::Mutex<Option<String>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
@@ -1123,6 +1124,7 @@ impl Session {
                 pty_reply_tx: Some(pty_reply_tx),
                 pty_query_reply_tx: Some(pty_query_reply_tx),
                 palette: parking_lot::Mutex::new([None; 256]),
+                current_directory: parking_lot::Mutex::new(None),
                 child: Some(child),
                 child_killer,
                 rows,
@@ -1301,6 +1303,9 @@ impl Session {
                             self.palette.lock()[*idx as usize] =
                                 color.as_ref().map(|c| (c.r, c.g, c.b));
                         }
+                    }
+                    TermEvent::DirectoryChanged(path) => {
+                        *self.current_directory.lock() = Some(path.clone());
                     }
                     TermEvent::ColorQuery(target) => {
                         use emacs_vtermrs::osc_interceptor::ColorTarget;
@@ -1514,7 +1519,11 @@ impl Session {
             cursor_col: cursor.col,
             cursor_visible,
             title: backend.get_title(),
-            directory: backend.get_directory(),
+            directory: self
+                .current_directory
+                .lock()
+                .clone()
+                .or_else(|| backend.get_directory()),
             num_rows: self.rows,
             num_cols: self.cols,
             is_full_frame: force_full,
@@ -1582,6 +1591,27 @@ impl Session {
                 }
                 TermEvent::ClipboardSet { data, .. } => {
                     Some(BinaryTermEvent::ClipboardSet(data.clone()))
+                }
+                TermEvent::MouseModeChanged { mode, enabled } => {
+                    Some(BinaryTermEvent::MouseModeChanged {
+                        mode: *mode,
+                        enabled: *enabled,
+                    })
+                }
+                TermEvent::ProgramStatus(st) => Some(BinaryTermEvent::ProgramStatus {
+                    state: st.state.as_str().to_string(),
+                    kind: st.kind.map(|k| k.as_str().to_string()),
+                    progress: st.progress,
+                    id: st.id.clone(),
+                    app: st.app.clone(),
+                    title: st.title.clone(),
+                    msg: st.msg.clone(),
+                }),
+                TermEvent::FocusEventsChanged(enabled) => {
+                    Some(BinaryTermEvent::FocusEventsChanged(*enabled))
+                }
+                TermEvent::BracketedPasteChanged(enabled) => {
+                    Some(BinaryTermEvent::BracketedPasteChanged(*enabled))
                 }
                 _ => None,
             })
@@ -1675,7 +1705,11 @@ impl Session {
             cursor_col: cursor.col,
             cursor_visible,
             title: backend.get_title(),
-            directory: backend.get_directory(),
+            directory: self
+                .current_directory
+                .lock()
+                .clone()
+                .or_else(|| backend.get_directory()),
             num_rows: self.rows,
             num_cols: self.cols,
             is_full_frame: force_full,
@@ -2749,8 +2783,14 @@ impl Server {
                                     !session.attached_clients.iter().any(|c| c.mode == client_mode);
                                 match client_mode {
                                     ClientMode::FrameBinary => {
-                                        let snap =
-                                            session.interceptor.lock().snapshot_protocol_events();
+                                        let mut snap = session
+                                            .interceptor
+                                            .lock()
+                                            .snapshot_full_protocol_events();
+                                        if let Some(dir) = session.current_directory.lock().clone()
+                                        {
+                                            snap.push(TermEvent::DirectoryChanged(dir));
+                                        }
                                         let bev = Session::map_binary_events(&snap);
                                         let bf = if is_first {
                                             session.get_binary_frame_with_events(true, bev)
@@ -2760,8 +2800,14 @@ impl Server {
                                         (None, Some(bf))
                                     }
                                     ClientMode::Frame => {
-                                        let snap =
-                                            session.interceptor.lock().snapshot_protocol_events();
+                                        let mut snap = session
+                                            .interceptor
+                                            .lock()
+                                            .snapshot_full_protocol_events();
+                                        if let Some(dir) = session.current_directory.lock().clone()
+                                        {
+                                            snap.push(TermEvent::DirectoryChanged(dir));
+                                        }
                                         let f = if is_first {
                                             session.get_frame(true)
                                         } else {

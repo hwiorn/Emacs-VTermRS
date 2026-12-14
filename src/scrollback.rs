@@ -81,8 +81,8 @@ impl ScrollbackLine {
                     out.chars[j] = cell.chars[j] as u32;
                 }
                 out.width = cell.width as std::os::raw::c_char;
-                out.fg = color_to_vterm(&cell.fg);
-                out.bg = color_to_vterm(&cell.bg);
+                out.fg = color_to_vterm(&cell.fg, false);
+                out.bg = color_to_vterm(&cell.bg, true);
                 out.attrs = attrs_to_vterm(&cell.attrs);
             }
 
@@ -183,10 +183,12 @@ pub(crate) fn convert_vterm_attrs(
 }
 
 #[cfg(feature = "backend-libvterm")]
-fn color_to_vterm(c: &Color) -> crate::backend::vterm_ffi::VTermColor {
+fn color_to_vterm(c: &Color, is_bg: bool) -> crate::backend::vterm_ffi::VTermColor {
     use crate::backend::vterm_ffi::{VTermColor, VTermColorIndexed, VTermColorRgb};
     match c {
-        Color::Default => VTermColor { type_: 0x02 },
+        Color::Default => VTermColor {
+            type_: if is_bg { 0x04 } else { 0x02 },
+        },
         Color::Indexed(i) => VTermColor {
             indexed: VTermColorIndexed {
                 type_: 0x01,
@@ -222,6 +224,9 @@ fn attrs_to_vterm(a: &CellAttrs) -> crate::backend::vterm_ffi::VTermScreenCellAt
     }
     if a.contains(CellAttrs::REVERSE) {
         bits |= 1 << 5;
+    }
+    if a.contains(CellAttrs::CONCEAL) {
+        bits |= 1 << 6;
     }
     if a.contains(CellAttrs::STRIKE) {
         bits |= 1 << 7;

@@ -479,13 +479,19 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
 Preserves live local process sessions running in this Emacs instance across
 forced reloads so their logs can never be misclassified as inactive (R14-H04).
 Handles corrupt or unreadable files gracefully without signaling."
-  (let ((live-local (make-hash-table :test 'equal)))
+  (let ((live-local (make-hash-table :test 'equal))
+        (unsaved-dirty (make-hash-table :test 'equal))
+        (prev-dirty-ids (copy-hash-table vtermrs-detached--dirty-ids))
+        (prev-ann-dirty-ids (copy-hash-table vtermrs-detached--annotation-dirty-ids)))
     (maphash (lambda (id session)
                (let ((proc (vtermrs-detached-session-process session)))
                  (when (and (eq (vtermrs-detached-session-backend session) 'local)
                             (processp proc)
                             (process-live-p proc))
-                   (puthash id session live-local))))
+                   (puthash id session live-local)))
+               (when (or (gethash id prev-dirty-ids)
+                         (gethash id prev-ann-dirty-ids))
+                 (puthash id session unsaved-dirty)))
              vtermrs-detached--sessions)
     (clrhash vtermrs-detached--sessions)
     (clrhash vtermrs-detached--dirty-ids)
@@ -506,8 +512,9 @@ Handles corrupt or unreadable files gracefully without signaling."
                         ;; Preserve live local session object & process handle,
                         ;; while refreshing any updated annotation from disk (R14-H04).
                         (progn
-                          (setf (vtermrs-detached-session-annotation live)
-                                (vtermrs-detached-session-annotation session))
+                          (unless (gethash sid prev-ann-dirty-ids)
+                            (setf (vtermrs-detached-session-annotation live)
+                                  (vtermrs-detached-session-annotation session)))
                           (puthash sid live vtermrs-detached--sessions)
                           (puthash sid t vtermrs-detached--loaded-ids))
                       ;; Local processes cannot survive their owning Emacs exiting,
@@ -533,7 +540,26 @@ Handles corrupt or unreadable files gracefully without signaling."
                (unless (gethash id vtermrs-detached--sessions)
                  (puthash id session vtermrs-detached--sessions)
                  (puthash id t vtermrs-detached--dirty-ids)))
-             live-local))
+             live-local)
+    ;; Re-overlay any unsaved dirty sessions/annotations (e.g. after a lock-contention
+    ;; save failure) and keep their dirty markers so the next save persists them.
+    (maphash (lambda (id session)
+               (if-let* ((disk-session (gethash id vtermrs-detached--sessions)))
+                   (progn
+                     (when (gethash id prev-dirty-ids)
+                       (puthash id session vtermrs-detached--sessions)
+                       (puthash id t vtermrs-detached--dirty-ids))
+                     (when (gethash id prev-ann-dirty-ids)
+                       (setf (vtermrs-detached-session-annotation
+                              (gethash id vtermrs-detached--sessions))
+                             (vtermrs-detached-session-annotation session))
+                       (puthash id t vtermrs-detached--annotation-dirty-ids)))
+                 (puthash id session vtermrs-detached--sessions)
+                 (when (gethash id prev-dirty-ids)
+                   (puthash id t vtermrs-detached--dirty-ids))
+                 (when (gethash id prev-ann-dirty-ids)
+                   (puthash id t vtermrs-detached--annotation-dirty-ids))))
+             unsaved-dirty))
   (setq vtermrs-detached--db-loaded t))
 
 (defun vtermrs-detached-initialize (&optional force)
