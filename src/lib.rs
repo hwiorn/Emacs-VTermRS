@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub mod backend;
 pub mod event;
 pub mod frame_protocol;
-mod image_storage;
+pub mod image_storage;
 mod io;
 pub mod osc_interceptor;
 mod renderer;

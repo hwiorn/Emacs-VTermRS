@@ -688,7 +688,7 @@ impl Session {
         backend_type: BackendType,
         command: Option<String>,
         log_file: Option<String>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Box<dyn Read + Send>)> {
         // Cap dimensions so worst-case full JSON frame stays well within the
         // Elisp client's 32 MiB receive limit (R12-H05).
         let rows = rows.clamp(1, 200);
@@ -750,12 +750,9 @@ impl Session {
             cmd.env(key, value);
         }
 
-        let child = pty_pair
-            .slave
-            .spawn_command(cmd)
-            .context("Failed to spawn shell")?;
-        let child_killer = Some(child.clone_killer());
-
+        // Complete ALL fallible initialization (VT backend, PTY writer, PTY reader)
+        // BEFORE spawning the child process so a failure can never leak an untracked
+        // or unreaped child process (R16-H03).
         let event_channel = emacs_vtermrs::event::create_event_channel();
         let backend = create_backend(backend_type, rows, cols, Some(event_channel.sender()))?;
         let (pty_cmd_tx, _pty_cmd_rx) = bounded::<PtyCommand>(256);
@@ -764,9 +761,19 @@ impl Session {
             .master
             .take_writer()
             .context("Failed to get PTY writer")?;
+        let pty_reader = pty_pair
+            .master
+            .try_clone_reader()
+            .context("Failed to clone PTY reader")?;
 
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
+
+        let child = pty_pair
+            .slave
+            .spawn_command(cmd)
+            .context("Failed to spawn shell")?;
+        let child_killer = Some(child.clone_killer());
 
         let pty_writer_arc = Arc::new(parking_lot::Mutex::new(pty_writer));
         // Dedicated non-blocking reply queue so PTY reader never stalls on a blocked PTY write (H-01)
@@ -783,43 +790,46 @@ impl Session {
                 }
             });
 
-        Ok(Self {
-            id,
-            name,
-            shell,
-            cwd: effective_cwd,
-            created: chrono::Utc::now(),
-            last_attached: None,
-            command,
-            log_file: log_path,
-            log_writer,
-            exit_code: None,
-            ended_at: None,
-            pty_master: Some(Arc::new(Mutex::new(pty_pair.master))),
-            pty_writer: Some(pty_writer_arc),
-            pty_reply_tx: Some(pty_reply_tx),
-            child: Some(child),
-            child_killer,
-            rows,
-            cols,
-            attached_clients: Vec::new(),
-            backend: Some(Arc::new(parking_lot::RwLock::new(backend))),
-            interceptor: Arc::new(parking_lot::Mutex::new(interceptor)),
-            event_channel: Some(event_channel),
-            final_frame: None,
-            final_binary_frame: None,
-            scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
-            pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            row_hashes: Arc::new(RowHashCache::new(rows as usize)),
-            binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
-            pty_cmd_tx,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            reaping: Arc::new(AtomicBool::new(false)),
-            output_finished: false,
-            sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
-            frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
-            backend_type,
-        })
+        Ok((
+            Self {
+                id,
+                name,
+                shell,
+                cwd: effective_cwd,
+                created: chrono::Utc::now(),
+                last_attached: None,
+                command,
+                log_file: log_path,
+                log_writer,
+                exit_code: None,
+                ended_at: None,
+                pty_master: Some(Arc::new(Mutex::new(pty_pair.master))),
+                pty_writer: Some(pty_writer_arc),
+                pty_reply_tx: Some(pty_reply_tx),
+                child: Some(child),
+                child_killer,
+                rows,
+                cols,
+                attached_clients: Vec::new(),
+                backend: Some(Arc::new(parking_lot::RwLock::new(backend))),
+                interceptor: Arc::new(parking_lot::Mutex::new(interceptor)),
+                event_channel: Some(event_channel),
+                final_frame: None,
+                final_binary_frame: None,
+                scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
+                pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                row_hashes: Arc::new(RowHashCache::new(rows as usize)),
+                binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
+                pty_cmd_tx,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                reaping: Arc::new(AtomicBool::new(false)),
+                output_finished: false,
+                sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
+                frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
+                backend_type,
+            },
+            pty_reader,
+        ))
     }
 
     fn poll_exit_status(&mut self, wait_briefly: bool) -> Option<i32> {
@@ -1011,6 +1021,27 @@ impl Session {
                         | TermEvent::BracketedPasteChanged(_)
                 );
                 if !keep {
+                    // Clean up server-owned image TempFiles when discarding unforwarded
+                    // image events so disk space cannot leak (R16-H02).
+                    match &ev {
+                        TermEvent::InlineImage(img) => {
+                            if let Some(emacs_vtermrs::image_storage::ImageSource::TempFile(
+                                ref path,
+                            )) = img.source
+                            {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                        TermEvent::KittyImage(img) => {
+                            if let Some(emacs_vtermrs::image_storage::ImageSource::TempFile(
+                                ref path,
+                            )) = img.source
+                            {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 // Coalesce older stateful events of the same kind so stateful
@@ -2478,7 +2509,7 @@ impl Server {
                 };
 
                 let session_id = self.generate_id();
-                let session = Session::new(
+                let (session, pty_reader) = Session::new(
                     session_id.clone(),
                     name,
                     shell,
@@ -2492,15 +2523,6 @@ impl Server {
                     log_file,
                 )?;
 
-                // Acquire pty_reader BEFORE publishing session in self.sessions (H-04)
-                let pty_reader = session
-                    .pty_master
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("PTY master missing on new session"))?
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .try_clone_reader()
-                    .context("Failed to clone PTY reader")?;
                 let shutdown_flag = Arc::clone(&session.shutdown);
                 let log_writer = session.log_writer.clone();
                 let reaping_flag = Arc::clone(&session.reaping);
@@ -2621,6 +2643,17 @@ impl Server {
             ClientMessage::Kill { session_id } => {
                 let actual_id = self.find_session_id(&session_id);
                 let id_to_remove = actual_id.unwrap_or(session_id.clone());
+
+                // Serialize session removal + SessionExit notification under
+                // frame_publish_lock so an in-flight PTY reader broadcast can never
+                // deliver a stale frame after Kill/SessionExit (R16-H01).
+                let pub_lock_opt = {
+                    let sessions = self.sessions.read();
+                    sessions
+                        .get(&id_to_remove)
+                        .map(|s| Arc::clone(&s.frame_publish_lock))
+                };
+                let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
 
                 let removed = {
                     let mut sessions = self.sessions.write();
@@ -3838,7 +3871,7 @@ mod tests {
             std::env::temp_dir().join("vtermrs-unused-test.sock"),
             BackendType::default(),
         );
-        let session = Session::new(
+        let (session, _pty_reader) = Session::new(
             "detached-1".to_string(),
             Some("build".to_string()),
             "/bin/sh".to_string(),
