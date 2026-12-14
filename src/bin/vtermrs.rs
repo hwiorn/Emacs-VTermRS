@@ -2447,6 +2447,7 @@ impl Server {
             if let Some(mut child) = child_opt {
                 let waiter_sessions = Arc::clone(&win_waiter_sessions);
                 let waiter_session_id = win_waiter_session_id.clone();
+                let waiter_shutdown = Arc::clone(&shutdown_flag);
                 if let Err(e) = thread::Builder::new()
                     .name("vtermrs-win-child-waiter".to_string())
                     .spawn(move || {
@@ -2466,6 +2467,9 @@ impl Server {
                                 .and_then(|s| s.pty_master.take())
                         };
                         drop(master_to_drop);
+                        // Set shutdown only AFTER ClosePseudoConsole finishes so pty_reader
+                        // always drains the output pipe during ClosePseudoConsole (R34-H01).
+                        waiter_shutdown.store(true, Ordering::Release);
                     })
                 {
                     eprintln!(
@@ -3049,11 +3053,17 @@ impl Server {
                     drop(_publish_guard);
                     // On Windows ConPTY, close pty_master BEFORE setting shutdown=true so
                     // pty_reader continues draining the output pipe until ClosePseudoConsole
-                    // finishes and delivers clean EOF (R33-H01).
+                    // finishes and delivers clean EOF. If the waiter thread already took
+                    // pty_master, leave shutdown=false so the waiter sets it only AFTER its
+                    // ClosePseudoConsole returns (R33-H01, R34-H01).
                     #[cfg(windows)]
                     {
-                        drop(session.pty_master.take());
-                        session.shutdown.store(true, Ordering::Release);
+                        let master_opt = session.pty_master.take();
+                        let owned_master = master_opt.is_some();
+                        drop(master_opt);
+                        if owned_master {
+                            session.shutdown.store(true, Ordering::Release);
+                        }
                     }
                     session.release_finished_resources();
                     eprintln!("[vtermrs] Killed session: {}", id_to_remove);
