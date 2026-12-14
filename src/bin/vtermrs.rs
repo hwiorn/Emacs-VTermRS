@@ -249,6 +249,8 @@ enum ClientMessage {
     Input {
         session_id: String,
         data: Vec<u8>,
+        #[serde(default)]
+        seq: Option<u64>,
     },
     Resize {
         session_id: String,
@@ -575,8 +577,21 @@ enum ServerMessage {
         code: String,
         message: String,
     },
+    InputAck {
+        #[serde(default)]
+        seq: Option<u64>,
+    },
+    InputRejected {
+        code: String,
+        message: String,
+        #[serde(default)]
+        seq: Option<u64>,
+    },
     Ok,
     Pong,
+    /// Internal sentinel: response will be sent asynchronously by the PTY writer thread.
+    #[serde(skip)]
+    Deferred,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -657,6 +672,12 @@ impl RowHashCache {
     }
 }
 
+struct PtyWriteItem {
+    data: Vec<u8>,
+    ack_writer: Option<Arc<Mutex<IpcStream>>>,
+    seq: Option<u64>,
+}
+
 struct Session {
     id: String,
     name: Option<String>,
@@ -671,7 +692,7 @@ struct Session {
     ended_at: Option<chrono::DateTime<chrono::Utc>>,
     pty_master: Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>,
     pty_writer: Option<Arc<parking_lot::Mutex<Box<dyn Write + Send>>>>,
-    pty_reply_tx: Option<Sender<Vec<u8>>>,
+    pty_reply_tx: Option<Sender<PtyWriteItem>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
@@ -866,8 +887,10 @@ impl Session {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let pty_writer_arc = Arc::new(parking_lot::Mutex::new(pty_writer));
         // Dedicated bounded PTY writer thread so neither PTY replies nor client Input
-        // can ever block the client handler thread (H-01, R24-H02, R25-H01).
-        let (pty_reply_tx, pty_reply_rx) = bounded::<Vec<u8>>(256);
+        // can ever block the client handler thread (H-01, R24-H02, R25-H01, R26-H01).
+        // Client Input acknowledgements are sent ONLY after the bytes are actually
+        // written to the PTY master so CLI input credits reflect true PTY progress.
+        let (pty_reply_tx, pty_reply_rx) = bounded::<PtyWriteItem>(256);
         let writer_shutdown = Arc::clone(&shutdown_flag);
         #[cfg(unix)]
         {
@@ -879,11 +902,25 @@ impl Session {
                     use std::os::unix::io::AsRawFd;
                     let write_fd = write_file.as_raw_fd();
                     let wake_fd = _wake_rx.as_raw_fd();
-                    while let Ok(bytes) = pty_reply_rx.recv() {
+                    let notify_closed = |item: PtyWriteItem| {
+                        if let Some(w) = item.ack_writer {
+                            let _ = send_message(
+                                &w,
+                                &ServerMessage::InputRejected {
+                                    code: "IO_ERROR".to_string(),
+                                    message: "PTY writer closed".to_string(),
+                                    seq: item.seq,
+                                },
+                            );
+                        }
+                    };
+                    while let Ok(item) = pty_reply_rx.recv() {
                         let mut offset = 0usize;
-                        while offset < bytes.len() {
+                        let mut write_ok = true;
+                        while offset < item.data.len() {
                             if writer_shutdown.load(Ordering::Acquire) {
-                                return;
+                                write_ok = false;
+                                break;
                             }
                             let mut pfds = [
                                 libc::pollfd {
@@ -904,10 +941,12 @@ impl Session {
                                 {
                                     continue;
                                 }
-                                return;
+                                write_ok = false;
+                                break;
                             }
                             if writer_shutdown.load(Ordering::Acquire) || pfds[1].revents != 0 {
-                                return;
+                                write_ok = false;
+                                break;
                             }
                             if rc == 0 || (pfds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0 {
                                 continue;
@@ -915,10 +954,14 @@ impl Session {
                             if pfds[0].revents & (libc::POLLERR | libc::POLLHUP) != 0
                                 && (pfds[0].revents & libc::POLLOUT) == 0
                             {
-                                return;
+                                write_ok = false;
+                                break;
                             }
-                            match write_file.write(&bytes[offset..]) {
-                                Ok(0) => return,
+                            match write_file.write(&item.data[offset..]) {
+                                Ok(0) => {
+                                    write_ok = false;
+                                    break;
+                                }
                                 Ok(n) => offset += n,
                                 Err(e)
                                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -926,8 +969,22 @@ impl Session {
                                 {
                                     continue;
                                 }
-                                Err(_) => return,
+                                Err(_) => {
+                                    write_ok = false;
+                                    break;
+                                }
                             }
+                        }
+                        if write_ok {
+                            if let Some(w) = item.ack_writer {
+                                let _ = send_message(&w, &ServerMessage::InputAck { seq: item.seq });
+                            }
+                        } else {
+                            notify_closed(item);
+                            for pending in pty_reply_rx.try_iter() {
+                                notify_closed(pending);
+                            }
+                            return;
                         }
                     }
                 });
@@ -938,12 +995,39 @@ impl Session {
             let _ = thread::Builder::new()
                 .name("vtermrs-pty-writer".to_string())
                 .spawn(move || {
-                    while let Ok(bytes) = pty_reply_rx.recv() {
+                    let notify_closed = |item: PtyWriteItem| {
+                        if let Some(w) = item.ack_writer {
+                            let _ = send_message(
+                                &w,
+                                &ServerMessage::InputRejected {
+                                    code: "IO_ERROR".to_string(),
+                                    message: "PTY writer closed".to_string(),
+                                    seq: item.seq,
+                                },
+                            );
+                        }
+                    };
+                    while let Ok(item) = pty_reply_rx.recv() {
                         if writer_shutdown.load(Ordering::Acquire) {
+                            notify_closed(item);
+                            for pending in pty_reply_rx.try_iter() {
+                                notify_closed(pending);
+                            }
                             return;
                         }
-                        let mut w = pty_writer_bg.lock();
-                        if w.write_all(&bytes).is_err() || w.flush().is_err() {
+                        let write_ok = {
+                            let mut w = pty_writer_bg.lock();
+                            w.write_all(&item.data).is_ok() && w.flush().is_ok()
+                        };
+                        if write_ok {
+                            if let Some(w) = item.ack_writer {
+                                let _ = send_message(&w, &ServerMessage::InputAck { seq: item.seq });
+                            }
+                        } else {
+                            notify_closed(item);
+                            for pending in pty_reply_rx.try_iter() {
+                                notify_closed(pending);
+                            }
                             return;
                         }
                     }
@@ -2117,7 +2201,11 @@ impl Server {
                         drop(_publish_guard);
                         if let Some(reply_tx) = pty_reply_tx_opt {
                             if !replies.is_empty() {
-                                let _ = reply_tx.try_send(replies);
+                                let _ = reply_tx.try_send(PtyWriteItem {
+                                    data: replies,
+                                    ack_writer: None,
+                                    seq: None,
+                                });
                             }
                         }
                     }
@@ -2408,6 +2496,9 @@ impl Server {
                             continue;
                         }
                     };
+                    if matches!(response, ServerMessage::Deferred) {
+                        continue;
+                    }
                     if let ServerMessage::Attached { ref session_id, .. } = response {
                         // Serialize `Attached -> Initial Snapshot -> Client Registration` under
                         // frame_publish_lock so live frames/output can never precede Attached
@@ -2895,13 +2986,18 @@ impl Server {
                     })
                 }
             }
-            ClientMessage::Input { session_id, data } => {
+            ClientMessage::Input {
+                session_id,
+                data,
+                seq,
+            } => {
                 let lookup_id = self
                     .find_session_id(&session_id)
                     .unwrap_or_else(|| session_id.clone());
                 // Enqueue PTY input onto the session's bounded dedicated writer thread
                 // so a stalled child never blocks the client handler thread from
-                // processing subsequent Kill/Detach/Resize messages (R24-H02).
+                // processing subsequent Kill/Detach/Resize messages (R24-H02), and defer
+                // acknowledgement until the PTY writer finishes writing the bytes (R26-H01).
                 let tx_opt = {
                     let sessions = self.sessions.read();
                     sessions
@@ -2909,23 +3005,32 @@ impl Server {
                         .and_then(|session| session.pty_reply_tx.clone())
                 };
                 if let Some(tx) = tx_opt {
-                    match tx.try_send(data) {
-                        Ok(()) => Ok(ServerMessage::Ok),
-                        Err(crossbeam_channel::TrySendError::Full(_)) => Ok(ServerMessage::Error {
-                            code: "PTY_BUSY".to_string(),
-                            message: "PTY input queue is full".to_string(),
-                        }),
+                    match tx.try_send(PtyWriteItem {
+                        data,
+                        ack_writer: Some(Arc::clone(writer)),
+                        seq,
+                    }) {
+                        Ok(()) => Ok(ServerMessage::Deferred),
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            Ok(ServerMessage::InputRejected {
+                                code: "PTY_BUSY".to_string(),
+                                message: "PTY input queue is full".to_string(),
+                                seq,
+                            })
+                        }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                            Ok(ServerMessage::Error {
+                            Ok(ServerMessage::InputRejected {
                                 code: "IO_ERROR".to_string(),
                                 message: "PTY writer closed".to_string(),
+                                seq,
                             })
                         }
                     }
                 } else {
-                    Ok(ServerMessage::Error {
+                    Ok(ServerMessage::InputRejected {
                         code: "SESSION_NOT_FOUND".to_string(),
                         message: format!("Session {} does not exist", session_id),
+                        seq,
                     })
                 }
             }
@@ -3683,10 +3788,86 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     result
 }
 
+const MAX_CLI_IN_FLIGHT_INPUTS: usize = 64;
+
+struct CliInputTracker {
+    next_seq: u64,
+    in_flight: std::collections::BTreeMap<u64, Vec<u8>>,
+    retry_queue: std::collections::VecDeque<Vec<u8>>,
+    retry_after: Option<std::time::Instant>,
+}
+
+impl CliInputTracker {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            in_flight: std::collections::BTreeMap::new(),
+            retry_queue: std::collections::VecDeque::new(),
+            retry_after: None,
+        }
+    }
+
+    fn register_sent(&mut self, data: Vec<u8>) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.in_flight.insert(seq, data);
+        seq
+    }
+
+    fn has_credit(&self) -> bool {
+        self.in_flight.len() < MAX_CLI_IN_FLIGHT_INPUTS
+    }
+
+    fn take_ready_retry(&mut self) -> Option<Vec<u8>> {
+        if !self.has_credit() || self.retry_queue.is_empty() {
+            return None;
+        }
+        if let Some(deadline) = self.retry_after {
+            if std::time::Instant::now() < deadline {
+                return None;
+            }
+        }
+        self.retry_after = None;
+        self.retry_queue.pop_front()
+    }
+
+    fn on_input_ack(&mut self, seq: Option<u64>) {
+        if let Some(s) = seq {
+            self.in_flight.remove(&s);
+        } else if let Some(first_key) = self.in_flight.keys().next().copied() {
+            self.in_flight.remove(&first_key);
+        }
+    }
+
+    fn on_input_rejected(&mut self, code: &str, message: &str, seq: Option<u64>) {
+        let rejected_chunk = if let Some(s) = seq {
+            self.in_flight.remove(&s)
+        } else if let Some(first_key) = self.in_flight.keys().next().copied() {
+            self.in_flight.remove(&first_key)
+        } else {
+            None
+        };
+        if code == "PTY_BUSY" {
+            if let Some(chunk) = rejected_chunk {
+                // Requeue rejected chunk at front to preserve byte order and retry after short backoff (R26-H01).
+                self.retry_queue.push_front(chunk);
+                self.retry_after =
+                    Some(std::time::Instant::now() + Duration::from_millis(25));
+                return;
+            }
+        }
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(
+            format!("\r\n[vtermrs] Server error [{}]: {}\r\n", code, message).as_bytes(),
+        );
+        let _ = stderr.flush();
+    }
+}
+
 fn process_cli_server_bytes(
     bytes: &[u8],
     line_buf: &mut Vec<u8>,
-    in_flight_inputs: &mut usize,
+    tracker: &mut CliInputTracker,
 ) -> bool {
     for &byte in bytes {
         if byte == b'\n' {
@@ -3698,11 +3879,13 @@ fn process_cli_server_bytes(
                             let _ = stdout.write_all(&data);
                             let _ = stdout.flush();
                         }
-                        ServerMessage::Ok => {
-                            *in_flight_inputs = in_flight_inputs.saturating_sub(1);
+                        ServerMessage::InputAck { seq } => {
+                            tracker.on_input_ack(seq);
+                        }
+                        ServerMessage::InputRejected { code, message, seq } => {
+                            tracker.on_input_rejected(&code, &message, seq);
                         }
                         ServerMessage::Error { code, message } => {
-                            *in_flight_inputs = in_flight_inputs.saturating_sub(1);
                             let mut stderr = std::io::stderr();
                             let _ = stderr.write_all(
                                 format!("\r\n[vtermrs] Server error [{}]: {}\r\n", code, message)
@@ -3788,34 +3971,51 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let mut read_buf = [0u8; 8192];
     let mut line_buf = Vec::with_capacity(4096);
     let mut write_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-    let mut in_flight_inputs: usize = 0;
+    let mut input_tracker = CliInputTracker::new();
     let mut input_buf = [0u8; 1024];
     let mut escape_state = 0u8;
 
     setup_sigwinch_handler_simple(&session_id_owned);
 
     if !buffered_initial.is_empty()
-        && process_cli_server_bytes(&buffered_initial, &mut line_buf, &mut in_flight_inputs)
+        && process_cli_server_bytes(&buffered_initial, &mut line_buf, &mut input_tracker)
     {
         return Ok(());
     }
 
     // Bound non-blocking CLI write queue AND in-flight unacknowledged Input
     // messages (credit window 64 < server's 256-slot PTY queue) so stdin
-    // backpressure prevents PTY_BUSY drops and preserves input order (R14-H05, R25-H02).
+    // backpressure prevents PTY_BUSY drops and preserves input order (R14-H05, R25-H02, R26-H01).
     const MAX_CLI_WRITE_QUEUE_BYTES: usize = 256 * 1024;
-    const MAX_CLI_IN_FLIGHT_INPUTS: usize = 64;
     loop {
+        while write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES {
+            let Some(retry_data) = input_tracker.take_ready_retry() else {
+                break;
+            };
+            let seq = input_tracker.register_sent(retry_data.clone());
+            enqueue_cli_message(
+                &mut stream,
+                &mut write_queue,
+                &ClientMessage::Input {
+                    session_id: session_id_owned.clone(),
+                    data: retry_data,
+                    seq: Some(seq),
+                },
+            )?;
+        }
+
+        let can_read_stdin = write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES
+            && input_tracker.retry_queue.is_empty()
+            && input_tracker.has_credit();
+        let poll_timeout_ms = if !input_tracker.retry_queue.is_empty() {
+            25
+        } else {
+            100
+        };
         let mut poll_fds = [
             libc::pollfd {
                 fd: stdin_fd,
-                events: if write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES
-                    && in_flight_inputs < MAX_CLI_IN_FLIGHT_INPUTS
-                {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                events: if can_read_stdin { libc::POLLIN } else { 0 },
                 revents: 0,
             },
             libc::pollfd {
@@ -3830,7 +4030,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             },
         ];
 
-        let poll_result = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 100) };
+        let poll_result = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, poll_timeout_ms) };
 
         if poll_result < 0 {
             let err = std::io::Error::last_os_error();
@@ -3862,7 +4062,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             match stream.read(&mut read_buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf, &mut in_flight_inputs)
+                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf, &mut input_tracker)
                     {
                         return Ok(());
                     }
@@ -3923,15 +4123,17 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                     return Ok(());
                 }
 
+                let chunk = data.to_vec();
+                let seq = input_tracker.register_sent(chunk.clone());
                 enqueue_cli_message(
                     &mut stream,
                     &mut write_queue,
                     &ClientMessage::Input {
                         session_id: session_id_owned.clone(),
-                        data: data.to_vec(),
+                        data: chunk,
+                        seq: Some(seq),
                     },
                 )?;
-                in_flight_inputs = in_flight_inputs.saturating_add(1);
             } else if n == 0 {
                 break;
             }
@@ -3960,19 +4162,129 @@ extern "C" fn handle_sigwinch(_: i32) {
 }
 
 #[cfg(windows)]
+mod windows_console {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut c_void) -> i32;
+    }
+
+    pub fn stdin_handle() -> Option<Handle> {
+        let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if h.is_null() || (h as isize) == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(h)
+        }
+    }
+
+    pub fn cancel_stdin_io(handle_raw: usize) {
+        if handle_raw != 0 {
+            unsafe {
+                let _ = CancelIoEx(handle_raw as Handle, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// RAII guard that enables raw + Virtual Terminal input/output modes on Windows
+    /// console handles and restores the original modes on drop (R26-H03).
+    pub struct ConsoleModeGuard {
+        stdin_handle: Option<Handle>,
+        orig_in_mode: u32,
+        stdout_handle: Option<Handle>,
+        orig_out_mode: u32,
+    }
+
+    impl ConsoleModeGuard {
+        pub fn enter_raw_vt() -> Self {
+            let mut guard = Self {
+                stdin_handle: None,
+                orig_in_mode: 0,
+                stdout_handle: None,
+                orig_out_mode: 0,
+            };
+            unsafe {
+                let h_in = GetStdHandle(STD_INPUT_HANDLE);
+                if !h_in.is_null() && (h_in as isize) != INVALID_HANDLE_VALUE {
+                    let mut mode = 0u32;
+                    if GetConsoleMode(h_in, &mut mode) != 0 {
+                        let raw_mode = (mode
+                            & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+                            | ENABLE_VIRTUAL_TERMINAL_INPUT;
+                        if SetConsoleMode(h_in, raw_mode) != 0 {
+                            guard.stdin_handle = Some(h_in);
+                            guard.orig_in_mode = mode;
+                        }
+                    }
+                }
+                let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+                if !h_out.is_null() && (h_out as isize) != INVALID_HANDLE_VALUE {
+                    let mut mode = 0u32;
+                    if GetConsoleMode(h_out, &mut mode) != 0 {
+                        let vt_mode = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+                        if SetConsoleMode(h_out, vt_mode) != 0 {
+                            guard.stdout_handle = Some(h_out);
+                            guard.orig_out_mode = mode;
+                        }
+                    }
+                }
+            }
+            guard
+        }
+    }
+
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(h_in) = self.stdin_handle {
+                    let _ = SetConsoleMode(h_in, self.orig_in_mode);
+                }
+                if let Some(h_out) = self.stdout_handle {
+                    let _ = SetConsoleMode(h_out, self.orig_out_mode);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn interactive_session(client: Client, session_id: &str) -> Result<()> {
+    let _console_guard = windows_console::ConsoleModeGuard::enter_raw_vt();
     let buffered_initial = client.reader.buffer().to_vec();
     drop(client.reader);
     let mut read_stream = client.stream.try_clone()?;
-    let mut write_stream = client.stream;
+    let write_stream = Arc::new(Mutex::new(client.stream));
     let session_id_owned = session_id.to_string();
+    let running = Arc::new(AtomicBool::new(true));
+    let input_tracker = Arc::new(Mutex::new(CliInputTracker::new()));
+    let stdin_handle_raw = windows_console::stdin_handle()
+        .map(|h| h as usize)
+        .unwrap_or(0);
 
+    let running_reader = Arc::clone(&running);
+    let tracker_reader = Arc::clone(&input_tracker);
     let reader_handle = thread::spawn(move || {
         let mut line_buf = Vec::with_capacity(4096);
-        let mut in_flight = 0usize;
         if !buffered_initial.is_empty()
-            && process_cli_server_bytes(&buffered_initial, &mut line_buf, &mut in_flight)
+            && process_cli_server_bytes(&buffered_initial, &mut line_buf, &mut tracker_reader.lock())
         {
+            running_reader.store(false, Ordering::Release);
+            windows_console::cancel_stdin_io(stdin_handle_raw);
             return;
         }
         let mut read_buf = [0u8; 8192];
@@ -3980,7 +4292,113 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
             match read_stream.read(&mut read_buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if process_cli_server_bytes(&read_buf[..n], &mut line_buf, &mut in_flight) {
+                    if process_cli_server_bytes(
+                        &read_buf[..n],
+                        &mut line_buf,
+                        &mut tracker_reader.lock(),
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Wake and release any pending stdin read so the CLI exits immediately
+        // when the server sends SessionExit or closes the connection (R26-H02).
+        running_reader.store(false, Ordering::Release);
+        windows_console::cancel_stdin_io(stdin_handle_raw);
+    });
+
+    // Run blocking stdin reads on a background helper thread so `interactive_session`
+    // is driven by `reader_handle` and exits immediately on SessionExit even when
+    // stdin is a pipe or legacy console handle (R26-H02).
+    let running_stdin = Arc::clone(&running);
+    let tracker_stdin = Arc::clone(&input_tracker);
+    let write_stream_stdin = Arc::clone(&write_stream);
+    let _stdin_handle = thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut input_buf = [0u8; 1024];
+        let mut escape_state = 0u8;
+
+        let send_input_chunk = |chunk: Vec<u8>| -> bool {
+            let seq = tracker_stdin.lock().register_sent(chunk.clone());
+            let Ok(json) = serde_json::to_string(&ClientMessage::Input {
+                session_id: session_id_owned.clone(),
+                data: chunk,
+                seq: Some(seq),
+            }) else {
+                return false;
+            };
+            let mut ws = write_stream_stdin.lock();
+            ws.write_all(json.as_bytes()).is_ok()
+                && ws.write_all(b"\n").is_ok()
+                && ws.flush().is_ok()
+        };
+
+        while running_stdin.load(Ordering::Acquire) {
+            loop {
+                if !running_stdin.load(Ordering::Acquire) {
+                    return;
+                }
+                let next_retry = tracker_stdin.lock().take_ready_retry();
+                if let Some(chunk) = next_retry {
+                    if !send_input_chunk(chunk) {
+                        return;
+                    }
+                    continue;
+                }
+                let can_read = {
+                    let t = tracker_stdin.lock();
+                    t.retry_queue.is_empty() && t.has_credit()
+                };
+                if can_read {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            match stdin.read(&mut input_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !running_stdin.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let data = &input_buf[..n];
+                    let mut should_detach = false;
+                    for &byte in data {
+                        if escape_state == 1 {
+                            if byte == b'd' {
+                                should_detach = true;
+                                break;
+                            }
+                            escape_state = 0;
+                        } else if byte == 0x02 {
+                            escape_state = 1;
+                            continue;
+                        }
+                    }
+                    if should_detach {
+                        let mut stdout = std::io::stdout();
+                        let _ = stdout.write_all(
+                            format!(
+                                "\r\n[vtermrs] Detached from session {}.\r\n",
+                                session_id_owned
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stdout.flush();
+                        if let Ok(json) = serde_json::to_string(&ClientMessage::Detach {
+                            session_id: session_id_owned.clone(),
+                        }) {
+                            let mut ws = write_stream_stdin.lock();
+                            let _ = ws.write_all(json.as_bytes());
+                            let _ = ws.write_all(b"\n");
+                            let _ = ws.flush();
+                            let _ = ws.shutdown(std::net::Shutdown::Both);
+                        }
+                        running_stdin.store(false, Ordering::Release);
+                        break;
+                    }
+                    if !send_input_chunk(data.to_vec()) {
                         break;
                     }
                 }
@@ -3988,28 +4406,9 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         }
     });
 
-    let mut stdin = std::io::stdin();
-    let mut input_buf = [0u8; 1024];
-    loop {
-        match stdin.read(&mut input_buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let json = serde_json::to_string(&ClientMessage::Input {
-                    session_id: session_id_owned.clone(),
-                    data: input_buf[..n].to_vec(),
-                })?;
-                if write_stream.write_all(json.as_bytes()).is_err()
-                    || write_stream.write_all(b"\n").is_err()
-                    || write_stream.flush().is_err()
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    let _ = write_stream.shutdown(std::net::Shutdown::Both);
     let _ = reader_handle.join();
+    running.store(false, Ordering::Release);
+    let _ = write_stream.lock().shutdown(std::net::Shutdown::Both);
     Ok(())
 }
 
@@ -4375,5 +4774,35 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn test_cli_input_tracker_credits_and_pty_busy_retry() {
+        let mut tracker = CliInputTracker::new();
+        let s1 = tracker.register_sent(b"first".to_vec());
+        let s2 = tracker.register_sent(b"second".to_vec());
+        assert_eq!(tracker.in_flight.len(), 2);
+
+        // InputAck releases only the matching seq
+        tracker.on_input_ack(Some(s1));
+        assert_eq!(tracker.in_flight.len(), 1);
+        assert!(tracker.in_flight.contains_key(&s2));
+
+        // PTY_BUSY requeues the rejected chunk instead of dropping it
+        tracker.on_input_rejected("PTY_BUSY", "PTY input queue is full", Some(s2));
+        assert_eq!(tracker.in_flight.len(), 0);
+        assert_eq!(tracker.retry_queue.len(), 1);
+        // Immediately after rejection, backoff gates retry
+        assert!(tracker.take_ready_retry().is_none());
+        // Once backoff expires, exact bytes are returned for resend
+        tracker.retry_after = Some(std::time::Instant::now() - Duration::from_millis(1));
+        assert_eq!(tracker.take_ready_retry(), Some(b"second".to_vec()));
+        assert!(tracker.retry_queue.is_empty());
+
+        // Non-retryable error clears in-flight entry without requeueing
+        let s3 = tracker.register_sent(b"third".to_vec());
+        tracker.on_input_rejected("IO_ERROR", "PTY writer closed", Some(s3));
+        assert!(tracker.in_flight.is_empty());
+        assert!(tracker.retry_queue.is_empty());
     }
 }

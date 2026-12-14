@@ -224,7 +224,9 @@ Set to nil to disable completion notifications."
       (and (boundp 'vtermrs-shell) vtermrs-shell)
       shell-file-name
       (getenv "SHELL")
-      "/bin/sh"))
+      (if (eq system-type 'windows-nt)
+          (or (getenv "COMSPEC") "cmd.exe")
+        "/bin/sh")))
 
 (defun vtermrs-detached--host-for-directory (dir)
   "Return host name string for directory DIR."

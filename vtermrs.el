@@ -519,7 +519,14 @@ Downloads and installs the server if not found."
   "Rust-based terminal emulator."
   :group 'terminals)
 
-(defcustom vtermrs-shell (or (getenv "SHELL") "/bin/sh")
+(defun vtermrs--default-shell ()
+  "Return the default shell executable for the current operating system."
+  (or (getenv "SHELL")
+      (if (eq system-type 'windows-nt)
+          (or (getenv "COMSPEC") "cmd.exe")
+        "/bin/sh")))
+
+(defcustom vtermrs-shell (vtermrs--default-shell)
   "Shell to use for vtermrs."
   :type 'string
   :group 'vtermrs)
@@ -2383,7 +2390,7 @@ Returns a list of plists with session information."
 (defun vtermrs--server-create-session ()
   "Create a new session on vtermrs server with default settings.
 Returns the session ID on success, nil on failure."
-  (let* ((shell (or vtermrs-shell (getenv "SHELL") "/bin/sh"))
+  (let* ((shell (or vtermrs-shell (vtermrs--default-shell)))
          (cwd (or default-directory (expand-file-name "~")))
          (rows (max 24 (window-body-height)))
          (cols (max 80 (window-body-width))))
