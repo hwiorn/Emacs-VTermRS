@@ -3992,6 +3992,32 @@ impl CliInputTracker {
     }
 }
 
+/// Filter CLI stdin bytes for the `Ctrl+B d` detach sequence.
+/// Buffers a trailing `0x02` across reads so `Ctrl+B` is never leaked to the PTY
+/// before seeing whether the next byte is `b'd'`. Returns `(bytes_to_forward, should_detach)`.
+fn filter_detach_escape(data: &[u8], pending_ctrl_b: &mut bool) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(data.len() + usize::from(*pending_ctrl_b));
+    for &byte in data {
+        if *pending_ctrl_b {
+            *pending_ctrl_b = false;
+            if byte == b'd' {
+                return (out, true);
+            } else if byte == 0x02 {
+                out.push(0x02);
+                *pending_ctrl_b = true;
+            } else {
+                out.push(0x02);
+                out.push(byte);
+            }
+        } else if byte == 0x02 {
+            *pending_ctrl_b = true;
+        } else {
+            out.push(byte);
+        }
+    }
+    (out, false)
+}
+
 fn process_cli_server_bytes(
     bytes: &[u8],
     line_buf: &mut Vec<u8>,
@@ -4101,7 +4127,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let mut write_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
     let mut input_tracker = CliInputTracker::new();
     let mut input_buf = [0u8; 1024];
-    let mut escape_state = 0u8;
+    let mut pending_ctrl_b = false;
 
     setup_sigwinch_handler_simple(&session_id_owned);
 
@@ -4229,19 +4255,19 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
 
             if n > 0 {
                 let data = &input_buf[..n as usize];
-                let mut should_detach = false;
+                let (forward, should_detach) = filter_detach_escape(data, &mut pending_ctrl_b);
 
-                for &byte in data {
-                    if escape_state == 1 {
-                        if byte == b'd' {
-                            should_detach = true;
-                            break;
-                        }
-                        escape_state = 0;
-                    } else if byte == 0x02 {
-                        escape_state = 1;
-                        continue;
-                    }
+                if !forward.is_empty() {
+                    let seq = input_tracker.register_sent(forward.clone());
+                    enqueue_cli_message(
+                        &mut stream,
+                        &mut write_queue,
+                        &ClientMessage::Input {
+                            session_id: session_id_owned.clone(),
+                            data: forward,
+                            seq: Some(seq),
+                        },
+                    )?;
                 }
 
                 if should_detach {
@@ -4264,18 +4290,6 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                     );
                     return Ok(());
                 }
-
-                let chunk = data.to_vec();
-                let seq = input_tracker.register_sent(chunk.clone());
-                enqueue_cli_message(
-                    &mut stream,
-                    &mut write_queue,
-                    &ClientMessage::Input {
-                        session_id: session_id_owned.clone(),
-                        data: chunk,
-                        seq: Some(seq),
-                    },
-                )?;
             } else if n == 0 {
                 break;
             }
@@ -4522,7 +4536,7 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let tracker_sender = Arc::clone(&input_tracker);
     let write_stream_sender = Arc::clone(&write_stream);
     let sender_handle = thread::spawn(move || {
-        let mut escape_state = 0u8;
+        let mut pending_ctrl_b = false;
         let mut stdin_closed = false;
         let send_input_chunk = |seq: u64, chunk: Vec<u8>| -> bool {
             let Ok(json) = serde_json::to_string(&ClientMessage::Input {
@@ -4559,11 +4573,27 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
             }
 
             if stdin_closed {
+                if pending_ctrl_b {
+                    pending_ctrl_b = false;
+                    let trailing = vec![0x02];
+                    let seq = tracker_sender.lock().register_sent(trailing.clone());
+                    if !send_input_chunk(seq, trailing) {
+                        let _ = write_stream_sender
+                            .lock()
+                            .shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                }
                 let all_acked = {
                     let t = tracker_sender.lock();
                     t.in_flight.is_empty() && t.retry_queue.is_empty()
                 };
                 if all_acked {
+                    // Close socket once stdin EOF and all in-flight inputs have settled
+                    // so reader_handle exits instead of blocking forever.
+                    let _ = write_stream_sender
+                        .lock()
+                        .shutdown(std::net::Shutdown::Both);
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -4584,17 +4614,15 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                     if !running_sender.load(Ordering::Acquire) {
                         break;
                     }
-                    let mut should_detach = false;
-                    for &byte in &data {
-                        if escape_state == 1 {
-                            if byte == b'd' {
-                                should_detach = true;
-                                break;
-                            }
-                            escape_state = 0;
-                        } else if byte == 0x02 {
-                            escape_state = 1;
-                            continue;
+                    let (forward, should_detach) =
+                        filter_detach_escape(&data, &mut pending_ctrl_b);
+                    if !forward.is_empty() {
+                        let seq = tracker_sender.lock().register_sent(forward.clone());
+                        if !send_input_chunk(seq, forward) {
+                            let _ = write_stream_sender
+                                .lock()
+                                .shutdown(std::net::Shutdown::Both);
+                            break;
                         }
                     }
                     if should_detach {
@@ -4617,10 +4645,6 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                             let _ = ws.shutdown(std::net::Shutdown::Both);
                         }
                         running_sender.store(false, Ordering::Release);
-                        break;
-                    }
-                    let seq = tracker_sender.lock().register_sent(data.clone());
-                    if !send_input_chunk(seq, data) {
                         break;
                     }
                 }
@@ -5035,5 +5059,30 @@ mod tests {
         tracker.on_input_rejected("IO_ERROR", "PTY writer closed", Some(s3));
         assert!(tracker.in_flight.is_empty());
         assert!(tracker.retry_queue.is_empty());
+    }
+
+    #[test]
+    fn test_filter_detach_escape_across_reads() {
+        let mut pending = false;
+        // Trailing Ctrl+B is buffered, not leaked to PTY
+        let (out1, detach1) = filter_detach_escape(&[b'a', 0x02], &mut pending);
+        assert_eq!(out1, b"a");
+        assert!(!detach1);
+        assert!(pending);
+
+        // Next read 'd' triggers detach without leaking Ctrl+B
+        let (out2, detach2) = filter_detach_escape(b"d", &mut pending);
+        assert!(out2.is_empty());
+        assert!(detach2);
+        assert!(!pending);
+
+        // Ctrl+B followed by non-'d' forwards both in exact order
+        let (out3, detach3) = filter_detach_escape(&[0x02], &mut pending);
+        assert!(out3.is_empty());
+        assert!(!detach3);
+        let (out4, detach4) = filter_detach_escape(b"x", &mut pending);
+        assert_eq!(out4, &[0x02, b'x']);
+        assert!(!detach4);
+        assert!(!pending);
     }
 }

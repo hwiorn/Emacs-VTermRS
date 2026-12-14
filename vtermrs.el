@@ -2541,10 +2541,11 @@ Otherwise, auto-detect and attach to existing session or create new one."
                                     (plist-get (car sessions) :id))
                                (and sessions
                                     (eq vtermrs-auto-reattach 'ask)
-                                    (completing-read "Session (empty for new): "
-                                                    (mapcar (lambda (s) (plist-get s :id))
-                                                           sessions)
-                                                    nil nil nil nil ""))
+                                    (let ((choice (completing-read "Session (empty for new): "
+                                                                   (mapcar (lambda (s) (plist-get s :id))
+                                                                           sessions)
+                                                                   nil nil nil nil "")))
+                                      (if (string-empty-p choice) nil choice)))
                                (vtermrs-create-session))))
            (vtermrs-direct)
            (vtermrs-attach-session session-id)))))))
@@ -5157,10 +5158,13 @@ Returns non-nil if the image was displayed successfully."
 
 (defun vtermrs--mouse-motion-enabled-p ()
   "Return non-nil if button-event (1002) or any-event (1003) motion tracking is active."
-  (and vtermrs--term
-       (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
-         (or (memq 'button-event mode)
-             (memq 'any-event mode)))))
+  (or (and vtermrs--term
+           (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
+             (or (memq 'button-event mode)
+                 (memq 'any-event mode))))
+      (and vtermrs--server-mode
+           (or (memq 1002 vtermrs--server-mouse-modes)
+               (memq 1003 vtermrs--server-mouse-modes)))))
 
 (defun vtermrs--mouse-event-window (event)
   "Return the live window targeted by mouse EVENT, or nil."
