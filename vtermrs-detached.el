@@ -3,8 +3,8 @@
 ;; Copyright (C) 2024-2026
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.26
-;; Package-Requires: ((emacs "28.1") (vtermrs "0.1.26"))
+;; Version: 0.1.27
+;; Package-Requires: ((emacs "28.1") (vtermrs "0.1.27"))
 ;; Keywords: terminals, processes, tools
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
 

@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.26
+;; Version: 0.1.27
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.26"
+(defcustom vtermrs-version "0.1.27"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -3221,7 +3221,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
       (when title
         (vtermrs--handle-window-title-changed title))
       (when (and directory (stringp directory) (> (length directory) 0))
-        (vtermrs--handle-directory-changed directory))
+        (vtermrs--handle-directory-changed directory t))
       (when has-cv
         (vtermrs--handle-cursor-visibility visible-p))
       (if vtermrs-copy-mode
