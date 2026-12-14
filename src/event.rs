@@ -255,9 +255,37 @@ impl EventChannel {
     }
 }
 
+impl TermEvent {
+    /// Delete any Rust-owned `ImageSource::TempFile` attached to this event
+    /// when discarded before reaching Emacs (R18-H01).
+    pub fn cleanup_owned_temp_file(&self) {
+        match self {
+            TermEvent::InlineImage(img) => {
+                if let Some(crate::image_storage::ImageSource::TempFile(ref path)) = img.source {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            TermEvent::KittyImage(img) => {
+                if let Some(crate::image_storage::ImageSource::TempFile(ref path)) = img.source {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Default for EventChannel {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for EventChannel {
+    fn drop(&mut self) {
+        while let Ok(ev) = self.receiver.try_recv() {
+            ev.cleanup_owned_temp_file();
+        }
     }
 }
 
@@ -325,7 +353,8 @@ impl EventSender {
                         .fetch_add(scrollback_lines_to_add, Ordering::AcqRel);
                 }
             }
-            Err(_) => {
+            Err(err) => {
+                err.into_inner().cleanup_owned_temp_file();
                 if is_critical {
                     self.resync_needed.store(true, Ordering::Release);
                 }

@@ -205,6 +205,8 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 other => {
                     if proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
                         proto_q.push(other);
+                    } else {
+                        other.cleanup_owned_temp_file();
                     }
                 }
             }
@@ -228,6 +230,17 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         all.extend(std::mem::take(&mut *self.pending_protocol_events.lock()));
         all
     }
+}
+
+impl<B: BackendExt + Send + Sync + 'static> Drop for Term<B> {
+    fn drop(&mut self) {
+        for ev in self.pending_protocol_events.lock().drain(..) {
+            ev.cleanup_owned_temp_file();
+        }
+    }
+}
+
+impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn has_pending_events(&self) -> bool {
         self.event_channel.has_pending()

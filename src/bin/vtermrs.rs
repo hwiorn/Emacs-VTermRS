@@ -1021,27 +1021,7 @@ impl Session {
                         | TermEvent::BracketedPasteChanged(_)
                 );
                 if !keep {
-                    // Clean up server-owned image TempFiles when discarding unforwarded
-                    // image events so disk space cannot leak (R16-H02).
-                    match &ev {
-                        TermEvent::InlineImage(img) => {
-                            if let Some(emacs_vtermrs::image_storage::ImageSource::TempFile(
-                                ref path,
-                            )) = img.source
-                            {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
-                        TermEvent::KittyImage(img) => {
-                            if let Some(emacs_vtermrs::image_storage::ImageSource::TempFile(
-                                ref path,
-                            )) = img.source
-                            {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
-                        _ => {}
-                    }
+                    ev.cleanup_owned_temp_file();
                     continue;
                 }
                 // Coalesce older stateful events of the same kind so stateful
