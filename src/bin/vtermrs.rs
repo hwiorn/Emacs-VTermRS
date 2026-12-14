@@ -1177,7 +1177,7 @@ impl Session {
         Ok(())
     }
 
-    fn process_pty_output(&self, data: &[u8]) -> Result<Vec<u8>> {
+    fn process_pty_output(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         const MAX_PENDING_EVENTS: usize = 2048;
 
         let filtered = self.interceptor.lock().process(data);
@@ -1212,6 +1212,33 @@ impl Session {
                 match ev {
                     TermEvent::ProgramStatusQuery => {
                         replies.extend_from_slice(b"\x1b]7501;ok\x1b\\");
+                    }
+                    TermEvent::KittyKeyboardQuery => {
+                        let bits = self.interceptor.lock().kitty_keyboard_flags().to_bits();
+                        replies.extend_from_slice(format!("\x1b[?{}u", bits).as_bytes());
+                    }
+                    TermEvent::WindowSizeQuery => {
+                        let (rows, cols) = self
+                            .backend
+                            .as_ref()
+                            .map(|b| {
+                                let g = b.read();
+                                (g.get_rows(), g.get_cols())
+                            })
+                            .unwrap_or((self.rows, self.cols));
+                        replies.extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
+                    }
+                    TermEvent::ColorQuery(target) => {
+                        use emacs_vtermrs::osc_interceptor::ColorTarget;
+                        let reply = match target {
+                            ColorTarget::Foreground => "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+                            ColorTarget::Background => "\x1b]11;rgb:0000/0000/0000\x1b\\",
+                            ColorTarget::Cursor => "\x1b]12;rgb:ffff/ffff/ffff\x1b\\",
+                            _ => "",
+                        };
+                        if !reply.is_empty() {
+                            replies.extend_from_slice(reply.as_bytes());
+                        }
                     }
                     TermEvent::TerminalReply(reply) => {
                         replies.extend_from_slice(reply.as_bytes());
@@ -1323,7 +1350,7 @@ impl Session {
             }
         }
 
-        Ok(replies)
+        Ok((replies, filtered))
     }
 
     fn get_frame(&self, force_full: bool) -> FrameData {
@@ -2032,27 +2059,6 @@ impl Server {
                                 }
                             }
                         }
-                        {
-                            const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
-                            let sessions_lock = sessions.read();
-                            if let Some(s) = sessions_lock.get(&session_id) {
-                                let mut replay = s.raw_replay_buf.lock();
-                                let slice = if data.len() > MAX_RAW_REPLAY_BYTES {
-                                    &data[data.len() - MAX_RAW_REPLAY_BYTES..]
-                                } else {
-                                    data
-                                };
-                                let overflow = replay
-                                    .len()
-                                    .saturating_add(slice.len())
-                                    .saturating_sub(MAX_RAW_REPLAY_BYTES);
-                                if overflow > 0 {
-                                    let to_drop = overflow.min(replay.len());
-                                    replay.drain(..to_drop);
-                                }
-                                replay.extend(slice.iter().copied());
-                            }
-                        }
                         coalesce_buf.extend_from_slice(data);
 
                         // Always emit a frame on each PTY read return so the final frame
@@ -2060,28 +2066,51 @@ impl Server {
                         // blocking on the next pty_reader.read().
                         let now = std::time::Instant::now();
                         let _ = FRAME_INTERVAL;
-                        // Serialize frame generation + hash update + broadcast with sync-flush watchdog (H-02)
+                        // Serialize frame generation + raw_replay_buf update + broadcast with
+                        // handle_attach and sync-flush watchdog so newly attached Raw CLI clients
+                        // never receive duplicate replay + live output.
                         let _publish_guard = publish_lock.lock();
 
                         let (raw_msg, frame_msg, binary_frame, replies, pty_reply_tx_opt) = {
                             let sessions_lock = sessions.read();
                             if let Some(session) = sessions_lock.get(&session_id) {
-                                let replies = match session.process_pty_output(&coalesce_buf) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        eprintln!("[vtermrs] Error processing PTY output: {}", e);
-                                        Vec::new()
-                                    }
-                                };
+                                let (replies, filtered_raw) =
+                                    match session.process_pty_output(&coalesce_buf) {
+                                        Ok(pair) => pair,
+                                        Err(e) => {
+                                            eprintln!("[vtermrs] Error processing PTY output: {}", e);
+                                            (Vec::new(), coalesce_buf.clone())
+                                        }
+                                    };
                                 let reply_tx = if !replies.is_empty() {
                                     session.pty_reply_tx.clone()
                                 } else {
                                     None
                                 };
 
-                                let raw = ServerMessage::Output {
-                                    data: coalesce_buf.clone(),
-                                };
+                                // Update raw replay buffer inside publish_lock using filtered_raw
+                                // (server-answered terminal queries stripped so host terminals
+                                // never double-reply).
+                                {
+                                    const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
+                                    let mut replay = session.raw_replay_buf.lock();
+                                    let slice = if filtered_raw.len() > MAX_RAW_REPLAY_BYTES {
+                                        &filtered_raw[filtered_raw.len() - MAX_RAW_REPLAY_BYTES..]
+                                    } else {
+                                        &filtered_raw
+                                    };
+                                    let overflow = replay
+                                        .len()
+                                        .saturating_add(slice.len())
+                                        .saturating_sub(MAX_RAW_REPLAY_BYTES);
+                                    if overflow > 0 {
+                                        let to_drop = overflow.min(replay.len());
+                                        replay.drain(..to_drop);
+                                    }
+                                    replay.extend(slice.iter().copied());
+                                }
+
+                                let raw = ServerMessage::Output { data: filtered_raw };
 
                                 let sync_active = session.interceptor.lock().is_sync_output_active();
                                 if sync_active
@@ -4637,6 +4666,8 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let sender_handle = thread::spawn(move || {
         let mut pending_ctrl_b = false;
         let mut stdin_closed = false;
+        let mut last_size = get_terminal_size();
+        let mut last_size_check = std::time::Instant::now();
         let send_input_chunk = |seq: u64, chunk: Vec<u8>| -> bool {
             let Ok(json) = serde_json::to_string(&ClientMessage::Input {
                 session_id: session_id_owned.clone(),
@@ -4652,6 +4683,25 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         };
 
         while running_sender.load(Ordering::Acquire) {
+            // Poll Windows console dimensions periodically and forward Resize
+            // events to the server so ConPTY & TUI apps track window resizes.
+            if last_size_check.elapsed() >= Duration::from_millis(200) {
+                last_size_check = std::time::Instant::now();
+                let current_size = get_terminal_size();
+                if current_size != last_size {
+                    last_size = current_size;
+                    if let Ok(json) = serde_json::to_string(&ClientMessage::Resize {
+                        session_id: session_id_owned.clone(),
+                        rows: current_size.1,
+                        cols: current_size.0,
+                    }) {
+                        let mut ws = write_stream_sender.lock();
+                        let _ = ws.write_all(json.as_bytes());
+                        let _ = ws.write_all(b"\n");
+                        let _ = ws.flush();
+                    }
+                }
+            }
             // Drain any ready PTY_BUSY retries first in strict original seq order.
             loop {
                 let next_retry = {

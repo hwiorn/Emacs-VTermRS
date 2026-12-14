@@ -52,6 +52,8 @@ impl From<Color> for BinaryColor {
 #[rkyv(compare(PartialEq))]
 pub struct BinaryCell {
     pub char_code: u32,
+    /// Additional codepoints for combining marks and ZWJ grapheme clusters.
+    pub extra_chars: Vec<u32>,
     pub fg: BinaryColor,
     pub bg: BinaryColor,
     pub attrs: BinaryCellAttrs,
@@ -64,8 +66,17 @@ impl From<Cell> for BinaryCell {
             '\0' | '\n' | '\r' => ' ',
             c => c,
         };
+        let extra_chars = if cell.char_count > 1 {
+            cell.chars[1..(cell.char_count as usize).min(cell.chars.len())]
+                .iter()
+                .map(|&c| c as u32)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             char_code: ch as u32,
+            extra_chars,
             fg: cell.fg.into(),
             bg: cell.bg.into(),
             attrs: cell.attrs.into(),

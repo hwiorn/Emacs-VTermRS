@@ -3018,6 +3018,13 @@ fn encode_mouse_event<'a>(
         return env.intern("nil");
     }
 
+    // Preserve raw X10 mouse bytes >= 0x80 (col/row >= 96) as a unibyte Emacs
+    // string instead of corrupting them with UTF-8 replacement characters.
+    if encoded.iter().any(|&b| b >= 0x80) {
+        let args: Result<Vec<Value<'a>>> = encoded.iter().map(|&b| (b as i64).into_lisp(env)).collect();
+        return env.call("unibyte-string", &args?);
+    }
+
     String::from_utf8_lossy(&encoded)
         .into_owned()
         .into_lisp(env)
