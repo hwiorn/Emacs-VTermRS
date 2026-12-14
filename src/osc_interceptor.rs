@@ -397,9 +397,25 @@ impl ColorSpec {
         if s.starts_with("rgb:") {
             let parts: Vec<&str> = s[4..].split('/').collect();
             if parts.len() == 3 {
-                let r = hex_to_u8(&parts[0][..2.min(parts[0].len())])?;
-                let g = hex_to_u8(&parts[1][..2.min(parts[1].len())])?;
-                let b = hex_to_u8(&parts[2][..2.min(parts[2].len())])?;
+                let parse_channel = |p: &str| -> Option<u8> {
+                    match p.len() {
+                        1 => {
+                            let d = u8::from_str_radix(p, 16).ok()?;
+                            Some((d << 4) | d)
+                        }
+                        2 => hex_to_u8(p),
+                        3 | 4 => {
+                            if !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            hex_to_u8(&p[..2])
+                        }
+                        _ => None,
+                    }
+                };
+                let r = parse_channel(parts[0])?;
+                let g = parse_channel(parts[1])?;
+                let b = parse_channel(parts[2])?;
                 return Some(Self { r, g, b });
             }
         }

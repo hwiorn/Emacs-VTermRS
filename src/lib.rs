@@ -1698,16 +1698,15 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
             TermEvent::InlineImage(img) => {
                 use crate::image_storage::ImageSource;
-                let width_str = img
-                    .width
-                    .as_ref()
-                    .map(|d| format!("{:?}", d))
-                    .unwrap_or_default();
-                let height_str = img
-                    .height
-                    .as_ref()
-                    .map(|d| format!("{:?}", d))
-                    .unwrap_or_default();
+                use crate::osc_interceptor::ImageDimension;
+                let format_dim = |d: &ImageDimension| match d {
+                    ImageDimension::Pixels(n) => format!("{}px", n),
+                    ImageDimension::Cells(n) => format!("{}", n),
+                    ImageDimension::Percent(n) => format!("{}%", n),
+                    ImageDimension::Auto => "auto".to_string(),
+                };
+                let width_str = img.width.as_ref().map(format_dim).unwrap_or_default();
+                let height_str = img.height.as_ref().map(format_dim).unwrap_or_default();
 
                 let (source_type, source_data) = match &img.source {
                     Some(ImageSource::TempFile(path)) => {
@@ -3339,9 +3338,15 @@ fn default_backend<'a>(env: &'a Env) -> Result<Value<'a>> {
     return Err(anyhow::anyhow!("Unsupported operating system"));
 }
 
-/// Acquire a non-blocking OS advisory exclusive lock (`flock(LOCK_EX | LOCK_NB)`)
-/// on `path`, returning the open file descriptor on success or `nil` if busy.
-/// Kernel automatically releases the lock if the owning Emacs process exits (R13-H02).
+#[cfg(windows)]
+static WINDOWS_FLOCK_HANDLES: once_cell::sync::Lazy<
+    parking_lot::Mutex<(i64, std::collections::HashMap<i64, std::fs::File>)>,
+> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new((1, std::collections::HashMap::new())));
+
+/// Acquire a non-blocking OS advisory exclusive lock (`flock(LOCK_EX | LOCK_NB)`
+/// on Unix, `share_mode(0)` exclusive file open on Windows) on `path`, returning
+/// a handle ID on success or `nil` if busy. OS automatically releases the lock
+/// if the owning Emacs process exits (R13-H02, H1).
 #[defun]
 fn flock_acquire(path: String) -> Result<Option<i64>> {
     #[cfg(unix)]
@@ -3363,14 +3368,34 @@ fn flock_acquire(path: String) -> Result<Option<i64>> {
             Ok(None)
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+        {
+            Ok(file) => {
+                let mut reg = WINDOWS_FLOCK_HANDLES.lock();
+                let id = reg.0;
+                reg.0 = reg.0.wrapping_add(1).max(1);
+                reg.1.insert(id, file);
+                Ok(Some(id))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = path;
         Ok(None)
     }
 }
 
-/// Release an OS advisory lock acquired by `vtermrs--flock-acquire` by closing `fd`.
+/// Release an OS advisory lock acquired by `vtermrs--flock-acquire`.
 #[defun]
 fn flock_release(fd: i64) -> Result<bool> {
     #[cfg(unix)]
@@ -3384,7 +3409,11 @@ fn flock_release(fd: i64) -> Result<bool> {
             Ok(false)
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        Ok(WINDOWS_FLOCK_HANDLES.lock().1.remove(&fd).is_some())
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = fd;
         Ok(false)

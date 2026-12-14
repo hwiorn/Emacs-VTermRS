@@ -90,9 +90,10 @@ With prefix ARG, prompt for shell command."
       (save-excursion
         (goto-char (point-min))
         (forward-line (1- line))
-        (let ((start (line-beginning-position)))
-          (forward-line count)
-          (delete-region start (line-beginning-position)))))))
+        (let* ((start (line-beginning-position))
+               (rem (forward-line count))
+               (end (if (> rem 0) (point-max) (line-beginning-position))))
+          (delete-region start end))))))
 
 (unless (fboundp 'vterm--insert)
   (defun vterm--insert (&rest args)

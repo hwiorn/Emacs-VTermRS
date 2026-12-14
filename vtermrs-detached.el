@@ -656,55 +656,60 @@ Returns a cons cell (DATA . TRUNCATED), or nil on error."
                     (eq (cdr (assoc 'truncated response)) t))))))
     (error nil)))
 
+(defvar vtermrs-detached--in-sync nil
+  "Non-nil while `vtermrs-detached-sync-server-sessions' is running (prevents re-entrancy).")
+
 (defun vtermrs-detached-sync-server-sessions ()
   "Synchronize active server-backed detached sessions across all known `vtermrs'
 server sockets so multi-server setups never drop polling or mis-finalize jobs (R20-H03)."
-  (let* ((cur-socket (and (fboundp 'vtermrs--session-socket-path)
-                          (vtermrs--session-socket-path)))
-         (by-socket (make-hash-table :test 'equal))
-         (still-active nil))
-    (maphash (lambda (_id s)
-               (when (and (eq (vtermrs-detached-session-backend s) 'server)
-                          (vtermrs-detached-session-active-p s))
-                 (let ((sock (or (vtermrs-detached-session-server-socket s) cur-socket "")))
-                   (puthash sock (cons s (gethash sock by-socket)) by-socket))))
-             vtermrs-detached--sessions)
-    (when (> (hash-table-count by-socket) 0)
-      (maphash
-       (lambda (sock sessions-for-sock)
-         (let ((effective-sock (unless (string-empty-p sock) sock)))
-           (vtermrs-detached--with-server-socket effective-sock
-             (if (not (and (fboundp 'vtermrs--session-server-running-p)
-                           (vtermrs--session-server-running-p)))
-                 ;; Keep poll timer alive if another server socket is temporarily unreachable
-                 (setq still-active t)
-               (condition-case nil
-                   (let ((response (vtermrs--session-server-send-message '((type . "List")))))
-                     (if (not (and (listp response)
-                                   (equal (cdr (assoc 'type response)) "Sessions")))
-                         (setq still-active t)
-                       (let ((by-id (make-hash-table :test 'equal)))
-                         (dolist (entry (cdr (assoc 'sessions response)))
-                           (when-let* ((sid (cdr (assoc 'id entry))))
-                             (puthash sid entry by-id)))
-                         (dolist (session sessions-for-sock)
-                           (let* ((sid (vtermrs-detached-session-server-session-id session))
-                                  (info (and sid (gethash sid by-id))))
-                             (cond
-                              ((null info)
-                               (vtermrs-detached--finalize-session session nil))
-                              ((eq (cdr (assoc 'alive info)) t)
-                               (setq still-active t))
-                              (t
-                               (vtermrs-detached--finalize-session
-                                session
-                                (cdr (assoc 'exit_code info))
-                                (let ((ended (cdr (assoc 'ended_at info))))
-                                  (and (numberp ended) (float ended)))))))))))
-                 (error (setq still-active t)))))))
-       by-socket)
-      (unless still-active
-        (vtermrs-detached--stop-poll-timer)))))
+  (unless vtermrs-detached--in-sync
+    (let ((vtermrs-detached--in-sync t))
+      (let* ((cur-socket (and (fboundp 'vtermrs--session-socket-path)
+                              (vtermrs--session-socket-path)))
+             (by-socket (make-hash-table :test 'equal))
+             (still-active nil))
+        (maphash (lambda (_id s)
+                   (when (and (eq (vtermrs-detached-session-backend s) 'server)
+                              (vtermrs-detached-session-active-p s))
+                     (let ((sock (or (vtermrs-detached-session-server-socket s) cur-socket "")))
+                       (puthash sock (cons s (gethash sock by-socket)) by-socket))))
+                 vtermrs-detached--sessions)
+        (when (> (hash-table-count by-socket) 0)
+          (maphash
+           (lambda (sock sessions-for-sock)
+             (let ((effective-sock (unless (string-empty-p sock) sock)))
+               (vtermrs-detached--with-server-socket effective-sock
+                 (if (not (and (fboundp 'vtermrs--session-server-running-p)
+                               (vtermrs--session-server-running-p)))
+                     ;; Keep poll timer alive if another server socket is temporarily unreachable
+                     (setq still-active t)
+                   (condition-case nil
+                       (let ((response (vtermrs--session-server-send-message '((type . "List")))))
+                         (if (not (and (listp response)
+                                       (equal (cdr (assoc 'type response)) "Sessions")))
+                             (setq still-active t)
+                           (let ((by-id (make-hash-table :test 'equal)))
+                             (dolist (entry (cdr (assoc 'sessions response)))
+                               (when-let* ((sid (cdr (assoc 'id entry))))
+                                 (puthash sid entry by-id)))
+                             (dolist (session sessions-for-sock)
+                               (let* ((sid (vtermrs-detached-session-server-session-id session))
+                                      (info (and sid (gethash sid by-id))))
+                                 (cond
+                                  ((null info)
+                                   (vtermrs-detached--finalize-session session nil))
+                                  ((eq (cdr (assoc 'alive info)) t)
+                                   (setq still-active t))
+                                  (t
+                                   (vtermrs-detached--finalize-session
+                                    session
+                                    (cdr (assoc 'exit_code info))
+                                    (let ((ended (cdr (assoc 'ended_at info))))
+                                      (and (numberp ended) (float ended)))))))))))
+                     (error (setq still-active t)))))))
+           by-socket)
+          (unless still-active
+            (vtermrs-detached--stop-poll-timer)))))))
 
 (defun vtermrs-detached--ensure-poll-timer ()
   "Start the background poll timer for server-backed detached sessions."
@@ -735,9 +740,11 @@ any post-spawn initialization step fails so no untracked command can run (R15-H0
     ;; Create empty log file BEFORE starting the command so permission/disk errors
     ;; fail cleanly without spawning an untracked process (R15-H04).
     (write-region "" nil log-file nil 'silent)
-    (let ((proc (start-file-process proc-name nil shell "-c"
-                                    (vtermrs-detached-session-command session)))
-          (setup-ok nil))
+    (let* ((shell-base (downcase (file-name-nondirectory shell)))
+           (shell-flag (if (member shell-base '("cmd" "cmd.exe")) "/C" "-c"))
+           (proc (start-file-process proc-name nil shell shell-flag
+                                     (vtermrs-detached-session-command session)))
+           (setup-ok nil))
       (unwind-protect
           (progn
             ;; Use raw no-conversion for process stdout -> file write so multi-byte
@@ -1404,7 +1411,7 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   "Return non-nil if Org Babel `:detached' header value VAL enables detachment."
   (and val
        (not (member (if (stringp val) (downcase (string-trim val)) val)
-                    '("no" "nil" "false" "0" no)))))
+                    '("no" "nil" "false" "0" 0 no)))))
 
 (defun vtermrs-detached--org-babel-sh-advice (orig-fun session body params &rest rest)
   "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."

@@ -1538,7 +1538,7 @@ Returns a list like: ((\"m\" shift meta ctrl))."
          (raw-key (event-basic-type event))
          keys)
     (when-let* ((key (key-description (vector raw-key))))
-      (when (and (not (symbolp event)) shift (not meta) (not ctrl))
+      (when (and (not (symbolp event)) shift (not ctrl))
         (setq key (upcase key)))
       (setq keys (list (list key shift meta ctrl))))
     keys))
@@ -1820,18 +1820,21 @@ With prefix ARG, keep the region without copying."
 ;;; Session Management Functions
 ;;; ============================================================
 
+(defvar-local vtermrs--osc133-seen nil
+  "Non-nil once any OSC 133 shell integration marker has been observed in this buffer.")
+
 (defun vtermrs--process-running-p ()
   "Check if the shell process is actively running a command.
-Returns nil if just idle at prompt."
+Uses OSC 133 shell integration when observed; otherwise conservatively
+treats a live terminal process as active so quiet long-running commands
+are not killed without confirmation."
   (when (or (and vtermrs--process (process-live-p vtermrs--process))
             (and vtermrs--server-mode
                  vtermrs--server-process
                  (process-live-p vtermrs--server-process)))
-    ;; Use shell integration markers if available
-    (or vtermrs--command-start-marker
-        ;; Fallback: assume running if recent activity
-        (and vtermrs--last-activity-time
-             (< (- (float-time) vtermrs--last-activity-time) 2.0)))))
+    (if vtermrs--osc133-seen
+        (not (null vtermrs--command-start-marker))
+      t)))
 
 (defun vtermrs--update-activity-time ()
   "Update last activity timestamp."
@@ -1842,12 +1845,13 @@ Returns nil if just idle at prompt."
 Returns t to proceed with kill, nil to abort."
   (if (not (vtermrs--process-running-p))
       t  ; No running process, safe to kill
-    (if vtermrs-enable-session-management
-        ;; Session management: offer to detach
+    (if (and vtermrs-enable-session-management
+             (bound-and-true-p vtermrs--server-mode))
+        ;; Server mode: closing buffer detaches while session keeps running
         (yes-or-no-p
          (format "Process running in %s. Detach session (keeps running)? "
                  (buffer-name)))
-      ;; No session management: warn about killing
+      ;; Direct mode: killing buffer terminates the local PTY process
       (yes-or-no-p
        (format "Process running in %s. Kill anyway? "
                (buffer-name))))))
@@ -2653,7 +2657,13 @@ the existing buffer's tunnel (R14-H03)."
 
 (defun vtermrs--tramp-create-session ()
   "Create a new session on remote vtermrs server."
-  (let* ((shell (or vtermrs-shell "/bin/sh"))
+  (let* ((local-shell vtermrs-shell)
+         ;; Avoid sending local Windows or macOS-Homebrew paths to remote Unix servers
+         (shell (if (and (stringp local-shell)
+                         (not (string-empty-p local-shell))
+                         (not (string-match-p "\\`[A-Za-z]:\\|cmd\\(\\.exe\\)?\\'\\|\\`/opt/homebrew/" local-shell)))
+                    local-shell
+                  "/bin/sh"))
          (cwd (or (file-remote-p default-directory 'localname)
                   (expand-file-name "~")))
          (rows (max 24 (window-body-height)))
@@ -2749,6 +2759,7 @@ PROC is the network process, EVENT describes what happened."
         (when (eq proc vtermrs--server-process)
           (message "vtermrs: Remote server connection %s" (string-trim event))
           (setq vtermrs--server-process nil)
+          (vtermrs--server-clear-input-queues)
           ;; Clean up SSH tunnel
           (vtermrs--tramp-stop-tunnel))))))
 
@@ -3899,8 +3910,9 @@ To force a specific mode, use:
             (vtermrs-direct arg))
         (user-error "Remote vtermrs server not running on %s (set vtermrs-tramp-fallback-to-direct to t to use Direct mode)"
                     (vtermrs--tramp-get-host)))))
-   ;; Case 2: Local vtermrs server running (fall back to Direct on stale socket, M22)
-   ((vtermrs--session-server-running-p)
+   ;; Case 2: Local vtermrs server running (only when session management is enabled)
+   ((and vtermrs-enable-session-management
+         (vtermrs--session-server-running-p))
     (condition-case err
         (or (vtermrs--dwim-server-mode)
             (vtermrs-direct arg))
@@ -4056,7 +4068,8 @@ METHOD should be one of: `normal', `row-diff', `char-diff'."
    (list (intern (completing-read "Render method: "
                                   '("normal" "row-diff" "char-diff")
                                   nil t))))
-  (setq vtermrs-render-method method)
+  (setq vtermrs-render-method method
+        vtermrs--row-cache nil)
   (when (and (derived-mode-p 'vtermrs-mode) vtermrs--term)
     (when (fboundp 'vtermrs--invalidate)
       (vtermrs--invalidate))
@@ -4828,6 +4841,7 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
 
 (defun vtermrs--handle-shell-integration (mark &optional exit-code)
   "Handle shell integration MARK with optional EXIT-CODE."
+  (setq vtermrs--osc133-seen t)
   (pcase mark
     ('prompt-start
      (setq vtermrs--command-start-marker nil)

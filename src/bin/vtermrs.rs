@@ -2083,40 +2083,44 @@ impl Server {
                                             let (fmsg, bfmsg) = {
                                                 let sl = sessions_flush.read();
                                                 if let Some(s) = sl.get(&sid_flush) {
-                                                    // Always emit a final full frame on deadline expiry
-                                                    // or loop cap so screen can never stay frozen (H-02).
-                                                    let has_f = s
-                                                        .attached_clients
-                                                        .iter()
-                                                        .any(|c| c.mode == ClientMode::Frame);
-                                                    let has_b = s.attached_clients.iter().any(
-                                                        |c| c.mode == ClientMode::FrameBinary,
-                                                    );
-                                                    let raw_ev = if has_f || has_b {
-                                                        s.drain_raw_events()
+                                                    if s.output_finished {
+                                                        (None, None)
                                                     } else {
-                                                        Vec::new()
-                                                    };
-                                                    let fm = if has_f {
-                                                        Some(ServerMessage::Frame {
-                                                            frame: s.get_frame(true),
-                                                            events:
-                                                                Session::map_serializable_events(
-                                                                    &raw_ev,
-                                                                ),
-                                                        })
-                                                    } else {
-                                                        None
-                                                    };
-                                                    let bfm = if has_b {
-                                                        Some(s.get_binary_frame_with_events(
-                                                            true,
-                                                            Session::map_binary_events(&raw_ev),
-                                                        ))
-                                                    } else {
-                                                        None
-                                                    };
-                                                    (fm, bfm)
+                                                        // Always emit a final full frame on deadline expiry
+                                                        // or loop cap so screen can never stay frozen (H-02).
+                                                        let has_f = s
+                                                            .attached_clients
+                                                            .iter()
+                                                            .any(|c| c.mode == ClientMode::Frame);
+                                                        let has_b = s.attached_clients.iter().any(
+                                                            |c| c.mode == ClientMode::FrameBinary,
+                                                        );
+                                                        let raw_ev = if has_f || has_b {
+                                                            s.drain_raw_events()
+                                                        } else {
+                                                            Vec::new()
+                                                        };
+                                                        let fm = if has_f {
+                                                            Some(ServerMessage::Frame {
+                                                                frame: s.get_frame(true),
+                                                                events:
+                                                                    Session::map_serializable_events(
+                                                                        &raw_ev,
+                                                                    ),
+                                                            })
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let bfm = if has_b {
+                                                            Some(s.get_binary_frame_with_events(
+                                                                true,
+                                                                Session::map_binary_events(&raw_ev),
+                                                            ))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        (fm, bfm)
+                                                    }
                                                 } else {
                                                     (None, None)
                                                 }
@@ -2850,6 +2854,7 @@ impl Server {
                     let mut reserved = self.reserved_names.lock();
                     let sessions = self.sessions.read();
                     let exists = reserved.contains(n)
+                        || sessions.contains_key(n)
                         || sessions.values().any(|s| s.name.as_deref() == Some(n));
                     if exists {
                         return Ok(ServerMessage::Error {
