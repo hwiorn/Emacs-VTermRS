@@ -2027,15 +2027,31 @@ Returns nil if not a TRAMP path."
                     (error nil))
              return port)))
 
+(defun vtermrs--non-empty-string (s)
+  "Return S when it is a non-empty string, otherwise nil."
+  (and (stringp s) (> (length s) 0) s))
+
 (defun vtermrs--tramp-remote-socket-path ()
-  "Get the vtermrs socket path on the remote host."
-  (let* ((user (or (vtermrs--tramp-get-user) (getenv "USER") "unknown"))
-         (remote-user (if (vtermrs--tramp-remote-p)
-                          ;; Get remote username via TRAMP
-                          (let ((default-directory (file-remote-p default-directory)))
-                            (string-trim (shell-command-to-string "whoami")))
-                        user)))
-    (format "/tmp/vtermrs-%s.sock" remote-user)))
+  "Get the vtermrs socket path on the remote host.
+Matches Rust `get_socket_path()`: respects remote `VTERMRS_SOCKET', then
+`VTERMRS_SOCKET_DIR', defaulting to `/tmp/vtermrs-<remote-user>.sock'."
+  (let ((user (or (vtermrs--tramp-get-user)
+                  (vtermrs--non-empty-string (getenv "USER"))
+                  "unknown")))
+    (if (vtermrs--tramp-remote-p)
+        (let* ((default-directory (file-remote-p default-directory))
+               (out (shell-command-to-string
+                     "printf '%s\\n%s\\n%s\\n' \"${VTERMRS_SOCKET:-}\" \"${VTERMRS_SOCKET_DIR:-}\" \"$(whoami)\""))
+               (lines (split-string out "\n"))
+               (remote-sock (vtermrs--non-empty-string (string-trim (or (nth 0 lines) ""))))
+               (remote-dir (vtermrs--non-empty-string (string-trim (or (nth 1 lines) ""))))
+               (remote-user (or (vtermrs--non-empty-string (string-trim (or (nth 2 lines) "")))
+                                user)))
+          (or remote-sock
+              (format "%s/vtermrs-%s.sock"
+                      (directory-file-name (or remote-dir "/tmp"))
+                      remote-user)))
+      (format "/tmp/vtermrs-%s.sock" user))))
 
 (defun vtermrs--tramp-check-remote-server ()
   "Check if vtermrs server is running on the remote host.
@@ -2247,14 +2263,18 @@ Returns a list of plists with session information."
 
 (defun vtermrs--session-socket-path ()
   "Get IPC socket/endpoint path for vtermrs server.
-Matches Rust `get_socket_path()`: respects `VTERMRS_SOCKET', then
-`VTERMRS_SOCKET_DIR', defaulting to `/tmp/vtermrs-<user>.sock' on Unix
+Matches Rust `get_socket_path()`: respects non-empty `VTERMRS_SOCKET', then
+non-empty `VTERMRS_SOCKET_DIR', defaulting to `/tmp/vtermrs-<user>.sock' on Unix
 or `<temp-dir>/vtermrs-<user>.sock' on Windows."
-  (or (getenv "VTERMRS_SOCKET")
-      (let ((username (or (getenv "USER") (getenv "USERNAME") "unknown"))
-            (dir (or (getenv "VTERMRS_SOCKET_DIR")
+  (or (vtermrs--non-empty-string (getenv "VTERMRS_SOCKET"))
+      (let ((username (or (vtermrs--non-empty-string (getenv "USER"))
+                          (vtermrs--non-empty-string (getenv "USERNAME"))
+                          "unknown"))
+            (dir (or (vtermrs--non-empty-string (getenv "VTERMRS_SOCKET_DIR"))
                      (if (eq system-type 'windows-nt)
-                         (or (getenv "TEMP") (getenv "TMP") temporary-file-directory)
+                         (or (vtermrs--non-empty-string (getenv "TEMP"))
+                             (vtermrs--non-empty-string (getenv "TMP"))
+                             temporary-file-directory)
                        "/tmp"))))
         (expand-file-name (format "vtermrs-%s.sock" username) dir))))
 
@@ -4227,7 +4247,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
           ('color-query
            (vtermrs--handle-color-query (nth 1 event) (nth 2 event)))
           ('kitty-keyboard-query
-           (vtermrs--handle-kitty-keyboard-query))
+           (vtermrs--handle-kitty-keyboard-query (nth 1 event)))
           ('cursor-shape-changed
            (vtermrs--handle-cursor-shape-changed (nth 1 event)))
           ('shell-integration
@@ -4793,13 +4813,16 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
     (when (fboundp 'vtermrs--set-ansi-palette)
       (vtermrs--set-ansi-palette palette))))
 
-(defun vtermrs--handle-kitty-keyboard-query ()
-  "Reply to CSI ? u (Kitty keyboard protocol query) with current flags."
+(defun vtermrs--handle-kitty-keyboard-query (&optional flags)
+  "Reply to CSI ? u (Kitty keyboard protocol query) with FLAGS snapshot."
   (when vtermrs--term
-    (let ((flags (if (fboundp 'vtermrs--get-kitty-keyboard-flags)
-                     (or (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)) 0)
-                   0)))
-      (vtermrs-send-string (format "\e[?%du" flags)))))
+    (let ((effective-flags
+           (cond
+            ((integerp flags) flags)
+            ((fboundp 'vtermrs--get-kitty-keyboard-flags)
+             (or (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)) 0))
+            (t 0))))
+      (vtermrs-send-string (format "\e[?%du" effective-flags)))))
 
 (defun vtermrs--handle-color-query (target index)
   "Handle color query for TARGET (palette INDEX if applicable).

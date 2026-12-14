@@ -650,6 +650,24 @@ impl VtBackend for LibvtermBackend {
         false
     }
 
+    fn clear_scrollback(&mut self) {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            (*self.ctx).state.write().scrollback.clear();
+        }
+    }
+
+    fn set_max_scrollback(&mut self, max_lines: usize) {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            (*self.ctx).state.write().scrollback = RingScrollback::new(max_lines);
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            let _ = max_lines;
+        }
+    }
+
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
         #[cfg(feature = "backend-libvterm")]
         unsafe {

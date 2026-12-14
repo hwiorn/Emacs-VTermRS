@@ -697,6 +697,8 @@ struct Session {
     pty_master: Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>,
     pty_writer: Option<Arc<parking_lot::Mutex<Box<dyn Write + Send>>>>,
     pty_reply_tx: Option<Sender<PtyWriteItem>>,
+    pty_query_reply_tx: Option<Sender<Vec<u8>>>,
+    palette: parking_lot::Mutex<[Option<(u8, u8, u8)>; 256]>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
@@ -728,6 +730,37 @@ struct Session {
     frame_publish_lock: Arc<parking_lot::Mutex<()>>,
     #[allow(dead_code)]
     backend_type: BackendType,
+}
+
+fn xterm_256_rgb(index: u8) -> (u8, u8, u8) {
+    const ANSI16: [(u8, u8, u8); 16] = [
+        (0x00, 0x00, 0x00),
+        (0xcd, 0x00, 0x00),
+        (0x00, 0xcd, 0x00),
+        (0xcd, 0xcd, 0x00),
+        (0x00, 0x00, 0xee),
+        (0xcd, 0x00, 0xcd),
+        (0x00, 0xcd, 0xcd),
+        (0xe5, 0xe5, 0xe5),
+        (0x7f, 0x7f, 0x7f),
+        (0xff, 0x00, 0x00),
+        (0x00, 0xff, 0x00),
+        (0xff, 0xff, 0x00),
+        (0x5c, 0x5c, 0xff),
+        (0xff, 0x00, 0xff),
+        (0x00, 0xff, 0xff),
+        (0xff, 0xff, 0xff),
+    ];
+    if index < 16 {
+        ANSI16[index as usize]
+    } else if index < 232 {
+        let idx = index - 16;
+        let to_c = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+        (to_c(idx / 36), to_c((idx % 36) / 6), to_c(idx % 6))
+    } else {
+        let gray = 8 + (index - 232) * 10;
+        (gray, gray, gray)
+    }
 }
 
 impl Session {
@@ -900,6 +933,9 @@ impl Session {
         // Client Input acknowledgements are sent ONLY after the bytes are actually
         // written to the PTY master so CLI input credits reflect true PTY progress.
         let (pty_reply_tx, pty_reply_rx) = bounded::<PtyWriteItem>(256);
+        // Dedicated unbounded priority channel for terminal query replies (OSC 4/10/11/12/7501,
+        // Kitty keyboard query, XTWINOPS, DECRQM) so large client pastes can never drop replies.
+        let (pty_query_reply_tx, pty_query_reply_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let writer_shutdown = Arc::clone(&shutdown_flag);
         #[cfg(unix)]
         {
@@ -923,7 +959,20 @@ impl Session {
                             );
                         }
                     };
-                    while let Ok(item) = pty_reply_rx.recv() {
+                    loop {
+                        let item = crossbeam_channel::select_biased! {
+                            recv(pty_query_reply_rx) -> msg => match msg {
+                                Ok(data) => PtyWriteItem { data, ack_writer: None, seq: None },
+                                Err(_) => match pty_reply_rx.recv() {
+                                    Ok(item) => item,
+                                    Err(_) => break,
+                                },
+                            },
+                            recv(pty_reply_rx) -> msg => match msg {
+                                Ok(item) => item,
+                                Err(_) => break,
+                            },
+                        };
                         let mut offset = 0usize;
                         let mut write_ok = true;
                         while offset < item.data.len() {
@@ -1016,7 +1065,20 @@ impl Session {
                             );
                         }
                     };
-                    while let Ok(item) = pty_reply_rx.recv() {
+                    loop {
+                        let item = crossbeam_channel::select_biased! {
+                            recv(pty_query_reply_rx) -> msg => match msg {
+                                Ok(data) => PtyWriteItem { data, ack_writer: None, seq: None },
+                                Err(_) => match pty_reply_rx.recv() {
+                                    Ok(item) => item,
+                                    Err(_) => break,
+                                },
+                            },
+                            recv(pty_reply_rx) -> msg => match msg {
+                                Ok(item) => item,
+                                Err(_) => break,
+                            },
+                        };
                         if writer_shutdown.load(Ordering::Acquire) {
                             notify_closed(item);
                             for pending in pty_reply_rx.try_iter() {
@@ -1059,6 +1121,8 @@ impl Session {
                 pty_master: Some(Arc::new(Mutex::new(pty_pair.master))),
                 pty_writer: Some(pty_writer_arc),
                 pty_reply_tx: Some(pty_reply_tx),
+                pty_query_reply_tx: Some(pty_query_reply_tx),
+                palette: parking_lot::Mutex::new([None; 256]),
                 child: Some(child),
                 child_killer,
                 rows,
@@ -1217,8 +1281,7 @@ impl Session {
                     TermEvent::ProgramStatusQuery => {
                         replies.extend_from_slice(b"\x1b]7501;ok\x1b\\");
                     }
-                    TermEvent::KittyKeyboardQuery => {
-                        let bits = self.interceptor.lock().kitty_keyboard_flags().to_bits();
+                    TermEvent::KittyKeyboardQuery(bits) => {
                         replies.extend_from_slice(format!("\x1b[?{}u", bits).as_bytes());
                     }
                     TermEvent::WindowSizeQuery => {
@@ -1232,16 +1295,37 @@ impl Session {
                             .unwrap_or((self.rows, self.cols));
                         replies.extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
                     }
+                    TermEvent::ColorChanged { target, color } => {
+                        use emacs_vtermrs::osc_interceptor::ColorTarget;
+                        if let ColorTarget::Palette(idx) = target {
+                            self.palette.lock()[*idx as usize] =
+                                color.as_ref().map(|c| (c.r, c.g, c.b));
+                        }
+                    }
                     TermEvent::ColorQuery(target) => {
                         use emacs_vtermrs::osc_interceptor::ColorTarget;
-                        let reply = match target {
-                            ColorTarget::Foreground => "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
-                            ColorTarget::Background => "\x1b]11;rgb:0000/0000/0000\x1b\\",
-                            ColorTarget::Cursor => "\x1b]12;rgb:ffff/ffff/ffff\x1b\\",
-                            _ => "",
-                        };
-                        if !reply.is_empty() {
-                            replies.extend_from_slice(reply.as_bytes());
+                        match target {
+                            ColorTarget::Foreground => {
+                                replies.extend_from_slice(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
+                            }
+                            ColorTarget::Background => {
+                                replies.extend_from_slice(b"\x1b]11;rgb:0000/0000/0000\x1b\\");
+                            }
+                            ColorTarget::Cursor => {
+                                replies.extend_from_slice(b"\x1b]12;rgb:ffff/ffff/ffff\x1b\\");
+                            }
+                            ColorTarget::Palette(idx) => {
+                                let (r, g, b) = self.palette.lock()[*idx as usize]
+                                    .unwrap_or_else(|| xterm_256_rgb(*idx));
+                                replies.extend_from_slice(
+                                    format!(
+                                        "\x1b]4;{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                                        idx, r, r, g, g, b, b
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                            _ => {}
                         }
                     }
                     TermEvent::TerminalReply(reply) => {
@@ -1263,6 +1347,9 @@ impl Session {
                     }
                     TermEvent::ScrollbackClear => {
                         sb_opt.get_or_insert_with(|| self.scrollback.lock()).clear();
+                        if let Some(ref backend) = self.backend {
+                            backend.write().clear_scrollback();
+                        }
                     }
                     _ => {}
                 }
@@ -1631,6 +1718,7 @@ impl Session {
         self.pty_master = None;
         self.pty_writer = None;
         self.pty_reply_tx = None;
+        self.pty_query_reply_tx = None;
         self.shutdown_wake_tx = None;
         self.writer_wake_tx = None;
         self.child_killer = None;
@@ -2087,7 +2175,7 @@ impl Server {
                                         }
                                     };
                                 let reply_tx = if !replies.is_empty() {
-                                    session.pty_reply_tx.clone()
+                                    session.pty_query_reply_tx.clone()
                                 } else {
                                     None
                                 };
@@ -2275,15 +2363,11 @@ impl Server {
                             broadcast_binary_frame(&sessions, &session_id, &bf);
                         }
 
-                        // Drop frame_publish_lock & enqueue reply non-blockingly (H-01 / H-03)
+                        // Drop frame_publish_lock & enqueue reply on dedicated unbounded priority channel
                         drop(_publish_guard);
                         if let Some(reply_tx) = pty_reply_tx_opt {
                             if !replies.is_empty() {
-                                let _ = reply_tx.try_send(PtyWriteItem {
-                                    data: replies,
-                                    ack_writer: None,
-                                    seq: None,
-                                });
+                                let _ = reply_tx.send(replies);
                             }
                         }
                     }

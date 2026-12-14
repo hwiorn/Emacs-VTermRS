@@ -69,7 +69,7 @@ fn protocol_matrix_kitty_keyboard_full_spec_and_boundaries() {
     let events = ch.drain();
     assert!(events
         .iter()
-        .any(|e| matches!(e, TermEvent::KittyKeyboardQuery)));
+        .any(|e| matches!(e, TermEvent::KittyKeyboardQuery(_))));
 }
 
 #[test]

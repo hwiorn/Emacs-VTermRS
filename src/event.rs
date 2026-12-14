@@ -66,7 +66,7 @@ pub enum TermEvent {
     FileTransfer(FileTransfer),
     AudioData(AudioData),
     KittyImage(KittyImage),
-    KittyKeyboardQuery,
+    KittyKeyboardQuery(u32),
     KittyKeyboardPush(KittyKeyboardFlags),
     KittyKeyboardPop(KittyKeyboardFlags),
     BadgeChanged(String),

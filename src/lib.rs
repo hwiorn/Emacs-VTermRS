@@ -860,13 +860,27 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
         let mut cells_list = Vec::new();
         for cell in row.cells.iter() {
             let char_code: u32 = cell.char_code.into();
-            let ch = char::from_u32(char_code).unwrap_or(' ');
+            let base_ch = char::from_u32(char_code).unwrap_or(' ');
+            let mut ch_str = String::new();
+            ch_str.push(if base_ch == '\n' || base_ch == '\r' || base_ch == '\0' {
+                ' '
+            } else {
+                base_ch
+            });
+            for extra in cell.extra_chars.iter() {
+                let cp: u32 = (*extra).into();
+                if let Some(ec) = char::from_u32(cp) {
+                    if ec != '\0' && ec != '\n' && ec != '\r' {
+                        ch_str.push(ec);
+                    }
+                }
+            }
             let fg = archived_color_to_lisp(env, &cell.fg)?;
             let bg = archived_color_to_lisp(env, &cell.bg)?;
 
             let attrs = env.call(
                 "list",
-                [
+                &[
                     env.intern(":bold")?,
                     (cell.attrs.bold).into_lisp(env)?,
                     env.intern(":dim")?,
@@ -875,8 +889,12 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     (cell.attrs.italic).into_lisp(env)?,
                     env.intern(":underline")?,
                     (cell.attrs.underline).into_lisp(env)?,
+                    env.intern(":blink")?,
+                    (cell.attrs.blink).into_lisp(env)?,
                     env.intern(":reverse")?,
                     (cell.attrs.reverse).into_lisp(env)?,
+                    env.intern(":hidden")?,
+                    (cell.attrs.hidden).into_lisp(env)?,
                     env.intern(":strike")?,
                     (cell.attrs.strikethrough).into_lisp(env)?,
                 ],
@@ -886,7 +904,7 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                 "list",
                 [
                     env.intern(":char")?,
-                    ch.to_string().into_lisp(env)?,
+                    ch_str.into_lisp(env)?,
                     env.intern(":fg")?,
                     fg,
                     env.intern(":bg")?,
@@ -1229,6 +1247,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if scrollback_cleared {
+            backend.clear_scrollback();
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
@@ -2026,8 +2045,14 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
-            TermEvent::KittyKeyboardQuery => {
-                result_events.push(env.call("list", [env.intern("kitty-keyboard-query")?])?);
+            TermEvent::KittyKeyboardQuery(bits) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("kitty-keyboard-query")?,
+                        (*bits as i64).into_lisp(env)?,
+                    ],
+                )?);
             }
             TermEvent::SixelImage(img) => {
                 let w = img.width as usize;
@@ -2657,6 +2682,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if scrollback_cleared {
+            backend.clear_scrollback();
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
@@ -2805,6 +2831,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if scrollback_cleared {
+            backend.clear_scrollback();
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }

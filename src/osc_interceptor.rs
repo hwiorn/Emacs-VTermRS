@@ -1341,7 +1341,9 @@ impl OscInterceptor {
 
     fn handle_kitty_keyboard_query(&mut self) {
         if let Some(ref sender) = self.event_sender {
-            sender.send(TermEvent::KittyKeyboardQuery);
+            sender.send(TermEvent::KittyKeyboardQuery(
+                self.kitty_keyboard_flags.to_bits(),
+            ));
         }
     }
 
@@ -5389,7 +5391,7 @@ mod tests {
 
         assert!(output.is_empty());
         let event = rx.try_recv().unwrap();
-        assert!(matches!(event, TermEvent::KittyKeyboardQuery));
+        assert!(matches!(event, TermEvent::KittyKeyboardQuery(_)));
     }
 
     #[test]
