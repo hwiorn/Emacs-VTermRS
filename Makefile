@@ -24,6 +24,13 @@ copy:
 test: all
 	emacs -Q -L . --eval "(require 'vterm)" --eval "(vterm)"
 
+.PHONY: ci ci-quick
+ci:
+	./scripts/ci-local.sh
+
+ci-quick:
+	./scripts/ci-local.sh --quick
+
 clean:
 	cargo clean
 	rm -f $(MODULE_NAME)

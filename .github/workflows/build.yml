@@ -2,12 +2,8 @@ name: Build and Release
 
 on:
   push:
-    branches: [main, master]
-    tags: ['v*']
-  pull_request:
-    branches: [main, master]
-  release:
-    types: [created, published]
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:

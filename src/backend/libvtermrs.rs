@@ -881,26 +881,9 @@ impl VtBackend for LibvtermrsBackend {
         self.cols
     }
 
-    fn clear_scrollback(&mut self) {
-        let _guard = self.lock.lock();
-        if !self.ctx.is_null() {
-            let ctx = unsafe { &*self.ctx };
-            ctx.state.write().scrollback.clear();
-        }
-    }
+    fn clear_scrollback(&mut self) {}
 
-    fn set_max_scrollback(&mut self, max: usize) {
-        let _guard = self.lock.lock();
-        if !self.ctx.is_null() {
-            let ctx = unsafe { &*self.ctx };
-            let cap = max.min(INTERNAL_SCROLLBACK_CAP);
-            let mut state = ctx.state.write();
-            state.max_scrollback_cap = cap;
-            while state.scrollback.len() > cap {
-                state.scrollback.pop_front();
-            }
-        }
-    }
+    fn set_max_scrollback(&mut self, _max: usize) {}
 }
 
 #[cfg(all(test, feature = "backend-libvtermrs"))]
