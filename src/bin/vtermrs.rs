@@ -2444,6 +2444,8 @@ impl Server {
         let mut line = String::new();
         let mut attached_session: Option<String> = None;
         let mut client_mode = ClientMode::Raw;
+        let mut blocked_input_seqs: HashMap<String, std::collections::BTreeSet<u64>> =
+            HashMap::new();
 
         const MAX_CLIENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
         loop {
@@ -2482,6 +2484,7 @@ impl Server {
                         &writer,
                         &mut attached_session,
                         &mut client_mode,
+                        &mut blocked_input_seqs,
                     ) {
                         Ok(resp) => resp,
                         Err(e) => {
@@ -2707,6 +2710,7 @@ impl Server {
         writer: &Arc<Mutex<IpcStream>>,
         attached_session: &mut Option<String>,
         client_mode: &mut ClientMode,
+        blocked_input_seqs: &mut HashMap<String, std::collections::BTreeSet<u64>>,
     ) -> Result<ServerMessage> {
         match msg {
             ClientMessage::Ping => Ok(ServerMessage::Pong),
@@ -3005,13 +3009,46 @@ impl Server {
                         .and_then(|session| session.pty_reply_tx.clone())
                 };
                 if let Some(tx) = tx_opt {
+                    // Per-connection FIFO barrier (R28-H01): if any earlier sequenced input
+                    // for this session was rejected with PTY_BUSY, reject all higher seqs
+                    // immediately so pipelined inputs can never overtake an earlier chunk.
+                    if let Some(s) = seq {
+                        if let Some(blocked) = blocked_input_seqs.get_mut(&lookup_id) {
+                            if let Some(&min_blocked) = blocked.first() {
+                                if s > min_blocked {
+                                    blocked.insert(s);
+                                    return Ok(ServerMessage::InputRejected {
+                                        code: "PTY_BUSY".to_string(),
+                                        message: "PTY input queue is full".to_string(),
+                                        seq,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     match tx.try_send(PtyWriteItem {
                         data,
                         ack_writer: Some(Arc::clone(writer)),
                         seq,
                     }) {
-                        Ok(()) => Ok(ServerMessage::Deferred),
+                        Ok(()) => {
+                            if let Some(s) = seq {
+                                if let Some(blocked) = blocked_input_seqs.get_mut(&lookup_id) {
+                                    blocked.remove(&s);
+                                    if blocked.is_empty() {
+                                        blocked_input_seqs.remove(&lookup_id);
+                                    }
+                                }
+                            }
+                            Ok(ServerMessage::Deferred)
+                        }
                         Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            if let Some(s) = seq {
+                                blocked_input_seqs
+                                    .entry(lookup_id.clone())
+                                    .or_default()
+                                    .insert(s);
+                            }
                             Ok(ServerMessage::InputRejected {
                                 code: "PTY_BUSY".to_string(),
                                 message: "PTY input queue is full".to_string(),
@@ -3019,6 +3056,7 @@ impl Server {
                             })
                         }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            blocked_input_seqs.remove(&lookup_id);
                             Ok(ServerMessage::InputRejected {
                                 code: "IO_ERROR".to_string(),
                                 message: "PTY writer closed".to_string(),
@@ -3027,6 +3065,7 @@ impl Server {
                         }
                     }
                 } else {
+                    blocked_input_seqs.remove(&lookup_id);
                     Ok(ServerMessage::InputRejected {
                         code: "SESSION_NOT_FOUND".to_string(),
                         message: format!("Session {} does not exist", session_id),
@@ -4344,6 +4383,7 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let write_stream_sender = Arc::clone(&write_stream);
     let sender_handle = thread::spawn(move || {
         let mut escape_state = 0u8;
+        let mut stdin_closed = false;
         let send_input_chunk = |seq: u64, chunk: Vec<u8>| -> bool {
             let Ok(json) = serde_json::to_string(&ClientMessage::Input {
                 session_id: session_id_owned.clone(),
@@ -4376,6 +4416,18 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                     }
                     None => break,
                 }
+            }
+
+            if stdin_closed {
+                let all_acked = {
+                    let t = tracker_sender.lock();
+                    t.in_flight.is_empty() && t.retry_queue.is_empty()
+                };
+                if all_acked {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+                continue;
             }
 
             let can_read_new = {
@@ -4433,7 +4485,10 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    // Keep sender alive until all in-flight and retry inputs settle (R28-H02).
+                    stdin_closed = true;
+                }
             }
         }
     });
