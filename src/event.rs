@@ -497,6 +497,7 @@ impl EventSender {
             loop {
                 let next = cur.saturating_add(payload_bytes_to_add);
                 if next > MAX_BUFFERED_PAYLOAD_BYTES {
+                    self.resync_needed.store(true, Ordering::Release);
                     event.cleanup_owned_temp_file();
                     return;
                 }

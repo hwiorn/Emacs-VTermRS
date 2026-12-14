@@ -1511,6 +1511,35 @@ impl Session {
         self.get_frame_inner(true, false)
     }
 
+    fn resolve_cell_palette(&self, mut cell: Cell) -> Cell {
+        let palette = self.palette.lock();
+        let fg_override = *self.fg_color.lock();
+        let bg_override = *self.bg_color.lock();
+        cell.fg = match cell.fg {
+            Color::Indexed(idx) => match palette[idx as usize] {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Indexed(idx),
+            },
+            Color::Default => match fg_override {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Default,
+            },
+            other => other,
+        };
+        cell.bg = match cell.bg {
+            Color::Indexed(idx) => match palette[idx as usize] {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Indexed(idx),
+            },
+            Color::Default => match bg_override {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Default,
+            },
+            other => other,
+        };
+        cell
+    }
+
     fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
         let Some(ref backend_arc) = self.backend else {
             return self.final_frame.clone().unwrap_or(FrameData {
@@ -1547,7 +1576,10 @@ impl Session {
             let rows_batch = backend.get_screen_rows_batch(scan_start, scan_end);
             for (idx, row_cells) in rows_batch.into_iter().enumerate() {
                 let row_idx = scan_start + idx as u16;
-                let cells: Vec<SerializableCell> = row_cells.into_iter().map(Into::into).collect();
+                let cells: Vec<SerializableCell> = row_cells
+                    .into_iter()
+                    .map(|c| self.resolve_cell_palette(c).into())
+                    .collect();
 
                 let new_hash = hash_row(&cells);
                 let old_hash = self.row_hashes.get(row_idx as usize);
@@ -1737,7 +1769,10 @@ impl Session {
             let rows_batch = backend.get_screen_rows_batch(scan_start, scan_end);
             for (idx, row_cells) in rows_batch.into_iter().enumerate() {
                 let row_idx = scan_start + idx as u16;
-                let cells: Vec<BinaryCell> = row_cells.into_iter().map(Into::into).collect();
+                let cells: Vec<BinaryCell> = row_cells
+                    .into_iter()
+                    .map(|c| self.resolve_cell_palette(c).into())
+                    .collect();
 
                 let new_hash = hash_binary_row(&cells);
                 let old_hash = self.binary_row_hashes.get(row_idx as usize);
@@ -4921,6 +4956,10 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         }
     });
 
+    let shutdown_stream = write_stream.lock().try_clone().ok();
+    let _ = write_stream
+        .lock()
+        .set_write_timeout(Some(Duration::from_secs(2)));
     let running_sender = Arc::clone(&running);
     let tracker_sender = Arc::clone(&input_tracker);
     let write_stream_sender = Arc::clone(&write_stream);
@@ -5039,6 +5078,15 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                         }
                     }
                     if should_detach {
+                        // Wait briefly (up to 200ms) for any in-flight input ACKs before
+                        // sending Detach so preceding keystrokes are not lost.
+                        let ack_deadline =
+                            std::time::Instant::now() + Duration::from_millis(200);
+                        while tracker_sender.lock().has_pending()
+                            && std::time::Instant::now() < ack_deadline
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
                         let mut stdout = std::io::stdout();
                         let _ = stdout.write_all(
                             format!(
@@ -5072,7 +5120,13 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
 
     let _ = reader_handle.join();
     running.store(false, Ordering::Release);
-    let _ = write_stream.lock().shutdown(std::net::Shutdown::Both);
+    // Shut down via cloned handle without locking write_stream so a blocked
+    // write_all in sender_handle cannot deadlock shutdown.
+    if let Some(s) = shutdown_stream {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    } else if let Some(ws) = write_stream.try_lock() {
+        let _ = ws.shutdown(std::net::Shutdown::Both);
+    }
     let _ = sender_handle.join();
     Ok(())
 }

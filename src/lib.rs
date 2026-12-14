@@ -114,6 +114,28 @@ fn init(env: &Env) -> Result<()> {
         let env_ref = unsafe { &*env };
         let args_slice = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
         let Some(term_ptr) = (unsafe { verify_term_handle_raw(env, args_slice[0]) }) else {
+            // Signal a Lisp error if none is already pending (Emacs module FFI contract).
+            if unsafe { (env_ref.non_local_exit_check.unwrap())(env) } == 0 {
+                let err_sym = unsafe {
+                    (env_ref.intern.unwrap())(env, b"error\0".as_ptr() as *const std::os::raw::c_char)
+                };
+                let list_sym = unsafe {
+                    (env_ref.intern.unwrap())(env, b"list\0".as_ptr() as *const std::os::raw::c_char)
+                };
+                let msg = b"Invalid vtermrs terminal handle";
+                let msg_str = unsafe {
+                    (env_ref.make_string.unwrap())(
+                        env,
+                        msg.as_ptr() as *const std::os::raw::c_char,
+                        msg.len() as isize,
+                    )
+                };
+                let mut list_args = [msg_str];
+                let data = unsafe {
+                    (env_ref.funcall.unwrap())(env, list_sym, 1, list_args.as_mut_ptr())
+                };
+                unsafe { (env_ref.non_local_exit_signal.unwrap())(env, err_sym, data) };
+            }
             return std::ptr::null_mut();
         };
         let handle_enum = unsafe { &*term_ptr };
@@ -350,6 +372,9 @@ fn init(env: &Env) -> Result<()> {
             };
             let mut args = [output_str];
             unsafe { funcall(env, flush_output_sym, 1, args.as_mut_ptr()) };
+            if unsafe { (env_ref.non_local_exit_check.unwrap())(env) } != 0 {
+                return std::ptr::null_mut();
+            }
         }
 
         let is_invalidated = match handle_enum {
@@ -395,6 +420,9 @@ fn init(env: &Env) -> Result<()> {
                 };
             let mut redraw_args = [args_slice[0]];
             unsafe { funcall(env, redraw_sym, 1, redraw_args.as_mut_ptr()) };
+            if unsafe { (env_ref.non_local_exit_check.unwrap())(env) } != 0 {
+                return std::ptr::null_mut();
+            }
         }
 
         let ret = if is_invalidated { 1 } else { 0 };
@@ -1281,12 +1309,17 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         return env.intern("sync-pending");
     }
 
+    let clear_dropped = term.event_channel.take_scrollback_clear_dropped();
     let events = term.drain_render_events();
     let resync_needed = term.event_channel.take_resync_needed();
     let mut scrollback_count = 0i64;
     let mut scrollback_popped = 0i64;
-    let mut scrollback_cleared = false;
+    let mut scrollback_cleared = clear_dropped;
     let mut alt_screen_change: Option<bool> = None;
+
+    if clear_dropped {
+        term.scrollback.write().clear();
+    }
 
     for event in events {
         match event {
@@ -1366,12 +1399,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         // Apply resync AFTER queued alt_screen_change so live backend state is never
-        // overwritten by a stale pre-overflow event (H6), and clear shared scrollback
-        // if a ScrollbackClear was dropped on channel overflow (H5).
-        if term.event_channel.take_scrollback_clear_dropped() {
-            term.scrollback.write().clear();
-            renderer.clear_scrollback();
-        }
+        // overwritten by a stale pre-overflow event (H6), and re-emit protocol
+        // state snapshots (mouse, focus, bracketed paste) on queue saturation.
         if resync_needed {
             let live_alt = backend.is_alt_screen();
             if renderer.set_alt_screen(live_alt, height) {
@@ -1380,6 +1409,11 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 damage.is_full_redraw = true;
             }
             renderer.clear_row_cache();
+            let snap = term.interceptor.lock().snapshot_full_protocol_events();
+            let sender = term.event_channel.sender();
+            for ev in snap {
+                sender.send(ev);
+            }
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {
@@ -2707,12 +2741,17 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         return env.intern("sync-pending");
     }
 
+    let clear_dropped = term.event_channel.take_scrollback_clear_dropped();
     let events = term.drain_render_events();
     let resync_needed = term.event_channel.take_resync_needed();
     let mut scrollback_count = 0i64;
     let mut scrollback_popped = 0i64;
-    let mut scrollback_cleared = false;
+    let mut scrollback_cleared = clear_dropped;
     let mut alt_screen_change: Option<bool> = None;
+
+    if clear_dropped {
+        term.scrollback.write().clear();
+    }
 
     for event in events {
         match event {
@@ -2789,15 +2828,16 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         // Apply resync AFTER queued alt_screen_change so live backend state is never
-        // overwritten by a stale pre-overflow event (H6), and clear shared scrollback
-        // if a ScrollbackClear was dropped on channel overflow (H5).
-        if term.event_channel.take_scrollback_clear_dropped() {
-            term.scrollback.write().clear();
-            renderer.clear_scrollback();
-        }
+        // overwritten by a stale pre-overflow event (H6), and re-emit protocol
+        // state snapshots (mouse, focus, bracketed paste) on queue saturation.
         if resync_needed {
             renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
+            let snap = term.interceptor.lock().snapshot_full_protocol_events();
+            let sender = term.event_channel.sender();
+            for ev in snap {
+                sender.send(ev);
+            }
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {
@@ -2854,12 +2894,17 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         return env.intern("sync-pending");
     }
 
+    let clear_dropped = term.event_channel.take_scrollback_clear_dropped();
     let events = term.drain_render_events();
     let resync_needed = term.event_channel.take_resync_needed();
     let mut scrollback_count = 0i64;
     let mut scrollback_popped = 0i64;
-    let mut scrollback_cleared = false;
+    let mut scrollback_cleared = clear_dropped;
     let mut alt_screen_change: Option<bool> = None;
+
+    if clear_dropped {
+        term.scrollback.write().clear();
+    }
 
     for event in events {
         match event {
@@ -2936,15 +2981,16 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         // Apply resync AFTER queued alt_screen_change so live backend state is never
-        // overwritten by a stale pre-overflow event (H6), and clear shared scrollback
-        // if a ScrollbackClear was dropped on channel overflow (H5).
-        if term.event_channel.take_scrollback_clear_dropped() {
-            term.scrollback.write().clear();
-            renderer.clear_scrollback();
-        }
+        // overwritten by a stale pre-overflow event (H6), and re-emit protocol
+        // state snapshots (mouse, focus, bracketed paste) on queue saturation.
         if resync_needed {
             renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
+            let snap = term.interceptor.lock().snapshot_full_protocol_events();
+            let sender = term.event_channel.sender();
+            for ev in snap {
+                sender.send(ev);
+            }
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {

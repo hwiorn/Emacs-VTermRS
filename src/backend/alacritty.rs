@@ -26,8 +26,8 @@ mod imp {
     /// capturing scrollback. 4 KiB holds at most 4,096 newlines, strictly below
     /// `alacritty_terminal`'s 10,000-line history cap so short lines never overflow.
     const INPUT_CHUNK_BYTES: usize = 4096;
-    /// Internal history clear threshold (well below `scrolling_history = 10_000`).
-    const HISTORY_FLUSH_THRESHOLD: usize = 8192;
+    /// Internal history clear threshold (5120 + 4096 max chunk < 10,000 `scrolling_history`).
+    const HISTORY_FLUSH_THRESHOLD: usize = 5120;
 
     struct TermSize {
         cols: usize,
