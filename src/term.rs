@@ -73,23 +73,54 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
-        // Split around CSI 3 J (ClearScrollback) so lines emitted BEFORE the clear
-        // are processed first, scrollback is cleared at the exact stream boundary,
-        // and lines emitted AFTER the clear are preserved in order.
+        // Split around CSI 3 J (`\x1b[3J`) and OSC 1337 ClearScrollback
+        // (`\x1b]1337;ClearScrollback\x07` / `\x1b\\`) so lines emitted BEFORE
+        // the clear are processed first, backend + shared scrollback are cleared
+        // at the exact stream boundary, and lines emitted AFTER are preserved.
         const CSI_3J: &[u8] = b"\x1b[3J";
+        const OSC_1337_CLEAR: &[u8] = b"\x1b]1337;ClearScrollback";
         if data.len() >= CSI_3J.len() {
             let mut rest = data;
             let mut found_split = false;
-            while let Some(pos) = memchr::memmem::find(rest, CSI_3J) {
+            loop {
+                let p_csi = memchr::memmem::find(rest, CSI_3J);
+                let p_osc = memchr::memmem::find(rest, OSC_1337_CLEAR);
+                let next_hit = match (p_csi, p_osc) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            Some((a, false))
+                        } else {
+                            Some((b, true))
+                        }
+                    }
+                    (Some(a), None) => Some((a, false)),
+                    (None, Some(b)) => Some((b, true)),
+                    (None, None) => None,
+                };
+                let Some((pos, is_osc_1337)) = next_hit else {
+                    break;
+                };
                 found_split = true;
                 let before = &rest[..pos];
                 if !before.is_empty() {
                     self.write_input_chunk(before)?;
                 }
+                let mut clear_end = if is_osc_1337 {
+                    let after_prefix = pos + OSC_1337_CLEAR.len();
+                    let tail = &rest[after_prefix..];
+                    if tail.starts_with(b"\x07") {
+                        after_prefix + 1
+                    } else if tail.starts_with(b"\x1b\\") {
+                        after_prefix + 2
+                    } else {
+                        after_prefix
+                    }
+                } else {
+                    pos + CSI_3J.len()
+                };
                 // Include any immediately following ED 2 (`\x1b[2J`) / CUP home (`\x1b[H`)
                 // in the clear sequence before clearing backend scrollback so terminals
                 // that scroll the old visible screen on ED 2 do not re-populate history.
-                let mut clear_end = pos + CSI_3J.len();
                 loop {
                     let tail = &rest[clear_end..];
                     if tail.starts_with(b"\x1b[2J") {

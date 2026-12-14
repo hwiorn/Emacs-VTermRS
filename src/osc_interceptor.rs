@@ -1476,6 +1476,7 @@ impl OscInterceptor {
             self.state = ParserState::OscPayload;
         } else if byte == 0x07 || byte == 0x9C {
             self.pass_through_osc_raw();
+            self.passthrough.push(byte);
             self.state = ParserState::Ground;
         } else {
             self.pass_through_osc_raw();

@@ -3695,6 +3695,24 @@ fn flock_acquire(path: String) -> Result<Option<i64>> {
     }
 }
 
+/// Return non-nil if the terminal is currently on the alternate screen buffer.
+#[defun]
+fn is_alt_screen(term_handle: Value<'_>) -> Result<bool> {
+    let handle_enum = verify_term_handle(term_handle)?;
+    let active = match handle_enum {
+        TermHandleEnum::Libvterm(h) => h.read().backend.read().is_alt_screen(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(h) => h.read().backend.read().is_alt_screen(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(h) => h.read().backend.read().is_alt_screen(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(h) => h.read().backend.read().is_alt_screen(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(h) => h.read().backend.read().is_alt_screen(),
+    };
+    Ok(active)
+}
+
 /// Release an OS advisory lock acquired by `vtermrs--flock-acquire`.
 #[defun]
 fn flock_release(fd: i64) -> Result<bool> {

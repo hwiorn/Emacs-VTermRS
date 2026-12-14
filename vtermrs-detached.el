@@ -486,7 +486,8 @@ Handles corrupt or unreadable files gracefully without signaling."
   (let ((live-local (make-hash-table :test 'equal))
         (unsaved-dirty (make-hash-table :test 'equal))
         (prev-dirty-ids (copy-hash-table vtermrs-detached--dirty-ids))
-        (prev-ann-dirty-ids (copy-hash-table vtermrs-detached--annotation-dirty-ids)))
+        (prev-ann-dirty-ids (copy-hash-table vtermrs-detached--annotation-dirty-ids))
+        (prev-loaded-ids (copy-hash-table vtermrs-detached--loaded-ids)))
     (maphash (lambda (id session)
                (let ((proc (vtermrs-detached-session-process session)))
                  (when (and (eq (vtermrs-detached-session-backend session) 'local)
@@ -562,7 +563,9 @@ Handles corrupt or unreadable files gracefully without signaling."
                  (when (gethash id prev-dirty-ids)
                    (puthash id t vtermrs-detached--dirty-ids))
                  (when (gethash id prev-ann-dirty-ids)
-                   (puthash id t vtermrs-detached--annotation-dirty-ids))))
+                   (puthash id t vtermrs-detached--annotation-dirty-ids))
+                 (when (gethash id prev-loaded-ids)
+                   (puthash id t vtermrs-detached--loaded-ids))))
              unsaved-dirty))
   (setq vtermrs-detached--db-loaded t))
 
@@ -763,6 +766,14 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
                                         (and (numberp ended) (float ended))))))))))))
                      (error (setq still-active t)))))))
            by-socket)
+          ;; Re-check whether exit hooks started any new active server session
+          ;; during this poll before stopping the poll timer.
+          (unless still-active
+            (maphash (lambda (_id s)
+                       (when (and (eq (vtermrs-detached-session-backend s) 'server)
+                                  (vtermrs-detached-session-active-p s))
+                         (setq still-active t)))
+                     vtermrs-detached--sessions))
           (unless still-active
             (vtermrs-detached--stop-poll-timer)))))))
 
@@ -976,7 +987,10 @@ Returns the created `vtermrs-detached-session' struct."
     (unless sessions
       (user-error "vtermrs-detached: No detached sessions found"))
     (let* ((alist (mapcar (lambda (s)
-                            (cons (vtermrs-detached--format-candidate s) s))
+                            (cons (format "%s  [%s]"
+                                          (vtermrs-detached--format-candidate s)
+                                          (vtermrs-detached-session-id s))
+                                  s))
                           sessions))
            (choice (completing-read (or prompt "Detached session: ")
                                     alist nil t)))

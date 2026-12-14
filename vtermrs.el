@@ -1315,7 +1315,10 @@ points stationary unless `vtermrs--scroll-to-bottom-pending' was requested."
   "Trigger lazy load or trim around window position.
 Fast-paths out in O(1) when neither lazy-load nor trimming is possible,
 and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
-  (when (and vtermrs--term (not vtermrs--render-pending))
+  (when (and vtermrs--term
+             (not vtermrs--render-pending)
+             (not (and (fboundp 'vtermrs--is-alt-screen)
+                       (ignore-errors (vtermrs--is-alt-screen vtermrs--term)))))
     (let ((can-load (> vtermrs--sb-window-start 0))
           ;; Each line contains at least 1 newline character, so buffer-size <=
           ;; max-lines implies total-lines <= max-lines in O(1).
@@ -2757,7 +2760,7 @@ the existing buffer's tunnel (R14-H03)."
             (error "Server returned error: %s" (cdr (assoc 'message response)))))
       (error
        (message "vtermrs: Failed to create remote session: %s" (error-message-string err))
-       nil))))
+       (signal (car err) (cdr err))))))
 
 (defun vtermrs--cleanup-existing-server-connection (&optional keep-tunnel-proc)
   "Clean up any existing server socket or SSH tunnel in the current buffer
@@ -3921,8 +3924,12 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
             vtermrs--kitty-image-bytes 0))))
 
 (defun vtermrs--sentinel (process event)
-  "Sentinel for vtermrs shell process."
-  (let ((buf (process-buffer process)))
+  "Sentinel for vtermrs shell process.
+Ignores stop/continue job-control transitions; handles exit/signal events."
+  (when (and (not (eq (process-status process) 'stop))
+             (not (and (stringp event)
+                       (string-match-p "\\`\\(stopped\\|continued\\)" event))))
+    (let ((buf (process-buffer process)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         ;; Cancel any coalesced render timer first so it cannot fire AFTER
@@ -3958,7 +3965,7 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
                   (run-hook-with-args 'vtermrs-program-status-hook active)))))
           (setq-local cursor-type t)
           (goto-char (point-max))
-          (insert (format "\n\nProcess %s\n" (string-trim-right event))))))))
+          (insert (format "\n\nProcess %s\n" (string-trim-right event)))))))))
 
 ;;;###autoload
 (defun vtermrs-switch-backend (backend)

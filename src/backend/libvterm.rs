@@ -25,6 +25,7 @@ struct BackendState {
     cursor: CursorPos,
     title: Option<String>,
     directory: Option<String>,
+    is_alt_screen: bool,
     scrollback: RingScrollback,
     is_invalidated: bool,
 }
@@ -271,6 +272,7 @@ unsafe extern "C" fn settermprop_callback(
         }
         vterm::VTERM_PROP_ALTSCREEN => {
             let active = unsafe { val.boolean } != 0;
+            ctx.state.write().is_alt_screen = active;
             if let Some(ref tx) = *ctx.event_tx.read() {
                 let _ = tx.send(TermEvent::AltScreenChanged(active));
             }
@@ -343,6 +345,7 @@ impl VtBackend for LibvtermBackend {
                     cursor: CursorPos { row: 0, col: 0 },
                     title: None,
                     directory: None,
+                    is_alt_screen: false,
                     scrollback: RingScrollback::new(10000),
                     is_invalidated: true,
                 }),
@@ -647,7 +650,14 @@ impl VtBackend for LibvtermBackend {
     }
 
     fn is_alt_screen(&self) -> bool {
-        false
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            (*self.ctx).state.read().is_alt_screen
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            false
+        }
     }
 
     fn clear_scrollback(&mut self) {

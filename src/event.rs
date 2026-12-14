@@ -520,6 +520,9 @@ impl EventSender {
             TermEvent::ScrollbackClear
                 | TermEvent::AltScreenChanged(_)
                 | TermEvent::MouseModeChanged { .. }
+                | TermEvent::FocusEventsChanged(_)
+                | TermEvent::BracketedPasteChanged(_)
+                | TermEvent::ApplicationCursorKeysChanged(_)
                 | TermEvent::TitleChanged(_)
                 | TermEvent::DirectoryChanged(_)
         );

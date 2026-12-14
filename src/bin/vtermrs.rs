@@ -4372,6 +4372,10 @@ impl CliInputTracker {
         }
     }
 
+    fn has_pending(&self) -> bool {
+        !self.in_flight.is_empty() || !self.retry_queue.is_empty()
+    }
+
     fn register_sent(&mut self, data: Vec<u8>) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
