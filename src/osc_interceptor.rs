@@ -706,6 +706,7 @@ pub struct OscInterceptor {
     state: ParserState,
     osc_param: u32,
     osc_payload: Vec<u8>,
+    osc_overflowed: bool,
     csi_params: Vec<u32>,
     csi_intermediate: Vec<u8>,
     csi_raw: Vec<u8>,
@@ -750,6 +751,7 @@ impl OscInterceptor {
             state: ParserState::Ground,
             osc_param: 0,
             osc_payload: Vec::with_capacity(65536),
+            osc_overflowed: false,
             csi_params: Vec::with_capacity(16),
             csi_intermediate: Vec::with_capacity(4),
             csi_raw: Vec::with_capacity(32),
@@ -1447,6 +1449,7 @@ impl OscInterceptor {
     fn handle_osc_start(&mut self, byte: u8) {
         if byte.is_ascii_digit() {
             self.osc_param = (byte - b'0') as u32;
+            self.osc_overflowed = false;
             self.state = ParserState::OscParam;
         } else if byte == b';' {
             self.state = ParserState::OscPayload;
@@ -1524,12 +1527,16 @@ impl OscInterceptor {
     fn handle_osc_payload(&mut self, byte: u8) {
         match byte {
             0x07 => {
-                self.handle_osc_complete();
+                if !self.osc_overflowed {
+                    self.handle_osc_complete();
+                }
+                self.osc_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
                 self.state = ParserState::Ground;
             }
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress OSC sequence
+                self.osc_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
                 self.state = ParserState::Ground;
             }
@@ -1537,14 +1544,20 @@ impl OscInterceptor {
                 self.state = ParserState::OscEscape;
             }
             0x9C if !Self::is_utf8_continuation_in(&self.osc_payload) => {
-                self.handle_osc_complete();
+                if !self.osc_overflowed {
+                    self.handle_osc_complete();
+                }
+                self.osc_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
                 self.state = ParserState::Ground;
             }
             _ => {
-                if self.osc_payload.len() >= MAX_OSC_PAYLOAD_LEN {
+                if self.osc_overflowed {
+                    // Stay in OscPayload discarding until BEL/ST/CAN/SUB so trailing
+                    // Base64 never leaks onto the terminal screen (H10).
+                } else if self.osc_payload.len() >= MAX_OSC_PAYLOAD_LEN {
+                    self.osc_overflowed = true;
                     Self::clear_and_shrink_payload(&mut self.osc_payload);
-                    self.state = ParserState::Ground;
                 } else {
                     self.osc_payload.push(byte);
                 }
@@ -1554,19 +1567,27 @@ impl OscInterceptor {
 
     fn handle_osc_escape(&mut self, byte: u8) {
         if byte == b'\\' {
-            self.handle_osc_complete();
+            if !self.osc_overflowed {
+                self.handle_osc_complete();
+            }
+            self.osc_overflowed = false;
             Self::clear_and_shrink_payload(&mut self.osc_payload);
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
-            if self.osc_payload.len() + 1 > MAX_OSC_PAYLOAD_LEN {
+            if self.osc_overflowed {
+                // Stay in OscEscape waiting for '\\'
+            } else if self.osc_payload.len() + 1 > MAX_OSC_PAYLOAD_LEN {
+                self.osc_overflowed = true;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
-                self.state = ParserState::Ground;
             } else {
                 self.osc_payload.push(0x1B);
             }
+        } else if self.osc_overflowed {
+            self.state = ParserState::OscPayload;
         } else if self.osc_payload.len() + 2 > MAX_OSC_PAYLOAD_LEN {
+            self.osc_overflowed = true;
             Self::clear_and_shrink_payload(&mut self.osc_payload);
-            self.state = ParserState::Ground;
+            self.state = ParserState::OscPayload;
         } else {
             self.osc_payload.push(0x1B);
             self.osc_payload.push(byte);

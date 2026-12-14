@@ -107,13 +107,34 @@ impl ImageSource {
         }
     }
 
-    /// Read the image data (for small images or when needed)
+    /// Read the image data (enforcing `ImageLimits::default().max_single_size` before allocating/mmapping, H9)
     pub fn read_data(&self) -> io::Result<Vec<u8>> {
+        self.read_data_with_limit(ImageLimits::default().max_image_size)
+    }
+
+    pub fn read_data_with_limit(&self, max_bytes: usize) -> io::Result<Vec<u8>> {
         match self {
-            Self::Inline(data) => Ok(data.clone()),
-            Self::TempFile(path) | Self::LocalFile(path) => fs::read(path),
+            Self::Inline(data) => {
+                if data.len() > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Inline image exceeds max size ({} > {})", data.len(), max_bytes),
+                    ));
+                }
+                Ok(data.clone())
+            }
+            Self::TempFile(path) | Self::LocalFile(path) => {
+                let len = fs::metadata(path)?.len() as usize;
+                if len > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Image file exceeds max size ({} > {})", len, max_bytes),
+                    ));
+                }
+                fs::read(path)
+            }
             Self::SharedMemory { name, offset, size } => {
-                Self::read_shared_memory(name, *offset, *size)
+                Self::read_shared_memory(name, *offset, *size, max_bytes)
             }
             Self::Rejected { reason } => {
                 Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()))
@@ -123,7 +144,12 @@ impl ImageSource {
 
     /// Read data from POSIX shared memory and unlink it
     #[cfg(unix)]
-    fn read_shared_memory(name: &str, offset: u64, size: u64) -> io::Result<Vec<u8>> {
+    fn read_shared_memory(
+        name: &str,
+        offset: u64,
+        size: u64,
+        max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
         use std::os::unix::io::FromRawFd;
 
         let c_name = std::ffi::CString::new(name)
@@ -152,6 +178,15 @@ impl ImageSource {
 
             if read_size == 0 {
                 return Ok(Vec::new());
+            }
+            if read_size > max_bytes as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Shared memory image exceeds max size ({} > {})",
+                        read_size, max_bytes
+                    ),
+                ));
             }
 
             let ptr = unsafe {
@@ -188,7 +223,12 @@ impl ImageSource {
     }
 
     #[cfg(not(unix))]
-    fn read_shared_memory(_name: &str, _offset: u64, _size: u64) -> io::Result<Vec<u8>> {
+    fn read_shared_memory(
+        _name: &str,
+        _offset: u64,
+        _size: u64,
+        _max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Shared memory not supported on this platform",

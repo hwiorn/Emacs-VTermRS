@@ -147,16 +147,37 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                            q: &mut Vec<TermEvent>,
                            sb_lines: &mut usize| {
             if !batch.is_empty() {
-                let remaining = MAX_PENDING_RENDER_SCROLLBACK_LINES.saturating_sub(*sb_lines);
-                if remaining == 0 || q.len() >= MAX_PENDING_RENDER_EVENTS {
-                    batch.clear();
-                } else {
-                    if batch.len() > remaining {
-                        let drop_n = batch.len() - remaining;
-                        batch.drain(..drop_n);
+                if batch.len() > MAX_PENDING_RENDER_SCROLLBACK_LINES {
+                    let drop_n = batch.len() - MAX_PENDING_RENDER_SCROLLBACK_LINES;
+                    batch.drain(..drop_n);
+                }
+                // Evict oldest queued scrollback lines first so newest output is never dropped (H4).
+                let mut overflow = (*sb_lines)
+                    .saturating_add(batch.len())
+                    .saturating_sub(MAX_PENDING_RENDER_SCROLLBACK_LINES);
+                if overflow > 0 {
+                    for ev in q.iter_mut() {
+                        if overflow == 0 {
+                            break;
+                        }
+                        if let TermEvent::ScrollbackPushBatch(existing) = ev {
+                            let take = overflow.min(existing.len());
+                            existing.drain(..take);
+                            *sb_lines = sb_lines.saturating_sub(take);
+                            overflow -= take;
+                        }
                     }
+                    q.retain(|ev| !matches!(ev, TermEvent::ScrollbackPushBatch(v) if v.is_empty()));
+                }
+                // Merge into trailing ScrollbackPushBatch if present so q.len() stays bounded too.
+                if let Some(TermEvent::ScrollbackPushBatch(last_batch)) = q.last_mut() {
+                    *sb_lines = sb_lines.saturating_add(batch.len());
+                    last_batch.append(batch);
+                } else if q.len() < MAX_PENDING_RENDER_EVENTS {
                     *sb_lines = sb_lines.saturating_add(batch.len());
                     q.push(TermEvent::ScrollbackPushBatch(std::mem::take(batch)));
+                } else {
+                    batch.clear();
                 }
             }
         };

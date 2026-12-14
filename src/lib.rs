@@ -920,95 +920,66 @@ fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
-    match handle_enum {
-        TermHandleEnum::Libvterm(handle) => {
-            let term = handle.read();
-            let mut backend = term.backend.write();
-            backend.keyboard_string(&input);
-        }
-        #[cfg(feature = "backend-ghostty")]
-        TermHandleEnum::Ghostty(handle) => {
-            let term = handle.read();
-            let mut backend = term.backend.write();
-            backend.keyboard_string(&input);
-        }
-        #[cfg(feature = "backend-wezterm")]
-        TermHandleEnum::Wezterm(handle) => {
-            let term = handle.read();
-            let mut backend = term.backend.write();
-            backend.keyboard_string(&input);
-        }
-        #[cfg(feature = "backend-libvtermrs")]
-        TermHandleEnum::Libvtermrs(handle) => {
-            let term = handle.read();
-            let mut backend = term.backend.write();
-            backend.keyboard_string(&input);
-        }
-        #[cfg(feature = "backend-alacritty")]
-        TermHandleEnum::Alacritty(handle) => {
-            let term = handle.read();
-            let mut backend = term.backend.write();
-            backend.keyboard_string(&input);
+    // Chunk large pastes into <= 512-byte UTF-8 slices and drain backend output
+    // after each chunk so libvtermrs's 4096-byte output buffer never overflows (H2).
+    const MAX_CHUNK_BYTES: usize = 512;
+    let mut output = Vec::new();
+    let mut buf = [0u8; 4096];
+
+    fn send_and_drain<B: BackendExt + Send + Sync + 'static>(
+        term: &Term<B>,
+        input: &str,
+        buf: &mut [u8; 4096],
+        output: &mut Vec<u8>,
+    ) {
+        let mut start = 0;
+        while start < input.len() {
+            let mut end = (start + MAX_CHUNK_BYTES).min(input.len());
+            while end > start && !input.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                end = input.len();
+            }
+            {
+                let mut backend = term.backend.write();
+                backend.keyboard_string(&input[start..end]);
+            }
+            loop {
+                let n = term.read_output(buf);
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+            start = end;
         }
     }
 
-    let mut buf = [0u8; 4096];
-    let mut output = Vec::new();
-
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
             let term = handle.read();
-            loop {
-                let n = term.read_output(&mut buf);
-                if n == 0 {
-                    break;
-                }
-                output.extend_from_slice(&buf[..n]);
-            }
+            send_and_drain(&term, &input, &mut buf, &mut output);
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let term = handle.read();
-            loop {
-                let n = term.read_output(&mut buf);
-                if n == 0 {
-                    break;
-                }
-                output.extend_from_slice(&buf[..n]);
-            }
+            send_and_drain(&term, &input, &mut buf, &mut output);
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
-            loop {
-                let n = term.read_output(&mut buf);
-                if n == 0 {
-                    break;
-                }
-                output.extend_from_slice(&buf[..n]);
-            }
+            send_and_drain(&term, &input, &mut buf, &mut output);
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
-            loop {
-                let n = term.read_output(&mut buf);
-                if n == 0 {
-                    break;
-                }
-                output.extend_from_slice(&buf[..n]);
-            }
+            send_and_drain(&term, &input, &mut buf, &mut output);
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
-            loop {
-                let n = term.read_output(&mut buf);
-                if n == 0 {
-                    break;
-                }
-                output.extend_from_slice(&buf[..n]);
-            }
+            send_and_drain(&term, &input, &mut buf, &mut output);
         }
     }
 
@@ -1148,10 +1119,6 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.clear_scrollback();
             renderer.clear_row_cache();
         }
-        if resync_needed {
-            renderer.set_alt_screen(backend.is_alt_screen(), height);
-            renderer.clear_row_cache();
-        }
         if scrollback_popped > 0 {
             for _ in 0..scrollback_popped {
                 renderer.mark_scrollback_popped();
@@ -1164,6 +1131,23 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 damage.end_row = height as u16;
                 damage.is_full_redraw = true;
             }
+        }
+
+        // Apply resync AFTER queued alt_screen_change so live backend state is never
+        // overwritten by a stale pre-overflow event (H6), and clear shared scrollback
+        // if a ScrollbackClear was dropped on channel overflow (H5).
+        if term.event_channel.take_scrollback_clear_dropped() {
+            term.scrollback.write().clear();
+            renderer.clear_scrollback();
+        }
+        if resync_needed {
+            let live_alt = backend.is_alt_screen();
+            if renderer.set_alt_screen(live_alt, height) {
+                damage.start_row = 0;
+                damage.end_row = height as u16;
+                damage.is_full_redraw = true;
+            }
+            renderer.clear_row_cache();
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {

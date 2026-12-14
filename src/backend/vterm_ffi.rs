@@ -223,9 +223,25 @@ pub union VTermValue {
 #[derive(Debug, Copy, Clone)]
 pub struct VTermStringFragment {
     pub str_: *const c_char,
-    pub len: usize,
-    pub initial: c_int,
-    pub final_: c_int,
+    /// Packed C bitfield: `size_t len:30; bool initial:1; bool final:1;`
+    pub bits: usize,
+}
+
+impl VTermStringFragment {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bits & ((1usize << 30) - 1)
+    }
+
+    #[inline]
+    pub fn is_initial(&self) -> bool {
+        ((self.bits >> 30) & 1) != 0
+    }
+
+    #[inline]
+    pub fn is_final(&self) -> bool {
+        ((self.bits >> 31) & 1) != 0
+    }
 }
 
 #[link(name = "vterm")]

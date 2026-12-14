@@ -177,7 +177,9 @@ pub struct EventChannel {
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
-    buffered_scrollback_lines: Arc<std::sync::atomic::AtomicUsize>,
+    scrollback_clear_dropped: Arc<AtomicBool>,
+    scrollback_ring:
+        Arc<parking_lot::Mutex<std::collections::VecDeque<crate::scrollback::ScrollbackLine>>>,
     buffered_payload_bytes: Arc<std::sync::atomic::AtomicUsize>,
     channel_fd: Arc<ChannelFd>,
 }
@@ -191,7 +193,8 @@ impl EventChannel {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
-            buffered_scrollback_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
+            scrollback_ring: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
             buffered_payload_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             channel_fd: Arc::new(ChannelFd::new(-1)),
         }
@@ -209,13 +212,18 @@ impl EventChannel {
         self.resync_needed.swap(false, Ordering::AcqRel)
     }
 
+    pub fn take_scrollback_clear_dropped(&self) -> bool {
+        self.scrollback_clear_dropped.swap(false, Ordering::AcqRel)
+    }
+
     pub fn sender(&self) -> EventSender {
         EventSender {
             sender: self.sender.clone(),
             signal_pending: Arc::clone(&self.signal_pending),
             damage_pending: Arc::clone(&self.damage_pending),
             resync_needed: Arc::clone(&self.resync_needed),
-            buffered_scrollback_lines: Arc::clone(&self.buffered_scrollback_lines),
+            scrollback_clear_dropped: Arc::clone(&self.scrollback_clear_dropped),
+            scrollback_ring: Arc::clone(&self.scrollback_ring),
             buffered_payload_bytes: Arc::clone(&self.buffered_payload_bytes),
             channel_fd: Arc::clone(&self.channel_fd),
         }
@@ -226,37 +234,20 @@ impl EventChannel {
         self.damage_pending.store(false, Ordering::Release);
 
         let mut events = Vec::new();
-        let mut drained_scrollback_lines: usize = 0;
         let mut drained_payload_bytes: usize = 0;
         while let Ok(event) = self.receiver.try_recv() {
-            match &event {
-                TermEvent::ScrollbackPushBatch(lines) => {
-                    drained_scrollback_lines = drained_scrollback_lines.saturating_add(lines.len());
-                }
-                TermEvent::ScrollbackPush(_) => {
-                    drained_scrollback_lines = drained_scrollback_lines.saturating_add(1);
-                }
-                _ => {
-                    drained_payload_bytes =
-                        drained_payload_bytes.saturating_add(event.estimated_payload_bytes());
-                }
-            }
+            drained_payload_bytes =
+                drained_payload_bytes.saturating_add(event.estimated_payload_bytes());
             events.push(event);
         }
-        if drained_scrollback_lines > 0 {
-            let mut cur = self.buffered_scrollback_lines.load(Ordering::Acquire);
-            loop {
-                let next = cur.saturating_sub(drained_scrollback_lines);
-                match self.buffered_scrollback_lines.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
+        // Drain FIFO oldest-evicting scrollback ring AFTER channel events so any
+        // queued ScrollbackClear executes first and newest lines are always kept (H3).
+        let sb_lines: Vec<crate::scrollback::ScrollbackLine> = {
+            let mut ring = self.scrollback_ring.lock();
+            ring.drain(..).collect()
+        };
+        if !sb_lines.is_empty() {
+            events.push(TermEvent::ScrollbackPushBatch(sb_lines));
         }
         if drained_payload_bytes > 0 {
             let mut cur = self.buffered_payload_bytes.load(Ordering::Acquire);
@@ -277,7 +268,7 @@ impl EventChannel {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.receiver.is_empty()
+        !self.receiver.is_empty() || !self.scrollback_ring.lock().is_empty()
     }
 }
 
@@ -416,13 +407,15 @@ pub struct EventSender {
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
-    buffered_scrollback_lines: Arc<std::sync::atomic::AtomicUsize>,
+    scrollback_clear_dropped: Arc<AtomicBool>,
+    scrollback_ring:
+        Arc<parking_lot::Mutex<std::collections::VecDeque<crate::scrollback::ScrollbackLine>>>,
     buffered_payload_bytes: Arc<std::sync::atomic::AtomicUsize>,
     channel_fd: Arc<ChannelFd>,
 }
 
 impl EventSender {
-    pub fn send(&self, mut event: TermEvent) {
+    pub fn send(&self, event: TermEvent) {
         // Coalesce redundant Damage events per drain cycle: backends already
         // track exact damage bounds in get_damage(), so spamming 10+ Damage
         // events per line wastes CPU and crowds out scrollback events.
@@ -432,30 +425,62 @@ impl EventSender {
             return;
         }
 
-        // Enforce a total line cap on buffered scrollback events so copy-mode
-        // pauses cannot accumulate unbounded Vec<Vec<Cell>> payloads (H-09).
-        let scrollback_lines_to_add = match &mut event {
-            TermEvent::ScrollbackPushBatch(lines) => {
-                let current = self.buffered_scrollback_lines.load(Ordering::Acquire);
-                let remaining = MAX_BUFFERED_SCROLLBACK_LINES.saturating_sub(current);
-                if remaining == 0 {
-                    return;
+        // Route scrollback pushes through a bounded FIFO oldest-evicting ring so
+        // bursts in copy-mode always preserve the newest 16,384 lines instead of
+        // dropping recent output (H3).
+        match event {
+            TermEvent::ScrollbackPushBatch(mut lines) => {
+                if !lines.is_empty() {
+                    if lines.len() > MAX_BUFFERED_SCROLLBACK_LINES {
+                        let drop_count = lines.len() - MAX_BUFFERED_SCROLLBACK_LINES;
+                        lines.drain(..drop_count);
+                    }
+                    let mut ring = self.scrollback_ring.lock();
+                    let overflow = ring
+                        .len()
+                        .saturating_add(lines.len())
+                        .saturating_sub(MAX_BUFFERED_SCROLLBACK_LINES);
+                    if overflow > 0 {
+                        let to_drop = overflow.min(ring.len());
+                        ring.drain(..to_drop);
+                    }
+                    ring.extend(lines);
                 }
-                if lines.len() > remaining {
-                    let drop_count = lines.len() - remaining;
-                    lines.drain(..drop_count);
+                let fd = self.channel_fd.load();
+                if fd >= 0
+                    && self
+                        .signal_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    notify_emacs(fd);
                 }
-                lines.len()
+                return;
             }
-            TermEvent::ScrollbackPush(_) => {
-                let current = self.buffered_scrollback_lines.load(Ordering::Acquire);
-                if current >= MAX_BUFFERED_SCROLLBACK_LINES {
-                    return;
+            TermEvent::ScrollbackPush(line) => {
+                {
+                    let mut ring = self.scrollback_ring.lock();
+                    if ring.len() >= MAX_BUFFERED_SCROLLBACK_LINES {
+                        ring.pop_front();
+                    }
+                    ring.push_back(line);
                 }
-                1
+                let fd = self.channel_fd.load();
+                if fd >= 0
+                    && self
+                        .signal_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    notify_emacs(fd);
+                }
+                return;
             }
-            _ => 0,
-        };
+            TermEvent::ScrollbackClear => {
+                self.scrollback_ring.lock().clear();
+            }
+            _ => {}
+        }
 
         // Enforce total buffered payload byte cap (RAM + TempFile) so copy-mode
         // pauses cannot accumulate unbounded image/file payloads (R19-H01).
@@ -481,17 +506,18 @@ impl EventSender {
         // from ever blocking the producer or growing unboundedly to OOM.
         match self.sender.try_send(event) {
             Ok(()) => {
-                if scrollback_lines_to_add > 0 {
-                    self.buffered_scrollback_lines
-                        .fetch_add(scrollback_lines_to_add, Ordering::AcqRel);
-                }
                 if payload_bytes_to_add > 0 {
                     self.buffered_payload_bytes
                         .fetch_add(payload_bytes_to_add, Ordering::AcqRel);
                 }
             }
             Err(err) => {
-                err.into_inner().cleanup_owned_temp_file();
+                let dropped = err.into_inner();
+                let was_sb_clear = matches!(dropped, TermEvent::ScrollbackClear);
+                dropped.cleanup_owned_temp_file();
+                if was_sb_clear {
+                    self.scrollback_clear_dropped.store(true, Ordering::Release);
+                }
                 if is_critical {
                     self.resync_needed.store(true, Ordering::Release);
                 }
@@ -521,7 +547,8 @@ impl EventSender {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
-            buffered_scrollback_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
+            scrollback_ring: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
             buffered_payload_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             channel_fd: Arc::new(ChannelFd::new(-1)),
         }

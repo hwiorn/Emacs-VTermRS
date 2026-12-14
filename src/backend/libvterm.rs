@@ -239,17 +239,18 @@ unsafe extern "C" fn settermprop_callback(
     match prop {
         vterm::VTERM_PROP_TITLE => {
             let frag = unsafe { val.string };
-            if !frag.str_.is_null() && frag.len > 0 {
-                let slice = unsafe { std::slice::from_raw_parts(frag.str_ as *const u8, frag.len) };
+            let frag_len = frag.len();
+            if !frag.str_.is_null() && frag_len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(frag.str_ as *const u8, frag_len) };
                 if let Ok(s) = std::str::from_utf8(slice) {
                     let mut guard = ctx.state.write();
-                    if frag.initial != 0 {
+                    if frag.is_initial() {
                         guard.title = Some(String::new());
                     }
                     if let Some(ref mut title) = guard.title {
                         title.push_str(s);
                     }
-                    if frag.final_ != 0 {
+                    if frag.is_final() {
                         if let Some(ref tx) = *ctx.event_tx.read() {
                             let _ = tx.send(TermEvent::TitleChanged(
                                 guard.title.clone().unwrap_or_default(),
