@@ -1784,45 +1784,31 @@ impl Server {
 
         // On Windows ConPTY, `pty_reader.read()` stays blocked even after the
         // child exits until `pty_master` (`ClosePseudoConsole`) is dropped.
-        // Poll `child.try_wait()` in a lightweight companion thread so exited
-        // Windows sessions record their exit code and close the pseudoconsole
-        // after a short drain window, delivering clean EOF to the reader loop.
+        // Move `child` into a dedicated waiter thread calling blocking `child.wait()`
+        // (`WaitForSingleObject`) so exit code 259 and errors are handled accurately
+        // without polling (R31-M01), and drop `pty_master` outside all locks (R30-H01).
+        // `Kill` retains `session.child_killer` to terminate the child at any time.
         #[cfg(windows)]
         {
-            let waiter_sessions = Arc::clone(&sessions);
-            let waiter_session_id = session_id.clone();
-            let waiter_shutdown = Arc::clone(&shutdown_flag);
-            let _ = thread::Builder::new()
-                .name("vtermrs-win-child-waiter".to_string())
-                .spawn(move || loop {
-                    if waiter_shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let exited: bool = {
-                        let mut sl = waiter_sessions.write();
-                        let Some(s) = sl.get_mut(&waiter_session_id) else {
-                            break;
-                        };
-                        if s.output_finished {
-                            break;
-                        }
-                        if let Some(ref mut child) = s.child {
-                            match child.try_wait() {
-                                Ok(Some(status)) => {
-                                    let code = status.exit_code() as i32;
-                                    if s.exit_code.is_none() {
-                                        s.exit_code = Some(code);
-                                    }
-                                    true
+            let child_opt = {
+                let mut sl = sessions.write();
+                sl.get_mut(&session_id).and_then(|s| s.child.take())
+            };
+            if let Some(mut child) = child_opt {
+                let waiter_sessions = Arc::clone(&sessions);
+                let waiter_session_id = session_id.clone();
+                if let Err(e) = thread::Builder::new()
+                    .name("vtermrs-win-child-waiter".to_string())
+                    .spawn(move || {
+                        let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                        if let Some(c) = code {
+                            let mut sl = waiter_sessions.write();
+                            if let Some(s) = sl.get_mut(&waiter_session_id) {
+                                if s.exit_code.is_none() {
+                                    s.exit_code = Some(c);
                                 }
-                                Ok(None) => false,
-                                Err(_) => true,
                             }
-                        } else {
-                            break;
                         }
-                    };
-                    if exited {
                         // Allow ConPTY to flush final output bytes, then take and drop
                         // `pty_master` OUTSIDE `sessions.write()` so `ClosePseudoConsole`
                         // never deadlocks with `pty_reader`'s `sessions.read()` (R30-H01).
@@ -1833,10 +1819,21 @@ impl Server {
                                 .and_then(|s| s.pty_master.take())
                         };
                         drop(master_to_drop);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                });
+                    })
+                {
+                    eprintln!(
+                        "[vtermrs] Failed to spawn Windows child waiter for {}: {}",
+                        session_id, e
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let master_to_drop = {
+                        let mut sl = sessions.write();
+                        sl.get_mut(&session_id).and_then(|s| s.pty_master.take())
+                    };
+                    drop(master_to_drop);
+                }
+            }
         }
 
         thread::spawn(move || {
@@ -3037,6 +3034,9 @@ impl Server {
                     for client in &session.attached_clients {
                         let _ = send_message(&client.writer, &exit_msg);
                     }
+                    // Release frame_publish_lock BEFORE closing pty_master so Windows
+                    // ClosePseudoConsole cannot deadlock with pty_reader waiting on publish_lock (R31-H01).
+                    drop(_publish_guard);
                     session.release_finished_resources();
                     eprintln!("[vtermrs] Killed session: {}", id_to_remove);
                     Ok(ServerMessage::Ok)
