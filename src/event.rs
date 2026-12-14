@@ -476,6 +476,13 @@ impl EventSender {
                 }
                 return;
             }
+            TermEvent::ScrollbackPop => {
+                // Cancel the most recently buffered un-drained scrollback push first
+                // so a Pop arriving before drain() never inverts order with scrollback_ring.
+                if self.scrollback_ring.lock().pop_back().is_some() {
+                    return;
+                }
+            }
             TermEvent::ScrollbackClear => {
                 self.scrollback_ring.lock().clear();
             }

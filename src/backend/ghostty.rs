@@ -739,9 +739,10 @@ mod imp {
                 inner.dirty_rows.insert(r);
             }
 
-            // Re-pin scrollback ref after reflow so next process_input won't duplicate or skip.
+            // Capture any lines pushed into scrollback by shrinking before re-pinning ref.
             let is_alt = matches!(inner.terminal.active_screen(), Ok(Screen::Alternate));
             if !is_alt {
+                inner.capture_scrollback();
                 let sb_len = inner.terminal.scrollback_rows().unwrap_or(0);
                 inner.last_sb_ref = if sb_len > 0 {
                     inner

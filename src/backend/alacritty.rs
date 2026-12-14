@@ -22,7 +22,10 @@ mod imp {
     use std::sync::Arc;
 
     /// Chunk size for `process_input` so even huge single bursts never overflow `scrolling_history`.
-    const INPUT_CHUNK_BYTES: usize = 32768;
+    /// Maximum input bytes fed to `vte::ansi::Processor` per chunk before
+    /// capturing scrollback. 4 KiB holds at most 4,096 newlines, strictly below
+    /// `alacritty_terminal`'s 10,000-line history cap so short lines never overflow.
+    const INPUT_CHUNK_BYTES: usize = 4096;
     /// Internal history clear threshold (well below `scrolling_history = 10_000`).
     const HISTORY_FLUSH_THRESHOLD: usize = 512;
 
@@ -83,7 +86,7 @@ mod imp {
 
     pub struct AlacrittyBackend {
         term: Arc<RwLock<Term<AlacrittyEventProxy>>>,
-        parser: Processor,
+        parser: parking_lot::Mutex<Processor>,
         rows: u16,
         cols: u16,
         output_buffer: Arc<Mutex<std::collections::VecDeque<u8>>>,
@@ -253,7 +256,11 @@ mod imp {
             }
         }
 
-        fn capture_scrollback_locked(&mut self, term: &mut Term<AlacrittyEventProxy>) {
+        fn capture_scrollback_locked(
+            &mut self,
+            term: &mut Term<AlacrittyEventProxy>,
+            from_resize: bool,
+        ) {
             let is_alt = term.mode().contains(TermMode::ALT_SCREEN);
             if is_alt != self.was_alt_screen {
                 self.was_alt_screen = is_alt;
@@ -313,10 +320,17 @@ mod imp {
                     self.prev_scrollback_len = 0;
                 }
             } else if history_size < self.prev_scrollback_len {
-                // History was cleared (e.g. CSI 3 J) or shrunk.
-                let cleared = history_size == 0 && self.prev_scrollback_len > 0;
+                let delta = self.prev_scrollback_len - history_size;
                 self.prev_scrollback_len = history_size;
-                if cleared {
+                if from_resize {
+                    // Expanding the window pulls lines back from history; emit Pop
+                    // instead of Clear so shared RingScrollback history is preserved.
+                    if let Some(ref tx) = *self.event_tx.read() {
+                        for _ in 0..delta {
+                            let _ = tx.send(TermEvent::ScrollbackPop);
+                        }
+                    }
+                } else if history_size == 0 && delta > 0 {
                     if let Some(ref tx) = *self.event_tx.read() {
                         let _ = tx.send(TermEvent::ScrollbackClear);
                     }
@@ -347,7 +361,7 @@ mod imp {
 
             Ok(Self {
                 term: Arc::new(RwLock::new(term)),
-                parser: Processor::new(),
+                parser: parking_lot::Mutex::new(Processor::new()),
                 rows: safe_rows,
                 cols: safe_cols,
                 output_buffer,
@@ -370,25 +384,32 @@ mod imp {
             let mut term = term_arc.write();
 
             if data.len() <= INPUT_CHUNK_BYTES {
-                self.parser.advance(&mut *term, data);
-                self.capture_scrollback_locked(&mut term);
+                self.parser.lock().advance(&mut *term, data);
+                self.capture_scrollback_locked(&mut term, false);
             } else {
                 for chunk in data.chunks(INPUT_CHUNK_BYTES) {
-                    self.parser.advance(&mut *term, chunk);
-                    self.capture_scrollback_locked(&mut term);
+                    self.parser.lock().advance(&mut *term, chunk);
+                    self.capture_scrollback_locked(&mut term, false);
                 }
             }
 
             // Flush alacritty_terminal's internal DEC 2026 sync buffer if its
             // deadline expired so a missing ?2026l can never freeze rendering (H7).
-            if self
-                .parser
-                .sync_timeout()
-                .sync_timeout()
-                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-            {
-                self.parser.stop_sync(&mut *term);
-                self.capture_scrollback_locked(&mut term);
+            let expired = {
+                let mut parser = self.parser.lock();
+                if parser
+                    .sync_timeout()
+                    .sync_timeout()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    parser.stop_sync(&mut *term);
+                    true
+                } else {
+                    false
+                }
+            };
+            if expired {
+                self.capture_scrollback_locked(&mut term, false);
             }
 
             // Collect real partial row damage from alacritty_terminal and union into self.damage
@@ -504,8 +525,8 @@ mod imp {
             self.rows = safe_rows;
             self.cols = safe_cols;
             if !term.mode().contains(TermMode::ALT_SCREEN) {
-                // Capture any lines pushed into history by shrinking instead of skipping them (H8).
-                self.capture_scrollback_locked(&mut term);
+                // Capture any lines pushed into history by shrinking or popped by expanding (H8).
+                self.capture_scrollback_locked(&mut term, true);
             }
             self.damage = DamageRegion {
                 start_row: 0,
@@ -554,6 +575,24 @@ mod imp {
         }
 
         fn get_damage(&self) -> DamageRegion {
+            // Also check DEC 2026 sync expiry on redraw poll even when no further
+            // PTY input arrives so an unclosed ?2026h never freezes the final screen.
+            {
+                let mut parser = self.parser.lock();
+                if parser
+                    .sync_timeout()
+                    .sync_timeout()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    let mut term = self.term.write();
+                    parser.stop_sync(&mut *term);
+                    return DamageRegion {
+                        start_row: 0,
+                        end_row: self.rows,
+                        is_full_redraw: true,
+                    };
+                }
+            }
             if self.is_invalidated {
                 self.damage.clone()
             } else {

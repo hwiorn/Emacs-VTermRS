@@ -364,7 +364,11 @@ mod imp {
             result
         }
 
-        fn capture_scrollback_locked(&mut self, terminal: &mut wezterm_term::Terminal) {
+        fn capture_scrollback_locked(
+            &mut self,
+            terminal: &mut wezterm_term::Terminal,
+            from_resize: bool,
+        ) {
             let is_alt = terminal.is_alt_screen_active();
             if is_alt != self.prev_alt_screen {
                 self.prev_alt_screen = is_alt;
@@ -426,9 +430,17 @@ mod imp {
                     self.prev_scrollback_len = 0;
                 }
             } else if actual_scrollback < self.prev_scrollback_len {
-                let cleared = actual_scrollback == 0 && self.prev_scrollback_len > 0;
+                let delta = self.prev_scrollback_len - actual_scrollback;
                 self.prev_scrollback_len = actual_scrollback;
-                if cleared {
+                if from_resize {
+                    // Expanding the window pulls lines back from history; emit Pop
+                    // instead of Clear so shared RingScrollback history is preserved.
+                    if let Some(ref tx) = self.event_tx {
+                        for _ in 0..delta {
+                            let _ = tx.send(TermEvent::ScrollbackPop);
+                        }
+                    }
+                } else if actual_scrollback == 0 && delta > 0 {
                     if let Some(ref tx) = self.event_tx {
                         let _ = tx.send(TermEvent::ScrollbackClear);
                     }
@@ -571,7 +583,7 @@ mod imp {
                     }
                 }
                 terminal.advance_bytes(&data[offset..end]);
-                self.capture_scrollback_locked(&mut terminal);
+                self.capture_scrollback_locked(&mut terminal, false);
                 offset = end;
             }
 
@@ -709,8 +721,8 @@ mod imp {
             self.rows = safe_rows;
             self.cols = safe_cols;
             if !terminal.is_alt_screen_active() {
-                // Capture lines pushed into scrollback by shrinking instead of skipping them (H8).
-                self.capture_scrollback_locked(&mut terminal);
+                // Capture lines pushed into scrollback by shrinking or popped by expanding (H8).
+                self.capture_scrollback_locked(&mut terminal, true);
             }
             self.last_render_seqno = terminal.current_seqno();
             self.damage = DamageRegion {
