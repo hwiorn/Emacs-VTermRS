@@ -1344,7 +1344,7 @@ impl Session {
                             _ => {}
                         }
                     }
-                    TermEvent::TitleChanged(title) => {
+                    TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
                         *self.current_title.lock() = Some(title.clone());
                     }
                     TermEvent::DirectoryChanged(path) => {
@@ -2370,6 +2370,9 @@ impl Server {
                                                         } else {
                                                             None
                                                         };
+                                                        if let Some(ref b) = s.backend {
+                                                            b.write().clear_damage();
+                                                        }
                                                         (fm, bfm)
                                                     }
                                                 } else {
@@ -2424,6 +2427,11 @@ impl Server {
                                 } else {
                                     None
                                 };
+                                if has_frame || has_binary {
+                                    if let Some(ref b) = session.backend {
+                                        b.write().clear_damage();
+                                    }
+                                }
 
                                 (Some(raw), frame, bframe, replies, reply_tx)
                             } else {

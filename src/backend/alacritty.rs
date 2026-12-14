@@ -94,6 +94,7 @@ mod imp {
         event_tx: Arc<RwLock<Option<EventSender>>>,
         damage: DamageRegion,
         is_invalidated: bool,
+        sync_flushed_pending: std::sync::atomic::AtomicBool,
         prev_scrollback_len: usize,
         max_scrollback: usize,
         was_alt_screen: bool,
@@ -114,13 +115,19 @@ mod imp {
             {
                 let mut term = self.term.write();
                 parser.stop_sync(&mut *term);
+                self.sync_flushed_pending
+                    .store(true, std::sync::atomic::Ordering::Release);
                 return true;
             }
             false
         }
 
         pub fn is_invalidated(&self) -> bool {
-            self.flush_expired_sync() || self.is_invalidated
+            self.flush_expired_sync()
+                || self
+                    .sync_flushed_pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+                || self.is_invalidated
         }
 
         pub fn clear_invalidated(&mut self) {
@@ -388,6 +395,7 @@ mod imp {
                     is_full_redraw: true,
                 },
                 is_invalidated: true,
+                sync_flushed_pending: std::sync::atomic::AtomicBool::new(false),
                 prev_scrollback_len: 0,
                 max_scrollback: 1000,
                 was_alt_screen: false,
@@ -594,7 +602,11 @@ mod imp {
         fn get_damage(&self) -> DamageRegion {
             // Also check DEC 2026 sync expiry on redraw poll even when no further
             // PTY input arrives so an unclosed ?2026h never freezes the final screen.
-            if self.flush_expired_sync() {
+            if self.flush_expired_sync()
+                || self
+                    .sync_flushed_pending
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
                 return DamageRegion {
                     start_row: 0,
                     end_row: self.rows,

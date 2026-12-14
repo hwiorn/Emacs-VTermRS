@@ -92,20 +92,12 @@ unsafe fn verify_term_handle_raw(
     Some(ptr as *mut TermHandleEnum)
 }
 
-fn verify_term_handle(term_handle: Value<'_>) -> Result<&'static TermHandleEnum> {
+fn verify_term_handle<'e>(term_handle: Value<'e>) -> Result<&'e TermHandleEnum> {
     let ptr = term_handle.get_user_ptr()?;
     if ptr.is_null() || !LIVE_TERM_HANDLES.read().contains(&(ptr as usize)) {
         return Err(emacs::Error::msg("Invalid vtermrs terminal handle"));
     }
     Ok(unsafe { &*(ptr as *const TermHandleEnum) })
-}
-
-fn verify_term_handle_mut(term_handle: Value<'_>) -> Result<&'static mut TermHandleEnum> {
-    let ptr = term_handle.get_user_ptr()?;
-    if ptr.is_null() || !LIVE_TERM_HANDLES.read().contains(&(ptr as usize)) {
-        return Err(emacs::Error::msg("Invalid vtermrs terminal handle"));
-    }
-    Ok(unsafe { &mut *(ptr as *mut TermHandleEnum) })
 }
 
 #[emacs::module(name = "vtermrs-module", defun_prefix = "vtermrs", separator = "--")]
@@ -2518,7 +2510,7 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
     let rows_u16 = clamped_rows as u16;
     let cols_u16 = clamped_cols as u16;
 
-    let handle_enum = verify_term_handle_mut(term_handle)?;
+    let handle_enum = verify_term_handle(term_handle)?;
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {

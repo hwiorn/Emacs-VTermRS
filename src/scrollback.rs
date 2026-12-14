@@ -25,11 +25,13 @@ impl ScrollbackLine {
 
     #[cfg(feature = "backend-libvterm")]
     pub fn from_vterm_cells(cells: &[VTermScreenCell]) -> Self {
-        Self::from_vterm_cells_with_state(cells, std::ptr::null_mut())
+        unsafe { Self::from_vterm_cells_with_state(cells, std::ptr::null_mut()) }
     }
 
+    /// # Safety
+    /// `vterm_state` must be either null or a valid pointer to a live `VTermState`.
     #[cfg(feature = "backend-libvterm")]
-    pub fn from_vterm_cells_with_state(
+    pub unsafe fn from_vterm_cells_with_state(
         cells: &[VTermScreenCell],
         vterm_state: *mut crate::backend::vterm_ffi::VTermState,
     ) -> Self {
@@ -67,9 +69,11 @@ impl ScrollbackLine {
         }
     }
 
+    /// # Safety
+    /// `cells` must be valid for writes of at least `cols` contiguous `VTermScreenCell` elements.
     #[cfg(feature = "backend-libvterm")]
     #[allow(unused_imports)]
-    pub fn to_vterm_cells(&self, cells: *mut VTermScreenCell, cols: usize) {
+    pub unsafe fn to_vterm_cells(&self, cells: *mut VTermScreenCell, cols: usize) {
         use crate::backend::vterm_ffi::{VTermColor, VTermScreenCellAttrs};
 
         unsafe {

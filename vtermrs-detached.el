@@ -435,14 +435,18 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
            (maphash (lambda (id session)
                       (when (or (gethash id vtermrs-detached--dirty-ids)
                                 (not (gethash id vtermrs-detached--loaded-ids)))
-                        (let ((plist (vtermrs-detached--session-to-plist session))
-                              (disk-entry (gethash id merged)))
-                          (when (and disk-entry
-                                     (not (gethash id vtermrs-detached--annotation-dirty-ids)))
-                            (let ((disk-ann (plist-get disk-entry :annotation)))
-                              (setq plist (plist-put plist :annotation disk-ann))
-                              (setf (vtermrs-detached-session-annotation session) disk-ann)))
-                          (puthash id plist merged))))
+                        (let ((disk-entry (gethash id merged))
+                              (was-loaded (gethash id vtermrs-detached--loaded-ids)))
+                          ;; Do NOT resurrect a previously-loaded session that was
+                          ;; explicitly deleted from disk by another Emacs process.
+                          (when (or disk-entry (not was-loaded))
+                            (let ((plist (vtermrs-detached--session-to-plist session)))
+                              (when (and disk-entry
+                                         (not (gethash id vtermrs-detached--annotation-dirty-ids)))
+                                (let ((disk-ann (plist-get disk-entry :annotation)))
+                                  (setq plist (plist-put plist :annotation disk-ann))
+                                  (setf (vtermrs-detached-session-annotation session) disk-ann)))
+                              (puthash id plist merged))))))
                     vtermrs-detached--sessions)
            ;; Apply annotation-only updates field-by-field onto the latest on-disk
            ;; record so concurrent lifecycle transitions (state/exit-code/ended-at)
