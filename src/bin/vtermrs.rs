@@ -3793,7 +3793,9 @@ const MAX_CLI_IN_FLIGHT_INPUTS: usize = 64;
 struct CliInputTracker {
     next_seq: u64,
     in_flight: std::collections::BTreeMap<u64, Vec<u8>>,
-    retry_queue: std::collections::VecDeque<Vec<u8>>,
+    /// Keyed by original sequence number so consecutive or repeated `PTY_BUSY`
+    /// rejections always resend in exact original byte order (R27-H02).
+    retry_queue: std::collections::BTreeMap<u64, Vec<u8>>,
     retry_after: Option<std::time::Instant>,
 }
 
@@ -3802,7 +3804,7 @@ impl CliInputTracker {
         Self {
             next_seq: 1,
             in_flight: std::collections::BTreeMap::new(),
-            retry_queue: std::collections::VecDeque::new(),
+            retry_queue: std::collections::BTreeMap::new(),
             retry_after: None,
         }
     }
@@ -3814,11 +3816,16 @@ impl CliInputTracker {
         seq
     }
 
+    fn register_retry(&mut self, orig_seq: u64, data: Vec<u8>) -> u64 {
+        self.in_flight.insert(orig_seq, data);
+        orig_seq
+    }
+
     fn has_credit(&self) -> bool {
         self.in_flight.len() < MAX_CLI_IN_FLIGHT_INPUTS
     }
 
-    fn take_ready_retry(&mut self) -> Option<Vec<u8>> {
+    fn take_ready_retry(&mut self) -> Option<(u64, Vec<u8>)> {
         if !self.has_credit() || self.retry_queue.is_empty() {
             return None;
         }
@@ -3828,7 +3835,7 @@ impl CliInputTracker {
             }
         }
         self.retry_after = None;
-        self.retry_queue.pop_front()
+        self.retry_queue.pop_first()
     }
 
     fn on_input_ack(&mut self, seq: Option<u64>) {
@@ -3840,17 +3847,17 @@ impl CliInputTracker {
     }
 
     fn on_input_rejected(&mut self, code: &str, message: &str, seq: Option<u64>) {
-        let rejected_chunk = if let Some(s) = seq {
-            self.in_flight.remove(&s)
+        let rejected = if let Some(s) = seq {
+            self.in_flight.remove(&s).map(|chunk| (s, chunk))
         } else if let Some(first_key) = self.in_flight.keys().next().copied() {
-            self.in_flight.remove(&first_key)
+            self.in_flight.remove(&first_key).map(|chunk| (first_key, chunk))
         } else {
             None
         };
         if code == "PTY_BUSY" {
-            if let Some(chunk) = rejected_chunk {
-                // Requeue rejected chunk at front to preserve byte order and retry after short backoff (R26-H01).
-                self.retry_queue.push_front(chunk);
+            if let Some((orig_seq, chunk)) = rejected {
+                // Key by original sequence number so retries always fire in strict FIFO order (R27-H02).
+                self.retry_queue.insert(orig_seq, chunk);
                 self.retry_after =
                     Some(std::time::Instant::now() + Duration::from_millis(25));
                 return;
@@ -3989,10 +3996,10 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     const MAX_CLI_WRITE_QUEUE_BYTES: usize = 256 * 1024;
     loop {
         while write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES {
-            let Some(retry_data) = input_tracker.take_ready_retry() else {
+            let Some((orig_seq, retry_data)) = input_tracker.take_ready_retry() else {
                 break;
             };
-            let seq = input_tracker.register_sent(retry_data.clone());
+            let seq = input_tracker.register_retry(orig_seq, retry_data.clone());
             enqueue_cli_message(
                 &mut stream,
                 &mut write_queue,
@@ -4268,10 +4275,10 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let buffered_initial = client.reader.buffer().to_vec();
     drop(client.reader);
     let mut read_stream = client.stream.try_clone()?;
-    let write_stream = Arc::new(Mutex::new(client.stream));
+    let write_stream = Arc::new(parking_lot::Mutex::new(client.stream));
     let session_id_owned = session_id.to_string();
     let running = Arc::new(AtomicBool::new(true));
-    let input_tracker = Arc::new(Mutex::new(CliInputTracker::new()));
+    let input_tracker = Arc::new(parking_lot::Mutex::new(CliInputTracker::new()));
     let stdin_handle_raw = windows_console::stdin_handle()
         .map(|h| h as usize)
         .unwrap_or(0);
@@ -4308,19 +4315,36 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         windows_console::cancel_stdin_io(stdin_handle_raw);
     });
 
-    // Run blocking stdin reads on a background helper thread so `interactive_session`
-    // is driven by `reader_handle` and exits immediately on SessionExit even when
-    // stdin is a pipe or legacy console handle (R26-H02).
+    // Separate blocking stdin reader from the sender/retry loop via a bounded
+    // channel so PTY_BUSY retries fire automatically within 25ms even while
+    // stdin is idle (R27-H03), and interactive_session exits immediately on
+    // SessionExit driven by reader_handle (R26-H02).
+    let (stdin_tx, stdin_rx) = bounded::<Vec<u8>>(32);
     let running_stdin = Arc::clone(&running);
-    let tracker_stdin = Arc::clone(&input_tracker);
-    let write_stream_stdin = Arc::clone(&write_stream);
     let _stdin_handle = thread::spawn(move || {
         let mut stdin = std::io::stdin();
         let mut input_buf = [0u8; 1024];
-        let mut escape_state = 0u8;
+        while running_stdin.load(Ordering::Acquire) {
+            match stdin.read(&mut input_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !running_stdin.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if stdin_tx.send(input_buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
-        let send_input_chunk = |chunk: Vec<u8>| -> bool {
-            let seq = tracker_stdin.lock().register_sent(chunk.clone());
+    let running_sender = Arc::clone(&running);
+    let tracker_sender = Arc::clone(&input_tracker);
+    let write_stream_sender = Arc::clone(&write_stream);
+    let sender_handle = thread::spawn(move || {
+        let mut escape_state = 0u8;
+        let send_input_chunk = |seq: u64, chunk: Vec<u8>| -> bool {
             let Ok(json) = serde_json::to_string(&ClientMessage::Input {
                 session_id: session_id_owned.clone(),
                 data: chunk,
@@ -4328,43 +4352,48 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
             }) else {
                 return false;
             };
-            let mut ws = write_stream_stdin.lock();
+            let mut ws = write_stream_sender.lock();
             ws.write_all(json.as_bytes()).is_ok()
                 && ws.write_all(b"\n").is_ok()
                 && ws.flush().is_ok()
         };
 
-        while running_stdin.load(Ordering::Acquire) {
+        while running_sender.load(Ordering::Acquire) {
+            // Drain any ready PTY_BUSY retries first in strict original seq order.
             loop {
-                if !running_stdin.load(Ordering::Acquire) {
-                    return;
-                }
-                let next_retry = tracker_stdin.lock().take_ready_retry();
-                if let Some(chunk) = next_retry {
-                    if !send_input_chunk(chunk) {
-                        return;
-                    }
-                    continue;
-                }
-                let can_read = {
-                    let t = tracker_stdin.lock();
-                    t.retry_queue.is_empty() && t.has_credit()
+                let next_retry = {
+                    let mut t = tracker_sender.lock();
+                    t.take_ready_retry().map(|(orig_seq, chunk)| {
+                        let seq = t.register_retry(orig_seq, chunk.clone());
+                        (seq, chunk)
+                    })
                 };
-                if can_read {
-                    break;
+                match next_retry {
+                    Some((seq, chunk)) => {
+                        if !send_input_chunk(seq, chunk) {
+                            return;
+                        }
+                    }
+                    None => break,
                 }
-                thread::sleep(Duration::from_millis(10));
             }
 
-            match stdin.read(&mut input_buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if !running_stdin.load(Ordering::Acquire) {
+            let can_read_new = {
+                let t = tracker_sender.lock();
+                t.retry_queue.is_empty() && t.has_credit()
+            };
+            if !can_read_new {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            match stdin_rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(data) => {
+                    if !running_sender.load(Ordering::Acquire) {
                         break;
                     }
-                    let data = &input_buf[..n];
                     let mut should_detach = false;
-                    for &byte in data {
+                    for &byte in &data {
                         if escape_state == 1 {
                             if byte == b'd' {
                                 should_detach = true;
@@ -4389,19 +4418,22 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                         if let Ok(json) = serde_json::to_string(&ClientMessage::Detach {
                             session_id: session_id_owned.clone(),
                         }) {
-                            let mut ws = write_stream_stdin.lock();
+                            let mut ws = write_stream_sender.lock();
                             let _ = ws.write_all(json.as_bytes());
                             let _ = ws.write_all(b"\n");
                             let _ = ws.flush();
                             let _ = ws.shutdown(std::net::Shutdown::Both);
                         }
-                        running_stdin.store(false, Ordering::Release);
+                        running_sender.store(false, Ordering::Release);
                         break;
                     }
-                    if !send_input_chunk(data.to_vec()) {
+                    let seq = tracker_sender.lock().register_sent(data.clone());
+                    if !send_input_chunk(seq, data) {
                         break;
                     }
                 }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -4409,6 +4441,7 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let _ = reader_handle.join();
     running.store(false, Ordering::Release);
     let _ = write_stream.lock().shutdown(std::net::Shutdown::Both);
+    let _ = sender_handle.join();
     Ok(())
 }
 
@@ -4788,15 +4821,18 @@ mod tests {
         assert_eq!(tracker.in_flight.len(), 1);
         assert!(tracker.in_flight.contains_key(&s2));
 
-        // PTY_BUSY requeues the rejected chunk instead of dropping it
+        // Consecutive PTY_BUSY rejections preserve strict original byte order (R27-H02)
+        let s2b = tracker.register_sent(b"second-b".to_vec());
         tracker.on_input_rejected("PTY_BUSY", "PTY input queue is full", Some(s2));
+        tracker.on_input_rejected("PTY_BUSY", "PTY input queue is full", Some(s2b));
         assert_eq!(tracker.in_flight.len(), 0);
-        assert_eq!(tracker.retry_queue.len(), 1);
+        assert_eq!(tracker.retry_queue.len(), 2);
         // Immediately after rejection, backoff gates retry
         assert!(tracker.take_ready_retry().is_none());
-        // Once backoff expires, exact bytes are returned for resend
+        // Once backoff expires, exact bytes are returned in original sequence order
         tracker.retry_after = Some(std::time::Instant::now() - Duration::from_millis(1));
-        assert_eq!(tracker.take_ready_retry(), Some(b"second".to_vec()));
+        assert_eq!(tracker.take_ready_retry(), Some((s2, b"second".to_vec())));
+        assert_eq!(tracker.take_ready_retry(), Some((s2b, b"second-b".to_vec())));
         assert!(tracker.retry_queue.is_empty());
 
         // Non-retryable error clears in-flight entry without requeueing

@@ -2898,8 +2898,33 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
            (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
              (delete-process vtermrs--server-process))
            (setq vtermrs--server-process nil)
+           (vtermrs--server-clear-input-queues)
            (when (fboundp 'vtermrs-detached-sync-server-sessions)
              (ignore-errors (vtermrs-detached-sync-server-sessions))))))
+      ("InputAck"
+       (let ((seq (cdr (assoc 'seq msg))))
+         (when (integerp seq)
+           (setq vtermrs--server-in-flight-inputs
+                 (assq-delete-all seq vtermrs--server-in-flight-inputs)))
+         (when vtermrs--server-retry-inputs
+           (vtermrs--server-flush-input-retries))))
+      ("InputRejected"
+       (let* ((code (cdr (assoc 'code msg)))
+              (message-str (cdr (assoc 'message msg)))
+              (seq (cdr (assoc 'seq msg)))
+              (entry (and (integerp seq)
+                          (assq seq vtermrs--server-in-flight-inputs))))
+         (when (integerp seq)
+           (setq vtermrs--server-in-flight-inputs
+                 (assq-delete-all seq vtermrs--server-in-flight-inputs)))
+         (if (and (equal code "PTY_BUSY") entry)
+             (progn
+               ;; Requeue rejected chunk in ascending seq order and retry shortly (R27-H04)
+               (setq vtermrs--server-retry-inputs
+                     (sort (cons entry vtermrs--server-retry-inputs)
+                           (lambda (a b) (< (car a) (car b)))))
+               (vtermrs--server-schedule-input-retry))
+           (message "vtermrs: Server input rejected [%s]: %s" code message-str))))
       ("Error"
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
@@ -3287,26 +3312,93 @@ PROC is the network process, EVENT describes what happened."
       (with-current-buffer buf
         (when (eq proc vtermrs--server-process)
           (message "vtermrs: Server connection %s" (string-trim event))
-          (setq vtermrs--server-process nil))))))
+          (setq vtermrs--server-process nil)
+          (vtermrs--server-clear-input-queues))))))
+
+(defvar-local vtermrs--server-input-seq 0
+  "Monotonic sequence counter for server-mode Input messages.")
+
+(defvar-local vtermrs--server-in-flight-inputs nil
+  "Alist of (SEQ . BYTES-VEC) for unacknowledged server-mode Input messages.")
+
+(defvar-local vtermrs--server-retry-inputs nil
+  "Ascending-SEQ alist of (SEQ . BYTES-VEC) waiting for retry after PTY_BUSY.")
+
+(defvar-local vtermrs--server-retry-timer nil
+  "Timer scheduled to retry server-mode inputs after PTY_BUSY.")
+
+(defun vtermrs--server-clear-input-queues ()
+  "Cancel pending server-mode input retry timer and clear in-flight queues."
+  (when (timerp vtermrs--server-retry-timer)
+    (cancel-timer vtermrs--server-retry-timer))
+  (setq vtermrs--server-retry-timer nil
+        vtermrs--server-in-flight-inputs nil
+        vtermrs--server-retry-inputs nil))
+
+(defun vtermrs--server-send-input-packet (seq bytes-vec)
+  "Transmit a single Input packet with SEQ and BYTES-VEC to the server."
+  (when (and vtermrs--server-process
+             (or (not (processp vtermrs--server-process))
+                 (process-live-p vtermrs--server-process))
+             vtermrs--session-id)
+    (push (cons seq bytes-vec) vtermrs--server-in-flight-inputs)
+    (process-send-string
+     vtermrs--server-process
+     (concat (json-encode `((type . "Input")
+                            (session_id . ,vtermrs--session-id)
+                            (data . ,bytes-vec)
+                            (seq . ,seq)))
+             "\n"))))
+
+(defun vtermrs--server-flush-input-retries ()
+  "Flush queued server-mode retry inputs in ascending sequence order."
+  (when (timerp vtermrs--server-retry-timer)
+    (cancel-timer vtermrs--server-retry-timer)
+    (setq vtermrs--server-retry-timer nil))
+  (while (and vtermrs--server-retry-inputs
+              (< (length vtermrs--server-in-flight-inputs) 64)
+              vtermrs--server-process
+              (or (not (processp vtermrs--server-process))
+                  (process-live-p vtermrs--server-process))
+              vtermrs--session-id)
+    (let ((next (pop vtermrs--server-retry-inputs)))
+      (vtermrs--server-send-input-packet (car next) (cdr next))))
+  (when vtermrs--server-retry-inputs
+    (vtermrs--server-schedule-input-retry)))
+
+(defun vtermrs--server-schedule-input-retry ()
+  "Schedule a short timer to retry queued server-mode inputs."
+  (unless (timerp vtermrs--server-retry-timer)
+    (let ((buf (current-buffer)))
+      (setq vtermrs--server-retry-timer
+            (run-at-time 0.025 nil
+                         (lambda ()
+                           (when (buffer-live-p buf)
+                             (with-current-buffer buf
+                               (setq vtermrs--server-retry-timer nil)
+                               (vtermrs--server-flush-input-retries)))))))))
 
 (defun vtermrs--server-send-input (data)
-  "Send input DATA to the server.
+  "Send input DATA to the server with PTY_BUSY backpressure and lossless retry.
 DATA can be a string or a list of bytes."
   (when (and vtermrs--server-process
              (or (not (processp vtermrs--server-process))
                  (process-live-p vtermrs--server-process))
              vtermrs--session-id)
-    (let ((bytes (if (stringp data)
-                     ;; Convert string to list of byte values
-                     (mapcar #'identity (encode-coding-string data 'utf-8))
-                   ;; Already a list
-                   data)))
-      (process-send-string
-       vtermrs--server-process
-       (concat (json-encode `((type . "Input")
-                              (session_id . ,vtermrs--session-id)
-                              (data . ,(vconcat bytes))))
-               "\n")))))
+    (let* ((bytes (if (stringp data)
+                      ;; Convert string to list of byte values
+                      (mapcar #'identity (encode-coding-string data 'utf-8))
+                    ;; Already a list
+                    data))
+           (bytes-vec (vconcat bytes))
+           (seq (setq vtermrs--server-input-seq (1+ vtermrs--server-input-seq))))
+      (if (or vtermrs--server-retry-inputs
+              (>= (length vtermrs--server-in-flight-inputs) 64))
+          (progn
+            (setq vtermrs--server-retry-inputs
+                  (append vtermrs--server-retry-inputs (list (cons seq bytes-vec))))
+            (vtermrs--server-schedule-input-retry))
+        (vtermrs--server-send-input-packet seq bytes-vec)))))
 
 (defun vtermrs--server-send-resize (rows cols)
   "Send resize request to server with ROWS and COLS."
