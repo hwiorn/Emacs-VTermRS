@@ -1517,43 +1517,40 @@ impl Server {
                                             let (fmsg, bfmsg) = {
                                                 let sl = sessions_flush.read();
                                                 if let Some(s) = sl.get(&sid_flush) {
-                                                    if !s.interceptor.lock().is_sync_output_active()
-                                                    {
-                                                        let has_f = s
-                                                            .attached_clients
-                                                            .iter()
-                                                            .any(|c| c.mode == ClientMode::Frame);
-                                                        let has_b = s.attached_clients.iter().any(
-                                                            |c| c.mode == ClientMode::FrameBinary,
-                                                        );
-                                                        let raw_ev = if has_f || has_b {
-                                                            s.drain_raw_events()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
-                                                        let fm = if has_f {
-                                                            Some(ServerMessage::Frame {
-                                                                frame: s.get_frame(true),
-                                                                events:
-                                                                    Session::map_serializable_events(
-                                                                        &raw_ev,
-                                                                    ),
-                                                            })
-                                                        } else {
-                                                            None
-                                                        };
-                                                        let bfm = if has_b {
-                                                            Some(s.get_binary_frame_with_events(
-                                                                true,
-                                                                Session::map_binary_events(&raw_ev),
-                                                            ))
-                                                        } else {
-                                                            None
-                                                        };
-                                                        (fm, bfm)
+                                                    // Always emit a final full frame on deadline expiry
+                                                    // or loop cap so screen can never stay frozen (H-02).
+                                                    let has_f = s
+                                                        .attached_clients
+                                                        .iter()
+                                                        .any(|c| c.mode == ClientMode::Frame);
+                                                    let has_b = s.attached_clients.iter().any(
+                                                        |c| c.mode == ClientMode::FrameBinary,
+                                                    );
+                                                    let raw_ev = if has_f || has_b {
+                                                        s.drain_raw_events()
                                                     } else {
-                                                        (None, None)
-                                                    }
+                                                        Vec::new()
+                                                    };
+                                                    let fm = if has_f {
+                                                        Some(ServerMessage::Frame {
+                                                            frame: s.get_frame(true),
+                                                            events:
+                                                                Session::map_serializable_events(
+                                                                    &raw_ev,
+                                                                ),
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let bfm = if has_b {
+                                                        Some(s.get_binary_frame_with_events(
+                                                            true,
+                                                            Session::map_binary_events(&raw_ev),
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (fm, bfm)
                                                 } else {
                                                     (None, None)
                                                 }
@@ -2270,6 +2267,14 @@ impl Server {
                 let lookup_id = self
                     .find_session_id(&session_id)
                     .unwrap_or_else(|| session_id.clone());
+                let pub_lock_opt = {
+                    let sessions = self.sessions.read();
+                    sessions
+                        .get(&lookup_id)
+                        .map(|s| Arc::clone(&s.frame_publish_lock))
+                };
+                // Serialize Resize frame publishing with PTY reader & sync-flush watchdog (H-01)
+                let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
                 let push_payload = {
                     let mut sessions = self.sessions.write();
                     if let Some(session) = sessions.get_mut(&lookup_id) {
@@ -2290,8 +2295,9 @@ impl Server {
                         } else {
                             None
                         };
+                        // Do NOT drain pending_events during Resize (H-03)
                         let bin_frame = if has_binary {
-                            Some(session.get_binary_frame(true))
+                            Some(session.get_binary_frame_with_events(true, Vec::new()))
                         } else {
                             None
                         };
