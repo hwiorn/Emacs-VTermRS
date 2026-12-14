@@ -2432,6 +2432,22 @@ Uses the configured session backend."
 ;;; High-level Session Commands
 ;;; ============================================================
 
+(defun vtermrs--filter-interactive-sessions (sessions)
+  "Filter SESSIONS to live interactive sessions (excluding exited/detached)
+sorted by most recently attached or started."
+  (let ((live (cl-remove-if-not
+               (lambda (s)
+                 (and (eq (plist-get s :alive) t)
+                      (not (plist-get s :command))))
+               sessions)))
+    (sort (copy-sequence live)
+          (lambda (a b)
+            (let ((ta (or (plist-get a :last_attached) (plist-get a :started_at) 0))
+                  (tb (or (plist-get b :last_attached) (plist-get b :started_at) 0)))
+              (if (and (numberp ta) (numberp tb))
+                  (> ta tb)
+                (string> (format "%s" ta) (format "%s" tb))))))))
+
 (defun vtermrs-with-session (&optional session-name)
   "Start vtermrs with session management.
 If SESSION-NAME is provided, attach to or create that session.
@@ -2445,7 +2461,7 @@ Otherwise, auto-detect and attach to existing session or create new one."
       (pcase backend
         ('server
          ;; Server mode: Create session on server, then connect with Server mode buffer
-         (let* ((sessions (vtermrs-list-all-sessions))
+         (let* ((sessions (vtermrs--filter-interactive-sessions (vtermrs-list-all-sessions)))
                 (session-id (or session-name
                                (and sessions
                                     (eq vtermrs-auto-reattach 'last)
@@ -2525,7 +2541,7 @@ SESSION-NAME optionally specifies which session to attach to."
     (unless local-port
       (error "Failed to establish SSH tunnel to remote vtermrs server"))
     (unwind-protect
-        (let* ((sessions (vtermrs--tramp-list-sessions))
+        (let* ((sessions (vtermrs--filter-interactive-sessions (vtermrs--tramp-list-sessions)))
                (session-id (or session-name
                                (and sessions
                                     (eq vtermrs-auto-reattach 'last)
@@ -2750,7 +2766,10 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
   (let ((type (cdr (assoc 'type msg))))
     (pcase type
       ("Attached"
-       (message "vtermrs: Attached to session %s" (cdr (assoc 'session_id msg))))
+       (let ((actual-id (cdr (assoc 'session_id msg))))
+         (when (and (stringp actual-id) (not (string-empty-p actual-id)))
+           (setq vtermrs--session-id actual-id))
+         (message "vtermrs: Attached to session %s" actual-id)))
       ("Output"
        (let ((data (cdr (assoc 'data msg))))
          (when (and vtermrs--term data)
@@ -3537,13 +3556,8 @@ To force a specific mode, use:
 (defun vtermrs--dwim-server-mode ()
   "Start vtermrs in Server mode with DWIM session selection.
 Reattaches to existing active interactive session or creates new one based on `vtermrs-auto-reattach'."
-  (let* ((all-sessions (vtermrs--session-server-list-sessions))
-         ;; Only auto-reattach to live interactive sessions (exclude exited or detached command sessions)
-         (sessions (cl-remove-if-not
-                    (lambda (s)
-                      (and (eq (plist-get s :alive) t)
-                           (not (plist-get s :command))))
-                    all-sessions))
+  (let* ((sessions (vtermrs--filter-interactive-sessions
+                    (vtermrs--session-server-list-sessions)))
          (session-id (cond
                       ;; Reattach to last session
                       ((and sessions (eq vtermrs-auto-reattach 'last))

@@ -645,6 +645,7 @@ struct Session {
     pty_master: Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>,
     pty_writer: Option<Arc<parking_lot::Mutex<Box<dyn Write + Send>>>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     rows: u16,
     cols: u16,
     attached_clients: Vec<AttachedClient>,
@@ -661,6 +662,7 @@ struct Session {
     shutdown: Arc<AtomicBool>,
     reaping: Arc<AtomicBool>,
     sync_flush_scheduled: Arc<AtomicBool>,
+    frame_publish_lock: Arc<parking_lot::Mutex<()>>,
     #[allow(dead_code)]
     backend_type: BackendType,
 }
@@ -743,6 +745,7 @@ impl Session {
             .slave
             .spawn_command(cmd)
             .context("Failed to spawn shell")?;
+        let child_killer = Some(child.clone_killer());
 
         let event_channel = emacs_vtermrs::event::create_event_channel();
         let backend = create_backend(backend_type, rows, cols, Some(event_channel.sender()))?;
@@ -771,6 +774,7 @@ impl Session {
             pty_master: Some(Arc::new(Mutex::new(pty_pair.master))),
             pty_writer: Some(Arc::new(parking_lot::Mutex::new(pty_writer))),
             child: Some(child),
+            child_killer,
             rows,
             cols,
             attached_clients: Vec::new(),
@@ -785,6 +789,7 @@ impl Session {
             shutdown: Arc::new(AtomicBool::new(false)),
             reaping: Arc::new(AtomicBool::new(false)),
             sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
+            frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
             backend_type,
         })
     }
@@ -1167,6 +1172,7 @@ impl Session {
         }
         self.pty_master = None;
         self.pty_writer = None;
+        self.child_killer = None;
         self.scrollback.lock().clear();
         self.row_hashes.clear_all();
         self.binary_row_hashes.clear_all();
@@ -1260,7 +1266,7 @@ impl Server {
 
         // Acquire pty_reader synchronously BEFORE spawning the thread so a fast-exiting
         // session cannot race with release_finished_resources() and panic (H-03).
-        let (pty_reader, shutdown_flag, log_writer, reaping_flag, sync_flush_flag) = {
+        let (pty_reader, shutdown_flag, log_writer, reaping_flag, sync_flush_flag, publish_lock) = {
             let sessions_lock = sessions.read();
             let Some(session) = sessions_lock.get(&session_id) else {
                 return;
@@ -1276,6 +1282,7 @@ impl Server {
                     session.log_writer.clone(),
                     Arc::clone(&session.reaping),
                     Arc::clone(&session.sync_flush_scheduled),
+                    Arc::clone(&session.frame_publish_lock),
                 ),
                 Err(_) => return,
             }
@@ -1450,6 +1457,8 @@ impl Server {
                         // blocking on the next pty_reader.read().
                         let now = std::time::Instant::now();
                         let _ = FRAME_INTERVAL;
+                        // Serialize frame generation + hash update + broadcast with sync-flush watchdog (H-02)
+                        let _publish_guard = publish_lock.lock();
 
                         let (raw_msg, frame_msg, binary_frame, replies, pty_writer_opt) = {
                             let sessions_lock = sessions.read();
@@ -1483,14 +1492,14 @@ impl Server {
                                         .is_ok()
                                 {
                                     // Guarantee deadline-based flush after 110ms if a TUI forgets
-                                    // to send `\e[?2026l` / `DCS =2s` (H-05).
+                                    // to send `\e[?2026l` / `DCS =2s` (H-05 / H-01 / H-02).
                                     let sessions_flush = Arc::clone(&sessions);
                                     let sid_flush = session_id.clone();
                                     let flag_flush = Arc::clone(&sync_flush_flag);
+                                    let pub_lock_flush = Arc::clone(&publish_lock);
                                     let _ = thread::Builder::new()
                                         .name("vtermrs-sync-flush".to_string())
                                         .spawn(move || {
-                                            // Re-arm up to 10x if sync_output deadline was extended (H-01)
                                             for _ in 0..10 {
                                                 thread::sleep(Duration::from_millis(110));
                                                 let still_active = {
@@ -1504,41 +1513,47 @@ impl Server {
                                                 }
                                             }
                                             flag_flush.store(false, Ordering::Release);
+                                            let _guard = pub_lock_flush.lock();
                                             let (fmsg, bfmsg) = {
                                                 let sl = sessions_flush.read();
                                                 if let Some(s) = sl.get(&sid_flush) {
-                                                    let has_f = s
-                                                        .attached_clients
-                                                        .iter()
-                                                        .any(|c| c.mode == ClientMode::Frame);
-                                                    let has_b = s.attached_clients.iter().any(
-                                                        |c| c.mode == ClientMode::FrameBinary,
-                                                    );
-                                                    let raw_ev = if has_f || has_b {
-                                                        s.drain_raw_events()
+                                                    if !s.interceptor.lock().is_sync_output_active()
+                                                    {
+                                                        let has_f = s
+                                                            .attached_clients
+                                                            .iter()
+                                                            .any(|c| c.mode == ClientMode::Frame);
+                                                        let has_b = s.attached_clients.iter().any(
+                                                            |c| c.mode == ClientMode::FrameBinary,
+                                                        );
+                                                        let raw_ev = if has_f || has_b {
+                                                            s.drain_raw_events()
+                                                        } else {
+                                                            Vec::new()
+                                                        };
+                                                        let fm = if has_f {
+                                                            Some(ServerMessage::Frame {
+                                                                frame: s.get_frame(true),
+                                                                events:
+                                                                    Session::map_serializable_events(
+                                                                        &raw_ev,
+                                                                    ),
+                                                            })
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let bfm = if has_b {
+                                                            Some(s.get_binary_frame_with_events(
+                                                                true,
+                                                                Session::map_binary_events(&raw_ev),
+                                                            ))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        (fm, bfm)
                                                     } else {
-                                                        Vec::new()
-                                                    };
-                                                    let fm = if has_f {
-                                                        Some(ServerMessage::Frame {
-                                                            frame: s.get_frame(true),
-                                                            events:
-                                                                Session::map_serializable_events(
-                                                                    &raw_ev,
-                                                                ),
-                                                        })
-                                                    } else {
-                                                        None
-                                                    };
-                                                    let bfm = if has_b {
-                                                        Some(s.get_binary_frame_with_events(
-                                                            true,
-                                                            Session::map_binary_events(&raw_ev),
-                                                        ))
-                                                    } else {
-                                                        None
-                                                    };
-                                                    (fm, bfm)
+                                                        (None, None)
+                                                    }
                                                 } else {
                                                     (None, None)
                                                 }
@@ -2193,6 +2208,9 @@ impl Server {
 
                 if let Some(mut session) = removed {
                     session.shutdown.store(true, Ordering::Relaxed);
+                    if let Some(mut killer) = session.child_killer.take() {
+                        let _ = killer.kill();
+                    }
                     if let Some(mut child) = session.child.take() {
                         let _ = thread::Builder::new()
                             .name("vtermrs-kill-reaper".to_string())
@@ -2219,10 +2237,13 @@ impl Server {
                 }
             }
             ClientMessage::Input { session_id, data } => {
+                let lookup_id = self
+                    .find_session_id(&session_id)
+                    .unwrap_or_else(|| session_id.clone());
                 let pty_writer_opt = {
                     let sessions = self.sessions.read();
                     sessions
-                        .get(&session_id)
+                        .get(&lookup_id)
                         .and_then(|session| session.pty_writer.as_ref().map(Arc::clone))
                 };
                 if let Some(pty_writer) = pty_writer_opt {
@@ -2246,9 +2267,12 @@ impl Server {
                 rows,
                 cols,
             } => {
+                let lookup_id = self
+                    .find_session_id(&session_id)
+                    .unwrap_or_else(|| session_id.clone());
                 let push_payload = {
                     let mut sessions = self.sessions.write();
-                    if let Some(session) = sessions.get_mut(&session_id) {
+                    if let Some(session) = sessions.get_mut(&lookup_id) {
                         session.resize(rows.max(1), cols.max(2))?;
                         let has_json = session
                             .attached_clients
