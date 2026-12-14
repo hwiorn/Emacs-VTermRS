@@ -2743,6 +2743,21 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
 (defvar-local vtermrs--server-pending-bytes 0
   "Total accumulated byte length of `vtermrs--server-pending-chunks'.")
 
+(defvar-local vtermrs--server-discarding-line nil
+  "Non-nil while discarding the remainder of an oversized server JSON line (R12-H05).")
+
+(defun vtermrs--server-request-resync ()
+  "Request a full-frame resync from the vtermrs server after a frame drop/parse error (R12-H05)."
+  (when (and vtermrs--server-process
+             (process-live-p vtermrs--server-process)
+             vtermrs--session-id)
+    (ignore-errors
+      (process-send-string
+       vtermrs--server-process
+       (concat (json-encode `((type . "Resync")
+                              (session_id . ,vtermrs--session-id)))
+               "\n")))))
+
 (defun vtermrs--server-filter (proc output)
   "Process filter for server connection.
 PROC is the network process, OUTPUT is the received data.
@@ -2752,40 +2767,57 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
       (with-current-buffer buf
         (when (or (null vtermrs--server-process)
                   (eq proc vtermrs--server-process))
-          (let ((limit (* 16 1024 1024)))
-          (if (not (string-search "\n" output))
-              (let ((new-total (+ vtermrs--server-pending-bytes (length output))))
-                (if (> new-total limit)
-                    (progn
-                      (setq vtermrs--server-pending-chunks nil
-                            vtermrs--server-pending-bytes 0
-                            vtermrs--server-pending-output "")
-                      (message "vtermrs: Discarded oversized incomplete server frame (>16MB)"))
-                  (push output vtermrs--server-pending-chunks)
-                  (setq vtermrs--server-pending-bytes new-total)))
-            (let* ((prefix (if vtermrs--server-pending-chunks
-                               (apply #'concat (nreverse vtermrs--server-pending-chunks))
-                             ""))
-                   (combined (concat prefix (or vtermrs--server-pending-output "") output))
-                   (parts (split-string combined "\n"))
-                   (complete-lines (butlast parts))
-                   (tail (car (last parts))))
-              (setq vtermrs--server-pending-chunks nil
-                    vtermrs--server-pending-bytes 0
-                    vtermrs--server-pending-output "")
-              (when (> (length tail) 0)
-                (if (> (length tail) limit)
-                    (message "vtermrs: Discarded oversized incomplete server frame (>16MB)")
-                  (setq vtermrs--server-pending-chunks (list tail)
-                        vtermrs--server-pending-bytes (length tail))))
-              (dolist (line complete-lines)
-                (when (> (length line) 0)
-                  (condition-case err
-                      (let ((msg (json-read-from-string line)))
-                        (vtermrs--server-handle-message msg))
-                    (error
-                     (message "vtermrs: Failed to parse server message: %s"
-                              (error-message-string err))))))))))))))
+          (let ((limit (* 32 1024 1024)))
+            ;; If discarding the remainder of an oversized line, drop bytes up to
+            ;; the next newline and then request a full-frame resync (R12-H05).
+            (when vtermrs--server-discarding-line
+              (let ((nl (string-search "\n" output)))
+                (if (not nl)
+                    (setq output "")
+                  (setq vtermrs--server-discarding-line nil
+                        output (substring output (1+ nl)))
+                  (vtermrs--server-request-resync))))
+            (when (> (length output) 0)
+              (if (not (string-search "\n" output))
+                  (let ((new-total (+ vtermrs--server-pending-bytes (length output))))
+                    (if (> new-total limit)
+                        (progn
+                          (setq vtermrs--server-pending-chunks nil
+                                vtermrs--server-pending-bytes 0
+                                vtermrs--server-pending-output ""
+                                vtermrs--server-discarding-line t)
+                          (message "vtermrs: Discarded oversized incomplete server frame (>32MB); requesting resync"))
+                      (push output vtermrs--server-pending-chunks)
+                      (setq vtermrs--server-pending-bytes new-total)))
+                (let* ((prefix (if vtermrs--server-pending-chunks
+                                   (apply #'concat (nreverse vtermrs--server-pending-chunks))
+                                 ""))
+                       (combined (concat prefix (or vtermrs--server-pending-output "") output))
+                       (parts (split-string combined "\n"))
+                       (complete-lines (butlast parts))
+                       (tail (car (last parts)))
+                       (need-resync nil))
+                  (setq vtermrs--server-pending-chunks nil
+                        vtermrs--server-pending-bytes 0
+                        vtermrs--server-pending-output "")
+                  (when (> (length tail) 0)
+                    (if (> (length tail) limit)
+                        (progn
+                          (setq vtermrs--server-discarding-line t)
+                          (message "vtermrs: Discarded oversized incomplete server frame (>32MB); requesting resync"))
+                      (setq vtermrs--server-pending-chunks (list tail)
+                            vtermrs--server-pending-bytes (length tail))))
+                  (dolist (line complete-lines)
+                    (when (> (length line) 0)
+                      (condition-case err
+                          (let ((msg (json-read-from-string line)))
+                            (vtermrs--server-handle-message msg))
+                        (error
+                         (setq need-resync t)
+                         (message "vtermrs: Failed to parse server message: %s"
+                                  (error-message-string err))))))
+                  (when need-resync
+                    (vtermrs--server-request-resync)))))))))))
 
 (defun vtermrs--server-handle-message (msg)
   "Handle a message MSG from the vtermrs server."

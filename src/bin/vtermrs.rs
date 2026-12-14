@@ -231,6 +231,9 @@ enum ClientMessage {
         rows: u16,
         cols: u16,
     },
+    Resync {
+        session_id: String,
+    },
     List,
     Kill {
         session_id: String,
@@ -684,8 +687,10 @@ impl Session {
         command: Option<String>,
         log_file: Option<String>,
     ) -> Result<Self> {
-        let rows = rows.clamp(1, 500);
-        let cols = cols.clamp(2, 1000);
+        // Cap dimensions so worst-case full JSON frame stays well within the
+        // Elisp client's 32 MiB receive limit (R12-H05).
+        let rows = rows.clamp(1, 200);
+        let cols = cols.clamp(2, 400);
         let pty_system = portable_pty::native_pty_system();
         let pty_pair = pty_system
             .openpty(PtySize {
@@ -876,8 +881,10 @@ impl Session {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        let rows = rows.clamp(1, 500);
-        let cols = cols.clamp(2, 1000);
+        // Cap dimensions so worst-case full JSON frame stays well within the
+        // Elisp client's 32 MiB receive limit (R12-H05).
+        let rows = rows.clamp(1, 200);
+        let cols = cols.clamp(2, 400);
         if let Some(ref pty_master) = self.pty_master {
             pty_master
                 .lock()
@@ -954,22 +961,52 @@ impl Session {
                 }
             }
             drop(sb_opt);
-            // Exclude already-consumed scrollback events so detached sessions without
-            // frame subscribers cannot accumulate huge ScrollbackPushBatch payloads
-            // inside pending_events (R11-H07).
+            // Allowlist ONLY lightweight protocol events actually forwarded by
+            // map_serializable_events/map_binary_events and enforce a 1 MiB byte cap
+            // so detached sessions never accumulate large image/file payloads (R12-H03).
+            const MAX_PENDING_EVENT_BYTES: usize = 1024 * 1024;
+            fn event_byte_size(ev: &TermEvent) -> usize {
+                match ev {
+                    TermEvent::Bell
+                    | TermEvent::MouseModeChanged { .. }
+                    | TermEvent::FocusEventsChanged(_)
+                    | TermEvent::BracketedPasteChanged(_) => 32,
+                    TermEvent::TitleChanged(s)
+                    | TermEvent::WindowTitleChanged(s)
+                    | TermEvent::DirectoryChanged(s) => 32 + s.len(),
+                    TermEvent::ClipboardSet { data, .. } => 64 + data.len(),
+                    TermEvent::ProgramStatus(st) => {
+                        64 + st.id.as_ref().map_or(0, |s| s.len())
+                            + st.app.as_ref().map_or(0, |s| s.len())
+                            + st.title.as_ref().map_or(0, |s| s.len())
+                            + st.msg.as_ref().map_or(0, |s| s.len())
+                    }
+                    _ => 0,
+                }
+            }
             let mut pending = self.pending_events.lock();
             pending.extend(events.into_iter().filter(|ev| {
-                !matches!(
+                matches!(
                     ev,
-                    TermEvent::ScrollbackPush(_)
-                        | TermEvent::ScrollbackPushBatch(_)
-                        | TermEvent::ScrollbackPop
-                        | TermEvent::ScrollbackClear
+                    TermEvent::Bell
+                        | TermEvent::TitleChanged(_)
+                        | TermEvent::WindowTitleChanged(_)
+                        | TermEvent::DirectoryChanged(_)
+                        | TermEvent::ClipboardSet { .. }
+                        | TermEvent::MouseModeChanged { .. }
+                        | TermEvent::ProgramStatus(_)
+                        | TermEvent::FocusEventsChanged(_)
+                        | TermEvent::BracketedPasteChanged(_)
                 )
             }));
             if pending.len() > MAX_PENDING_EVENTS {
                 let excess = pending.len() - MAX_PENDING_EVENTS;
                 pending.drain(..excess);
+            }
+            let mut total_bytes: usize = pending.iter().map(event_byte_size).sum();
+            while total_bytes > MAX_PENDING_EVENT_BYTES && !pending.is_empty() {
+                let removed = pending.remove(0);
+                total_bytes = total_bytes.saturating_sub(event_byte_size(&removed));
             }
         }
 
@@ -1940,7 +1977,8 @@ impl Server {
         let mut dead_detached: Vec<(i64, String)> = Vec::new();
 
         for (id, s) in sessions.iter_mut() {
-            if !s.is_alive() && s.attached_clients.is_empty() {
+            // Clean up only AFTER PTY EOF + final frame publish have completed (R12-H01).
+            if s.output_finished && s.attached_clients.is_empty() {
                 s.release_finished_resources();
                 if s.command.is_none() {
                     dead_ids.push(id.clone());
@@ -2232,6 +2270,50 @@ impl Server {
     ) -> Result<ServerMessage> {
         match msg {
             ClientMessage::Ping => Ok(ServerMessage::Pong),
+            ClientMessage::Resync { session_id } => {
+                // Send a fresh full-frame snapshot serialized under frame_publish_lock
+                // so clients can recover from oversized/corrupted frame drops (R12-H05).
+                let lookup_id = self
+                    .find_session_id(&session_id)
+                    .unwrap_or_else(|| session_id.clone());
+                let pub_lock_opt = {
+                    let sessions = self.sessions.read();
+                    sessions
+                        .get(&lookup_id)
+                        .map(|s| Arc::clone(&s.frame_publish_lock))
+                };
+                let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
+                let snapshot = {
+                    let sessions = self.sessions.read();
+                    sessions.get(&lookup_id).map(|session| match *client_mode {
+                        ClientMode::Frame => (
+                            Some(ServerMessage::Frame {
+                                frame: session.get_frame_snapshot(),
+                                events: Vec::new(),
+                            }),
+                            None,
+                        ),
+                        ClientMode::FrameBinary => (
+                            None,
+                            Some(session.get_binary_frame_snapshot(Vec::new())),
+                        ),
+                        ClientMode::Raw => (None, None),
+                    })
+                };
+                if let Some((json_opt, bin_opt)) = snapshot {
+                    if let Some(msg) = json_opt {
+                        let _ = send_message(writer, &msg);
+                    } else if let Some(bframe) = bin_opt {
+                        let _ = send_binary_frame(writer, &bframe);
+                    }
+                    Ok(ServerMessage::Ok)
+                } else {
+                    Ok(ServerMessage::Error {
+                        code: "SESSION_NOT_FOUND".to_string(),
+                        message: format!("Session {} does not exist", session_id),
+                    })
+                }
+            }
             ClientMessage::Create {
                 name,
                 shell,
