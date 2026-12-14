@@ -4128,6 +4128,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let mut input_tracker = CliInputTracker::new();
     let mut input_buf = [0u8; 1024];
     let mut pending_ctrl_b = false;
+    let mut stdin_closed = false;
 
     setup_sigwinch_handler_simple(&session_id_owned);
 
@@ -4172,7 +4173,16 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             )?;
         }
 
-        let can_read_stdin = write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES
+        if stdin_closed
+            && write_queue.is_empty()
+            && input_tracker.in_flight.is_empty()
+            && input_tracker.retry_queue.is_empty()
+        {
+            break;
+        }
+
+        let can_read_stdin = !stdin_closed
+            && write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES
             && input_tracker.retry_queue.is_empty()
             && input_tracker.has_credit();
         let poll_timeout_ms = if !input_tracker.retry_queue.is_empty() {
@@ -4305,7 +4315,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                         },
                     );
                 }
-                break;
+                stdin_closed = true;
             }
         }
     }
