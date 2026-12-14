@@ -427,6 +427,10 @@ fn hash_binary_row(cells: &[BinaryCell]) -> u64 {
     let mut buf = Vec::with_capacity(cells.len() * 16);
     for cell in cells {
         buf.extend_from_slice(&cell.char_code.to_le_bytes());
+        buf.push(cell.extra_chars.len().min(u8::MAX as usize) as u8);
+        for cp in &cell.extra_chars {
+            buf.extend_from_slice(&cp.to_le_bytes());
+        }
         buf.push(cell.width);
         match &cell.fg {
             BinaryColor::Default => buf.push(0),
@@ -4988,9 +4992,18 @@ mod tests {
         let b_plain = BinaryCell::from(plain_cell.clone());
         let b_hidden = BinaryCell::from(hidden_cell.clone());
         assert_ne!(
-            hash_binary_row(&[b_plain]),
+            hash_binary_row(&[b_plain.clone()]),
             hash_binary_row(&[b_hidden]),
             "hash_binary_row must include hidden (CONCEAL) bit"
+        );
+        let mut combined_cell = plain_cell.clone();
+        combined_cell.chars[1] = '\u{0301}';
+        combined_cell.char_count = 2;
+        let b_combined = BinaryCell::from(combined_cell);
+        assert_ne!(
+            hash_binary_row(&[b_plain]),
+            hash_binary_row(&[b_combined]),
+            "hash_binary_row must include extra_chars for combining/ZWJ updates"
         );
 
         // 2. SerializableCell::from must clamp char_count > 6 and sanitize CR/LF to space
