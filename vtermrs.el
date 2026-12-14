@@ -3378,8 +3378,12 @@ PROC is the network process, EVENT describes what happened."
                                (setq vtermrs--server-retry-timer nil)
                                (vtermrs--server-flush-input-retries)))))))))
 
+(defconst vtermrs--server-input-chunk-bytes 65536
+  "Maximum raw byte count per server-mode Input JSON message.
+Keeps serialized JSON well below the server's 16 MiB line limit (R29-M01).")
+
 (defun vtermrs--server-send-input (data)
-  "Send input DATA to the server with PTY_BUSY backpressure and lossless retry.
+  "Send input DATA to the server with chunking, backpressure, and lossless retry.
 DATA can be a string or a list of bytes."
   (when (and vtermrs--server-process
              (or (not (processp vtermrs--server-process))
@@ -3391,14 +3395,22 @@ DATA can be a string or a list of bytes."
                     ;; Already a list
                     data))
            (bytes-vec (vconcat bytes))
-           (seq (setq vtermrs--server-input-seq (1+ vtermrs--server-input-seq))))
-      (if (or vtermrs--server-retry-inputs
-              (>= (length vtermrs--server-in-flight-inputs) 64))
-          (progn
-            (setq vtermrs--server-retry-inputs
-                  (append vtermrs--server-retry-inputs (list (cons seq bytes-vec))))
-            (vtermrs--server-schedule-input-retry))
-        (vtermrs--server-send-input-packet seq bytes-vec)))))
+           (total (length bytes-vec))
+           (offset 0))
+      (while (< offset total)
+        (let* ((end (min total (+ offset vtermrs--server-input-chunk-bytes)))
+               (chunk (if (and (= offset 0) (= end total))
+                          bytes-vec
+                        (substring bytes-vec offset end)))
+               (seq (setq vtermrs--server-input-seq (1+ vtermrs--server-input-seq))))
+          (setq offset end)
+          (if (or vtermrs--server-retry-inputs
+                  (>= (length vtermrs--server-in-flight-inputs) 64))
+              (progn
+                (setq vtermrs--server-retry-inputs
+                      (append vtermrs--server-retry-inputs (list (cons seq chunk))))
+                (vtermrs--server-schedule-input-retry))
+            (vtermrs--server-send-input-packet seq chunk)))))))
 
 (defun vtermrs--server-send-resize (rows cols)
   "Send resize request to server with ROWS and COLS."

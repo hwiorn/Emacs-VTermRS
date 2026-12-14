@@ -1782,6 +1782,58 @@ impl Server {
     ) {
         let sessions = Arc::clone(&self.sessions);
 
+        // On Windows ConPTY, `pty_reader.read()` stays blocked even after the
+        // child exits until `pty_master` (`ClosePseudoConsole`) is dropped.
+        // Poll `child.try_wait()` in a lightweight companion thread so exited
+        // Windows sessions record their exit code and close the pseudoconsole
+        // after a short drain window, delivering clean EOF to the reader loop.
+        #[cfg(windows)]
+        {
+            let waiter_sessions = Arc::clone(&sessions);
+            let waiter_session_id = session_id.clone();
+            let waiter_shutdown = Arc::clone(&shutdown_flag);
+            let _ = thread::Builder::new()
+                .name("vtermrs-win-child-waiter".to_string())
+                .spawn(move || loop {
+                    if waiter_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let exited_code: Option<i32> = {
+                        let mut sl = waiter_sessions.write();
+                        let Some(s) = sl.get_mut(&waiter_session_id) else {
+                            break;
+                        };
+                        if s.output_finished {
+                            break;
+                        }
+                        if let Some(ref mut child) = s.child {
+                            match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    let code = status.exit_code() as i32;
+                                    if s.exit_code.is_none() {
+                                        s.exit_code = Some(code);
+                                    }
+                                    Some(code)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            break;
+                        }
+                    };
+                    if exited_code.is_some() {
+                        // Allow ConPTY to flush final output bytes before closing the pseudoconsole.
+                        thread::sleep(Duration::from_millis(50));
+                        let mut sl = waiter_sessions.write();
+                        if let Some(s) = sl.get_mut(&waiter_session_id) {
+                            s.pty_master = None;
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                });
+        }
+
         thread::spawn(move || {
             let mut pty_reader = pty_reader;
             let _wake_rx = shutdown_wake_rx;
