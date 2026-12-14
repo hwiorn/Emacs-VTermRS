@@ -3629,7 +3629,8 @@ This bypasses server detection and always uses the Rust module directly."
                       :command (list "/bin/sh" "-c" shell-command)
                       :filter #'vtermrs--filter
                       :sentinel #'vtermrs--sentinel
-                      :connection-type 'pty)))
+                      :connection-type 'pty
+                      :file-handler t)))
           (setq vtermrs--process proc)
           (set-process-query-on-exit-flag proc nil)
           (set-process-window-size proc height width))))

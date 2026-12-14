@@ -878,14 +878,6 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (interactive (list (vtermrs-detached--session-at-point-or-prompt "Delete session: ")))
   (when (vtermrs-detached-session-active-p session)
     (vtermrs-detached-kill-session session))
-  (when (and (eq (vtermrs-detached-session-backend session) 'server)
-             (vtermrs-detached-session-server-session-id session)
-             (fboundp 'vtermrs--session-server-running-p)
-             (vtermrs--session-server-running-p)
-             (fboundp 'vtermrs--session-server-kill-session))
-    (ignore-errors
-      (vtermrs--session-server-kill-session
-       (vtermrs-detached-session-server-session-id session))))
   (let ((log-file (vtermrs-detached-session-log-file session)))
     (when (and log-file (file-exists-p log-file))
       (ignore-errors (delete-file log-file))))

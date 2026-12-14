@@ -1258,16 +1258,12 @@ impl Server {
 
     fn generate_id(&self) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        format!("{}", id)
+        format!("{}-{}-{}", std::process::id(), chrono::Utc::now().timestamp(), id)
     }
 
     fn start_pty_reader(&self, session_id: String) {
-        let sessions = Arc::clone(&self.sessions);
-
-        // Acquire pty_reader synchronously BEFORE spawning the thread so a fast-exiting
-        // session cannot race with release_finished_resources() and panic (H-03).
         let (pty_reader, shutdown_flag, log_writer, reaping_flag, sync_flush_flag, publish_lock) = {
-            let sessions_lock = sessions.read();
+            let sessions_lock = self.sessions.read();
             let Some(session) = sessions_lock.get(&session_id) else {
                 return;
             };
@@ -1287,6 +1283,29 @@ impl Server {
                 Err(_) => return,
             }
         };
+        self.spawn_pty_reader_thread(
+            session_id,
+            pty_reader,
+            shutdown_flag,
+            log_writer,
+            reaping_flag,
+            sync_flush_flag,
+            publish_lock,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_pty_reader_thread(
+        &self,
+        session_id: String,
+        pty_reader: Box<dyn Read + Send>,
+        shutdown_flag: Arc<AtomicBool>,
+        log_writer: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
+        reaping_flag: Arc<AtomicBool>,
+        sync_flush_flag: Arc<AtomicBool>,
+        publish_lock: Arc<parking_lot::Mutex<()>>,
+    ) {
+        let sessions = Arc::clone(&self.sessions);
 
         thread::spawn(move || {
             let mut pty_reader = pty_reader;
@@ -1610,16 +1629,6 @@ impl Server {
                             }
                         };
 
-                        // Write terminal query replies AFTER dropping sessions.read() (S-01)
-                        if let Some(pty_w) = pty_writer_opt {
-                            if !replies.is_empty() {
-                                let mut w = pty_w.lock();
-                                if w.write_all(&replies).is_ok() {
-                                    let _ = w.flush();
-                                }
-                            }
-                        }
-
                         coalesce_buf.clear();
 
                         if let Some(msg) = raw_msg {
@@ -1643,6 +1652,17 @@ impl Server {
                         }
                         if let Some(bf) = binary_frame {
                             broadcast_binary_frame(&sessions, &session_id, &bf);
+                        }
+
+                        // Drop frame_publish_lock BEFORE blocking PTY reply write (H-03)
+                        drop(_publish_guard);
+                        if let Some(pty_w) = pty_writer_opt {
+                            if !replies.is_empty() {
+                                let mut w = pty_w.lock();
+                                if w.write_all(&replies).is_ok() {
+                                    let _ = w.flush();
+                                }
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2108,12 +2128,35 @@ impl Server {
                     log_file,
                 )?;
 
+                // Acquire pty_reader BEFORE publishing session in self.sessions (H-04)
+                let pty_reader = session
+                    .pty_master
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("PTY master missing on new session"))?
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_clone_reader()
+                    .context("Failed to clone PTY reader")?;
+                let shutdown_flag = Arc::clone(&session.shutdown);
+                let log_writer = session.log_writer.clone();
+                let reaping_flag = Arc::clone(&session.reaping);
+                let sync_flush_flag = Arc::clone(&session.sync_flush_scheduled);
+                let publish_lock = Arc::clone(&session.frame_publish_lock);
+
                 {
                     let mut sessions = self.sessions.write();
                     sessions.insert(session_id.clone(), session);
                 }
 
-                self.start_pty_reader(session_id.clone());
+                self.spawn_pty_reader_thread(
+                    session_id.clone(),
+                    pty_reader,
+                    shutdown_flag,
+                    log_writer,
+                    reaping_flag,
+                    sync_flush_flag,
+                    publish_lock,
+                );
 
                 eprintln!(
                     "[vtermrs] Created session: {} (backend: {:?})",
