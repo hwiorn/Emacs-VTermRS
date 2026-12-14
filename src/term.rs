@@ -129,21 +129,37 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         if raw.is_empty() {
             return;
         }
+        const MAX_PENDING_RENDER_SCROLLBACK_LINES: usize = 16_384;
         let mut render_q = self.pending_render_events.lock();
         let mut proto_q = self.pending_protocol_events.lock();
         let mut has_bell = proto_q.iter().any(|e| matches!(e, TermEvent::Bell));
         let mut pending_batch: Vec<crate::scrollback::ScrollbackLine> = Vec::new();
+        let mut queued_sb_lines: usize = render_q
+            .iter()
+            .map(|e| match e {
+                TermEvent::ScrollbackPushBatch(v) => v.len(),
+                TermEvent::ScrollbackPush(_) => 1,
+                _ => 0,
+            })
+            .sum();
 
-        let flush_batch =
-            |batch: &mut Vec<crate::scrollback::ScrollbackLine>, q: &mut Vec<TermEvent>| {
-                if !batch.is_empty() {
-                    if q.len() < MAX_PENDING_RENDER_EVENTS {
-                        q.push(TermEvent::ScrollbackPushBatch(std::mem::take(batch)));
-                    } else {
-                        batch.clear();
+        let flush_batch = |batch: &mut Vec<crate::scrollback::ScrollbackLine>,
+                           q: &mut Vec<TermEvent>,
+                           sb_lines: &mut usize| {
+            if !batch.is_empty() {
+                let remaining = MAX_PENDING_RENDER_SCROLLBACK_LINES.saturating_sub(*sb_lines);
+                if remaining == 0 || q.len() >= MAX_PENDING_RENDER_EVENTS {
+                    batch.clear();
+                } else {
+                    if batch.len() > remaining {
+                        let drop_n = batch.len() - remaining;
+                        batch.drain(..drop_n);
                     }
+                    *sb_lines = sb_lines.saturating_add(batch.len());
+                    q.push(TermEvent::ScrollbackPushBatch(std::mem::take(batch)));
                 }
-            };
+            }
+        };
 
         for ev in raw {
             match ev {
@@ -156,24 +172,54 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                     }
                 }
                 TermEvent::ScrollbackPush(line) => {
+                    if pending_batch.len() >= MAX_PENDING_RENDER_SCROLLBACK_LINES {
+                        pending_batch.remove(0);
+                    }
                     pending_batch.push(line);
                 }
                 TermEvent::ScrollbackPushBatch(mut lines) => {
                     pending_batch.append(&mut lines);
+                    if pending_batch.len() > MAX_PENDING_RENDER_SCROLLBACK_LINES {
+                        let drop_n = pending_batch.len() - MAX_PENDING_RENDER_SCROLLBACK_LINES;
+                        pending_batch.drain(..drop_n);
+                    }
                 }
-                // Control events are NEVER dropped even if render_q is saturated.
+                // Control events coalesce cleanly so render_q stays bounded even under
+                // repeated sync-output or control bursts (R23-H01).
                 TermEvent::ScrollbackClear => {
                     pending_batch.clear();
+                    render_q.retain(|e| {
+                        !matches!(
+                            e,
+                            TermEvent::ScrollbackPush(_)
+                                | TermEvent::ScrollbackPushBatch(_)
+                                | TermEvent::ScrollbackPop
+                                | TermEvent::ScrollbackClear
+                        )
+                    });
+                    queued_sb_lines = 0;
                     render_q.push(TermEvent::ScrollbackClear);
                 }
                 TermEvent::ScrollbackPop => {
                     if pending_batch.pop().is_none() {
-                        render_q.push(TermEvent::ScrollbackPop);
+                        if let Some(TermEvent::ScrollbackPushBatch(v)) = render_q.last_mut() {
+                            if v.pop().is_some() {
+                                queued_sb_lines = queued_sb_lines.saturating_sub(1);
+                                continue;
+                            }
+                        }
+                        if render_q.len() < MAX_PENDING_RENDER_EVENTS {
+                            render_q.push(TermEvent::ScrollbackPop);
+                        }
                     }
                 }
                 TermEvent::AltScreenChanged(is_alt) => {
-                    flush_batch(&mut pending_batch, &mut render_q);
-                    render_q.push(TermEvent::AltScreenChanged(is_alt));
+                    flush_batch(&mut pending_batch, &mut render_q, &mut queued_sb_lines);
+                    if matches!(render_q.last(), Some(TermEvent::AltScreenChanged(_))) {
+                        *render_q.last_mut().unwrap() = TermEvent::AltScreenChanged(is_alt);
+                    } else if render_q.len() < MAX_PENDING_RENDER_EVENTS {
+                        render_q.push(TermEvent::AltScreenChanged(is_alt));
+                    }
                 }
                 TermEvent::Bell => {
                     if !has_bell && proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
@@ -211,7 +257,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 }
             }
         }
-        flush_batch(&mut pending_batch, &mut render_q);
+        flush_batch(&mut pending_batch, &mut render_q, &mut queued_sb_lines);
     }
 
     pub fn drain_render_events(&self) -> Vec<TermEvent> {

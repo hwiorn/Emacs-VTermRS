@@ -4059,12 +4059,53 @@ The function receives the URL as its argument.")
     (setq vtermrs--progress (if (eq state 'hidden) nil (cons state pct)))
     (run-hook-with-args 'vtermrs-progress-hook state pct)))
 
+(defvar-local vtermrs--term-props-order nil
+  "FIFO list (oldest-first) of keys in `vtermrs--term-props' for bounded eviction (R23-H02).")
+
+(defvar-local vtermrs--term-props-bytes 0
+  "Total stored byte size of keys+values in `vtermrs--term-props' (R23-H02).")
+
+(defun vtermrs--ensure-term-props-table ()
+  "Ensure buffer-local `vtermrs--term-props' is an isolated hash table (R23-H02)."
+  (unless (and (hash-table-p vtermrs--term-props)
+               (not (eq vtermrs--term-props (default-value 'vtermrs--term-props))))
+    (setq vtermrs--term-props (make-hash-table :test 'equal)
+          vtermrs--term-props-order nil
+          vtermrs--term-props-bytes 0))
+  vtermrs--term-props)
+
 (defun vtermrs--handle-termprop (name value)
-  "Handle terminal property NAME with VALUE."
-  (when (stringp name)
-    (if value
-        (setf (alist-get name vtermrs--term-props nil nil #'equal) value)
-      (setq vtermrs--term-props (assoc-delete-all name vtermrs--term-props)))
+  "Handle terminal property NAME with VALUE using a bounded O(1) hash table with FIFO eviction (R23-H02)."
+  (when (and (stringp name)
+             (> (length name) 0)
+             (<= (length name) 256)
+             (or (null value)
+                 (and (stringp value) (<= (length value) 4096))))
+    (let* ((table (vtermrs--ensure-term-props-table))
+           (max-entries 256)
+           (max-bytes (* 256 1024))
+           (old (gethash name table)))
+      (when (stringp old)
+        (setq vtermrs--term-props-bytes
+              (max 0 (- vtermrs--term-props-bytes (+ (length name) (length old)))))
+        (setq vtermrs--term-props-order (delete name vtermrs--term-props-order)))
+      (if (stringp value)
+          (progn
+            (puthash name value table)
+            (setq vtermrs--term-props-order (nconc vtermrs--term-props-order (list name)))
+            (setq vtermrs--term-props-bytes
+                  (+ vtermrs--term-props-bytes (length name) (length value)))
+            (while (and (or (> (hash-table-count table) max-entries)
+                            (> vtermrs--term-props-bytes max-bytes))
+                        (cdr vtermrs--term-props-order))
+              (let* ((evict-k (pop vtermrs--term-props-order))
+                     (evict-v (gethash evict-k table)))
+                (when (stringp evict-v)
+                  (setq vtermrs--term-props-bytes
+                        (max 0 (- vtermrs--term-props-bytes
+                                  (+ (length evict-k) (length evict-v))))))
+                (remhash evict-k table))))
+        (remhash name table)))
     (run-hook-with-args 'vtermrs-termprop-hook name value)))
 
 (defun vtermrs--handle-color-stack-push (_colors)

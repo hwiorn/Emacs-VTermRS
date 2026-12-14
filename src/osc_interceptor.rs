@@ -1295,12 +1295,17 @@ impl OscInterceptor {
                 return;
             }
             2026 => {
-                self.sync_output = enable;
-                self.sync_output_since = if enable {
-                    Some(std::time::Instant::now())
+                // Keep the original sync_output_since timestamp if already active so
+                // repeated ?2026h cannot indefinitely postpone the 100ms timeout (R23-H01).
+                if enable {
+                    if !self.sync_output {
+                        self.sync_output = true;
+                        self.sync_output_since = Some(std::time::Instant::now());
+                    }
                 } else {
-                    None
-                };
+                    self.sync_output = false;
+                    self.sync_output_since = None;
+                }
                 return;
             }
             _ => return,
@@ -2454,12 +2459,20 @@ impl OscInterceptor {
     }
 
     fn handle_osc_666(&mut self) -> bool {
+        const MAX_TERMPROP_NAME_BYTES: usize = 256;
+        const MAX_TERMPROP_VALUE_BYTES: usize = 4096;
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
             Err(_) => return false,
         };
 
         if let Some((name, value)) = payload.split_once('=') {
+            if name.is_empty()
+                || name.len() > MAX_TERMPROP_NAME_BYTES
+                || value.len() > MAX_TERMPROP_VALUE_BYTES
+            {
+                return false;
+            }
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::TermProp {
                     name: name.to_string(),
@@ -3676,8 +3689,10 @@ impl OscInterceptor {
     fn handle_dcs_complete(&mut self) {
         // Legacy Synchronized Output (iTerm2 / Zellij): DCS =1s (begin) / DCS =2s (end)
         if self.dcs_payload.as_slice() == b"=1s" {
-            self.sync_output = true;
-            self.sync_output_since = Some(std::time::Instant::now());
+            if !self.sync_output {
+                self.sync_output = true;
+                self.sync_output_since = Some(std::time::Instant::now());
+            }
             return;
         }
         if self.dcs_payload.as_slice() == b"=2s" {
