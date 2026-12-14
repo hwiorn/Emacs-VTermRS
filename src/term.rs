@@ -200,6 +200,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         }
 
         self.backend.write().process_input(&normalized)?;
+        if osc_cleared {
+            self.backend.write().clear_scrollback();
+        }
         Ok(())
     }
 

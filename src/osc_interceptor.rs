@@ -4091,6 +4091,7 @@ impl OscInterceptor {
         self.kitty_image_meta.clear();
         self.active_kitty_chunk_id = None;
         self.application_cursor_keys = false;
+        self.clear_scrollback_seen = false;
     }
 
     pub fn take_clear_scrollback_seen(&mut self) -> bool {
