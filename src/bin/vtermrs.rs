@@ -3662,7 +3662,11 @@ fn get_terminal_size() -> (u16, u16) {
     {
         termion::terminal_size().unwrap_or((80, 24))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_console::console_size().unwrap_or((80, 24))
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         (80, 24)
     }
@@ -4314,12 +4318,56 @@ mod windows_console {
     const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
+    #[repr(C)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+
+    #[repr(C)]
+    struct ConsoleScreenBufferInfo {
+        dw_size: Coord,
+        dw_cursor_position: Coord,
+        w_attributes: u16,
+        sr_window: SmallRect,
+        dw_maximum_window_size: Coord,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetStdHandle(n_std_handle: u32) -> Handle;
         fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
         fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(
+            h_console_output: Handle,
+            lp_console_screen_buffer_info: *mut ConsoleScreenBufferInfo,
+        ) -> i32;
         fn CancelIoEx(h_file: Handle, lp_overlapped: *mut c_void) -> i32;
+    }
+
+    pub fn console_size() -> Option<(u16, u16)> {
+        unsafe {
+            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h_out.is_null() || (h_out as isize) == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut info = std::mem::zeroed::<ConsoleScreenBufferInfo>();
+            if GetConsoleScreenBufferInfo(h_out, &mut info) != 0 {
+                let cols = (info.sr_window.right - info.sr_window.left + 1).max(1) as u16;
+                let rows = (info.sr_window.bottom - info.sr_window.top + 1).max(1) as u16;
+                Some((cols, rows))
+            } else {
+                None
+            }
+        }
     }
 
     pub fn stdin_handle() -> Option<Handle> {

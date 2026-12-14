@@ -7716,7 +7716,8 @@ with foreground color and curly underline style preserved."
           (progn
             (setq vtermrs--server-mode t
                   vtermrs--server-process dummy-proc
-                  vtermrs--server-mouse-enabled t)
+                  vtermrs--server-mouse-enabled t
+                  vtermrs--server-mouse-sgr t)
             (cl-letf (((symbol-function 'vtermrs--server-send-input)
                        (lambda (seq) (push seq sent))))
               ;; Left press (1 -> 0), Middle release (2 -> 1, m), WheelUp (4 -> 64), WheelDown (5 -> 65)
@@ -7724,8 +7725,12 @@ with foreground color and curly underline style preserved."
               (vtermrs--send-mouse-raw 2 1 2 4 nil nil nil)
               (vtermrs--send-mouse-raw 4 0 2 4 nil nil nil)
               (vtermrs--send-mouse-raw 5 0 2 4 nil nil nil)
+              ;; X10 fallback when DEC 1006 is inactive
+              (setq vtermrs--server-mouse-sgr nil)
+              (vtermrs--send-mouse-raw 1 0 2 4 nil nil nil)
               (should (equal (nreverse sent)
-                             '("\e[<0;5;3M" "\e[<1;5;3m" "\e[<64;5;3M" "\e[<65;5;3M")))))
+                             (list "\e[<0;5;3M" "\e[<1;5;3m" "\e[<64;5;3M" "\e[<65;5;3M"
+                                   (list 27 ?\[ ?M 32 37 35))))))
         (when (process-live-p dummy-proc) (delete-process dummy-proc)))))
 
   ;; 2. TRAMP connect error leaves tunnel vars on caller buffer so unwind-protect stops it

@@ -2041,15 +2041,34 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
                             ssh-args)))
           (when (process-live-p proc)
             (set-process-query-on-exit-flag proc nil)
-            ;; Wait a bit for tunnel to establish
-            (sleep-for 0.5)
-            (if (process-live-p proc)
-                (if return-handle
-                    (cons local-port proc)
-                  (setq vtermrs--tramp-tunnel-process proc)
-                  (setq vtermrs--tramp-tunnel-port local-port)
-                  local-port)
-              nil)))))))
+            ;; Poll local forwarded port readiness instead of fixed sleep (M24).
+            (let ((deadline (+ (float-time) 3.0))
+                  (ready nil))
+              (while (and (not ready)
+                          (process-live-p proc)
+                          (< (float-time) deadline))
+                (let ((probe (ignore-errors
+                               (make-network-process
+                                :name "vtermrs-ssh-tunnel-probe"
+                                :buffer nil
+                                :host "127.0.0.1"
+                                :service local-port
+                                :family 'ipv4
+                                :nowait nil))))
+                  (if probe
+                      (progn
+                        (delete-process probe)
+                        (setq ready t))
+                    (sleep-for 0.05))))
+              (if (and ready (process-live-p proc))
+                  (if return-handle
+                      (cons local-port proc)
+                    (setq vtermrs--tramp-tunnel-process proc)
+                    (setq vtermrs--tramp-tunnel-port local-port)
+                    local-port)
+                (when (process-live-p proc)
+                  (delete-process proc))
+                nil))))))))
 
 (defun vtermrs--tramp-stop-tunnel ()
   "Stop the SSH tunnel for remote vtermrs server."
@@ -3092,6 +3111,9 @@ continuation cells and normalizing empty cell strings to space."
 (defvar-local vtermrs--server-mouse-modes nil
   "Active DEC mouse tracking modes (1000/1002/1003) reported by server.")
 
+(defvar-local vtermrs--server-mouse-sgr nil
+  "Non-nil when DEC Mode 1006 (SGR extended mouse) is enabled in server mode.")
+
 (defvar-local vtermrs--focus-events-enabled nil
   "Non-nil when DEC Mode 1004 (focus reporting) is enabled.")
 
@@ -3279,13 +3301,16 @@ for replay on exit while still applying non-buffer-mutating metadata."
                (let* ((mode (cdr (assoc 'mode event)))
                       (enabled (cdr (assoc 'enabled event)))
                       (active (and enabled (not (eq enabled :json-false)))))
-                 (when (memq mode '(1000 1002 1003))
+                 (cond
+                  ((memq mode '(1000 1002 1003))
                    (if active
                        (cl-pushnew mode vtermrs--server-mouse-modes)
                      (setq vtermrs--server-mouse-modes
                            (delq mode vtermrs--server-mouse-modes)))
                    (setq vtermrs--server-mouse-enabled
-                         (not (null vtermrs--server-mouse-modes))))))
+                         (not (null vtermrs--server-mouse-modes))))
+                  ((eq mode 1006)
+                   (setq vtermrs--server-mouse-sgr active)))))
               ("ProgramStatus"
                (vtermrs--handle-program-status
                 (cdr (assoc 'state event))
@@ -5183,8 +5208,8 @@ Returns non-nil if the image was displayed successfully."
          (process-live-p vtermrs--server-process)
          vtermrs--server-mouse-enabled
          (fboundp 'vtermrs--server-send-input))
-    ;; Encode SGR 1006 mouse sequence for server-mode TUI applications.
-    ;; Map vtermrs--mouse-button-num (1=L, 2=M, 3=R, 4..7=wheel) to SGR codes (0,1,2,64..67).
+    ;; Encode mouse sequence honoring server DEC 1006 SGR vs X10 mode (M25).
+    ;; Map vtermrs--mouse-button-num (1=L, 2=M, 3=R, 4..7=wheel) to button codes (0,1,2,64..67).
     (let* ((sgr-btn (pcase button-num
                       (1 0)
                       (2 1)
@@ -5198,10 +5223,21 @@ Returns non-nil if the image was displayed successfully."
                   (if (= event-type 2) 32 0)
                   (if shift 4 0)
                   (if meta 8 0)
-                  (if ctrl 16 0)))
-           (suffix (if (= event-type 1) "m" "M"))
-           (seq (format "\e[<%d;%d;%d%s" cb (1+ (max 0 col)) (1+ (max 0 row)) suffix)))
-      (vtermrs--server-send-input seq)))))
+                  (if ctrl 16 0))))
+      (if vtermrs--server-mouse-sgr
+          (let* ((suffix (if (= event-type 1) "m" "M"))
+                 (seq (format "\e[<%d;%d;%d%s" cb (1+ (max 0 col)) (1+ (max 0 row)) suffix)))
+            (vtermrs--server-send-input seq))
+        ;; X10/normal encoding: ESC [ M Cb Cx Cy (bytes offset by 32, clamped to 255)
+        (let* ((x10-cb (if (= event-type 1)
+                           (+ 3
+                              (if shift 4 0)
+                              (if meta 8 0)
+                              (if ctrl 16 0))
+                         cb))
+               (cx (min 255 (+ 33 (max 0 col))))
+               (cy (min 255 (+ 33 (max 0 row)))))
+          (vtermrs--server-send-input (list 27 ?\[ ?M (min 255 (+ 32 x10-cb)) cx cy))))))))
 
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."
