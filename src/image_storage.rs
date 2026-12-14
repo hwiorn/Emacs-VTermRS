@@ -265,13 +265,27 @@ impl ChunkedImageBuilder {
 
         // Check if we need to switch to temp file
         if self.temp_file.is_none() && self.total_size > self.limits.inline_threshold {
-            self.switch_to_temp_file()?;
+            if let Err(e) = self.switch_to_temp_file() {
+                self.rejected = true;
+                self.reject_reason = Some(format!("Failed to create image temp file: {}", e));
+                self.buffer.clear();
+                return Err(e);
+            }
         }
 
         // Write to appropriate destination
         if let Some(ref path) = self.temp_file {
-            let mut file = OpenOptions::new().append(true).open(path)?;
-            file.write_all(data)?;
+            let write_res = OpenOptions::new()
+                .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(data));
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(path);
+                self.temp_file = None;
+                self.rejected = true;
+                self.reject_reason = Some(format!("Failed to write image temp file: {}", e));
+                return Err(e);
+            }
         } else {
             self.buffer.extend_from_slice(data);
         }
@@ -294,8 +308,12 @@ impl ChunkedImageBuilder {
         ));
         let mut file = File::create(&path)?;
 
-        // Write existing buffer to file
-        file.write_all(&self.buffer)?;
+        // Write existing buffer to file; remove partial file on write error (M02).
+        if let Err(e) = file.write_all(&self.buffer) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
         self.buffer.clear();
         self.buffer.shrink_to_fit();
 
@@ -498,11 +516,12 @@ impl ImageStorage {
         self.total_size.store(0, Ordering::SeqCst);
     }
 
-    /// Clean up temp directory
+    /// Clean up temp directory only if empty so shared or user-configured
+    /// directories and other instances' files are never deleted (H03).
     pub fn cleanup_temp_dir(&self) {
         let temp_dir = self.limits.get_temp_dir();
         if temp_dir.exists() {
-            let _ = fs::remove_dir_all(&temp_dir);
+            let _ = fs::remove_dir(&temp_dir);
         }
     }
 }

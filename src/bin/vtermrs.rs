@@ -2447,7 +2447,6 @@ impl Server {
             if let Some(mut child) = child_opt {
                 let waiter_sessions = Arc::clone(&win_waiter_sessions);
                 let waiter_session_id = win_waiter_session_id.clone();
-                let waiter_shutdown = Arc::clone(&shutdown_flag);
                 if let Err(e) = thread::Builder::new()
                     .name("vtermrs-win-child-waiter".to_string())
                     .spawn(move || {
@@ -2466,10 +2465,10 @@ impl Server {
                             sl.get_mut(&waiter_session_id)
                                 .and_then(|s| s.pty_master.take())
                         };
+                        // Dropping pty_master (ClosePseudoConsole) drains final output
+                        // and delivers clean EOF Ok(0) to pty_reader without racing
+                        // shutdown_flag (H01, H02).
                         drop(master_to_drop);
-                        // Set shutdown only AFTER ClosePseudoConsole finishes so pty_reader
-                        // always drains the output pipe during ClosePseudoConsole (R34-H01).
-                        waiter_shutdown.store(true, Ordering::Release);
                     })
                 {
                     eprintln!(
@@ -3051,19 +3050,11 @@ impl Server {
                     // Release frame_publish_lock BEFORE closing pty_master so Windows
                     // ClosePseudoConsole cannot deadlock with pty_reader waiting on publish_lock (R31-H01).
                     drop(_publish_guard);
-                    // On Windows ConPTY, close pty_master BEFORE setting shutdown=true so
-                    // pty_reader continues draining the output pipe until ClosePseudoConsole
-                    // finishes and delivers clean EOF. If the waiter thread already took
-                    // pty_master, leave shutdown=false so the waiter sets it only AFTER its
-                    // ClosePseudoConsole returns (R33-H01, R34-H01).
+                    // On Windows ConPTY, close pty_master so ClosePseudoConsole
+                    // delivers clean EOF to pty_reader without racing shutdown_flag (H02).
                     #[cfg(windows)]
                     {
-                        let master_opt = session.pty_master.take();
-                        let owned_master = master_opt.is_some();
-                        drop(master_opt);
-                        if owned_master {
-                            session.shutdown.store(true, Ordering::Release);
-                        }
+                        drop(session.pty_master.take());
                     }
                     session.release_finished_resources();
                     eprintln!("[vtermrs] Killed session: {}", id_to_remove);
@@ -3710,8 +3701,10 @@ fn cmd_list(socket_path: &PathBuf, backend: BackendType) -> Result<()> {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or(s.shell.clone());
-                    let cwd_short = if s.cwd.len() > 23 {
-                        format!("...{}", &s.cwd[s.cwd.len() - 20..])
+                    let cwd_char_count = s.cwd.chars().count();
+                    let cwd_short = if cwd_char_count > 23 {
+                        let tail: String = s.cwd.chars().skip(cwd_char_count - 20).collect();
+                        format!("...{}", tail)
                     } else {
                         s.cwd.clone()
                     };
@@ -4119,6 +4112,20 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     // backpressure prevents PTY_BUSY drops and preserves input order (R14-H05, R25-H02, R26-H01).
     const MAX_CLI_WRITE_QUEUE_BYTES: usize = 256 * 1024;
     loop {
+        // Check SIGWINCH on every iteration, not only on poll() EINTR (M19).
+        if RESIZE_FLAG.swap(false, Ordering::SeqCst) {
+            let (cols, rows) = get_terminal_size();
+            enqueue_cli_message(
+                &mut stream,
+                &mut write_queue,
+                &ClientMessage::Resize {
+                    session_id: session_id_owned.clone(),
+                    rows,
+                    cols,
+                },
+            )?;
+        }
+
         while write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES {
             let Some((orig_seq, retry_data)) = input_tracker.take_ready_retry() else {
                 break;

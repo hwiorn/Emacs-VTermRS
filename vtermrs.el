@@ -2527,7 +2527,7 @@ Otherwise, auto-detect and attach to existing session or create new one."
                                                            sessions)
                                                     nil nil nil nil ""))
                                (vtermrs-create-session))))
-           (vtermrs)
+           (vtermrs-direct)
            (vtermrs-attach-session session-id)))))))
 
 (defun vtermrs-tmux ()
@@ -3873,9 +3873,15 @@ To force a specific mode, use:
             (vtermrs-direct arg))
         (user-error "Remote vtermrs server not running on %s (set vtermrs-tramp-fallback-to-direct to t to use Direct mode)"
                     (vtermrs--tramp-get-host)))))
-   ;; Case 2: Local vtermrs server running
+   ;; Case 2: Local vtermrs server running (fall back to Direct on stale socket, M22)
    ((vtermrs--session-server-running-p)
-    (vtermrs--dwim-server-mode))
+    (condition-case err
+        (or (vtermrs--dwim-server-mode)
+            (vtermrs-direct arg))
+      (error
+       (message "vtermrs: Local server unavailable (%s), falling back to Direct mode"
+                (error-message-string err))
+       (vtermrs-direct arg))))
    ;; Case 3: Direct mode (default)
    (t
     (vtermrs-direct arg))))
@@ -3929,13 +3935,19 @@ This bypasses server detection and always uses the Rust module directly."
     (switch-to-buffer buf)
     (let* ((width (window-body-width))
            (height (window-body-height))
+           (is-windows (eq system-type 'windows-nt))
            ;; stty options: sane sets reasonable defaults including onlcr
            ;; (translate LF to CR-LF on output), which is essential for
            ;; proper newline handling in the terminal.
            ;; iutf8 is for UTF-8 input handling (not available on BSD).
            (stty-iutf8 (if (eq system-type 'berkeley-unix) "" "iutf8"))
-           (shell-command (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
-                                  stty-iutf8 height width (shell-quote-argument shell))))
+           (shell-command (unless is-windows
+                            (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
+                                    stty-iutf8 height width (shell-quote-argument shell))))
+           (proc-command (if is-windows
+                             (list shell)
+                           (list "/bin/sh" "-c" shell-command)))
+           (conn-type (if is-windows 'pipe 'pty)))
       (message "vtermrs: Creating terminal %dx%d (Direct mode)" width height)
       (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term
@@ -3953,14 +3965,15 @@ This bypasses server detection and always uses the Rust module directly."
                (proc (make-process
                       :name "vtermrs"
                       :buffer buf
-                      :command (list "/bin/sh" "-c" shell-command)
+                      :command proc-command
                       :filter #'vtermrs--filter
                       :sentinel #'vtermrs--sentinel
-                      :connection-type 'pty
+                      :connection-type conn-type
                       :file-handler t)))
           (setq vtermrs--process proc)
           (set-process-query-on-exit-flag proc nil)
-          (set-process-window-size proc height width))))
+          (unless is-windows
+            (set-process-window-size proc height width)))))
     buf))
 
 (defun vtermrs--resize-to-window (&optional window)

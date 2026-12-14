@@ -858,9 +858,15 @@ Returns the created `vtermrs-detached-session' struct."
                    :process nil)))
     (puthash id session vtermrs-detached--sessions)
     (puthash id t vtermrs-detached--dirty-ids)
-    (if (eq backend 'server)
-        (vtermrs-detached--ensure-poll-timer)
-      (vtermrs-detached--start-local-process session))
+    (condition-case err
+        (if (eq backend 'server)
+            (vtermrs-detached--ensure-poll-timer)
+          (vtermrs-detached--start-local-process session))
+      (error
+       ;; Roll back session registration if local process start fails (M26).
+       (remhash id vtermrs-detached--sessions)
+       (remhash id vtermrs-detached--dirty-ids)
+       (signal (car err) (cdr err))))
     (vtermrs-detached--save-db)
     (when vtermrs-detached-list-auto-refresh
       (vtermrs-detached--refresh-list-buffer))
@@ -1098,6 +1104,9 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
 (defun vtermrs-detached-kill-session (session)
   "Terminate an active detached SESSION."
   (interactive (list (vtermrs-detached--session-at-point-or-prompt "Kill session: ")))
+  (unless (vtermrs-detached-session-active-p session)
+    (user-error "vtermrs-detached: Session %s is already inactive"
+                (vtermrs-detached-session-id session)))
   (pcase (vtermrs-detached-session-backend session)
     ('server
      (when-let* ((sid (vtermrs-detached-session-server-session-id session)))
