@@ -662,6 +662,7 @@ struct Session {
     pty_cmd_tx: Sender<PtyCommand>,
     shutdown: Arc<AtomicBool>,
     reaping: Arc<AtomicBool>,
+    output_finished: bool,
     sync_flush_scheduled: Arc<AtomicBool>,
     frame_publish_lock: Arc<parking_lot::Mutex<()>>,
     #[allow(dead_code)]
@@ -805,6 +806,7 @@ impl Session {
             pty_cmd_tx,
             shutdown: Arc::new(AtomicBool::new(false)),
             reaping: Arc::new(AtomicBool::new(false)),
+            output_finished: false,
             sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
             frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
             backend_type,
@@ -952,8 +954,19 @@ impl Session {
                 }
             }
             drop(sb_opt);
+            // Exclude already-consumed scrollback events so detached sessions without
+            // frame subscribers cannot accumulate huge ScrollbackPushBatch payloads
+            // inside pending_events (R11-H07).
             let mut pending = self.pending_events.lock();
-            pending.extend(events);
+            pending.extend(events.into_iter().filter(|ev| {
+                !matches!(
+                    ev,
+                    TermEvent::ScrollbackPush(_)
+                        | TermEvent::ScrollbackPushBatch(_)
+                        | TermEvent::ScrollbackPop
+                        | TermEvent::ScrollbackClear
+                )
+            }));
             if pending.len() > MAX_PENDING_EVENTS {
                 let excess = pending.len() - MAX_PENDING_EVENTS;
                 pending.drain(..excess);
@@ -1259,15 +1272,29 @@ type Sessions = Arc<parking_lot::RwLock<HashMap<String, Session>>>;
 
 struct Server {
     sessions: Sessions,
+    reserved_names: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     socket_path: PathBuf,
     next_id: Arc<AtomicU64>,
     default_backend: BackendType,
+}
+
+/// RAII guard that releases a reserved session name when dropped (R11-H08).
+struct NameReservation {
+    reserved_names: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    name: String,
+}
+
+impl Drop for NameReservation {
+    fn drop(&mut self) {
+        self.reserved_names.lock().remove(&self.name);
+    }
 }
 
 impl Server {
     fn new(socket_path: PathBuf, default_backend: BackendType) -> Self {
         Self {
             sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            reserved_names: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             socket_path,
             next_id: Arc::new(AtomicU64::new(0)),
             default_backend,
@@ -1446,6 +1473,7 @@ impl Server {
                                             if s.ended_at.is_none() {
                                                 s.ended_at = Some(chrono::Utc::now());
                                             }
+                                            s.output_finished = true;
                                             s.release_finished_resources();
                                         }
                                     }
@@ -1478,6 +1506,7 @@ impl Server {
                                     if s.ended_at.is_none() {
                                         s.ended_at = Some(chrono::Utc::now());
                                     }
+                                    s.output_finished = true;
                                     s.release_finished_resources();
                                 }
                             }
@@ -1849,6 +1878,7 @@ impl Server {
                                             if s.ended_at.is_none() {
                                                 s.ended_at = Some(chrono::Utc::now());
                                             }
+                                            s.output_finished = true;
                                             s.release_finished_resources();
                                         }
                                     }
@@ -1881,6 +1911,7 @@ impl Server {
                                     if s.ended_at.is_none() {
                                         s.ended_at = Some(chrono::Utc::now());
                                     }
+                                    s.output_finished = true;
                                     s.release_finished_resources();
                                 }
                             }
@@ -2020,11 +2051,10 @@ impl Server {
                         let initial = {
                             let sessions = self.sessions.read();
                             sessions.get(session_id).map(|session| {
-                                // Check first-subscriber per frame-diff mode so Raw clients
-                                // never suppress hash baseline initialization for Frame/FrameBinary (H-04).
-                                let is_first = !session.attached_clients.iter().any(|c| {
-                                    matches!(c.mode, ClientMode::Frame | ClientMode::FrameBinary)
-                                });
+                                // Check first-subscriber per exact ClientMode because Frame (JSON)
+                                // and FrameBinary maintain independent row hash caches (R11-H02).
+                                let is_first =
+                                    !session.attached_clients.iter().any(|c| c.mode == client_mode);
                                 match client_mode {
                                     ClientMode::FrameBinary => {
                                         let snap =
@@ -2070,13 +2100,13 @@ impl Server {
                         }
 
                         // Register client ONLY AFTER Attached + Initial Snapshot are sent (H-02).
-                        // If the session already exited (either previously preserved or raced before
-                        // we acquired frame_publish_lock), skip registration and immediately send
-                        // SessionExit so the client never hangs waiting for an exit event.
+                        // Gate on `output_finished` (not `is_alive()`) so a session whose child
+                        // exited while PTY output is still draining still delivers its final
+                        // frames and SessionExit (R11-H01).
                         let already_exited: Option<Option<i32>> = {
                             let mut sessions = self.sessions.write();
                             if let Some(session) = sessions.get_mut(session_id) {
-                                if session.is_alive() {
+                                if !session.output_finished {
                                     session
                                         .attached_clients
                                         .retain(|c| !Arc::ptr_eq(&c.writer, &writer));
@@ -2215,17 +2245,27 @@ impl Server {
                 log_file,
             } => {
                 let backend_type = backend.unwrap_or(self.default_backend);
-                if let Some(ref n) = name {
+                // Atomically check and reserve session name before spawning PTY so
+                // concurrent Create requests with the same name cannot race (R11-H08).
+                let _name_reservation = if let Some(ref n) = name {
+                    let mut reserved = self.reserved_names.lock();
                     let sessions = self.sessions.read();
-                    for session in sessions.values() {
-                        if session.name.as_deref() == Some(n) {
-                            return Ok(ServerMessage::Error {
-                                code: "NAME_EXISTS".to_string(),
-                                message: format!("Session name '{}' already exists", n),
-                            });
-                        }
+                    let exists = reserved.contains(n)
+                        || sessions.values().any(|s| s.name.as_deref() == Some(n));
+                    if exists {
+                        return Ok(ServerMessage::Error {
+                            code: "NAME_EXISTS".to_string(),
+                            message: format!("Session name '{}' already exists", n),
+                        });
                     }
-                }
+                    reserved.insert(n.clone());
+                    Some(NameReservation {
+                        reserved_names: Arc::clone(&self.reserved_names),
+                        name: n.clone(),
+                    })
+                } else {
+                    None
+                };
 
                 let session_id = self.generate_id();
                 let session = Session::new(
@@ -2458,10 +2498,13 @@ impl Server {
                         } else {
                             None
                         };
-                        let clients: Vec<(ClientMode, Arc<Mutex<UnixStream>>)> = session
+                        let clients: Vec<AttachedClient> = session
                             .attached_clients
                             .iter()
-                            .map(|c| (c.mode, Arc::clone(&c.writer)))
+                            .map(|c| AttachedClient {
+                                writer: Arc::clone(&c.writer),
+                                mode: c.mode,
+                            })
                             .collect();
                         Some((json_frame, bin_frame, clients))
                     } else {
@@ -2469,23 +2512,33 @@ impl Server {
                     }
                 };
 
-                // Send frames AFTER dropping sessions write lock (S-03)
+                // Send frames AFTER dropping sessions write lock (S-03), and remove/shutdown
+                // any client whose full-frame write fails so diff baselines never diverge (R11-H03).
                 if let Some((json_frame, bin_frame, clients)) = push_payload {
-                    for (mode, writer) in &clients {
-                        match mode {
+                    let mut failed_indices = Vec::new();
+                    for (idx, client) in clients.iter().enumerate() {
+                        let send_res = match client.mode {
                             ClientMode::Frame => {
                                 if let Some(ref msg) = json_frame {
-                                    let _ = send_message(writer, msg);
+                                    send_message(&client.writer, msg)
+                                } else {
+                                    Ok(())
                                 }
                             }
                             ClientMode::FrameBinary => {
                                 if let Some(ref bframe) = bin_frame {
-                                    let _ = send_binary_frame(writer, bframe);
+                                    send_binary_frame(&client.writer, bframe)
+                                } else {
+                                    Ok(())
                                 }
                             }
-                            ClientMode::Raw => {}
+                            ClientMode::Raw => Ok(()),
+                        };
+                        if send_res.is_err() {
+                            failed_indices.push(idx);
                         }
                     }
+                    remove_failed_clients(&self.sessions, &lookup_id, &clients, &failed_indices);
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {
@@ -2537,6 +2590,7 @@ impl Server {
             match stream {
                 Ok(stream) => {
                     let sessions = Arc::clone(&self.sessions);
+                    let reserved_names = Arc::clone(&self.reserved_names);
                     let socket_path = self.socket_path.clone();
                     let next_id = Arc::clone(&self.next_id);
                     let default_backend = self.default_backend;
@@ -2544,6 +2598,7 @@ impl Server {
                     thread::spawn(move || {
                         let server = Server {
                             sessions,
+                            reserved_names,
                             socket_path,
                             next_id,
                             default_backend,

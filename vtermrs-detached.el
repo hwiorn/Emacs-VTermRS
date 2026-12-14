@@ -295,7 +295,7 @@ Set to nil to disable completion notifications."
            (not (null (process-attributes pid))))))
 
 (defun vtermrs-detached--lock-stale-p (lock-file)
-  "Return non-nil if LOCK-FILE belongs to a dead PID or is older than 10s."
+  "Return non-nil if LOCK-FILE belongs to a dead PID, or has no valid PID and is older than 10s (R11-H04)."
   (when (file-exists-p lock-file)
     (let* ((attrs (file-attributes lock-file))
            (mtime (and attrs (float-time (file-attribute-modification-time attrs))))
@@ -306,11 +306,14 @@ Set to nil to disable completion notifications."
                       (let ((n (string-to-number (string-trim (buffer-string)))))
                         (and (> n 0) n)))
                   (error nil))))
-      (or (and pid (not (vtermrs-detached--pid-alive-p pid)))
-          (> age 10.0)))))
+      (if pid
+          ;; Never expire a lock owned by a still-living process
+          (not (vtermrs-detached--pid-alive-p pid))
+        (> age 10.0)))))
 
 (defun vtermrs-detached--with-db-lock (db-file fn)
-  "Execute FN while holding an exclusive cross-process lockfile for DB-FILE (H-06)."
+  "Execute FN while holding an exclusive cross-process lockfile for DB-FILE (H-06, R11-H04).
+Returns nil without calling FN if the lock cannot be acquired."
   (let* ((lock-file (concat db-file ".lock"))
          (deadline (+ (float-time) 2.0))
          (acquired nil))
@@ -323,15 +326,18 @@ Set to nil to disable completion notifications."
          (when (vtermrs-detached--lock-stale-p lock-file)
            (ignore-errors (delete-file lock-file)))
          (sleep-for 0.02))))
-    (unwind-protect
-        (funcall fn)
-      (when acquired
+    (if (not acquired)
+        (progn
+          (message "vtermrs-detached: Timed out waiting for DB lock %s; skipping save" lock-file)
+          nil)
+      (unwind-protect
+          (funcall fn)
         (ignore-errors (delete-file lock-file))))))
 
 (defun vtermrs-detached--save-db ()
   "Persist detached sessions atomically to `vtermrs-detached-db-file' under
 an exclusive cross-process lock, applying only locally mutated or deleted IDs
-so concurrent Emacs instances never revert each other's updates (H-06)."
+so concurrent Emacs instances never revert each other's updates (H-06, R11-H05)."
   (when (and (stringp vtermrs-detached-db-file)
              (not (string-empty-p vtermrs-detached-db-file)))
     (let ((dir (file-name-directory vtermrs-detached-db-file)))
@@ -342,41 +348,53 @@ so concurrent Emacs instances never revert each other's updates (H-06)."
      (lambda ()
        (let* ((tmp-file (format "%s.tmp.%d" vtermrs-detached-db-file (emacs-pid)))
               (merged (make-hash-table :test 'equal))
-              (records nil))
-         ;; Start from latest on-disk DB, dropping only IDs deleted by this process
-         (when (file-readable-p vtermrs-detached-db-file)
-           (condition-case nil
+              (records nil)
+              (read-ok t))
+         ;; Start from latest on-disk DB, dropping only IDs deleted by this process.
+         ;; If the existing DB cannot be read or parsed, abort without overwriting
+         ;; or clearing dirty/deleted sets (R11-H05).
+         (when (file-exists-p vtermrs-detached-db-file)
+           (condition-case err
                (let ((disk-data (with-temp-buffer
                                   (insert-file-contents vtermrs-detached-db-file)
                                   (goto-char (point-min))
                                   (read (current-buffer)))))
-                 (when (listp disk-data)
-                   (dolist (entry disk-data)
-                     (let ((id (and (listp entry) (plist-get entry :id))))
-                       (when (and (stringp id)
-                                  (not (gethash id vtermrs-detached--deleted-ids)))
-                         (puthash id entry merged))))))
-             (error nil)))
-         ;; Overlay ONLY sessions created or mutated by this Emacs instance
-         ;; (unmodified loaded-from-disk sessions defer to the latest on-disk state)
-         (maphash (lambda (id session)
-                    (when (or (gethash id vtermrs-detached--dirty-ids)
-                              (not (gethash id vtermrs-detached--loaded-ids)))
-                      (puthash id (vtermrs-detached--session-to-plist session) merged)))
-                  vtermrs-detached--sessions)
-         (maphash (lambda (_id plist) (push plist records)) merged)
-         (with-temp-file tmp-file
-           (let ((print-length nil)
-                 (print-level nil))
-             (insert ";; vtermrs-detached session database (auto-generated)\n")
-             (prin1 (nreverse records) (current-buffer))
-             (insert "\n")))
-         (rename-file tmp-file vtermrs-detached-db-file t)
-         (clrhash vtermrs-detached--dirty-ids)
-         (clrhash vtermrs-detached--deleted-ids)
-         (maphash (lambda (id _plist)
-                    (puthash id t vtermrs-detached--loaded-ids))
-                  merged))))))
+                 (if (listp disk-data)
+                     (dolist (entry disk-data)
+                       (let ((id (and (listp entry) (plist-get entry :id))))
+                         (when (and (stringp id)
+                                    (not (gethash id vtermrs-detached--deleted-ids)))
+                           (puthash id entry merged))))
+                   (setq read-ok nil)
+                   (message "vtermrs-detached: Refusing to overwrite non-list DB %s"
+                            vtermrs-detached-db-file)))
+             (error
+              (setq read-ok nil)
+              (message "vtermrs-detached: Refusing to overwrite unreadable DB %s: %s"
+                       vtermrs-detached-db-file
+                       (error-message-string err)))))
+         (when read-ok
+           ;; Overlay ONLY sessions created or mutated by this Emacs instance
+           ;; (unmodified loaded-from-disk sessions defer to the latest on-disk state)
+           (maphash (lambda (id session)
+                      (when (or (gethash id vtermrs-detached--dirty-ids)
+                                (not (gethash id vtermrs-detached--loaded-ids)))
+                        (puthash id (vtermrs-detached--session-to-plist session) merged)))
+                    vtermrs-detached--sessions)
+           (maphash (lambda (_id plist) (push plist records)) merged)
+           (with-temp-file tmp-file
+             (let ((print-length nil)
+                   (print-level nil))
+               (insert ";; vtermrs-detached session database (auto-generated)\n")
+               (prin1 (nreverse records) (current-buffer))
+               (insert "\n")))
+           (rename-file tmp-file vtermrs-detached-db-file t)
+           (clrhash vtermrs-detached--dirty-ids)
+           (clrhash vtermrs-detached--deleted-ids)
+           (maphash (lambda (id _plist)
+                      (puthash id t vtermrs-detached--loaded-ids))
+                    merged)
+           t))))))
 
 (defun vtermrs-detached--load-db ()
   "Load detached sessions from `vtermrs-detached-db-file'.
@@ -947,6 +965,16 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
       (vtermrs-detached-open-session new-session))
     new-session))
 
+(defun vtermrs-detached--foreign-active-local-p (session)
+  "Return non-nil if SESSION is an active local session owned by another live Emacs PID (R11-H06)."
+  (and (eq (vtermrs-detached-session-backend session) 'local)
+       (eq (vtermrs-detached-session-state session) 'active)
+       (null (vtermrs-detached-session-process session))
+       (let ((owner (vtermrs-detached-session-owner-pid session)))
+         (and owner
+              (not (= owner (emacs-pid)))
+              (vtermrs-detached--pid-alive-p owner)))))
+
 ;;;###autoload
 (defun vtermrs-detached-kill-session (session)
   "Terminate an active detached SESSION."
@@ -960,6 +988,10 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
                     (vtermrs--session-server-kill-session sid))
          (user-error "vtermrs-detached: Failed to kill server session %s" sid))))
     ('local
+     (when (vtermrs-detached--foreign-active-local-p session)
+       (user-error "vtermrs-detached: Session %s is running in another Emacs process (PID %d)"
+                   (vtermrs-detached-session-id session)
+                   (vtermrs-detached-session-owner-pid session)))
      (let ((proc (vtermrs-detached-session-process session)))
        (when (and (processp proc) (process-live-p proc))
          (delete-process proc)))))
@@ -970,6 +1002,10 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
 (defun vtermrs-detached-delete-session (session)
   "Delete SESSION from the database and remove its log file."
   (interactive (list (vtermrs-detached--session-at-point-or-prompt "Delete session: ")))
+  (when (vtermrs-detached--foreign-active-local-p session)
+    (user-error "vtermrs-detached: Cannot delete session %s owned by another live Emacs (PID %d)"
+                (vtermrs-detached-session-id session)
+                (vtermrs-detached-session-owner-pid session)))
   (when (vtermrs-detached-session-active-p session)
     (vtermrs-detached-kill-session session))
   (let ((log-file (vtermrs-detached-session-log-file session)))
