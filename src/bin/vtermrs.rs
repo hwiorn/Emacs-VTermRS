@@ -589,6 +589,9 @@ enum SerializableTermEvent {
     ApplicationCursorKeysChanged {
         enabled: bool,
     },
+    KittyKeyboardFlagsChanged {
+        flags: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1480,7 +1483,9 @@ impl Session {
                     | TermEvent::MouseModeChanged { .. }
                     | TermEvent::FocusEventsChanged(_)
                     | TermEvent::BracketedPasteChanged(_)
-                    | TermEvent::ApplicationCursorKeysChanged(_) => 32,
+                    | TermEvent::ApplicationCursorKeysChanged(_)
+                    | TermEvent::KittyKeyboardPush(_)
+                    | TermEvent::KittyKeyboardPop(_) => 32,
                     TermEvent::TitleChanged(s)
                     | TermEvent::WindowTitleChanged(s)
                     | TermEvent::DirectoryChanged(s) => 32 + s.len(),
@@ -1508,6 +1513,8 @@ impl Session {
                         | TermEvent::FocusEventsChanged(_)
                         | TermEvent::BracketedPasteChanged(_)
                         | TermEvent::ApplicationCursorKeysChanged(_)
+                        | TermEvent::KittyKeyboardPush(_)
+                        | TermEvent::KittyKeyboardPop(_)
                 );
                 if !keep {
                     ev.cleanup_owned_temp_file();
@@ -1535,6 +1542,14 @@ impl Session {
                     }
                     TermEvent::ApplicationCursorKeysChanged(_) => {
                         pending.retain(|e| !matches!(e, TermEvent::ApplicationCursorKeysChanged(_)));
+                    }
+                    TermEvent::KittyKeyboardPush(_) | TermEvent::KittyKeyboardPop(_) => {
+                        pending.retain(|e| {
+                            !matches!(
+                                e,
+                                TermEvent::KittyKeyboardPush(_) | TermEvent::KittyKeyboardPop(_)
+                            )
+                        });
                     }
                     TermEvent::MouseModeChanged { mode, .. } => {
                         let m = *mode;
@@ -1733,6 +1748,11 @@ impl Session {
                 TermEvent::ApplicationCursorKeysChanged(enabled) => {
                     Some(SerializableTermEvent::ApplicationCursorKeysChanged { enabled: *enabled })
                 }
+                TermEvent::KittyKeyboardPush(flags) | TermEvent::KittyKeyboardPop(flags) => {
+                    Some(SerializableTermEvent::KittyKeyboardFlagsChanged {
+                        flags: flags.to_bits() as u32,
+                    })
+                }
                 _ => None,
             })
             .collect()
@@ -1777,6 +1797,11 @@ impl Session {
                 }
                 TermEvent::ApplicationCursorKeysChanged(enabled) => {
                     Some(BinaryTermEvent::ApplicationCursorKeysChanged(*enabled))
+                }
+                TermEvent::KittyKeyboardPush(flags) | TermEvent::KittyKeyboardPop(flags) => {
+                    Some(BinaryTermEvent::KittyKeyboardFlagsChanged(
+                        flags.to_bits() as u32,
+                    ))
                 }
                 _ => None,
             })

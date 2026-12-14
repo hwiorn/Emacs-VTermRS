@@ -1120,6 +1120,15 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     (*enabled).into_lisp(env)?,
                 ],
             )?,
+            ArchivedBinaryTermEvent::KittyKeyboardFlagsChanged(flags) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("kitty-keyboard-flags-changed")?,
+                    env.intern(":flags")?,
+                    (flags.to_native() as i64).into_lisp(env)?,
+                ],
+            )?,
         };
         events_list.push(event_plist);
     }

@@ -1387,6 +1387,9 @@ and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
 (defvar-local vtermrs--server-app-cursor nil
   "Non-nil when DECCKM (application cursor keys, ?1h) is active in server mode.")
 
+(defvar-local vtermrs--server-kitty-keyboard-flags 0
+  "Active Kitty keyboard protocol flags synced from server in server mode.")
+
 (defun vtermrs--key-to-bytes (key &optional shift meta ctrl)
   "Convert KEY with modifiers to terminal byte sequence.
 Supports xterm modifier encoding (Shift/Meta/Ctrl) for arrows, Home/End,
@@ -1556,9 +1559,13 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
   "Send Shift+Return (newline in Claude Code, Codex, Agy, Neovim).
 Sends CSI u `\\e[13;2u' when Kitty keyboard protocol is active, else `\\e\\r'."
   (interactive)
-  (let ((kitty-flags (and vtermrs--term
-                          (fboundp 'vtermrs--get-kitty-keyboard-flags)
-                          (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)))))
+  (let ((kitty-flags
+         (cond
+          ((bound-and-true-p vtermrs--server-mode)
+           vtermrs--server-kitty-keyboard-flags)
+          ((and vtermrs--term (fboundp 'vtermrs--get-kitty-keyboard-flags))
+           (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)))
+          (t 0))))
     (if (and (integerp kitty-flags) (> kitty-flags 0))
         (vtermrs-send-string "\e[13;2u")
       (vtermrs-send-string "\e\r"))))
@@ -1641,7 +1648,7 @@ These keys will not be sent to the terminal."
     (define-key map [delete]                    #'vtermrs-send-delete)
     (define-key map [M-backspace]               #'vtermrs-send-meta-backspace)
     (define-key map (kbd "M-DEL")               #'vtermrs-send-meta-backspace)
-    (define-key map [C-backspace]               #'vtermrs-send-meta-backspace)
+    (define-key map [C-backspace]               #'vtermrs-send-ctrl-backspace)
     (define-key map [return]                    #'vtermrs-send-return)
     (define-key map (kbd "RET")                 #'vtermrs-send-return)
     (define-key map [S-return]                  #'vtermrs-send-shift-return)
@@ -1735,6 +1742,11 @@ These keys will not be sent to the terminal."
   "Send M-backspace to the terminal."
   (interactive)
   (vtermrs-send-key "<backspace>" nil t))
+
+(defun vtermrs-send-ctrl-backspace ()
+  "Send C-backspace (0x08) to the terminal."
+  (interactive)
+  (vtermrs-send-key "<backspace>" nil nil t))
 
 (defun vtermrs-send-space ()
   "Send space to the terminal."
@@ -3450,7 +3462,11 @@ for replay on exit while still applying non-buffer-mutating metadata."
               ("ApplicationCursorKeysChanged"
                (let ((en (cdr (assoc 'enabled event))))
                  (setq vtermrs--server-app-cursor
-                       (and en (not (eq en :json-false)))))))))))))
+                       (and en (not (eq en :json-false))))))
+              ("KittyKeyboardFlagsChanged"
+               (let ((fl (cdr (assoc 'flags event))))
+                 (setq vtermrs--server-kitty-keyboard-flags
+                       (if (integerp fl) fl 0)))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.

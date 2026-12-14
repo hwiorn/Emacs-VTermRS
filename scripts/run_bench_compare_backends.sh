@@ -6,8 +6,14 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 pushd "$PROJECT_ROOT" >/dev/null
 
-if [ ! -f "$PROJECT_ROOT/target/release/libemacs_vtermrs.dylib" ] && [ ! -f "$PROJECT_ROOT/target/debug/libemacs_vtermrs.dylib" ]; then
-	echo "[ERROR] Build artifacts not found. Run cargo build --release first." >&2
+case "$(uname -s)" in
+	Darwin*) MODULE_FILE="libemacs_vtermrs.dylib" ;;
+	MINGW*|MSYS*|CYGWIN*) MODULE_FILE="emacs_vtermrs.dll" ;;
+	*) MODULE_FILE="libemacs_vtermrs.so" ;;
+esac
+
+if [ ! -f "$PROJECT_ROOT/target/release/$MODULE_FILE" ] && [ ! -f "$PROJECT_ROOT/target/debug/$MODULE_FILE" ]; then
+	echo "[ERROR] Build artifacts ($MODULE_FILE) not found. Run cargo build --release first." >&2
 	popd >/dev/null
 	exit 1
 fi

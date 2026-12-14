@@ -144,6 +144,7 @@ pub enum BinaryTermEvent {
     FocusEventsChanged(bool),
     BracketedPasteChanged(bool),
     ApplicationCursorKeysChanged(bool),
+    KittyKeyboardFlagsChanged(u32),
 }
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Debug, Clone)]

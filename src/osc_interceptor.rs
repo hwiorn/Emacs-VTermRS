@@ -1234,6 +1234,12 @@ impl OscInterceptor {
                 sender.send(TermEvent::BracketedPasteChanged(false));
             }
         }
+        if self.application_cursor_keys {
+            self.application_cursor_keys = false;
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::ApplicationCursorKeysChanged(false));
+            }
+        }
         let active_mouse_modes: [(bool, u16); 7] = [
             (self.mouse_mode.basic, 1000),
             (self.mouse_mode.button_event, 1002),
@@ -2325,6 +2331,7 @@ impl OscInterceptor {
             TermEvent::FocusEventsChanged(self.focus_events),
             TermEvent::BracketedPasteChanged(self.bracketed_paste),
             TermEvent::ApplicationCursorKeysChanged(self.application_cursor_keys),
+            TermEvent::KittyKeyboardPush(self.kitty_keyboard_flags.clone()),
         ];
         for (_, st) in &self.program_statuses {
             events.push(TermEvent::ProgramStatus(st.clone()));

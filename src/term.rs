@@ -176,26 +176,51 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             return Ok(());
         }
 
-        // Safely normalize only non-ASCII sequences to NFC to fix macOS NFD issue
+        // Normalize contiguous printable/UTF-8 text spans (including ASCII base characters
+        // before UTF-8 combining marks such as `e` + U+0301 -> `é`) while preserving
+        // control bytes (< 0x20, 0x7f) and invalid UTF-8 bytes verbatim.
         let mut normalized = Vec::with_capacity(filtered.len());
         let mut i = 0;
         while i < filtered.len() {
-            if filtered[i] < 0x80 {
-                // ASCII / Escape sequences - pass through
-                normalized.push(filtered[i]);
+            let b = filtered[i];
+            if b < 0x20 || b == 0x7f {
+                normalized.push(b);
                 i += 1;
-            } else {
-                // Potential UTF-8 sequence - collect and normalize
-                let mut chunk = Vec::new();
-                while i < filtered.len() && filtered[i] >= 0x80 {
-                    chunk.push(filtered[i]);
-                    i += 1;
+                continue;
+            }
+            let start = i;
+            let mut has_non_ascii = false;
+            while i < filtered.len() && filtered[i] >= 0x20 && filtered[i] != 0x7f {
+                if filtered[i] >= 0x80 {
+                    has_non_ascii = true;
                 }
-                if let Ok(s) = std::str::from_utf8(&chunk) {
-                    let nfc: String = s.nfc().collect();
-                    normalized.extend_from_slice(nfc.as_bytes());
-                } else {
-                    normalized.extend_from_slice(&chunk);
+                i += 1;
+            }
+            let span = &filtered[start..i];
+            if !has_non_ascii {
+                normalized.extend_from_slice(span);
+            } else {
+                let mut rest_span = span;
+                while !rest_span.is_empty() {
+                    match std::str::from_utf8(rest_span) {
+                        Ok(s) => {
+                            let nfc: String = s.nfc().collect();
+                            normalized.extend_from_slice(nfc.as_bytes());
+                            break;
+                        }
+                        Err(e) => {
+                            let valid_len = e.valid_up_to();
+                            if valid_len > 0 {
+                                if let Ok(valid) = std::str::from_utf8(&rest_span[..valid_len]) {
+                                    let nfc: String = valid.nfc().collect();
+                                    normalized.extend_from_slice(nfc.as_bytes());
+                                }
+                            }
+                            let invalid_len = e.error_len().unwrap_or(rest_span.len() - valid_len);
+                            normalized.extend_from_slice(&rest_span[valid_len..valid_len + invalid_len]);
+                            rest_span = &rest_span[valid_len + invalid_len..];
+                        }
+                    }
                 }
             }
         }
