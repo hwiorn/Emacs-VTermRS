@@ -2204,9 +2204,13 @@ Returns a list of plists with session information."
 ;;; vtermrs Server Communication
 
 (defun vtermrs--session-socket-path ()
-  "Get Unix socket path for vtermrs server."
-  (let ((username (or (getenv "USER") "unknown")))
-    (expand-file-name (format "vtermrs-%s.sock" username) "/tmp")))
+  "Get Unix socket path for vtermrs server.
+Matches Rust `get_socket_path()`: respects `VTERMRS_SOCKET', then
+`VTERMRS_SOCKET_DIR', defaulting to `/tmp/vtermrs-<user>.sock'."
+  (or (getenv "VTERMRS_SOCKET")
+      (let ((username (or (getenv "USER") "unknown"))
+            (dir (or (getenv "VTERMRS_SOCKET_DIR") "/tmp")))
+        (expand-file-name (format "vtermrs-%s.sock" username) dir))))
 
 (defun vtermrs--session-server-send-message (message)
   "Send MESSAGE to vtermrs server and return response.
@@ -2949,6 +2953,9 @@ continuation cells and normalizing empty cell strings to space."
   "Latest OSC 7501 Program Status plist for this buffer, or nil when cleared.
 Keys: `:state', `:kind', `:progress', `:id', `:app', `:title', `:msg'.")
 
+(defvar-local vtermrs--program-status-map nil
+  "Alist of active OSC 7501 Program Status entries keyed by ID (string or nil).")
+
 (defcustom vtermrs-program-status-hook nil
   "Hook run when an OSC 7501 Program Status report is received.
 Each function is called with one argument: the status plist, or nil on clear."
@@ -3444,11 +3451,14 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
               (if (fboundp 'vtermrs--redraw-force)
                   (vtermrs--redraw-force vtermrs--term)
                 (vtermrs--redraw vtermrs--term))))
-          ;; Per OSC 7501 spec: clear stale `working`/`blocked' status on process exit
-          ;; while preserving terminal `done`/`error' states.
-          (when (member (plist-get vtermrs--program-status :state)
-                        '("working" "blocked"))
-            (vtermrs--handle-program-status "clear" nil nil nil nil nil nil))
+          ;; Per OSC 7501 spec: clear stale `working`/`blocked' status entries on
+          ;; process exit while preserving terminal `done`/`error' states.
+          (let ((stale-ids nil))
+            (dolist (pair vtermrs--program-status-map)
+              (when (member (plist-get (cdr pair) :state) '("working" "blocked"))
+                (push (car pair) stale-ids)))
+            (dolist (sid stale-ids)
+              (vtermrs--handle-program-status "clear" nil nil sid nil nil nil)))
           (setq-local cursor-type t)
           (goto-char (point-max))
           (insert (format "\n\nProcess %s\n" (string-trim-right event))))))))
@@ -4022,22 +4032,13 @@ TRAMP remote prefix on `default-directory'."
            (escaped (replace-regexp-in-string "%" "%%" capped t t)))
       (setq mode-line-process (format " [%s]" escaped)))))
 
-(defun vtermrs--handle-program-status (state kind progress id app title msg)
-  "Handle OSC 7501 Program Status Protocol report.
-STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear\"."
-  (if (or (null state) (equal state "clear"))
-      (progn
-        (setq vtermrs--program-status nil
-              mode-line-process nil)
-        (force-mode-line-update)
-        (run-hook-with-args 'vtermrs-program-status-hook nil))
-    (let* ((status (list :state state
-                         :kind kind
-                         :progress progress
-                         :id id
-                         :app app
-                         :title title
-                         :msg msg))
+(defun vtermrs--format-program-status-badge (status)
+  "Format sanitized mode-line badge for OSC 7501 STATUS plist, or nil."
+  (when status
+    (let* ((state (plist-get status :state))
+           (kind (plist-get status :kind))
+           (progress (plist-get status :progress))
+           (app (plist-get status :app))
            (label (concat
                    (if (and (stringp app) (not (string-empty-p app)))
                        (concat app ":")
@@ -4052,8 +4053,38 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
            (clean (replace-regexp-in-string "[\0-\x1f\x7f]" "" label))
            (capped (if (> (length clean) 80) (substring clean 0 80) clean))
            (escaped (replace-regexp-in-string "%" "%%" capped t t)))
+      (format " [%s]" escaped))))
+
+(defun vtermrs--handle-program-status (state kind progress id app title msg)
+  "Handle OSC 7501 Program Status Protocol report with per-ID state tracking.
+STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear\"."
+  (if (or (null state) (equal state "clear"))
+      (progn
+        (if (and (stringp id) (not (string-empty-p id)))
+            (setq vtermrs--program-status-map
+                  (cl-remove id vtermrs--program-status-map :key #'car :test #'equal))
+          (setq vtermrs--program-status-map nil))
+        (let ((active (cdar vtermrs--program-status-map)))
+          (setq vtermrs--program-status active
+                mode-line-process (vtermrs--format-program-status-badge active))
+          (force-mode-line-update)
+          (run-hook-with-args 'vtermrs-program-status-hook active)))
+    (let* ((key (and (stringp id) (not (string-empty-p id)) id))
+           (status (list :state state
+                         :kind kind
+                         :progress progress
+                         :id key
+                         :app app
+                         :title title
+                         :msg msg)))
+      (setq vtermrs--program-status-map
+            (cons (cons key status)
+                  (cl-remove key vtermrs--program-status-map :key #'car :test #'equal)))
+      ;; Cap map to 64 entries to prevent unbounded growth
+      (when (> (length vtermrs--program-status-map) 64)
+        (setcdr (nthcdr 63 vtermrs--program-status-map) nil))
       (setq vtermrs--program-status status
-            mode-line-process (format " [%s]" escaped))
+            mode-line-process (vtermrs--format-program-status-badge status))
       (force-mode-line-update)
       (run-hook-with-args 'vtermrs-program-status-hook status))))
 
@@ -4081,12 +4112,16 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
 (defun vtermrs--on-focus-change ()
   "Forward Emacs frame focus changes to visible `vtermrs-mode' buffers."
   (when (fboundp 'frame-focus-state)
-    (let ((focused (frame-focus-state)))
+    (let ((focused (frame-focus-state))
+          (seen nil))
       (dolist (win (window-list nil 'no-minibuf))
-        (with-current-buffer (window-buffer win)
-          (when (and (derived-mode-p 'vtermrs-mode)
-                     vtermrs--focus-events-enabled)
-            (vtermrs-send-focus-event focused)))))))
+        (let ((buf (window-buffer win)))
+          (unless (memq buf seen)
+            (push buf seen)
+            (with-current-buffer buf
+              (when (and (derived-mode-p 'vtermrs-mode)
+                         vtermrs--focus-events-enabled)
+                (vtermrs-send-focus-event focused)))))))))
 
 (when (boundp 'after-focus-change-function)
   (add-function :after after-focus-change-function #'vtermrs--on-focus-change))

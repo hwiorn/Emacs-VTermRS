@@ -93,28 +93,28 @@ enum ServerMessage {
 struct TestServer {
     process: Child,
     socket_path: PathBuf,
+    temp_dir: PathBuf,
 }
 
 impl TestServer {
     fn start() -> Self {
+        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let username = std::env::var("USER").unwrap_or_else(|_| "test".to_string());
-        let socket_path = std::env::temp_dir().join(format!("vtermrs-{}.sock", username));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vtermrs-itest-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("Failed to create isolated test temp_dir");
+        let socket_path = temp_dir.join(format!("vtermrs-{}.sock", username));
 
-        if socket_path.exists() {
-            if let Ok(mut stream) = UnixStream::connect(&socket_path) {
-                stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
-                let _ = stream.write_all(b"{\"type\":\"Ping\"}\n");
-                let _ = stream.flush();
-            }
-            std::fs::remove_file(&socket_path).ok();
-        }
-
-        let binary_path = std::env::current_dir()
-            .unwrap()
-            .join("target/release/vtermrs");
+        let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_vtermrs"));
 
         let process = Command::new(&binary_path)
             .arg("server")
+            .env("TMPDIR", &temp_dir)
+            .env("VTERMRS_SOCKET_DIR", &temp_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -139,6 +139,7 @@ impl TestServer {
                                 return Self {
                                     process,
                                     socket_path,
+                                    temp_dir,
                                 };
                             }
                         }
@@ -160,6 +161,7 @@ impl Drop for TestServer {
         self.process.kill().ok();
         self.process.wait().ok();
         std::fs::remove_file(&self.socket_path).ok();
+        std::fs::remove_dir_all(&self.temp_dir).ok();
     }
 }
 

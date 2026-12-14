@@ -713,8 +713,9 @@ pub struct OscInterceptor {
     focus_events: bool,
     /// DEC Mode 2004: bracketed paste (`\e[200~` / `\e[201~`).
     bracketed_paste: bool,
-    /// Last reported OSC 7501 Program Status state (for OSC 133;A auto-clear).
-    last_program_status_state: Option<ProgramStatusState>,
+    /// Active OSC 7501 Program Status reports keyed by optional `id`
+    /// (for per-ID selective clear, OSC 133;A auto-clear, and server reattach sync).
+    program_statuses: std::collections::HashMap<Option<String>, ProgramStatus>,
 }
 
 impl Default for OscInterceptor {
@@ -752,7 +753,7 @@ impl OscInterceptor {
             cursor_visible: true,
             focus_events: false,
             bracketed_paste: false,
-            last_program_status_state: None,
+            program_statuses: std::collections::HashMap::new(),
         }
     }
 
@@ -1943,14 +1944,30 @@ impl OscInterceptor {
             sender.send(TermEvent::ShellIntegration(mark));
             // Per OSC 7501 spec: fresh shell prompt (OSC 133;A) auto-clears stale
             // `working` or `blocked` program status records while preserving `done`/`error`.
-            if matches!(mark, ShellIntegrationMark::PromptStart)
-                && matches!(
-                    self.last_program_status_state,
-                    Some(ProgramStatusState::Working | ProgramStatusState::Blocked)
-                )
-            {
-                self.last_program_status_state = None;
-                sender.send(TermEvent::ProgramStatus(ProgramStatus::clear()));
+            if matches!(mark, ShellIntegrationMark::PromptStart) {
+                let stale_ids: Vec<Option<String>> = self
+                    .program_statuses
+                    .iter()
+                    .filter(|(_, st)| {
+                        matches!(
+                            st.state,
+                            ProgramStatusState::Working | ProgramStatusState::Blocked
+                        )
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in stale_ids {
+                    self.program_statuses.remove(&key);
+                    sender.send(TermEvent::ProgramStatus(ProgramStatus {
+                        state: ProgramStatusState::Clear,
+                        kind: None,
+                        progress: None,
+                        id: key,
+                        app: None,
+                        title: None,
+                        msg: None,
+                    }));
+                }
             }
             true
         } else {
@@ -2122,24 +2139,74 @@ impl OscInterceptor {
             return true;
         }
 
-        self.last_program_status_state = if state == ProgramStatusState::Clear {
-            None
-        } else {
-            Some(state)
+        const MAX_PROGRAM_STATUS_ENTRIES: usize = 64;
+        let status = ProgramStatus {
+            state,
+            kind,
+            progress,
+            id,
+            app,
+            title,
+            msg,
         };
+        if state == ProgramStatusState::Clear {
+            if let Some(ref target_id) = status.id {
+                self.program_statuses.remove(&Some(target_id.clone()));
+            } else {
+                self.program_statuses.clear();
+            }
+        } else {
+            let key = status.id.clone();
+            if !self.program_statuses.contains_key(&key)
+                && self.program_statuses.len() >= MAX_PROGRAM_STATUS_ENTRIES
+            {
+                // Bounded map: drop one arbitrary stale entry to prevent unbounded growth
+                if let Some(evict_key) = self.program_statuses.keys().next().cloned() {
+                    self.program_statuses.remove(&evict_key);
+                }
+            }
+            self.program_statuses.insert(key, status.clone());
+        }
 
         if let Some(ref sender) = self.event_sender {
-            sender.send(TermEvent::ProgramStatus(ProgramStatus {
-                state,
-                kind,
-                progress,
-                id,
-                app,
-                title,
-                msg,
-            }));
+            sender.send(TermEvent::ProgramStatus(status));
         }
         true
+    }
+
+    /// Snapshot active terminal protocol states so newly attached clients (e.g. after
+    /// detach/reattach in server mode) immediately synchronize mouse, focus, bracketed
+    /// paste, and OSC 7501 program status without waiting for a new escape sequence.
+    pub fn snapshot_protocol_events(&self) -> Vec<TermEvent> {
+        let mut events = Vec::new();
+        if self.mouse_mode.basic {
+            events.push(TermEvent::MouseModeChanged {
+                mode: 1000,
+                enabled: true,
+            });
+        }
+        if self.mouse_mode.button_event {
+            events.push(TermEvent::MouseModeChanged {
+                mode: 1002,
+                enabled: true,
+            });
+        }
+        if self.mouse_mode.any_event {
+            events.push(TermEvent::MouseModeChanged {
+                mode: 1003,
+                enabled: true,
+            });
+        }
+        if self.focus_events {
+            events.push(TermEvent::FocusEventsChanged(true));
+        }
+        if self.bracketed_paste {
+            events.push(TermEvent::BracketedPasteChanged(true));
+        }
+        for st in self.program_statuses.values() {
+            events.push(TermEvent::ProgramStatus(st.clone()));
+        }
+        events
     }
 
     fn handle_osc_51(&mut self) -> bool {
@@ -2299,14 +2366,30 @@ impl OscInterceptor {
             sender.send(TermEvent::ShellIntegration(mark));
             // Per OSC 7501 spec: fresh shell prompt (OSC 133;A) auto-clears stale
             // `working` or `blocked` program status records while preserving `done`/`error`.
-            if matches!(mark, ShellIntegrationMark::PromptStart)
-                && matches!(
-                    self.last_program_status_state,
-                    Some(ProgramStatusState::Working | ProgramStatusState::Blocked)
-                )
-            {
-                self.last_program_status_state = None;
-                sender.send(TermEvent::ProgramStatus(ProgramStatus::clear()));
+            if matches!(mark, ShellIntegrationMark::PromptStart) {
+                let stale_ids: Vec<Option<String>> = self
+                    .program_statuses
+                    .iter()
+                    .filter(|(_, st)| {
+                        matches!(
+                            st.state,
+                            ProgramStatusState::Working | ProgramStatusState::Blocked
+                        )
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in stale_ids {
+                    self.program_statuses.remove(&key);
+                    sender.send(TermEvent::ProgramStatus(ProgramStatus {
+                        state: ProgramStatusState::Clear,
+                        kind: None,
+                        progress: None,
+                        id: key,
+                        app: None,
+                        title: None,
+                        msg: None,
+                    }));
+                }
             }
             true
         } else {
@@ -6150,5 +6233,26 @@ mod tests {
         let evs = ch.drain();
         assert!(evs.iter().any(|e| matches!(e, TermEvent::FocusEventsChanged(false))));
         assert!(evs.iter().any(|e| matches!(e, TermEvent::BracketedPasteChanged(false))));
+
+        // 6. snapshot_protocol_events captures active modes & per-ID program status for reattach
+        let _ = interceptor.process(
+            b"\x1b[?1000h\x1b[?1004h\x1b[?2004h\x1b]7501;state=working:progress=50:id=job/a:app=cargo\x07\x1b]7501;state=done:id=job/b:app=lint\x07",
+        );
+        let _ = ch.drain();
+        // Selective clear of job/a must preserve job/b (P-01 / P-02)
+        let _ = interceptor.process(b"\x1b]7501;state=clear:id=job/a\x07");
+        let _ = ch.drain();
+        let snap = interceptor.snapshot_protocol_events();
+        assert!(snap.iter().any(|e| matches!(e, TermEvent::MouseModeChanged { mode: 1000, enabled: true })));
+        assert!(snap.iter().any(|e| matches!(e, TermEvent::FocusEventsChanged(true))));
+        assert!(snap.iter().any(|e| matches!(e, TermEvent::BracketedPasteChanged(true))));
+        assert!(!snap.iter().any(|e| matches!(
+            e,
+            TermEvent::ProgramStatus(ProgramStatus { id: Some(ref id), .. }) if id == "job/a"
+        )));
+        assert!(snap.iter().any(|e| matches!(
+            e,
+            TermEvent::ProgramStatus(ProgramStatus { state: ProgramStatusState::Done, id: Some(ref id), .. }) if id == "job/b"
+        )));
     }
 }

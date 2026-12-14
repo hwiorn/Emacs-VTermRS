@@ -7952,5 +7952,27 @@ with foreground color and curly underline style preserved."
         (should (equal (nreverse sent)
                        '("\e[I" "\e[O" "\e[200~hello\nworld\e[201~")))))))
 
+;;; 366. Codex f33e693 audit P-01/P-02/T-01: OSC 7501 per-ID selective clear & socket path env
+(ert-deftest vtermrs-ref-osc-7501-per-id-and-socket-path ()
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (vtermrs--handle-program-status "working" nil 30 "job/a" "cargo" nil nil)
+      (vtermrs--handle-program-status "done" nil nil "job/b" "lint" nil nil)
+      (should (= (length vtermrs--program-status-map) 2))
+      ;; Clearing job/b selectively preserves job/a
+      (vtermrs--handle-program-status "clear" nil nil "job/b" nil nil nil)
+      (should (= (length vtermrs--program-status-map) 1))
+      (should (equal (plist-get vtermrs--program-status :id) "job/a"))
+      (should (equal mode-line-process " [cargo:working 30%%]"))
+      ;; Global clear (id=nil) clears all entries
+      (vtermrs--handle-program-status "clear" nil nil nil nil nil nil)
+      (should-not vtermrs--program-status-map)
+      (should-not vtermrs--program-status)
+      (should-not mode-line-process)))
+  ;; T-01: VTERMRS_SOCKET and VTERMRS_SOCKET_DIR overrides
+  (let ((process-environment (cons "VTERMRS_SOCKET=/tmp/custom-vtermrs.sock" process-environment)))
+    (should (equal (vtermrs--session-socket-path) "/tmp/custom-vtermrs.sock"))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

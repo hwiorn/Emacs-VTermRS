@@ -642,8 +642,8 @@ struct Session {
     log_writer: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
     exit_code: Option<i32>,
     ended_at: Option<chrono::DateTime<chrono::Utc>>,
-    pty_master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
-    pty_writer: Arc<parking_lot::Mutex<Box<dyn Write + Send>>>,
+    pty_master: Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>,
+    pty_writer: Option<Arc<parking_lot::Mutex<Box<dyn Write + Send>>>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     rows: u16,
     cols: u16,
@@ -766,8 +766,8 @@ impl Session {
             log_writer,
             exit_code: None,
             ended_at: None,
-            pty_master: Arc::new(Mutex::new(pty_pair.master)),
-            pty_writer: Arc::new(parking_lot::Mutex::new(pty_writer)),
+            pty_master: Some(Arc::new(Mutex::new(pty_pair.master))),
+            pty_writer: Some(Arc::new(parking_lot::Mutex::new(pty_writer))),
             child: Some(child),
             rows,
             cols,
@@ -847,16 +847,18 @@ impl Session {
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         let rows = rows.clamp(1, 500);
         let cols = cols.clamp(2, 1000);
-        self.pty_master
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .context("Failed to resize PTY")?;
+        if let Some(ref pty_master) = self.pty_master {
+            pty_master
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .context("Failed to resize PTY")?;
+        }
 
         self.backend.write().resize(rows, cols)?;
         self.rows = rows;
@@ -891,6 +893,7 @@ impl Session {
 
         let events = self.event_channel.drain();
         if !events.is_empty() {
+            let mut sb_opt = None;
             for ev in &events {
                 match ev {
                     TermEvent::ProgramStatusQuery => {
@@ -899,9 +902,27 @@ impl Session {
                     TermEvent::TerminalReply(reply) => {
                         replies.extend_from_slice(reply.as_bytes());
                     }
+                    TermEvent::ScrollbackPush(line) => {
+                        sb_opt
+                            .get_or_insert_with(|| self.scrollback.lock())
+                            .push(line.clone());
+                    }
+                    TermEvent::ScrollbackPushBatch(lines) => {
+                        let sb = sb_opt.get_or_insert_with(|| self.scrollback.lock());
+                        for line in lines {
+                            sb.push(line.clone());
+                        }
+                    }
+                    TermEvent::ScrollbackPop => {
+                        let _ = sb_opt.get_or_insert_with(|| self.scrollback.lock()).pop();
+                    }
+                    TermEvent::ScrollbackClear => {
+                        sb_opt.get_or_insert_with(|| self.scrollback.lock()).clear();
+                    }
                     _ => {}
                 }
             }
+            drop(sb_opt);
             let mut pending = self.pending_events.lock();
             pending.extend(events);
             if pending.len() > MAX_PENDING_EVENTS {
@@ -917,23 +938,38 @@ impl Session {
         let backend = self.backend.read();
         let cursor = backend.get_cursor();
 
-        let mut changed_rows = Vec::with_capacity(self.rows as usize);
+        let (scan_start, scan_end) = if force_full {
+            (0u16, self.rows)
+        } else {
+            let dmg = backend.get_damage();
+            if dmg.is_full_redraw {
+                (0u16, self.rows)
+            } else {
+                let s = dmg.start_row.min(self.rows);
+                let e = dmg.end_row.min(self.rows);
+                (s, e)
+            }
+        };
 
-        for row_idx in 0..self.rows {
-            let cells: Vec<SerializableCell> = (0..self.cols)
-                .map(|col| backend.get_screen_cell(row_idx, col).into())
-                .collect();
+        let mut changed_rows = Vec::with_capacity(scan_end.saturating_sub(scan_start) as usize);
 
-            let new_hash = hash_row(&cells);
-            let old_hash = self.row_hashes.get(row_idx as usize);
+        if scan_start < scan_end {
+            let rows_batch = backend.get_screen_rows_batch(scan_start, scan_end);
+            for (idx, row_cells) in rows_batch.into_iter().enumerate() {
+                let row_idx = scan_start + idx as u16;
+                let cells: Vec<SerializableCell> = row_cells.into_iter().map(Into::into).collect();
 
-            if force_full || new_hash != old_hash {
-                self.row_hashes.set(row_idx as usize, new_hash);
-                changed_rows.push(RowData {
-                    index: row_idx,
-                    hash: new_hash,
-                    cells,
-                });
+                let new_hash = hash_row(&cells);
+                let old_hash = self.row_hashes.get(row_idx as usize);
+
+                if force_full || new_hash != old_hash {
+                    self.row_hashes.set(row_idx as usize, new_hash);
+                    changed_rows.push(RowData {
+                        index: row_idx,
+                        hash: new_hash,
+                        cells,
+                    });
+                }
             }
         }
 
@@ -1032,23 +1068,38 @@ impl Session {
         let backend = self.backend.read();
         let cursor = backend.get_cursor();
 
-        let mut changed_rows = Vec::with_capacity(self.rows as usize);
+        let (scan_start, scan_end) = if force_full {
+            (0u16, self.rows)
+        } else {
+            let dmg = backend.get_damage();
+            if dmg.is_full_redraw {
+                (0u16, self.rows)
+            } else {
+                let s = dmg.start_row.min(self.rows);
+                let e = dmg.end_row.min(self.rows);
+                (s, e)
+            }
+        };
 
-        for row_idx in 0..self.rows {
-            let cells: Vec<BinaryCell> = (0..self.cols)
-                .map(|col| backend.get_screen_cell(row_idx, col).into())
-                .collect();
+        let mut changed_rows = Vec::with_capacity(scan_end.saturating_sub(scan_start) as usize);
 
-            let new_hash = hash_binary_row(&cells);
-            let old_hash = self.binary_row_hashes.get(row_idx as usize);
+        if scan_start < scan_end {
+            let rows_batch = backend.get_screen_rows_batch(scan_start, scan_end);
+            for (idx, row_cells) in rows_batch.into_iter().enumerate() {
+                let row_idx = scan_start + idx as u16;
+                let cells: Vec<BinaryCell> = row_cells.into_iter().map(Into::into).collect();
 
-            if force_full || new_hash != old_hash {
-                self.binary_row_hashes.set(row_idx as usize, new_hash);
-                changed_rows.push(BinaryRowData {
-                    index: row_idx,
-                    hash: new_hash,
-                    cells,
-                });
+                let new_hash = hash_binary_row(&cells);
+                let old_hash = self.binary_row_hashes.get(row_idx as usize);
+
+                if force_full || new_hash != old_hash {
+                    self.binary_row_hashes.set(row_idx as usize, new_hash);
+                    changed_rows.push(BinaryRowData {
+                        index: row_idx,
+                        hash: new_hash,
+                        cells,
+                    });
+                }
             }
         }
 
@@ -1072,9 +1123,24 @@ impl Session {
         if let Some(writer) = self.log_writer.take() {
             let _ = writer.lock().flush();
         }
-        self.child = None;
-        self.pending_events.lock().clear();
-        self.pending_events.lock().shrink_to_fit();
+        if let Some(mut child) = self.child.take() {
+            // Reap in background if not yet exited so we never leave zombies (S-02)
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = thread::Builder::new()
+                    .name("vtermrs-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+        }
+        self.pty_master = None;
+        self.pty_writer = None;
+        self.scrollback.lock().clear();
+        self.row_hashes.clear_all();
+        self.binary_row_hashes.clear_all();
+        let mut pending = self.pending_events.lock();
+        pending.clear();
+        pending.shrink_to_fit();
     }
 
     fn to_info(&mut self) -> SessionInfo {
@@ -1164,7 +1230,12 @@ impl Server {
             let (pty_reader, shutdown_flag, log_writer) = {
                 let sessions_lock = sessions.read();
                 if let Some(session) = sessions_lock.get(&session_id) {
-                    let master = session.pty_master.lock().unwrap();
+                    let master = session
+                        .pty_master
+                        .as_ref()
+                        .expect("pty_master present on new session")
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     match master.try_clone_reader() {
                         Ok(r) => (
                             r,
@@ -1194,14 +1265,52 @@ impl Server {
                         if let Some(ref writer) = log_writer {
                             let _ = writer.lock().flush();
                         }
-                        let exit_code = {
+                        // Take child handle under lock, then wait/reap OUTSIDE lock (S-02, S-03)
+                        let (mut child_opt, existing_code) = {
                             let mut sessions_lock = sessions.write();
-                            sessions_lock.get_mut(&session_id).and_then(|s| {
-                                let code = s.poll_exit_status(true);
-                                s.release_finished_resources();
-                                code
-                            })
+                            if let Some(s) = sessions_lock.get_mut(&session_id) {
+                                (s.child.take(), s.exit_code)
+                            } else {
+                                (None, None)
+                            }
                         };
+                        let mut exit_code = existing_code;
+                        if exit_code.is_none() {
+                            if let Some(ref mut child) = child_opt {
+                                for attempt in 0..15 {
+                                    match child.try_wait() {
+                                        Ok(Some(status)) => {
+                                            exit_code = Some(status.exit_code() as i32);
+                                            child_opt = None;
+                                            break;
+                                        }
+                                        Ok(None) if attempt + 1 < 15 => {
+                                            thread::sleep(Duration::from_millis(10));
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(mut remaining_child) = child_opt {
+                            let _ = thread::Builder::new()
+                                .name("vtermrs-reaper".to_string())
+                                .spawn(move || {
+                                    let _ = remaining_child.wait();
+                                });
+                        }
+                        {
+                            let mut sessions_lock = sessions.write();
+                            if let Some(s) = sessions_lock.get_mut(&session_id) {
+                                if s.exit_code.is_none() {
+                                    s.exit_code = exit_code;
+                                }
+                                if s.ended_at.is_none() {
+                                    s.ended_at = Some(chrono::Utc::now());
+                                }
+                                s.release_finished_resources();
+                            }
+                        }
                         broadcast_to_session(
                             &sessions,
                             &session_id,
@@ -1239,7 +1348,7 @@ impl Server {
                                     }
                                 };
                                 let pty_w = if !replies.is_empty() {
-                                    Some(Arc::clone(&session.pty_writer))
+                                    session.pty_writer.as_ref().map(Arc::clone)
                                 } else {
                                     None
                                 };
@@ -1248,14 +1357,17 @@ impl Server {
                                     data: coalesce_buf.clone(),
                                 };
 
-                                let has_frame = session
-                                    .attached_clients
-                                    .iter()
-                                    .any(|c| c.mode == ClientMode::Frame);
-                                let has_binary = session
-                                    .attached_clients
-                                    .iter()
-                                    .any(|c| c.mode == ClientMode::FrameBinary);
+                                let sync_active = session.interceptor.lock().is_sync_output_active();
+                                let has_frame = !sync_active
+                                    && session
+                                        .attached_clients
+                                        .iter()
+                                        .any(|c| c.mode == ClientMode::Frame);
+                                let has_binary = !sync_active
+                                    && session
+                                        .attached_clients
+                                        .iter()
+                                        .any(|c| c.mode == ClientMode::FrameBinary);
 
                                 let raw_events = if has_frame || has_binary {
                                     session.drain_raw_events()
@@ -1504,13 +1616,16 @@ impl Server {
                                 ClientMode::FrameBinary => {
                                     (None, Some(session.get_binary_frame(true)))
                                 }
-                                ClientMode::Frame => (
-                                    Some(ServerMessage::Frame {
-                                        frame: session.get_frame(true),
-                                        events: Vec::new(),
-                                    }),
-                                    None,
-                                ),
+                                ClientMode::Frame => {
+                                    let snap = session.interceptor.lock().snapshot_protocol_events();
+                                    (
+                                        Some(ServerMessage::Frame {
+                                            frame: session.get_frame(true),
+                                            events: Session::map_serializable_events(&snap),
+                                        }),
+                                        None,
+                                    )
+                                }
                                 ClientMode::Raw => (None, None),
                             })
                         };
@@ -1751,8 +1866,12 @@ impl Server {
                 if let Some(mut session) = removed {
                     session.shutdown.store(true, Ordering::Relaxed);
                     if let Some(mut child) = session.child.take() {
-                        let _ = child.kill();
-                        let _ = child.try_wait();
+                        let _ = thread::Builder::new()
+                            .name("vtermrs-kill-reaper".to_string())
+                            .spawn(move || {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            });
                     }
                     let exit_msg = ServerMessage::SessionExit {
                         session_id: id_to_remove.clone(),
@@ -1776,7 +1895,7 @@ impl Server {
                     let sessions = self.sessions.read();
                     sessions
                         .get(&session_id)
-                        .map(|session| Arc::clone(&session.pty_writer))
+                        .and_then(|session| session.pty_writer.as_ref().map(Arc::clone))
                 };
                 if let Some(pty_writer) = pty_writer_opt {
                     let mut writer = pty_writer.lock();
@@ -2007,9 +2126,26 @@ fn remove_failed_clients(
 }
 
 fn get_socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("VTERMRS_SOCKET") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
     let username = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
     let socket_name = format!("vtermrs-{}.sock", username);
-    std::env::temp_dir().join(socket_name)
+    if let Ok(dir) = std::env::var("VTERMRS_SOCKET_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join(socket_name);
+        }
+    }
+    #[cfg(unix)]
+    {
+        PathBuf::from("/tmp").join(socket_name)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(socket_name)
+    }
 }
 
 fn server_is_running(socket_path: &PathBuf) -> bool {

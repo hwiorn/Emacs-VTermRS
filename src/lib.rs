@@ -1147,7 +1147,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         if scrollback_cleared {
             renderer.clear_scrollback();
             renderer.clear_row_cache();
-        } else if resync_needed {
+        }
+        if resync_needed {
             renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
         }
@@ -2570,7 +2571,8 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         if scrollback_cleared {
             renderer.clear_scrollback();
             renderer.clear_row_cache();
-        } else if resync_needed {
+        }
+        if resync_needed {
             renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
         }
@@ -2709,7 +2711,8 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         if scrollback_cleared {
             renderer.clear_scrollback();
             renderer.clear_row_cache();
-        } else if resync_needed {
+        }
+        if resync_needed {
             renderer.set_alt_screen(backend.is_alt_screen(), height);
             renderer.clear_row_cache();
         }
