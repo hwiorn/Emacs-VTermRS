@@ -700,38 +700,48 @@ Returns a cons cell (DATA . TRUNCATED), or nil on error."
 ;;; Local / TRAMP Process Execution Fallback
 
 (defun vtermrs-detached--start-local-process (session)
-  "Start SESSION using `start-file-process' with output streamed to its log file."
+  "Start SESSION using `start-file-process' with output streamed to its log file.
+Creates the log file BEFORE spawning the process and terminates the process if
+any post-spawn initialization step fails so no untracked command can run (R15-H04)."
   (let* ((default-directory (vtermrs-detached-session-working-directory session))
          (shell (vtermrs-detached--effective-shell))
          (log-file (vtermrs-detached-session-log-file session))
          (proc-name (format "vtermrs-detached-%s" (vtermrs-detached-session-id session)))
          (process-environment (append '("TERM=xterm-256color" "INSIDE_EMACS=vterm")
-                                      process-environment))
-         (proc (start-file-process proc-name nil shell "-c"
-                                   (vtermrs-detached-session-command session))))
-    ;; Create empty log file immediately so viewers always find it
+                                      process-environment)))
+    ;; Create empty log file BEFORE starting the command so permission/disk errors
+    ;; fail cleanly without spawning an untracked process (R15-H04).
     (write-region "" nil log-file nil 'silent)
-    ;; Use raw no-conversion for process stdout -> file write so multi-byte
-    ;; UTF-8 sequences (e.g. Korean/emoji) split across PTY chunks are never
-    ;; corrupted and are decoded cleanly as utf-8-unix on read.
-    (set-process-coding-system proc 'no-conversion 'utf-8-unix)
-    (set-process-query-on-exit-flag proc nil)
-    (set-process-filter
-     proc
-     (lambda (_p chunk)
-       (when (and (stringp chunk) (> (length chunk) 0))
-         (let ((coding-system-for-write 'no-conversion))
-           (condition-case nil
-               (write-region chunk nil log-file 'append 'silent)
-             (error nil))))))
-    (set-process-sentinel
-     proc
-     (lambda (p _event)
-       (when (memq (process-status p) '(exit signal))
-         (let ((code (process-exit-status p)))
-           (vtermrs-detached--finalize-session session code)))))
-    (setf (vtermrs-detached-session-process session) proc)
-    proc))
+    (let ((proc (start-file-process proc-name nil shell "-c"
+                                    (vtermrs-detached-session-command session)))
+          (setup-ok nil))
+      (unwind-protect
+          (progn
+            ;; Use raw no-conversion for process stdout -> file write so multi-byte
+            ;; UTF-8 sequences (e.g. Korean/emoji) split across PTY chunks are never
+            ;; corrupted and are decoded cleanly as utf-8-unix on read.
+            (set-process-coding-system proc 'no-conversion 'utf-8-unix)
+            (set-process-query-on-exit-flag proc nil)
+            (set-process-filter
+             proc
+             (lambda (_p chunk)
+               (when (and (stringp chunk) (> (length chunk) 0))
+                 (let ((coding-system-for-write 'no-conversion))
+                   (condition-case nil
+                       (write-region chunk nil log-file 'append 'silent)
+                     (error nil))))))
+            (set-process-sentinel
+             proc
+             (lambda (p _event)
+               (when (memq (process-status p) '(exit signal))
+                 (let ((code (process-exit-status p)))
+                   (vtermrs-detached--finalize-session session code)))))
+            (setf (vtermrs-detached-session-process session) proc)
+            (setq setup-ok t)
+            proc)
+        (unless setup-ok
+          (when (and proc (process-live-p proc))
+            (ignore-errors (delete-process proc))))))))
 
 ;;; Log Reading Helpers
 

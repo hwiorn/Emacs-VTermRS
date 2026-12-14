@@ -785,6 +785,12 @@ impl OscInterceptor {
         self.event_sender = Some(sender);
     }
 
+    /// Release the cloned `EventSender` so finished sessions do not keep the
+    /// bounded `EventChannel` allocation alive in memory (R15-H01).
+    pub fn clear_event_sender(&mut self) {
+        self.event_sender = None;
+    }
+
     pub fn mouse_mode(&self) -> &MouseMode {
         &self.mouse_mode
     }
