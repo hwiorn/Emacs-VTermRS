@@ -98,10 +98,10 @@ impl ScrollbackLine {
 
             for i in self.cells.len()..cols {
                 let out = &mut *cells.add(i);
-                for j in 0..6 {
-                    out.chars[j] = 0;
-                }
+                *out = std::mem::zeroed();
                 out.width = 1;
+                out.fg = color_to_vterm(&Color::Default, false);
+                out.bg = color_to_vterm(&Color::Default, true);
             }
         }
     }

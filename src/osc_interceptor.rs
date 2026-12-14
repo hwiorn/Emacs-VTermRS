@@ -1315,10 +1315,14 @@ impl OscInterceptor {
                 return;
             }
             2026 => {
-                // Keep the original sync_output_since timestamp if already active so
-                // repeated ?2026h cannot indefinitely postpone the 100ms timeout (R23-H01).
+                // Keep original sync_output_since while unexpired so repeated ?2026h
+                // cannot postpone the 100ms timeout; if already expired, reset and start
+                // a fresh window for the new ?2026h frame.
                 if enable {
-                    if !self.sync_output {
+                    let expired = self
+                        .sync_output_since
+                        .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(100));
+                    if !self.sync_output || expired {
                         self.sync_output = true;
                         self.sync_output_since = Some(std::time::Instant::now());
                     }

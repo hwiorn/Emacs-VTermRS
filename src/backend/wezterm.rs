@@ -567,6 +567,7 @@ mod imp {
             // bursts never saturate WezTerm's internal 4096-line staging buffer.
             let max_chunk_bytes = INPUT_CHUNK_BYTES
                 .min((self.cols as usize).saturating_mul(MAX_NEWLINES_PER_CHUNK).max(256));
+            let cursor_before = terminal.cursor_pos();
             let mut offset = 0;
             while offset < data.len() {
                 let max_end = (offset + max_chunk_bytes).min(data.len());
@@ -585,6 +586,13 @@ mod imp {
                 terminal.advance_bytes(&data[offset..end]);
                 self.capture_scrollback_locked(&mut terminal, false);
                 offset = end;
+            }
+            let cursor_after = terminal.cursor_pos();
+            if cursor_before.x != cursor_after.x
+                || cursor_before.y != cursor_after.y
+                || cursor_before.visibility != cursor_after.visibility
+            {
+                self.is_invalidated = true;
             }
 
             // Detect partial dirty rows via wezterm SequenceNo (O(rows) integer compares)

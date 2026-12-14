@@ -489,14 +489,26 @@ impl EventSender {
             _ => {}
         }
 
-        // Enforce total buffered payload byte cap (RAM + TempFile) so copy-mode
-        // pauses cannot accumulate unbounded image/file payloads (R19-H01).
+        // Atomically reserve payload bytes BEFORE try_send so concurrent producers
+        // cannot exceed MAX_BUFFERED_PAYLOAD_BYTES and drain() never sees phantom bytes.
         let payload_bytes_to_add = event.estimated_payload_bytes();
         if payload_bytes_to_add > 0 {
-            let current = self.buffered_payload_bytes.load(Ordering::Acquire);
-            if current.saturating_add(payload_bytes_to_add) > MAX_BUFFERED_PAYLOAD_BYTES {
-                event.cleanup_owned_temp_file();
-                return;
+            let mut cur = self.buffered_payload_bytes.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(payload_bytes_to_add);
+                if next > MAX_BUFFERED_PAYLOAD_BYTES {
+                    event.cleanup_owned_temp_file();
+                    return;
+                }
+                match self.buffered_payload_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
             }
         }
 
@@ -512,13 +524,23 @@ impl EventSender {
         // Non-blocking try_send prevents copy-mode pauses or event floods
         // from ever blocking the producer or growing unboundedly to OOM.
         match self.sender.try_send(event) {
-            Ok(()) => {
-                if payload_bytes_to_add > 0 {
-                    self.buffered_payload_bytes
-                        .fetch_add(payload_bytes_to_add, Ordering::AcqRel);
-                }
-            }
+            Ok(()) => {}
             Err(err) => {
+                if payload_bytes_to_add > 0 {
+                    let mut cur = self.buffered_payload_bytes.load(Ordering::Acquire);
+                    loop {
+                        let next = cur.saturating_sub(payload_bytes_to_add);
+                        match self.buffered_payload_bytes.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
                 let dropped = err.into_inner();
                 let was_sb_clear = matches!(dropped, TermEvent::ScrollbackClear);
                 dropped.cleanup_owned_temp_file();

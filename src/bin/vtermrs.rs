@@ -1331,12 +1331,18 @@ impl Session {
                         match target {
                             ColorTarget::Palette(idx) => {
                                 self.palette.lock()[*idx as usize] = rgb;
+                                self.row_hashes.clear_all();
+                                self.binary_row_hashes.clear_all();
                             }
                             ColorTarget::Foreground => {
                                 *self.fg_color.lock() = rgb;
+                                self.row_hashes.clear_all();
+                                self.binary_row_hashes.clear_all();
                             }
                             ColorTarget::Background => {
                                 *self.bg_color.lock() = rgb;
+                                self.row_hashes.clear_all();
+                                self.binary_row_hashes.clear_all();
                             }
                             ColorTarget::Cursor => {
                                 *self.cursor_color.lock() = rgb;
@@ -1861,13 +1867,14 @@ fn read_session_log_file(path: &std::path::Path, max_bytes: Option<usize>) -> Re
 
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("Failed to open session log file {:?}", path))?;
-    let total_len = file.metadata()?.len() as usize;
-    let (truncated, buf) = if total_len > limit {
+    let total_len_u64 = file.metadata()?.len();
+    let limit_u64 = limit as u64;
+    let (truncated, buf) = if total_len_u64 > limit_u64 {
         use std::io::Seek;
-        let offset = (total_len - limit) as u64;
+        let offset = total_len_u64 - limit_u64;
         file.seek(std::io::SeekFrom::Start(offset))?;
         let mut buf = Vec::with_capacity(limit);
-        file.take(limit as u64).read_to_end(&mut buf)?;
+        file.take(limit_u64).read_to_end(&mut buf)?;
         // Advance past up to 3 leading UTF-8 continuation bytes (0b10xxxxxx)
         // when the tail cut lands mid-character.
         let mut skip = 0usize;
@@ -1879,7 +1886,7 @@ fn read_session_log_file(path: &std::path::Path, max_bytes: Option<usize>) -> Re
         }
         (true, buf)
     } else {
-        let mut buf = Vec::with_capacity(total_len);
+        let mut buf = Vec::with_capacity(total_len_u64 as usize);
         file.read_to_end(&mut buf)?;
         (false, buf)
     };
