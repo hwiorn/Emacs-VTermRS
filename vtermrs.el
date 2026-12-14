@@ -3913,13 +3913,30 @@ The function receives the URL as its argument.")
 (defvar-local vtermrs--hyperlink-overlays nil
   "List of hyperlink overlays in the buffer.")
 
+(defun vtermrs--cleanup-unhandled-image-event (event)
+  "Delete any Rust-owned temporary image file carried by an unhandled EVENT (R24-H03)."
+  (when (listp event)
+    (pcase (car event)
+      ('inline-image
+       (when (equal (nth 2 event) "temp-file")
+         (vtermrs--delete-owned-temp-image (nth 3 event) t)))
+      ('kitty-image
+       (when (equal (nth 3 event) "temp-file")
+         (vtermrs--delete-owned-temp-image (nth 4 event) t))))))
+
 (defun vtermrs--handle-events (events)
-  "Handle EVENTS returned from `vtermrs--poll-events'."
+  "Handle EVENTS returned from `vtermrs--poll-events'.
+Isolates errors per event and cleans up any unhanded-over Rust-owned image
+temp files via `unwind-protect' if interrupted by an error or quit (R24-H03)."
   (when (and events (listp events))
-    (let ((rang-bell nil))
-      (dolist (event events)
-        (when (listp event)
-          (pcase (car event)
+    (let ((rang-bell nil)
+          (remaining events))
+      (unwind-protect
+          (while remaining
+            (let ((event (pop remaining)))
+              (when (listp event)
+                (condition-case err
+                    (pcase (car event)
           ('clipboard-set
            (vtermrs--handle-clipboard-set (nth 1 event) (nth 2 event)))
           ('clipboard-query
@@ -4027,7 +4044,13 @@ The function receives the URL as its argument.")
            (setq vtermrs--emoji-style (nth 1 event)))
           ('windows-terminal-action
            (run-hook-with-args 'vtermrs-windows-terminal-action-hook
-                               (nth 1 event) (nth 2 event)))))))))
+                               (nth 1 event) (nth 2 event))))
+                  (error
+                   (message "vtermrs: Event %S error: %s"
+                            (car event) (error-message-string err))
+                   (vtermrs--cleanup-unhandled-image-event event))))))
+        (dolist (ev remaining)
+          (vtermrs--cleanup-unhandled-image-event ev))))))
 
 (defun vtermrs--handle-window-size-query ()
   "Reply to CSI 14 t with window text area size in pixels."

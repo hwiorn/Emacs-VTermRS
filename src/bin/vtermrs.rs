@@ -666,6 +666,7 @@ struct Session {
     #[allow(dead_code)]
     pty_cmd_tx: Sender<PtyCommand>,
     shutdown: Arc<AtomicBool>,
+    shutdown_wake_tx: Option<std::fs::File>,
     reaping: Arc<AtomicBool>,
     output_finished: bool,
     sync_flush_scheduled: Arc<AtomicBool>,
@@ -688,7 +689,7 @@ impl Session {
         backend_type: BackendType,
         command: Option<String>,
         log_file: Option<String>,
-    ) -> Result<(Self, Box<dyn Read + Send>)> {
+    ) -> Result<(Self, std::fs::File, std::fs::File)> {
         // Cap dimensions so worst-case full JSON frame stays well within the
         // Elisp client's 32 MiB receive limit (R12-H05).
         let rows = rows.clamp(1, 200);
@@ -761,10 +762,27 @@ impl Session {
             .master
             .take_writer()
             .context("Failed to get PTY writer")?;
-        let pty_reader = pty_pair
-            .master
-            .try_clone_reader()
-            .context("Failed to clone PTY reader")?;
+        // Duplicate the PTY master FD into an owned File so the reader thread
+        // can poll(2) it alongside a shutdown wake pipe and exit immediately on Kill (R24-H01).
+        let (pty_read_file, shutdown_wake_rx, shutdown_wake_tx) = {
+            use std::os::unix::io::FromRawFd;
+            let raw_master = pty_pair
+                .master
+                .as_raw_fd()
+                .ok_or_else(|| anyhow::anyhow!("PTY master raw fd unavailable"))?;
+            let dup_fd = unsafe { libc::dup(raw_master) };
+            if dup_fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("Failed to dup PTY master fd");
+            }
+            let pty_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+            let mut pipe_fds = [0i32; 2];
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("Failed to create shutdown wake pipe");
+            }
+            let wake_rx = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
+            let wake_tx = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
+            (pty_file, wake_rx, wake_tx)
+        };
 
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
@@ -822,13 +840,15 @@ impl Session {
                 binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
                 pty_cmd_tx,
                 shutdown: Arc::new(AtomicBool::new(false)),
+                shutdown_wake_tx: Some(shutdown_wake_tx),
                 reaping: Arc::new(AtomicBool::new(false)),
                 output_finished: false,
                 sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
                 frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
                 backend_type,
             },
-            pty_reader,
+            pty_read_file,
+            shutdown_wake_rx,
         ))
     }
 
@@ -1346,6 +1366,7 @@ impl Session {
         self.pty_master = None;
         self.pty_writer = None;
         self.pty_reply_tx = None;
+        self.shutdown_wake_tx = None;
         self.child_killer = None;
         self.scrollback.lock().clear();
         self.row_hashes.clear_all();
@@ -1460,30 +1481,46 @@ impl Server {
     }
 
     fn start_pty_reader(&self, session_id: String) {
-        let (pty_reader, shutdown_flag, log_writer, reaping_flag, sync_flush_flag, publish_lock) = {
-            let sessions_lock = self.sessions.read();
-            let Some(session) = sessions_lock.get(&session_id) else {
+        use std::os::unix::io::FromRawFd;
+        let (pty_file, wake_rx, shutdown_flag, log_writer, reaping_flag, sync_flush_flag, publish_lock) = {
+            let mut sessions_lock = self.sessions.write();
+            let Some(session) = sessions_lock.get_mut(&session_id) else {
                 return;
             };
             let Some(ref pty_master) = session.pty_master else {
                 return;
             };
             let master = pty_master.lock().unwrap_or_else(|e| e.into_inner());
-            match master.try_clone_reader() {
-                Ok(r) => (
-                    r,
-                    Arc::clone(&session.shutdown),
-                    session.log_writer.clone(),
-                    Arc::clone(&session.reaping),
-                    Arc::clone(&session.sync_flush_scheduled),
-                    Arc::clone(&session.frame_publish_lock),
-                ),
-                Err(_) => return,
+            let Some(raw_fd) = master.as_raw_fd() else {
+                return;
+            };
+            let dup_fd = unsafe { libc::dup(raw_fd) };
+            if dup_fd < 0 {
+                return;
             }
+            let mut pipe_fds = [0i32; 2];
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                unsafe { libc::close(dup_fd) };
+                return;
+            }
+            let pty_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+            let wake_rx = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
+            let wake_tx = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
+            session.shutdown_wake_tx = Some(wake_tx);
+            (
+                pty_file,
+                wake_rx,
+                Arc::clone(&session.shutdown),
+                session.log_writer.clone(),
+                Arc::clone(&session.reaping),
+                Arc::clone(&session.sync_flush_scheduled),
+                Arc::clone(&session.frame_publish_lock),
+            )
         };
         self.spawn_pty_reader_thread(
             session_id,
-            pty_reader,
+            pty_file,
+            wake_rx,
             shutdown_flag,
             log_writer,
             reaping_flag,
@@ -1496,7 +1533,8 @@ impl Server {
     fn spawn_pty_reader_thread(
         &self,
         session_id: String,
-        pty_reader: Box<dyn Read + Send>,
+        pty_reader: std::fs::File,
+        shutdown_wake_rx: std::fs::File,
         shutdown_flag: Arc<AtomicBool>,
         log_writer: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
         reaping_flag: Arc<AtomicBool>,
@@ -1506,15 +1544,55 @@ impl Server {
         let sessions = Arc::clone(&self.sessions);
 
         thread::spawn(move || {
+            use std::os::unix::io::AsRawFd;
             let mut pty_reader = pty_reader;
+            let _wake_rx = shutdown_wake_rx;
+            let pty_fd = pty_reader.as_raw_fd();
+            let wake_fd = _wake_rx.as_raw_fd();
             let mut buf = [0u8; 8192];
             let mut coalesce_buf = Vec::with_capacity(32768);
             let mut last_frame_time = std::time::Instant::now();
             const FRAME_INTERVAL: Duration = Duration::from_micros(6944); // ~144fps
 
             loop {
-                if shutdown_flag.load(Ordering::Relaxed) {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    if let Some(ref writer) = log_writer {
+                        let _ = writer.lock().flush();
+                    }
                     break;
+                }
+
+                // Poll PTY master FD alongside the shutdown wake pipe so Kill
+                // wakes and reaps this reader thread immediately even if a
+                // descendant process still holds the PTY slave open (R24-H01).
+                let mut poll_fds = [
+                    libc::pollfd {
+                        fd: pty_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 200) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if shutdown_flag.load(Ordering::Acquire) || poll_fds[1].revents != 0 {
+                    if let Some(ref writer) = log_writer {
+                        let _ = writer.lock().flush();
+                    }
+                    break;
+                }
+                if rc == 0 || poll_fds[0].revents == 0 {
+                    continue;
                 }
 
                 match pty_reader.read(&mut buf) {
@@ -2467,7 +2545,7 @@ impl Server {
                 };
 
                 let session_id = self.generate_id();
-                let (session, pty_reader) = Session::new(
+                let (session, pty_reader, shutdown_wake_rx) = Session::new(
                     session_id.clone(),
                     name,
                     shell,
@@ -2495,6 +2573,7 @@ impl Server {
                 self.spawn_pty_reader_thread(
                     session_id.clone(),
                     pty_reader,
+                    shutdown_wake_rx,
                     shutdown_flag,
                     log_writer,
                     reaping_flag,
@@ -2621,7 +2700,9 @@ impl Server {
                 };
 
                 if let Some(mut session) = removed {
-                    session.shutdown.store(true, Ordering::Relaxed);
+                    session.shutdown.store(true, Ordering::Release);
+                    // Closing shutdown_wake_tx immediately wakes the PTY reader poll loop (R24-H01)
+                    session.shutdown_wake_tx = None;
                     if let Some(mut killer) = session.child_killer.take() {
                         let _ = killer.kill();
                     }
@@ -2654,21 +2735,29 @@ impl Server {
                 let lookup_id = self
                     .find_session_id(&session_id)
                     .unwrap_or_else(|| session_id.clone());
-                let pty_writer_opt = {
+                // Enqueue PTY input onto the session's bounded dedicated writer thread
+                // so a stalled child never blocks the client handler thread from
+                // processing subsequent Kill/Detach/Resize messages (R24-H02).
+                let tx_opt = {
                     let sessions = self.sessions.read();
                     sessions
                         .get(&lookup_id)
-                        .and_then(|session| session.pty_writer.as_ref().map(Arc::clone))
+                        .and_then(|session| session.pty_reply_tx.clone())
                 };
-                if let Some(pty_writer) = pty_writer_opt {
-                    let mut writer = pty_writer.lock();
-                    if let Err(e) = writer.write_all(&data).and_then(|_| writer.flush()) {
-                        return Ok(ServerMessage::Error {
-                            code: "IO_ERROR".to_string(),
-                            message: format!("Failed to write to PTY: {}", e),
-                        });
+                if let Some(tx) = tx_opt {
+                    match tx.try_send(data) {
+                        Ok(()) => Ok(ServerMessage::Ok),
+                        Err(crossbeam_channel::TrySendError::Full(_)) => Ok(ServerMessage::Error {
+                            code: "PTY_BUSY".to_string(),
+                            message: "PTY input queue is full".to_string(),
+                        }),
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            Ok(ServerMessage::Error {
+                                code: "IO_ERROR".to_string(),
+                                message: "PTY writer closed".to_string(),
+                            })
+                        }
                     }
-                    Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {
                         code: "SESSION_NOT_FOUND".to_string(),
@@ -3867,7 +3956,7 @@ mod tests {
             std::env::temp_dir().join("vtermrs-unused-test.sock"),
             BackendType::default(),
         );
-        let (session, _pty_reader) = Session::new(
+        let (session, _pty_reader, _wake_rx) = Session::new(
             "detached-1".to_string(),
             Some("build".to_string()),
             "/bin/sh".to_string(),
