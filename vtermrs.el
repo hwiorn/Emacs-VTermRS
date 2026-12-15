@@ -1277,7 +1277,7 @@ is provided (moving only windows that were following the bottom or when
         (when (or force-bottom
                   (not (window-live-p win))
                   (null at-bottom-wins)
-                  (memq win at-bottom-wins))
+                  (and (listp at-bottom-wins) (memq win at-bottom-wins)))
           (unless (and (window-live-p win) (= (window-point win) pt))
             (set-window-point win pt)))))))
 
@@ -1318,7 +1318,7 @@ is provided (moving only windows that were following the bottom or when
       ;; Sync windows to live cursor point (preserving intentionally scrolled-up
       ;; selected viewports unless keyboard input requested scrolling to bottom).
       (unless (eq render-result 'sync-pending)
-        (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom at-bottom-wins))
+        (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none)))
       ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
       ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
       (when (eq render-result 'sync-pending)
@@ -3508,7 +3508,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
               (when (= (forward-line cursor-row) 0)
                 (move-to-column (min cursor-col max-col) t))
               (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))
-           ((and has-cv (not visible-p))
+           ((not visible-p)
             ;; Cursor hidden: keep stationary at saved-pt across consecutive hidden frames
             ;; (e.g. vim mid-redraw ?25l), or stay at point-min when already at point-min (htop).
             (let ((park-pt (if (> saved-pt (point-min))
