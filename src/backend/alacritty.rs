@@ -417,31 +417,48 @@ mod imp {
                 // Advance up to each potential CSI mode-reset terminator (`l`) so
                 // primary history is cleared at the exact byte boundary of ?1049l/?1047l/?47l
                 // BEFORE any subsequent primary-screen output in the same chunk can scroll.
+                fn tail_ends_with_alacritty_alt_exit(tail: &[u8]) -> bool {
+                    if !tail.ends_with(b"l") {
+                        return false;
+                    }
+                    let Some(esc_pos) = memchr::memmem::rfind(tail, b"\x1b[?") else {
+                        return false;
+                    };
+                    let params = &tail[esc_pos + 3..tail.len() - 1];
+                    if params.is_empty()
+                        || !params.iter().all(|&b| b.is_ascii_digit() || b == b';')
+                    {
+                        return false;
+                    }
+                    // Alacritty supports DEC private modes 1049 and 1047 (not 47) for alt-screen exit.
+                    params
+                        .split(|&b| b == b';')
+                        .any(|p| p == b"1049" || p == b"1047")
+                }
+
                 while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
                     let split = memchr::memchr(b'l', rest).map_or(rest.len(), |i| i + 1);
                     let chunk = &rest[..split];
-                    // Track a rolling 16-byte tail across process_input() calls so a split
-                    // `\x1b[?1049l` / `\x1b[?1047l` / `\x1b[?47l` is still recognized.
-                    if chunk.len() >= 16 {
+                    // Track a rolling 64-byte tail across process_input() calls so split or
+                    // compound CSI ?...l sequences (e.g. `\x1b[?1049;25l`) are recognized.
+                    if chunk.len() >= 64 {
                         self.pending_alt_exit_tail.clear();
                         self.pending_alt_exit_tail
-                            .extend_from_slice(&chunk[chunk.len() - 16..]);
+                            .extend_from_slice(&chunk[chunk.len() - 64..]);
                     } else {
                         self.pending_alt_exit_tail.extend_from_slice(chunk);
-                        if self.pending_alt_exit_tail.len() > 16 {
-                            let excess = self.pending_alt_exit_tail.len() - 16;
+                        if self.pending_alt_exit_tail.len() > 64 {
+                            let excess = self.pending_alt_exit_tail.len() - 64;
                             self.pending_alt_exit_tail.drain(..excess);
                         }
                     }
                     self.parser.lock().advance(&mut *term, chunk);
                     rest = &rest[split..];
-                    // If ?1049l/?1047l/?47l arrived inside an active DEC 2026 synchronized
-                    // update block, alacritty_terminal buffers it until ?2026l. Only resume
-                    // ?2026h if flushing ?2026l actually caused ALT_SCREEN to exit (proving
-                    // DEC 2026 was genuinely active rather than e.g. an OSC/DCS string).
-                    let is_alt_exit = self.pending_alt_exit_tail.ends_with(b"\x1b[?1049l")
-                        || self.pending_alt_exit_tail.ends_with(b"\x1b[?1047l")
-                        || self.pending_alt_exit_tail.ends_with(b"\x1b[?47l");
+                    // If ?1049l/?1047l (including compound params) arrived inside an active
+                    // DEC 2026 synchronized update block, alacritty_terminal buffers it until
+                    // ?2026l. Only resume ?2026h if flushing ?2026l actually exited ALT_SCREEN.
+                    let is_alt_exit =
+                        tail_ends_with_alacritty_alt_exit(&self.pending_alt_exit_tail);
                     let mut exited_via_sync_flush = false;
                     if is_alt_exit && term.mode().contains(TermMode::ALT_SCREEN) {
                         self.parser.lock().advance(&mut *term, b"\x1b[?2026l");
