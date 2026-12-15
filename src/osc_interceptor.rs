@@ -783,6 +783,8 @@ impl OscInterceptor {
         }
     }
 
+    const SYNC_OUTPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(160);
+
     /// Returns true while DEC Mode 2026 (Synchronized Output) is active and within
     /// the 160ms safety timeout (exceeding Alacritty's 150ms expiry so final output
     /// is never dropped while still preventing hung apps from freezing rendering).
@@ -791,7 +793,7 @@ impl OscInterceptor {
             return false;
         }
         match self.sync_output_since {
-            Some(since) => since.elapsed() < std::time::Duration::from_millis(160),
+            Some(since) => since.elapsed() < Self::SYNC_OUTPUT_TIMEOUT,
             None => false,
         }
     }
@@ -1353,12 +1355,12 @@ impl OscInterceptor {
             }
             2026 => {
                 // Keep original sync_output_since while unexpired so repeated ?2026h
-                // cannot postpone the 100ms timeout; if already expired, reset and start
-                // a fresh window for the new ?2026h frame.
+                // cannot postpone the shared SYNC_OUTPUT_TIMEOUT; only start a fresh
+                // window once the previous sync window has actually expired.
                 if enable {
                     let expired = self
                         .sync_output_since
-                        .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(100));
+                        .is_some_and(|t| t.elapsed() >= Self::SYNC_OUTPUT_TIMEOUT);
                     if !self.sync_output || expired {
                         self.sync_output = true;
                         self.sync_output_since = Some(std::time::Instant::now());

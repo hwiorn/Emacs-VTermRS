@@ -6417,6 +6417,118 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest vtermrs-ref-server-consecutive-hidden-and-omitted-cv ()
+  "Ref test: Server mode consecutive cv=:json-false stays stationary and omitted cv still positions cursor."
+  (let ((buf (generate-new-buffer " *vtermrs-ref-srv-cv*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (setq vtermrs--server-mode t)
+          (let ((win (selected-window)))
+            ;; Frame 1: visible cursor on row 2 col 3
+            (vtermrs--server-render-frame
+             '((full . t) (nr . 4) (nc . 20) (cr . 2) (cc . 3) (cv . t)
+               (r . [((c . [((c . "A")) ((c . "B")) ((c . "C")) ((c . "D"))]))
+                     ((c . [((c . "E")) ((c . "F")) ((c . "G")) ((c . "H"))]))
+                     ((c . [((c . "I")) ((c . "J")) ((c . "K")) ((c . "L"))]))
+                     ((c . [((c . "M")) ((c . "N")) ((c . "O")) ((c . "P"))]))]))
+             nil)
+            (let ((pt-vis (point)))
+              (should (= (line-number-at-pos pt-vis) 3))
+              ;; Frame 2 & 3: two consecutive hidden-cursor frames must NOT jump to point-min (1)
+              (dotimes (_ 2)
+                (vtermrs--server-render-frame
+                 '((full . nil) (nr . 4) (nc . 20) (cr . 3) (cc . 10) (cv . :json-false)
+                   (r . [((i . 3) (c . [((c . "S")) ((c . "T")) ((c . "A")) ((c . "T"))]))]))
+                 nil)
+                (should (= (point) pt-vis))
+                (should (= (window-point win) pt-vis)))
+              ;; Restore visible cursor, then send diff frame OMITTING cv -> must still move cursor!
+              (vtermrs--server-render-frame
+               '((full . nil) (nr . 4) (nc . 20) (cr . 1) (cc . 2) (cv . t)
+                 (r . []))
+               nil)
+              (should (= (line-number-at-pos (point)) 2))
+              (vtermrs--server-render-frame
+               '((full . nil) (nr . 4) (nc . 20) (cr . 0) (cc . 1)
+                 (r . []))
+               nil)
+              (should (= (line-number-at-pos (point)) 1))
+              (should (= (current-column) 1)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest vtermrs-ref-alt-screen-exit-hidden-cursor-no-scrollback-top-jump ()
+  "Ref test: Exiting alt-screen while cursor is hidden stays on active screen, not top of scrollback."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-render-method 'normal)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-alt-exit-hidden*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil)))
+            (setq vtermrs--term term)
+            (let ((inhibit-read-only t))
+              (dotimes (i 40)
+                (vtermrs--write-input term (format "HIST_%02d\r\n" i)))
+              (vtermrs--write-input term "PROMPT> "))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (let ((primary-pt (point)))
+              (should (> primary-pt 200))
+              ;; Enter alt-screen with hidden cursor (htop)
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\033[?1049h\033[?25lALT_SCREEN"))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (should (= (point) 1))
+              ;; Exit alt-screen (keep cursor hidden in Elisp to simulate ?25l still active)
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\033[?1049l\033[?25l"))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              ;; Must land on active screen (> 200), NEVER at scrollback top (1)
+              (should (> (point) 200)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest vtermrs-ref-poll-events-respects-dec2026-on-full-redraw ()
+  "Ref test: poll_events must NOT bypass DEC 2026 sync output on full-redraw CSI 2J."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-render-method 'normal)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-poll-2026*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+            (setq vtermrs--term term)
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "BEFORE_SYNC"))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (should (string-match-p "BEFORE_SYNC" (buffer-string)))
+            ;; Start DEC 2026 sync + CSI 2J full-redraw clear (unclosed):
+            ;; vtermrs--do-render calls poll_events BEFORE redraw; screen MUST NOT blank!
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "\033[?2026h\033[2J\033[H"))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (should (string-match-p "BEFORE_SYNC" (buffer-string)))
+            ;; Close DEC 2026 with final content -> renders atomically
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "AFTER_SYNC\033[?2026l"))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (should (string-match-p "AFTER_SYNC" (buffer-string)))
+            (should-not (string-match-p "BEFORE_SYNC" (buffer-string)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (ert-deftest vtermrs-ref-vim-split-25l-25h-no-jump-to-top-left-and-recovers-cursor ()
   "Ref test: vim split ?25l statusline redraw never teleports to (1,1) and ?25h without cell damage moves cursor."
   (dolist (method '(normal row-diff char-diff))

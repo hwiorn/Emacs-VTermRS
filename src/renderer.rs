@@ -156,6 +156,8 @@ pub struct BatchRenderer {
     needs_full_rebuild: bool,
     last_cursor_hidden: bool,
     alt_screen_just_entered: bool,
+    alt_screen_just_exited: bool,
+    last_padded_row: Option<usize>,
 }
 
 /// Map a 0-based pre-NFC character range `(start, end)` in `orig` to its exact
@@ -231,6 +233,8 @@ impl BatchRenderer {
             needs_full_rebuild: false,
             last_cursor_hidden: false,
             alt_screen_just_entered: false,
+            alt_screen_just_exited: false,
+            last_padded_row: None,
         }
     }
 
@@ -258,11 +262,15 @@ impl BatchRenderer {
             self.linenum = height;
             self.needs_full_rebuild = true;
             self.alt_screen_just_entered = true;
+            self.alt_screen_just_exited = false;
+            self.last_padded_row = None;
         } else if !active && self.alt_screen {
             self.sb_current = self.saved_sb_current;
             self.linenum = self.sb_current + height;
             self.needs_full_rebuild = true;
             self.alt_screen_just_entered = false;
+            self.alt_screen_just_exited = true;
+            self.last_padded_row = None;
         }
         self.alt_screen = active;
         changed
@@ -354,20 +362,45 @@ impl BatchRenderer {
         Ok(rem > 0)
     }
 
+    pub fn reset_for_method_switch(&mut self) {
+        self.prev_rows.clear();
+        self.needs_full_rebuild = true;
+        self.last_padded_row = None;
+    }
+
+    pub fn needs_full_rebuild(&self) -> bool {
+        self.needs_full_rebuild
+    }
+
+    fn preferred_buffer_window<'a>(env: &'a Env) -> Result<Value<'a>> {
+        let buf = env.call("current-buffer", [])?;
+        let sel = env.call("selected-window", [])?;
+        if sel.is_not_nil()
+            && env.call("window-live-p", [sel])?.is_not_nil()
+            && env
+                .call("eq", [env.call("window-buffer", [sel])?, buf])?
+                .is_not_nil()
+        {
+            return Ok(sel);
+        }
+        env.call("get-buffer-window", [buf])
+    }
+
     pub fn needs_cursor_sync(&self, env: &Env, backend: &dyn VtBackend) -> bool {
         if !self.initialized {
             return false;
         }
         let hidden = Self::is_cursor_hidden(env);
         if hidden {
-            return false;
+            // Run once on visible -> hidden transition so last_cursor_hidden is recorded.
+            return !self.last_cursor_hidden;
         }
         self.last_cursor_hidden || backend.get_cursor() != self.last_cursor
     }
 
     pub fn sync_cursor_only(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
         let cursor = backend.get_cursor();
-        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let win = Self::preferred_buffer_window(env)?;
         let saved_point: i64 = env.call("point", [])?.into_rust()?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
@@ -398,6 +431,10 @@ impl BatchRenderer {
                 // changes never clamp point to point-max and vim never teleports to (1,1).
                 let pinned = self.last_cursor;
                 self.adjust_cursor(env, backend, pinned)?;
+            } else if self.alt_screen_just_exited {
+                // Exited alt-screen with cursor still hidden: position on active screen
+                // instead of raw pre-exit alt-screen offset (which lands at scrollback top).
+                self.adjust_cursor(env, backend, cursor)?;
             } else {
                 let pmax: i64 = env.call("point-max", [])?.into_rust()?;
                 env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
@@ -408,11 +445,17 @@ impl BatchRenderer {
             self.last_cursor = cursor;
         }
         self.alt_screen_just_entered = false;
+        self.alt_screen_just_exited = false;
         Ok(())
     }
 
     fn is_user_scrolled_up(&self, env: &Env, win: Value<'_>) -> Result<bool> {
-        if !self.initialized || self.alt_screen || self.sb_current <= 0 || !win.is_not_nil() {
+        if !self.initialized
+            || self.alt_screen
+            || self.alt_screen_just_exited
+            || self.sb_current <= 0
+            || !win.is_not_nil()
+        {
             return Ok(false);
         }
         let scroll_pending = env
@@ -449,7 +492,7 @@ impl BatchRenderer {
 
         // Detect if the user is scrolled up reading scrollback so we preserve point
         // and don't yank their viewport back to the bottom on streaming output.
-        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let win = Self::preferred_buffer_window(env)?;
         let saved_point: i64 = env.call("point", [])?.into_rust()?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
@@ -556,7 +599,7 @@ impl BatchRenderer {
             || self.is_buffer_scrollback_desynced(env)?
             || (self.sb_pending == 0 && self.sb_current != expected_sb as i64)
         {
-            self.rebuild_buffer_batched(env, backend, scrollback, height, cols)?;
+            self.rebuild_buffer_batched(env, backend, scrollback, height, cols, user_scrolled_up)?;
             self.prev_rows.clear();
             return Ok(());
         }
@@ -606,13 +649,16 @@ impl BatchRenderer {
             // Keep Emacs buffer strictly bounded to `scrollback.len()` when the
             // ring buffer evicts old lines at `max_scrollback`, preventing both
             // unbounded Emacs buffer growth and spurious full-buffer rebuild freezes.
-            if self.sb_current > sb_len as i64 {
-                let excess = self.sb_current - sb_len as i64;
+            let (_, max_sb) = self.effective_sb_window(sb_len);
+            if self.sb_current > max_sb as i64 {
+                let excess = self.sb_current - max_sb as i64;
                 let pmin = env.call("point-min", [])?;
                 env.call("goto-char", [pmin])?;
                 env.call("forward-line", [excess.into_lisp(env)?])?;
                 let del_end = env.call("point", [])?;
-                env.call("remove-overlays", [pmin, del_end])?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                let t_sym = env.intern("t")?;
+                env.call("remove-overlays", [pmin, del_end, vtermrs_sym, t_sym])?;
                 env.call("delete-region", [pmin, del_end])?;
                 self.sb_current -= excess;
                 self.linenum -= excess;
@@ -666,7 +712,7 @@ impl BatchRenderer {
             || self.sb_current != self.effective_sb_window(scrollback.len()).1 as i64
         {
             // Structural rebuild only (initial scrollback, alt-screen exit, resize, or clear).
-            self.rebuild_buffer_batched(env, backend, scrollback, height, cols)?;
+            self.rebuild_buffer_batched(env, backend, scrollback, height, cols, user_scrolled_up)?;
         } else {
             // Normal screen update: update damaged visible rows in-place without erasing buffer
             // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
@@ -796,6 +842,7 @@ impl BatchRenderer {
         scrollback: &RingScrollback,
         height: i64,
         cols: u16,
+        user_scrolled_up: bool,
     ) -> Result<()> {
         let sb_len = scrollback.len();
         let (sb_start, sb_count) = self.effective_sb_window(sb_len);
@@ -848,8 +895,8 @@ impl BatchRenderer {
         };
         self.needs_full_rebuild = false;
 
-        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-        if win.is_not_nil() {
+        let win = Self::preferred_buffer_window(env)?;
+        if win.is_not_nil() && !user_scrolled_up {
             let screen_start_line = self.sb_current + 1;
             self.goto_line(env, screen_start_line)?;
             let screen_start_pos = env.call("point", [])?;
@@ -1112,9 +1159,6 @@ impl BatchRenderer {
                 }
             }
         }
-
-        let cursor = backend.get_cursor();
-        self.park_cursor_or_adjust(env, backend, cursor, false, 1)?;
 
         Ok(())
     }
@@ -1566,35 +1610,58 @@ impl BatchRenderer {
         backend: &dyn VtBackend,
         cursor: CursorPos,
     ) -> Result<()> {
-        let linenr = self.row_to_linenr(cursor.row as i32);
+        let rows = backend.get_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+        let clamped_row = cursor.row.min(rows - 1);
+        let row_idx = clamped_row as usize;
+
+        // If a previous row had trailing spaces padded for cursor alignment and
+        // the cursor has now moved to a different row, invalidate that old row's
+        // diff cache once so the next diff pass reconciles it without per-frame oscillation.
+        if let Some(prev_padded) = self.last_padded_row {
+            if prev_padded != row_idx {
+                if let Some(slot) = self.prev_rows.get_mut(prev_padded) {
+                    *slot = None;
+                }
+                self.last_padded_row = None;
+            }
+        }
+
+        let linenr = self.row_to_linenr(clamped_row as i32);
         self.goto_line(env, linenr)?;
 
         if cursor.col > 0 {
-            let row_cells = backend.get_screen_line(cursor.row);
+            let row_cells = backend.get_screen_line(clamped_row);
             let target_col = (cursor.col as usize).min(row_cells.len());
-            let mut char_offset = 0usize;
+            let mut prefix = String::with_capacity(target_col * 2);
             let mut col = 0usize;
-                while col < target_col {
+            while col < target_col {
                 let cell = &row_cells[col];
                 let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
                 if !is_jamo && cell.width == 0 {
                     col += 1;
                     continue;
                 }
-                if cell.char_count <= 1 {
-                    char_offset += 1;
-                } else {
-                    let count = (cell.char_count as usize).min(cell.chars.len());
-                    let nfc_len = cell.chars[..count]
-                        .iter()
-                        .copied()
-                        .filter(|&c| c != '\0' && c != '\n' && c != '\r')
-                        .nfc()
-                        .count();
-                    char_offset += nfc_len.max(1);
+                let count = (cell.char_count as usize).min(cell.chars.len());
+                let mut pushed_any = false;
+                for &c in &cell.chars[..count] {
+                    if c != '\0' && c != '\n' && c != '\r' {
+                        prefix.push(c);
+                        pushed_any = true;
+                    }
                 }
-                col += (cell.width as usize).max(1);
+                if !pushed_any {
+                    prefix.push(' ');
+                }
+                col += if is_jamo {
+                    1
+                } else {
+                    (cell.width as usize).max(1)
+                };
             }
+            let char_offset = prefix.nfc().count();
             if char_offset > 0 {
                 let line_start: i64 = env.call("point", [])?.into_rust()?;
                 let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
@@ -1602,16 +1669,13 @@ impl BatchRenderer {
                 if char_offset > line_len {
                     // Pad trailing spaces on the cursor row when diff renderers trimmed
                     // them so cursor stays at the exact column (e.g. "ls " or indented empty lines).
+                    // Track `last_padded_row` instead of XOR-mutating `prev.hash` so diff renderers
+                    // do not oscillate every frame while the cursor remains on this row.
                     let pad = char_offset - line_len;
                     let pad_str = " ".repeat(pad);
                     env.call("goto-char", [line_end.into_lisp(env)?])?;
                     env.call("insert", [pad_str.as_str().into_lisp(env)?])?;
-                    if let Some(Some(prev)) = self.prev_rows.get_mut(cursor.row as usize) {
-                        prev.content.push_str(&pad_str);
-                        // Invalidate cached hash so row-diff reconciles the padded
-                        // trailing spaces once the cursor moves away from this row.
-                        prev.hash ^= 0x9E37_79B9_7F4A_7C15;
-                    }
+                    self.last_padded_row = Some(row_idx);
                 }
                 let target_pos = line_start + char_offset as i64;
                 env.call("goto-char", [target_pos.into_lisp(env)?])?;
@@ -2380,6 +2444,27 @@ impl BatchRenderer {
         self.render_cells_to_hash(&row_cells)
     }
 
+    fn reconcile_padded_row_damage(&mut self, cursor_row: usize, damage: &DamageRegion) -> DamageRegion {
+        let mut eff = damage.clone();
+        if let Some(padded_row) = self.last_padded_row {
+            if padded_row != cursor_row {
+                if let Some(slot) = self.prev_rows.get_mut(padded_row) {
+                    *slot = None;
+                }
+                self.last_padded_row = None;
+                let pr = padded_row as u16;
+                if eff.end_row <= eff.start_row {
+                    eff.start_row = pr;
+                    eff.end_row = pr.saturating_add(1);
+                } else {
+                    eff.start_row = eff.start_row.min(pr);
+                    eff.end_row = eff.end_row.max(pr.saturating_add(1));
+                }
+            }
+        }
+        eff
+    }
+
     pub(crate) fn prerender_diff(
         &mut self,
         backend: &dyn VtBackend,
@@ -2450,7 +2535,7 @@ impl BatchRenderer {
 
         self.check_buffer_empty_desync(env, height)?;
 
-        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let win = Self::preferred_buffer_window(env)?;
         let saved_point: i64 = env.call("point", [])?.into_rust()?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
@@ -2478,7 +2563,8 @@ impl BatchRenderer {
             user_scrolled_up,
         )?;
 
-        let changed_rows = self.prerender_diff(backend, damage);
+        let eff_damage = self.reconcile_padded_row_damage(cursor.row as usize, damage);
+        let changed_rows = self.prerender_diff(backend, &eff_damage);
 
         if changed_rows.is_empty() {
             self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
@@ -2930,7 +3016,7 @@ impl BatchRenderer {
 
         self.check_buffer_empty_desync(env, height)?;
 
-        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let win = Self::preferred_buffer_window(env)?;
         let saved_point: i64 = env.call("point", [])?.into_rust()?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
@@ -2965,11 +3051,12 @@ impl BatchRenderer {
         if height_changed {
             self.prev_rows = vec![None; rows as usize];
         }
+        let eff_damage = self.reconcile_padded_row_damage(cursor.row as usize, damage);
         let (start_row, end_row) =
-            if force_full || damage.is_full_redraw || height_changed || self.prev_rows.is_empty() {
+            if force_full || eff_damage.is_full_redraw || height_changed || self.prev_rows.is_empty() {
                 (0i32, rows as i32)
             } else {
-                (damage.start_row.min(rows) as i32, damage.end_row.min(rows) as i32)
+                (eff_damage.start_row.min(rows) as i32, eff_damage.end_row.min(rows) as i32)
             };
 
         let mut current_line: Option<i64> = None;

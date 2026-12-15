@@ -1393,9 +1393,12 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     let needs_render = backend.is_invalidated()
         || force_redraw
         || resync_needed
+        || alt_screen_change.is_some()
+        || scrollback_count > 0
         || scrollback_cleared
         || scrollback_popped > 0
-        || buffer_empty;
+        || buffer_empty
+        || term.renderer.lock().needs_full_rebuild();
 
     if needs_render {
         let mut damage = if buffer_empty || resync_needed {
@@ -1758,13 +1761,12 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         return env.intern("nil");
     }
 
-    let mut has_damage = false;
     let mut rang_bell = false;
     let mut result_events: Vec<Value<'a>> = Vec::new();
 
     for event in &events {
         match event {
-            TermEvent::Damage { .. } => has_damage = true,
+            TermEvent::Damage { .. } => {}
             TermEvent::Bell => {
                 if !rang_bell {
                     rang_bell = true;
@@ -2472,100 +2474,38 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         }
     }
 
-    if has_damage {
-        match handle_enum {
-            TermHandleEnum::Libvterm(handle) => {
-                let term = handle.read();
-                let mut backend = term.backend.write();
-                let damage = backend.get_damage();
-                if damage.is_full_redraw {
-                    let scrollback = term.scrollback.read();
-                    let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush_with_scrollback(
-                        env,
-                        &*backend,
-                        &scrollback,
-                        &damage,
-                    )?;
-                    backend.clear_damage();
-                }
-            }
-            #[cfg(feature = "backend-ghostty")]
-            TermHandleEnum::Ghostty(handle) => {
-                let term = handle.read();
-                let mut backend = term.backend.write();
-                let damage = backend.get_damage();
-                if damage.is_full_redraw {
-                    let scrollback = term.scrollback.read();
-                    let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush_with_scrollback(
-                        env,
-                        &*backend,
-                        &scrollback,
-                        &damage,
-                    )?;
-                    backend.clear_damage();
-                }
-            }
-            #[cfg(feature = "backend-wezterm")]
-            TermHandleEnum::Wezterm(handle) => {
-                let term = handle.read();
-                let mut backend = term.backend.write();
-                let damage = backend.get_damage();
-                if damage.is_full_redraw {
-                    let scrollback = term.scrollback.read();
-                    let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush_with_scrollback(
-                        env,
-                        &*backend,
-                        &scrollback,
-                        &damage,
-                    )?;
-                    backend.clear_damage();
-                }
-            }
-            #[cfg(feature = "backend-libvtermrs")]
-            TermHandleEnum::Libvtermrs(handle) => {
-                let term = handle.read();
-                let mut backend = term.backend.write();
-                let damage = backend.get_damage();
-                if damage.is_full_redraw {
-                    let scrollback = term.scrollback.read();
-                    let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush_with_scrollback(
-                        env,
-                        &*backend,
-                        &scrollback,
-                        &damage,
-                    )?;
-                    backend.clear_damage();
-                }
-            }
-            #[cfg(feature = "backend-alacritty")]
-            TermHandleEnum::Alacritty(handle) => {
-                let term = handle.read();
-                let mut backend = term.backend.write();
-                let damage = backend.get_damage();
-                if damage.is_full_redraw {
-                    let scrollback = term.scrollback.read();
-                    let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush_with_scrollback(
-                        env,
-                        &*backend,
-                        &scrollback,
-                        &damage,
-                    )?;
-                    backend.clear_damage();
-                }
-            }
-        }
-    }
-
     if result_events.is_empty() {
         env.intern("t")
     } else {
         env.call("list", &result_events)
     }
+}
+
+#[defun]
+fn reset_render_cache<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let handle_enum = verify_term_handle(term_handle)?;
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            handle.read().renderer.lock().reset_for_method_switch();
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            handle.read().renderer.lock().reset_for_method_switch();
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            handle.read().renderer.lock().reset_for_method_switch();
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            handle.read().renderer.lock().reset_for_method_switch();
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            handle.read().renderer.lock().reset_for_method_switch();
+        }
+    }
+    env.intern("nil")
 }
 
 #[defun]
@@ -2829,9 +2769,12 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     };
     let needs_render = backend.is_invalidated()
         || resync_needed
+        || alt_screen_change.is_some()
+        || scrollback_count > 0
         || scrollback_cleared
         || scrollback_popped > 0
-        || buffer_empty;
+        || buffer_empty
+        || term.renderer.lock().needs_full_rebuild();
 
     if needs_render {
         let damage = if buffer_empty || resync_needed {
@@ -2987,9 +2930,12 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     };
     let needs_render = backend.is_invalidated()
         || resync_needed
+        || alt_screen_change.is_some()
+        || scrollback_count > 0
         || scrollback_cleared
         || scrollback_popped > 0
-        || buffer_empty;
+        || buffer_empty
+        || term.renderer.lock().needs_full_rebuild();
 
     if needs_render {
         let damage = if buffer_empty || resync_needed {
