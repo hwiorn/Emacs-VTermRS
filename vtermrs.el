@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.30
+;; Version: 0.1.31
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.30"
+(defcustom vtermrs-version "0.1.31"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1197,18 +1197,23 @@ Returns non-nil if successful."
     (let ((wpt (window-point win))
           (last-line-beg (save-excursion
                            (goto-char (point-max))
-                           (line-beginning-position))))
+                           (line-beginning-position)))
+          (viewport-at-bottom (or noninteractive
+                                  (>= (window-end win t) (point-max)))))
       (or (and (integerp vtermrs--last-cursor-point)
-               (= wpt vtermrs--last-cursor-point))
+               (= wpt vtermrs--last-cursor-point)
+               viewport-at-bottom)
           (>= wpt last-line-beg)
           (and (not noninteractive)
-               (>= (window-end win t) (point-max)))))))
+               viewport-at-bottom)))))
 
 (defun vtermrs--scroll-to-bottom ()
   "Scroll windows displaying the current vtermrs buffer back to the live cursor.
-When the selected window is already at `vtermrs--last-cursor-point' and visible,
-leaves point untouched so typing or pressing Enter never jumps smooth-cursor
-animations to `(point-max)' (screen end). Only snaps to bottom when scrolled up."
+When the selected window is already at `vtermrs--last-cursor-point' AND the
+bottom of the buffer is visible in the viewport, leaves point untouched so
+typing or pressing Enter never jumps smooth-cursor animations to `(point-max)'.
+When scrolled up (including stale `vtermrs--last-cursor-point' above the active
+screen), snaps to `(point-max)' and sets `vtermrs--scroll-to-bottom-pending'."
   (when (and (not (bound-and-true-p vtermrs-copy-mode))
              vtermrs--cursor-visible)
     (let* ((sel (selected-window))
@@ -1216,19 +1221,20 @@ animations to `(point-max)' (screen end). Only snaps to bottom when scrolled up.
                          (>= vtermrs--last-cursor-point (point-min))
                          (<= vtermrs--last-cursor-point (point-max))
                          vtermrs--last-cursor-point))
+           (viewport-at-bottom
+            (and (window-live-p sel)
+                 (or noninteractive
+                     (>= (window-end sel t) (point-max)))))
            (already-at-cursor
             (and live-pt
-                 (window-live-p sel)
+                 viewport-at-bottom
                  (eq (window-buffer sel) (current-buffer))
                  (= (window-point sel) live-pt))))
-      (if already-at-cursor
-          (when (and (not noninteractive)
-                     (not (pos-visible-in-window-p live-pt sel)))
-            (ignore-errors
-              (with-selected-window sel
-                (recenter -1))))
+      (unless already-at-cursor
         (setq vtermrs--scroll-to-bottom-pending t)
-        (let ((target (or live-pt (point-max))))
+        (let ((target (if (and live-pt viewport-at-bottom)
+                          live-pt
+                        (point-max))))
           (unless (= (point) target)
             (goto-char target))
           (dolist (win (get-buffer-window-list (current-buffer) nil t))

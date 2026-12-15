@@ -14,8 +14,6 @@ env:
   GHOSTTY_VT_PREBUILT_MSVC: "1"
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
   CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER: lld-link
-  CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
-  CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
 
 jobs:
   build:
@@ -77,19 +75,6 @@ jobs:
             archive: tar.gz
             run_tests: true
 
-          # Linux ARMv7 32-bit (cross-compiled from ubuntu-latest, pure Rust backends)
-          - name: linux-armv7
-            os: ubuntu-latest
-            target: armv7-unknown-linux-gnueabihf
-            platform: linux
-            arch: armv7
-            features: "backend-libvtermrs,backend-wezterm,backend-alacritty"
-            lib_prefix: lib
-            lib_ext: so
-            bin_ext: ""
-            archive: tar.gz
-            run_tests: false
-
           # Windows x86_64 (all 4 backends)
           - name: windows-x86_64
             os: windows-latest
@@ -130,13 +115,6 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-
-      - name: Install ARMv7 cross-compiler (Linux ARMv7)
-        if: ${{ matrix.target == 'armv7-unknown-linux-gnueabihf' }}
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
 
       - name: Ensure lld-link is on PATH (Windows)
         if: ${{ matrix.platform == 'windows' }}

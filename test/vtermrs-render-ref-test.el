@@ -6383,6 +6383,40 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest vtermrs-ref-stale-top-left-last-cursor-breaks-out-on-enter ()
+  "Ref test: stale `vtermrs--last-cursor-point' = 1 with scrolled-up viewport breaks out to bottom on Enter."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-scroll-to-bottom-on-input t)
+        (buf (generate-new-buffer " *vtermrs-ref-stale-top-left*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil))
+                (win (selected-window)))
+            (setq vtermrs--term term)
+            (let ((inhibit-read-only t))
+              (dotimes (i 60)
+                (vtermrs--write-input term (format "SCROLL_%02d\r\n" i)))
+              (vtermrs--write-input term "LIVE_PROMPT> ")
+              (vtermrs--update term))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            ;; Simulate stale top-left deadlock state observed on GUI/Neomacs:
+            ;; wpt == 1, vtermrs--last-cursor-point == 1, window-end < point-max
+            (setq vtermrs--last-cursor-point 1)
+            (goto-char 1)
+            (set-window-point win 1)
+            (let ((noninteractive nil))
+              (cl-letf (((symbol-function 'window-end)
+                         (lambda (&rest _) (min 400 (1- (point-max))))))
+                (should-not (vtermrs--window-at-bottom-p win))
+                (vtermrs--scroll-to-bottom)
+                (should vtermrs--scroll-to-bottom-pending)
+                (should (= (window-point win) (point-max)))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (ert-deftest vtermrs-ref-vim-split-25l-25h-no-jump-to-top-left-and-recovers-cursor ()
   "Ref test: vim split ?25l statusline redraw never teleports to (1,1) and ?25h without cell damage moves cursor."
   (dolist (method '(normal row-diff char-diff))
