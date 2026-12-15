@@ -4620,6 +4620,7 @@ impl CliInputTracker {
 struct DetachEscapeFilter {
     pending_ctrl_b: Option<Vec<u8>>,
     partial: Vec<u8>,
+    partial_since: Option<std::time::Instant>,
 }
 
 impl DetachEscapeFilter {
@@ -4629,6 +4630,9 @@ impl DetachEscapeFilter {
 
     fn feed_byte(&mut self, b: u8, out: &mut Vec<u8>) -> bool {
         if !self.partial.is_empty() || b == 0x1b {
+            if self.partial.is_empty() {
+                self.partial_since = Some(std::time::Instant::now());
+            }
             self.partial.push(b);
             let candidates = if self.pending_ctrl_b.is_some() {
                 Self::KITTY_D_SEQS
@@ -4636,6 +4640,7 @@ impl DetachEscapeFilter {
                 Self::KITTY_CTRL_B_SEQS
             };
             if candidates.iter().any(|seq| *seq == self.partial.as_slice()) {
+                self.partial_since = None;
                 if self.pending_ctrl_b.is_some() {
                     self.pending_ctrl_b = None;
                     self.partial.clear();
@@ -4653,6 +4658,7 @@ impl DetachEscapeFilter {
             }
             // Mismatch: flush original buffered bytes without corrupting Kitty sequences,
             // then re-feed the mismatched bytes so nested ESC / Ctrl+B sequences still match.
+            self.partial_since = None;
             if let Some(cb) = self.pending_ctrl_b.take() {
                 out.extend_from_slice(&cb);
                 let rejected = std::mem::take(&mut self.partial);
@@ -4707,7 +4713,34 @@ impl DetachEscapeFilter {
         (out, false)
     }
 
+    fn has_partial(&self) -> bool {
+        !self.partial.is_empty()
+    }
+
+    /// Flush buffered partial ESC bytes (and any preceding pending Ctrl+B) once
+    /// `timeout` has elapsed without completing a Kitty CSI-u sequence, so bare
+    /// `Esc` keys reach Vim/fzf/TUI apps promptly.
+    fn flush_expired_partial(&mut self, timeout: Duration) -> Vec<u8> {
+        if self.partial.is_empty() {
+            return Vec::new();
+        }
+        let expired = self
+            .partial_since
+            .map_or(true, |since| since.elapsed() >= timeout);
+        if !expired {
+            return Vec::new();
+        }
+        self.partial_since = None;
+        let mut out = Vec::new();
+        if let Some(cb) = self.pending_ctrl_b.take() {
+            out.extend_from_slice(&cb);
+        }
+        out.extend(self.partial.drain(..));
+        out
+    }
+
     fn flush_pending(&mut self) -> Vec<u8> {
+        self.partial_since = None;
         let mut out = Vec::new();
         if let Some(cb) = self.pending_ctrl_b.take() {
             out.extend_from_slice(&cb);
@@ -4884,8 +4917,25 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             && write_queue.len() < MAX_CLI_WRITE_QUEUE_BYTES
             && input_tracker.retry_queue.is_empty()
             && input_tracker.has_credit();
-        let poll_timeout_ms = if !input_tracker.retry_queue.is_empty() {
-            25
+        if can_read_stdin {
+            let expired = detach_filter.flush_expired_partial(Duration::from_millis(30));
+            if !expired.is_empty() {
+                let seq = input_tracker.register_sent(expired.clone());
+                enqueue_cli_message(
+                    &mut stream,
+                    &mut write_queue,
+                    &ClientMessage::Input {
+                        session_id: session_id_owned.clone(),
+                        data: expired,
+                        seq: Some(seq),
+                    },
+                )?;
+            }
+        }
+        let poll_timeout_ms = if !input_tracker.retry_queue.is_empty()
+            || detach_filter.has_partial()
+        {
+            15
         } else {
             100
         };
@@ -5469,6 +5519,17 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                 continue;
             }
 
+            let expired = detach_filter.flush_expired_partial(Duration::from_millis(30));
+            if !expired.is_empty() {
+                let seq = tracker_sender.lock().register_sent(expired.clone());
+                if !send_input_chunk(seq, expired) {
+                    let _ = write_stream_sender
+                        .lock()
+                        .shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+
             match stdin_rx.recv_timeout(Duration::from_millis(15)) {
                 Ok(data) => {
                     if !running_sender.load(Ordering::Acquire) {
@@ -6000,5 +6061,14 @@ mod tests {
         let (a1, ad1) = filter.filter(b"\x1b[A");
         assert_eq!(a1, b"\x1b[A");
         assert!(!ad1);
+
+        // Bare ESC (0x1b) flushes once escape timeout elapses (so Vim/fzf never hang)
+        let (e1, ed1) = filter.filter(b"\x1b");
+        assert!(e1.is_empty() && !ed1 && filter.has_partial());
+        assert!(filter
+            .flush_expired_partial(Duration::from_secs(10))
+            .is_empty());
+        assert_eq!(filter.flush_expired_partial(Duration::ZERO), b"\x1b");
+        assert!(!filter.has_partial());
     }
 }
