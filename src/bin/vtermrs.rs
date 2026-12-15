@@ -4612,57 +4612,109 @@ impl CliInputTracker {
     }
 }
 
-/// Filter CLI stdin bytes for the `Ctrl+B d` detach sequence (both legacy `0x02 d`
-/// and Kitty CSI-u `\x1b[98;5u` / `\x1b[98;5:1u` followed by `d` / `\x1b[100u` / `\x1b[100;1u`).
-/// Buffers a trailing `Ctrl+B` across reads so it is never leaked to the PTY
-/// before seeing whether the next key is `d`. Returns `(bytes_to_forward, should_detach)`.
-fn filter_detach_escape(data: &[u8], pending_ctrl_b: &mut bool) -> (Vec<u8>, bool) {
-    const KITTY_CTRL_B_SEQS: &[&[u8]] = &[b"\x1b[98;5u", b"\x1b[98;5:1u"];
-    const KITTY_D_SEQS: &[&[u8]] = &[b"\x1b[100u", b"\x1b[100;1u", b"\x1b[100;1:1u"];
+/// Streaming filter for CLI `Ctrl+B d` detach sequences across arbitrary read
+/// boundaries, supporting both legacy (`0x02 d`) and Kitty CSI-u (`\x1b[98;5u` /
+/// `\x1b[98;5:1u` followed by `d` / `\x1b[100u` / `\x1b[100;1u` / `\x1b[100;1:1u`).
+/// Preserves exact original bytes when a prefix or follow-up key does not match detach.
+#[derive(Default)]
+struct DetachEscapeFilter {
+    pending_ctrl_b: Option<Vec<u8>>,
+    partial: Vec<u8>,
+}
 
-    let mut out = Vec::with_capacity(data.len() + usize::from(*pending_ctrl_b));
-    let mut i = 0;
-    while i < data.len() {
-        let rest = &data[i..];
-        let matched_ctrl_b_len = if rest[0] == 0x02 {
-            Some(1)
-        } else {
-            KITTY_CTRL_B_SEQS
-                .iter()
-                .find(|seq| rest.starts_with(seq))
-                .map(|seq| seq.len())
-        };
-        let matched_d_len = if rest[0] == b'd' {
-            Some(1)
-        } else {
-            KITTY_D_SEQS
-                .iter()
-                .find(|seq| rest.starts_with(seq))
-                .map(|seq| seq.len())
-        };
+impl DetachEscapeFilter {
+    const KITTY_CTRL_B_SEQS: &'static [&'static [u8]] = &[b"\x1b[98;5u", b"\x1b[98;5:1u"];
+    const KITTY_D_SEQS: &'static [&'static [u8]] =
+        &[b"\x1b[100u", b"\x1b[100;1u", b"\x1b[100;1:1u"];
 
-        if *pending_ctrl_b {
-            *pending_ctrl_b = false;
-            if matched_d_len.is_some() {
-                return (out, true);
-            } else if let Some(cb_len) = matched_ctrl_b_len {
-                out.push(0x02);
-                *pending_ctrl_b = true;
-                i += cb_len;
+    fn feed_byte(&mut self, b: u8, out: &mut Vec<u8>) -> bool {
+        if !self.partial.is_empty() || b == 0x1b {
+            self.partial.push(b);
+            let candidates = if self.pending_ctrl_b.is_some() {
+                Self::KITTY_D_SEQS
             } else {
-                out.push(0x02);
-                out.push(rest[0]);
-                i += 1;
+                Self::KITTY_CTRL_B_SEQS
+            };
+            if candidates.iter().any(|seq| *seq == self.partial.as_slice()) {
+                if self.pending_ctrl_b.is_some() {
+                    self.pending_ctrl_b = None;
+                    self.partial.clear();
+                    return true;
+                } else {
+                    self.pending_ctrl_b = Some(std::mem::take(&mut self.partial));
+                    return false;
+                }
             }
-        } else if let Some(cb_len) = matched_ctrl_b_len {
-            *pending_ctrl_b = true;
-            i += cb_len;
-        } else {
-            out.push(rest[0]);
-            i += 1;
+            if candidates
+                .iter()
+                .any(|seq| seq.starts_with(self.partial.as_slice()))
+            {
+                return false;
+            }
+            // Mismatch: flush original buffered bytes without corrupting Kitty sequences,
+            // then re-feed the mismatched bytes so nested ESC / Ctrl+B sequences still match.
+            if let Some(cb) = self.pending_ctrl_b.take() {
+                out.extend_from_slice(&cb);
+                let rejected = std::mem::take(&mut self.partial);
+                for rb in rejected {
+                    if self.feed_byte(rb, out) {
+                        return true;
+                    }
+                }
+            } else {
+                let first = self.partial[0];
+                let tail = self.partial[1..].to_vec();
+                self.partial.clear();
+                out.push(first);
+                for tb in tail {
+                    if self.feed_byte(tb, out) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
+
+        if let Some(cb) = self.pending_ctrl_b.take() {
+            if b == b'd' {
+                return true;
+            } else if b == 0x02 {
+                out.extend_from_slice(&cb);
+                self.pending_ctrl_b = Some(vec![0x02]);
+            } else {
+                out.extend_from_slice(&cb);
+                out.push(b);
+            }
+        } else if b == 0x02 {
+            self.pending_ctrl_b = Some(vec![0x02]);
+        } else {
+            out.push(b);
+        }
+        false
     }
-    (out, false)
+
+    fn filter(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
+        let mut out = Vec::with_capacity(
+            data.len()
+                + self.partial.len()
+                + self.pending_ctrl_b.as_ref().map_or(0, Vec::len),
+        );
+        for &b in data {
+            if self.feed_byte(b, &mut out) {
+                return (out, true);
+            }
+        }
+        (out, false)
+    }
+
+    fn flush_pending(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(cb) = self.pending_ctrl_b.take() {
+            out.extend_from_slice(&cb);
+        }
+        out.extend(self.partial.drain(..));
+        out
+    }
 }
 
 fn process_cli_server_bytes(
@@ -4774,7 +4826,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let mut write_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
     let mut input_tracker = CliInputTracker::new();
     let mut input_buf = [0u8; 1024];
-    let mut pending_ctrl_b = false;
+    let mut detach_filter = DetachEscapeFilter::default();
     let mut stdin_closed = false;
 
     setup_sigwinch_handler_simple(&session_id_owned);
@@ -4933,7 +4985,7 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
 
             if n > 0 {
                 let data = &input_buf[..n as usize];
-                let (forward, should_detach) = filter_detach_escape(data, &mut pending_ctrl_b);
+                let (forward, should_detach) = detach_filter.filter(data);
 
                 if !forward.is_empty() {
                     let seq = input_tracker.register_sent(forward.clone());
@@ -5043,9 +5095,8 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                 if kind != std::io::ErrorKind::Interrupted
                     && kind != std::io::ErrorKind::WouldBlock
                 {
-                    if pending_ctrl_b {
-                        pending_ctrl_b = false;
-                        let trailing = vec![0x02];
+                    let trailing = detach_filter.flush_pending();
+                    if !trailing.is_empty() {
                         let seq = input_tracker.register_sent(trailing.clone());
                         let _ = enqueue_cli_message(
                             &mut stream,
@@ -5060,9 +5111,8 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                     stdin_closed = true;
                 }
             } else {
-                if pending_ctrl_b {
-                    pending_ctrl_b = false;
-                    let trailing = vec![0x02];
+                let trailing = detach_filter.flush_pending();
+                if !trailing.is_empty() {
                     let seq = input_tracker.register_sent(trailing.clone());
                     let _ = enqueue_cli_message(
                         &mut stream,
@@ -5323,7 +5373,7 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     let tracker_sender = Arc::clone(&input_tracker);
     let write_stream_sender = Arc::clone(&write_stream);
     let sender_handle = thread::spawn(move || {
-        let mut pending_ctrl_b = false;
+        let mut detach_filter = DetachEscapeFilter::default();
         let mut stdin_closed = false;
         let mut last_size = get_terminal_size();
         let mut last_size_check = std::time::Instant::now();
@@ -5384,9 +5434,8 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
             }
 
             if stdin_closed {
-                if pending_ctrl_b {
-                    pending_ctrl_b = false;
-                    let trailing = vec![0x02];
+                let trailing = detach_filter.flush_pending();
+                if !trailing.is_empty() {
                     let seq = tracker_sender.lock().register_sent(trailing.clone());
                     if !send_input_chunk(seq, trailing) {
                         let _ = write_stream_sender
@@ -5425,8 +5474,7 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                     if !running_sender.load(Ordering::Acquire) {
                         break;
                     }
-                    let (forward, should_detach) =
-                        filter_detach_escape(&data, &mut pending_ctrl_b);
+                    let (forward, should_detach) = detach_filter.filter(&data);
                     if !forward.is_empty() {
                         let seq = tracker_sender.lock().register_sent(forward.clone());
                         if !send_input_chunk(seq, forward) {
@@ -5909,26 +5957,48 @@ mod tests {
 
     #[test]
     fn test_filter_detach_escape_across_reads() {
-        let mut pending = false;
-        // Trailing Ctrl+B is buffered, not leaked to PTY
-        let (out1, detach1) = filter_detach_escape(&[b'a', 0x02], &mut pending);
+        let mut filter = DetachEscapeFilter::default();
+        // Trailing legacy Ctrl+B is buffered, not leaked to PTY
+        let (out1, detach1) = filter.filter(&[b'a', 0x02]);
         assert_eq!(out1, b"a");
         assert!(!detach1);
-        assert!(pending);
+        assert!(filter.pending_ctrl_b.is_some());
 
         // Next read 'd' triggers detach without leaking Ctrl+B
-        let (out2, detach2) = filter_detach_escape(b"d", &mut pending);
+        let (out2, detach2) = filter.filter(b"d");
         assert!(out2.is_empty());
         assert!(detach2);
-        assert!(!pending);
+        assert!(filter.pending_ctrl_b.is_none());
 
-        // Ctrl+B followed by non-'d' forwards both in exact order
-        let (out3, detach3) = filter_detach_escape(&[0x02], &mut pending);
+        // Legacy Ctrl+B followed by non-'d' forwards both in exact order
+        let (out3, detach3) = filter.filter(&[0x02]);
         assert!(out3.is_empty());
         assert!(!detach3);
-        let (out4, detach4) = filter_detach_escape(b"x", &mut pending);
+        let (out4, detach4) = filter.filter(b"x");
         assert_eq!(out4, &[0x02, b'x']);
         assert!(!detach4);
-        assert!(!pending);
+        assert!(filter.pending_ctrl_b.is_none());
+
+        // Split Kitty CSI-u Ctrl+B (`\x1b[98;` + `5u`) + split Kitty 'd' (`\x1b[10` + `0u`)
+        let (k1, kd1) = filter.filter(b"\x1b[98;");
+        assert!(k1.is_empty() && !kd1);
+        let (k2, kd2) = filter.filter(b"5u");
+        assert!(k2.is_empty() && !kd2);
+        let (k3, kd3) = filter.filter(b"\x1b[10");
+        assert!(k3.is_empty() && !kd3);
+        let (k4, kd4) = filter.filter(b"0u");
+        assert!(k4.is_empty() && kd4);
+
+        // Kitty CSI-u Ctrl+B followed by non-'d' preserves exact original `\x1b[98;5u` bytes
+        let (m1, md1) = filter.filter(b"\x1b[98;5u");
+        assert!(m1.is_empty() && !md1);
+        let (m2, md2) = filter.filter(b"x");
+        assert_eq!(m2, b"\x1b[98;5ux");
+        assert!(!md2);
+
+        // Normal CSI arrow key `\x1b[A` passes through unmodified
+        let (a1, ad1) = filter.filter(b"\x1b[A");
+        assert_eq!(a1, b"\x1b[A");
+        assert!(!ad1);
     }
 }

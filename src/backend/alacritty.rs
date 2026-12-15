@@ -98,6 +98,7 @@ mod imp {
         prev_scrollback_len: usize,
         max_scrollback: usize,
         was_alt_screen: bool,
+        pending_clear_scrollback_on_primary: bool,
     }
 
     impl AlacrittyBackend {
@@ -399,6 +400,7 @@ mod imp {
                 prev_scrollback_len: 0,
                 max_scrollback: 1000,
                 was_alt_screen: false,
+                pending_clear_scrollback_on_primary: false,
             })
         }
 
@@ -408,10 +410,24 @@ mod imp {
 
             if data.len() <= INPUT_CHUNK_BYTES {
                 self.parser.lock().advance(&mut *term, data);
+                if self.pending_clear_scrollback_on_primary
+                    && !term.mode().contains(TermMode::ALT_SCREEN)
+                {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len = 0;
+                    self.pending_clear_scrollback_on_primary = false;
+                }
                 self.capture_scrollback_locked(&mut term, false);
             } else {
                 for chunk in data.chunks(INPUT_CHUNK_BYTES) {
                     self.parser.lock().advance(&mut *term, chunk);
+                    if self.pending_clear_scrollback_on_primary
+                        && !term.mode().contains(TermMode::ALT_SCREEN)
+                    {
+                        term.grid_mut().clear_history();
+                        self.prev_scrollback_len = 0;
+                        self.pending_clear_scrollback_on_primary = false;
+                    }
                     self.capture_scrollback_locked(&mut term, false);
                 }
             }
@@ -685,11 +701,13 @@ mod imp {
         fn clear_scrollback(&mut self) {
             let mut term = self.term.write();
             if term.mode().contains(TermMode::ALT_SCREEN) {
-                term.swap_alt();
-                term.grid_mut().clear_history();
-                term.swap_alt();
+                // Do NOT call swap_alt(): alacritty_terminal::Term::swap_alt() clears the
+                // alternate screen when re-entering it. Defer primary history clear until
+                // exiting ALT_SCREEN so the active alternate screen is never wiped.
+                self.pending_clear_scrollback_on_primary = true;
             } else {
                 term.grid_mut().clear_history();
+                self.pending_clear_scrollback_on_primary = false;
             }
             self.prev_scrollback_len = 0;
         }
