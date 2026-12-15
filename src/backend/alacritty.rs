@@ -408,19 +408,28 @@ mod imp {
             let term_arc = self.term.clone();
             let mut term = term_arc.write();
 
-            if data.len() <= INPUT_CHUNK_BYTES {
-                self.parser.lock().advance(&mut *term, data);
-                if self.pending_clear_scrollback_on_primary
-                    && !term.mode().contains(TermMode::ALT_SCREEN)
-                {
-                    term.grid_mut().clear_history();
-                    self.prev_scrollback_len = 0;
-                    self.pending_clear_scrollback_on_primary = false;
+            let mut rest = data;
+            if self.pending_clear_scrollback_on_primary
+                && term.mode().contains(TermMode::ALT_SCREEN)
+            {
+                // Advance up to each potential CSI mode-reset terminator (`l`) so
+                // primary history is cleared at the exact byte boundary of ?1049l/?1047l/?47l
+                // BEFORE any subsequent primary-screen output in the same chunk can scroll.
+                while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
+                    let split = memchr::memchr(b'l', rest).map_or(rest.len(), |i| i + 1);
+                    self.parser.lock().advance(&mut *term, &rest[..split]);
+                    rest = &rest[split..];
+                    if !term.mode().contains(TermMode::ALT_SCREEN) {
+                        term.grid_mut().clear_history();
+                        self.prev_scrollback_len = 0;
+                        self.pending_clear_scrollback_on_primary = false;
+                        self.capture_scrollback_locked(&mut term, false);
+                    }
                 }
-                self.capture_scrollback_locked(&mut term, false);
-            } else {
-                for chunk in data.chunks(INPUT_CHUNK_BYTES) {
-                    self.parser.lock().advance(&mut *term, chunk);
+            }
+            if !rest.is_empty() {
+                if rest.len() <= INPUT_CHUNK_BYTES {
+                    self.parser.lock().advance(&mut *term, rest);
                     if self.pending_clear_scrollback_on_primary
                         && !term.mode().contains(TermMode::ALT_SCREEN)
                     {
@@ -429,6 +438,18 @@ mod imp {
                         self.pending_clear_scrollback_on_primary = false;
                     }
                     self.capture_scrollback_locked(&mut term, false);
+                } else {
+                    for chunk in rest.chunks(INPUT_CHUNK_BYTES) {
+                        self.parser.lock().advance(&mut *term, chunk);
+                        if self.pending_clear_scrollback_on_primary
+                            && !term.mode().contains(TermMode::ALT_SCREEN)
+                        {
+                            term.grid_mut().clear_history();
+                            self.prev_scrollback_len = 0;
+                            self.pending_clear_scrollback_on_primary = false;
+                        }
+                        self.capture_scrollback_locked(&mut term, false);
+                    }
                 }
             }
 

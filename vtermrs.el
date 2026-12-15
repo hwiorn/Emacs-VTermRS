@@ -3827,16 +3827,18 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   (let ((session-id (tabulated-list-get-id))
         (backend (or vtermrs--session-list-backend (vtermrs--get-session-backend))))
     (when session-id
-      (pcase backend
-        ((or 'tmux 'zellij)
-         (vtermrs-with-session session-id))
-        (_
-         (vtermrs--server-mode-create session-id))))))
+      (let ((vtermrs-session-backend backend))
+        (pcase backend
+          ((or 'tmux 'zellij)
+           (vtermrs-with-session session-id))
+          (_
+           (vtermrs--server-mode-create session-id)))))))
 
 (defun vtermrs-session-new ()
   "Explicitly create a brand-new session using the active session backend."
   (interactive)
-  (let ((backend (or vtermrs--session-list-backend (vtermrs--get-session-backend))))
+  (let* ((backend (or vtermrs--session-list-backend (vtermrs--get-session-backend)))
+         (vtermrs-session-backend backend))
     (pcase backend
       ('server
        (let ((session-id (vtermrs--server-create-session)))
