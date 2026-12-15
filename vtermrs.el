@@ -1201,22 +1201,45 @@ Returns non-nil if successful."
       (or (and (integerp vtermrs--last-cursor-point)
                (= wpt vtermrs--last-cursor-point))
           (>= wpt last-line-beg)
-          (>= (window-end win) (point-max))))))
+          (and (not noninteractive)
+               (>= (window-end win t) (point-max)))))))
 
 (defun vtermrs--scroll-to-bottom ()
-  "Scroll windows displaying the current vtermrs buffer back to the live bottom."
+  "Scroll windows displaying the current vtermrs buffer back to the live cursor.
+When the selected window is already at `vtermrs--last-cursor-point' and visible,
+leaves point untouched so typing or pressing Enter never jumps smooth-cursor
+animations to `(point-max)' (screen end). Only snaps to bottom when scrolled up."
   (when (and (not (bound-and-true-p vtermrs-copy-mode))
              vtermrs--cursor-visible)
-    (setq vtermrs--scroll-to-bottom-pending t)
-    (let ((target (point-max)))
-      (goto-char target)
-      (dolist (win (get-buffer-window-list (current-buffer) nil t))
-        (set-window-point win target)
-        (when (and (eq win (selected-window))
-                   (not (pos-visible-in-window-p target win)))
-          (ignore-errors
-            (with-selected-window win
-              (recenter -1))))))))
+    (let* ((sel (selected-window))
+           (live-pt (and (integerp vtermrs--last-cursor-point)
+                         (>= vtermrs--last-cursor-point (point-min))
+                         (<= vtermrs--last-cursor-point (point-max))
+                         vtermrs--last-cursor-point))
+           (already-at-cursor
+            (and live-pt
+                 (window-live-p sel)
+                 (eq (window-buffer sel) (current-buffer))
+                 (= (window-point sel) live-pt))))
+      (if already-at-cursor
+          (when (and (not noninteractive)
+                     (not (pos-visible-in-window-p live-pt sel)))
+            (ignore-errors
+              (with-selected-window sel
+                (recenter -1))))
+        (setq vtermrs--scroll-to-bottom-pending t)
+        (let ((target (or live-pt (point-max))))
+          (unless (= (point) target)
+            (goto-char target))
+          (dolist (win (get-buffer-window-list (current-buffer) nil t))
+            (unless (and (window-live-p win) (= (window-point win) target))
+              (set-window-point win target))
+            (when (and (eq win sel)
+                       (window-live-p win)
+                       (not (pos-visible-in-window-p target win)))
+              (ignore-errors
+                (with-selected-window win
+                  (recenter -1))))))))))
 
 (defun vtermrs--sync-windows-to-cursor (pt &optional selected-was-at-bottom)
   "Sync windows displaying the current vtermrs buffer to cursor position PT.
@@ -1233,12 +1256,15 @@ points stationary unless `vtermrs--scroll-to-bottom-pending' was requested."
       (dolist (win (get-buffer-window-list (current-buffer) nil t))
         (if (eq win (selected-window))
             (when (or force-bottom selected-was-at-bottom)
-              (set-window-point win pt)
-              (unless (pos-visible-in-window-p pt win)
+              (unless (and (window-live-p win) (= (window-point win) pt))
+                (set-window-point win pt))
+              (when (and (window-live-p win)
+                         (not (pos-visible-in-window-p pt win)))
                 (ignore-errors
                   (with-selected-window win
                     (recenter -1)))))
-          (set-window-point win pt))))))
+          (unless (and (window-live-p win) (= (window-point win) pt))
+            (set-window-point win pt)))))))
 
 (defun vtermrs--do-render ()
   "Execute pending render."

@@ -6353,6 +6353,36 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (when (buffer-live-p buf)
           (kill-buffer buf))))))
 
+(ert-deftest vtermrs-ref-enter-at-prompt-no-jump-to-point-max ()
+  "Ref test: pressing Enter while already at prompt never jumps point to `(point-max)'."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-scroll-to-bottom-on-input t)
+        (buf (generate-new-buffer " *vtermrs-ref-no-end-jump*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 24 80 200 nil nil nil nil nil))
+                (win (selected-window)))
+            (setq vtermrs--term term)
+            (let ((inhibit-read-only t))
+              ;; Prompt sits on row 1 while rows 2..24 are empty padding lines
+              (vtermrs--write-input term "$ ")
+              (vtermrs--update term))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (let ((prompt-pt vtermrs--last-cursor-point))
+              (should (integerp prompt-pt))
+              (should (< prompt-pt (point-max)))
+              (should (= (window-point win) prompt-pt))
+              ;; Trigger scroll-to-bottom on input while already at prompt:
+              ;; must NOT jump to (point-max) (prevents smooth-cursor end-of-screen jump)
+              (vtermrs--scroll-to-bottom)
+              (should (= (point) prompt-pt))
+              (should (= (window-point win) prompt-pt)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 ;;; 306. Resize Respects vtermrs-render-method and vtermrs-copy-mode
 (ert-deftest vtermrs-ref-resize-to-window-respects-render-method-and-copy-mode ()
   "Ref test: vtermrs--resize-to-window respects normal render method (no overlays) and skips redraw in copy-mode."

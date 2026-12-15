@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="emacs-vtermrs live demo in GNU Emacs 31.1" width="788">
+  <img src="docs/demo.gif" alt="emacs-vtermrs live demo in GNU Emacs 31.1" width="100%">
 </p>
 
 ---
