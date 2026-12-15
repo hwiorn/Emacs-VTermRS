@@ -1519,14 +1519,44 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
        (or (not (processp vtermrs--process))
            (process-live-p vtermrs--process))))
 
+(defun vtermrs--encode-kitty-key (key shift meta ctrl flags)
+  "Encode KEY with modifiers using Kitty CSI-u when FLAGS requires it, or nil."
+  (when (and (integerp flags) (> flags 0) (stringp key) (> (length key) 0))
+    (let* ((report-all (not (zerop (logand flags 8))))
+           (disambiguate (not (zerop (logand flags 1))))
+           (cp (cond
+                ((member key '("RET" "<return>")) 13)
+                ((member key '("TAB" "<tab>")) 9)
+                ((member key '("ESC" "<escape>")) 27)
+                ((member key '("DEL" "backspace" "<backspace>")) 127)
+                ((= (length key) 1)
+                 (let ((ch (aref key 0)))
+                   (if (and shift (>= ch ?A) (<= ch ?Z))
+                       (+ ch 32)
+                     ch)))
+                (t nil)))
+           (mod (+ 1 (if shift 1 0) (if meta 2 0) (if ctrl 4 0))))
+      (when (and cp
+                 (or report-all
+                     (and disambiguate
+                          (or (= cp 27)
+                              ctrl
+                              meta
+                              (and (> mod 1) (memq cp '(9 13 127)))))))
+        (if (= mod 1)
+            (format "\e[%du" cp)
+          (format "\e[%d;%du" cp mod))))))
+
 (defun vtermrs-send-key (key &optional shift meta ctrl)
   "Send KEY to the terminal."
   (interactive "sKey: ")
   (when vtermrs-scroll-to-bottom-on-input
     (vtermrs--scroll-to-bottom))
   (if (bound-and-true-p vtermrs--server-mode)
-      ;; Server mode: send key directly to server (no local VT processing)
-      (let ((key-bytes (vtermrs--key-to-bytes key shift meta ctrl)))
+      ;; Server mode: honor Kitty keyboard protocol flags before legacy key encoding
+      (let ((key-bytes (or (vtermrs--encode-kitty-key
+                            key shift meta ctrl vtermrs--server-kitty-keyboard-flags)
+                           (vtermrs--key-to-bytes key shift meta ctrl))))
         (when key-bytes
           (vtermrs--server-send-input key-bytes)))
     ;; Direct mode: process through local VT backend
@@ -1720,6 +1750,7 @@ These keys will not be sent to the terminal."
       (define-key map (kbd (format "<%smouse-5>" mod)) #'vtermrs-wheel-down)
       (define-key map (kbd (format "<%smouse-6>" mod)) #'vtermrs-wheel-left)
       (define-key map (kbd (format "<%smouse-7>" mod)) #'vtermrs-wheel-right))
+    (define-key map [mouse-movement] #'vtermrs-mouse-movement)
     map)
   "Keymap for vtermrs-mode.")
 
@@ -3242,6 +3273,18 @@ continuation cells and normalizing empty cell strings to space."
 (defvar-local vtermrs--server-mouse-sgr nil
   "Non-nil when DEC Mode 1006 (SGR extended mouse) is enabled in server mode.")
 
+(defvar-local vtermrs--server-mouse-urxvt nil
+  "Non-nil when DEC Mode 1015 (URXVT extended mouse) is enabled in server mode.")
+
+(defvar-local vtermrs--server-mouse-utf8 nil
+  "Non-nil when DEC Mode 1005 (UTF-8 extended mouse) is enabled in server mode.")
+
+(defvar-local vtermrs--server-mouse-pixel nil
+  "Non-nil when DEC Mode 1016 (SGR-Pixels mouse) is enabled in server mode.")
+
+(defvar-local vtermrs--last-mouse-move-pos nil
+  "Last `(col . row)' sent for DEC 1003 buttonless mouse motion.")
+
 (defvar-local vtermrs--focus-events-enabled nil
   "Non-nil when DEC Mode 1004 (focus reporting) is enabled.")
 
@@ -3439,9 +3482,16 @@ for replay on exit while still applying non-buffer-mutating metadata."
                      (setq vtermrs--server-mouse-modes
                            (delq mode vtermrs--server-mouse-modes)))
                    (setq vtermrs--server-mouse-enabled
-                         (not (null vtermrs--server-mouse-modes))))
+                         (not (null vtermrs--server-mouse-modes)))
+                   (vtermrs--sync-any-event-tracking))
+                  ((eq mode 1005)
+                   (setq vtermrs--server-mouse-utf8 active))
                   ((eq mode 1006)
-                   (setq vtermrs--server-mouse-sgr active)))))
+                   (setq vtermrs--server-mouse-sgr active))
+                  ((eq mode 1015)
+                   (setq vtermrs--server-mouse-urxvt active))
+                  ((eq mode 1016)
+                   (setq vtermrs--server-mouse-pixel active)))))
               ("ProgramStatus"
                (vtermrs--handle-program-status
                 (cdr (assoc 'state event))
@@ -4612,7 +4662,8 @@ Sends the clipboard content back to the terminal."
 (defun vtermrs--handle-mouse-mode-changed (_mode _enabled)
   "Handle mouse mode change event by refreshing cached mouse state."
   (when vtermrs--term
-    (setq vtermrs--mouse-mode (vtermrs--get-mouse-mode vtermrs--term))))
+    (setq vtermrs--mouse-mode (vtermrs--get-mouse-mode vtermrs--term))
+    (vtermrs--sync-any-event-tracking)))
 
 (defun vtermrs--handle-cursor-visibility (visible)
   "Handle DECTCEM (?25h/?25l) cursor visibility change.
@@ -5400,36 +5451,98 @@ encoding flags like sgr/utf8 alone."
          (process-live-p vtermrs--server-process)
          vtermrs--server-mouse-enabled
          (fboundp 'vtermrs--server-send-input))
-    ;; Encode mouse sequence honoring server DEC 1006 SGR vs X10 mode (M25).
+    ;; Encode mouse sequence honoring server DEC 1016/1006/1015/1005/X10 modes.
     ;; Map vtermrs--mouse-button-num (1=L, 2=M, 3=R, 4..7=wheel) to button codes (0,1,2,64..67).
-    (let* ((sgr-btn (pcase button-num
-                      (1 0)
-                      (2 1)
-                      (3 2)
-                      (4 64)
-                      (5 65)
-                      (6 66)
-                      (7 67)
-                      (_ 0)))
+    ;; event-type: 0=press, 1=release, 2=drag, 3=move (no button held, button code 3).
+    (let* ((sgr-btn (if (= event-type 3)
+                        3
+                      (pcase button-num
+                        (1 0)
+                        (2 1)
+                        (3 2)
+                        (4 64)
+                        (5 65)
+                        (6 66)
+                        (7 67)
+                        (_ 0))))
            (cb (+ sgr-btn
-                  (if (= event-type 2) 32 0)
+                  (if (or (= event-type 2) (= event-type 3)) 32 0)
                   (if shift 4 0)
                   (if meta 8 0)
-                  (if ctrl 16 0))))
-      (if vtermrs--server-mouse-sgr
-          (let* ((suffix (if (= event-type 1) "m" "M"))
-                 (seq (format "\e[<%d;%d;%d%s" cb (1+ (max 0 col)) (1+ (max 0 row)) suffix)))
-            (vtermrs--server-send-input seq))
+                  (if ctrl 16 0)))
+           (x10-cb (if (= event-type 1)
+                       (+ 3
+                          (if shift 4 0)
+                          (if meta 8 0)
+                          (if ctrl 16 0))
+                     cb))
+           (col1 (1+ (max 0 col)))
+           (row1 (1+ (max 0 row))))
+      (cond
+       (vtermrs--server-mouse-pixel
+        (let* ((cw (max 1 (or (frame-char-width) 8)))
+               (ch (max 1 (or (frame-char-height) 16)))
+               (px (max 1 (+ (* (max 0 col) cw) (/ cw 2))))
+               (py (max 1 (+ (* (max 0 row) ch) (/ ch 2))))
+               (suffix (if (= event-type 1) "m" "M")))
+          (vtermrs--server-send-input (format "\e[<%d;%d;%d%s" cb px py suffix))))
+       (vtermrs--server-mouse-sgr
+        (let* ((suffix (if (= event-type 1) "m" "M"))
+               (seq (format "\e[<%d;%d;%d%s" cb col1 row1 suffix)))
+          (vtermrs--server-send-input seq)))
+       (vtermrs--server-mouse-urxvt
+        (vtermrs--server-send-input (format "\e[%d;%d;%dM" (+ 32 x10-cb) col1 row1)))
+       (vtermrs--server-mouse-utf8
+        (vtermrs--server-send-input
+         (encode-coding-string
+          (concat "\e[M"
+                  (char-to-string (min 2047 (+ 32 x10-cb)))
+                  (char-to-string (min 2047 (+ 32 (min 2015 col1))))
+                  (char-to-string (min 2047 (+ 32 (min 2015 row1)))))
+          'utf-8)))
+       (t
         ;; X10/normal encoding: ESC [ M Cb Cx Cy (bytes offset by 32, clamped to 255)
-        (let* ((x10-cb (if (= event-type 1)
-                           (+ 3
-                              (if shift 4 0)
-                              (if meta 8 0)
-                              (if ctrl 16 0))
-                         cb))
-               (cx (min 255 (+ 33 (max 0 col))))
-               (cy (min 255 (+ 33 (max 0 row)))))
-          (vtermrs--server-send-input (list 27 ?\[ ?M (min 255 (+ 32 x10-cb)) cx cy))))))))
+        (let ((cx (min 255 (+ 32 (min 223 col1))))
+              (cy (min 255 (+ 32 (min 223 row1)))))
+          (vtermrs--server-send-input (list 27 ?\[ ?M (min 255 (+ 32 x10-cb)) cx cy)))))))))
+
+(defun vtermrs--any-event-mouse-enabled-p ()
+  "Return non-nil if DEC 1003 (any-event / buttonless motion) tracking is active."
+  (or (and vtermrs--term
+           (memq 'any-event (vtermrs--get-mouse-mode vtermrs--term)))
+      (and vtermrs--server-mode
+           (memq 1003 vtermrs--server-mouse-modes))))
+
+(defun vtermrs--sync-any-event-tracking ()
+  "Enable buffer-local `track-mouse' while DEC 1003 (any-event) mode is active."
+  (unless noninteractive
+    (let ((active (vtermrs--any-event-mouse-enabled-p)))
+      (setq-local track-mouse (if active t nil))
+      (unless active
+        (setq vtermrs--last-mouse-move-pos nil)))))
+
+(defun vtermrs-mouse-movement (event)
+  "Forward buttonless `mouse-movement' EVENT when DEC 1003 (any-event) is active."
+  (interactive "e")
+  (when (consp event)
+    (let* ((pos (event-start event))
+           (win (and (consp pos) (posn-window pos)))
+           (area (and (consp pos) (posn-area pos)))
+           (col-row (and (consp pos) (posn-col-row pos)))
+           (col (and (consp col-row) (car col-row)))
+           (row (and (consp col-row) (cdr col-row))))
+      (when (and (window-live-p win) (null area)
+                 (integerp col) (integerp row))
+        (with-current-buffer (window-buffer win)
+          (when (and (derived-mode-p 'vtermrs-mode)
+                     (vtermrs--any-event-mouse-enabled-p)
+                     (not (equal vtermrs--last-mouse-move-pos (cons col row))))
+            (setq vtermrs--last-mouse-move-pos (cons col row))
+            (let ((mods (event-modifiers event)))
+              (vtermrs--send-mouse-raw 0 3 row col
+                                       (if (memq 'shift mods) t nil)
+                                       (if (memq 'meta mods) t nil)
+                                       (if (memq 'control mods) t nil)))))))))
 
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."

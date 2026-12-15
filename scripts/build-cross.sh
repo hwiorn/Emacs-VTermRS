@@ -22,8 +22,9 @@ FEATURES_WINDOWS="backend-wezterm,backend-alacritty"
 # To include ghostty on Unix: --features "backend-libvtermrs,backend-wezterm,backend-ghostty"
 # Requires: ZIG=/path/to/zig environment variable
 
-# Default to Unix features (will be overridden per-target)
+# Default to Unix features (will be overridden per-target unless --features is passed)
 FEATURES="$FEATURES_UNIX"
+CUSTOM_FEATURES=0
 
 usage() {
     cat <<EOF
@@ -65,6 +66,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -f|--features)
             FEATURES="$2"
+            CUSTOM_FEATURES=1
             shift 2
             ;;
         -r|--release)
@@ -167,7 +169,7 @@ build_target() {
     local mode=$2
     
     local target_features="$FEATURES"
-    if [[ "$target" == *"-windows-"* ]]; then
+    if [[ "$CUSTOM_FEATURES" -eq 0 ]] && [[ "$target" == *"-windows-"* ]]; then
         target_features="$FEATURES_WINDOWS"
     fi
     

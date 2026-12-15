@@ -2325,8 +2325,20 @@ impl OscInterceptor {
                 enabled: self.mouse_mode.any_event,
             },
             TermEvent::MouseModeChanged {
+                mode: 1005,
+                enabled: self.mouse_mode.utf8,
+            },
+            TermEvent::MouseModeChanged {
                 mode: 1006,
                 enabled: self.mouse_mode.sgr,
+            },
+            TermEvent::MouseModeChanged {
+                mode: 1015,
+                enabled: self.mouse_mode.urxvt,
+            },
+            TermEvent::MouseModeChanged {
+                mode: 1016,
+                enabled: self.mouse_mode.pixel,
             },
             TermEvent::FocusEventsChanged(self.focus_events),
             TermEvent::BracketedPasteChanged(self.bracketed_paste),
@@ -4160,10 +4172,11 @@ impl OscInterceptor {
         };
 
         // - Move (no button held in 1003 mode) always uses button code 3 (cb = 35 + modifiers).
-        // - In X10/URXVT modes (non-SGR), button release always uses button code 3;
-        //   SGR 1006 keeps the original button code and uses lowercase 'm'.
+        // - In X10/UTF-8/URXVT modes (non-SGR), button release always uses button code 3;
+        //   SGR 1006 and SGR-Pixels 1016 keep the original button code and use lowercase 'm'.
+        let is_sgr_family = self.mouse_mode.sgr || self.mouse_mode.pixel;
         let effective_button: u8 = if matches!(event.event_type, MouseEventType::Move)
-            || (!self.mouse_mode.sgr && matches!(event.event_type, MouseEventType::Release))
+            || (!is_sgr_family && matches!(event.event_type, MouseEventType::Release))
         {
             3
         } else {
@@ -4176,7 +4189,24 @@ impl OscInterceptor {
         let col = event.col.saturating_add(1);
         let row = event.row.saturating_add(1);
 
-        if self.mouse_mode.sgr {
+        if self.mouse_mode.pixel {
+            // DEC 1016 (SGR-Pixels): report 1-based pixel coordinates using nominal cell metrics.
+            const DEFAULT_CELL_PX_W: u32 = 8;
+            const DEFAULT_CELL_PX_H: u32 = 16;
+            let px_x = (event.col as u32)
+                .saturating_mul(DEFAULT_CELL_PX_W)
+                .saturating_add(DEFAULT_CELL_PX_W / 2)
+                .max(1);
+            let px_y = (event.row as u32)
+                .saturating_mul(DEFAULT_CELL_PX_H)
+                .saturating_add(DEFAULT_CELL_PX_H / 2)
+                .max(1);
+            let suffix = match event.event_type {
+                MouseEventType::Release => 'm',
+                _ => 'M',
+            };
+            format!("\x1b[<{};{};{}{}", cb, px_x, px_y, suffix).into_bytes()
+        } else if self.mouse_mode.sgr {
             let suffix = match event.event_type {
                 MouseEventType::Release => 'm',
                 _ => 'M',
@@ -4184,6 +4214,18 @@ impl OscInterceptor {
             format!("\x1b[<{};{};{}{}", cb, col, row, suffix).into_bytes()
         } else if self.mouse_mode.urxvt {
             format!("\x1b[{};{};{}M", (cb as u16) + 32, col, row).into_bytes()
+        } else if self.mouse_mode.utf8 {
+            // DEC 1005 (UTF-8 extended mouse): encode (value + 32) as UTF-8 code points up to 2047.
+            let mut result = String::from("\x1b[M");
+            let push_utf8_coord = |out: &mut String, val: u32| {
+                if let Some(ch) = char::from_u32(val.min(2047)) {
+                    out.push(ch);
+                }
+            };
+            push_utf8_coord(&mut result, (cb as u32) + 32);
+            push_utf8_coord(&mut result, (col.min(2015) as u32) + 32);
+            push_utf8_coord(&mut result, (row.min(2015) as u32) + 32);
+            result.into_bytes()
         } else {
             let mut result = vec![0x1b, b'[', b'M'];
             result.push(cb.saturating_add(32));
