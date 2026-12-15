@@ -318,9 +318,14 @@ impl BatchRenderer {
     /// When `sb_window_limit > 0`, Elisp virtual scrollback trimming is active and
     /// only `[start..start+count]` should be compared against `sb_current` / rebuilt.
     fn effective_sb_window(&self, sb_len: usize) -> (usize, usize) {
-        if self.sb_window_trimmed && self.sb_window_limit > 0 {
+        if self.sb_window_trimmed {
             let start = self.sb_window_start.min(sb_len);
-            let count = (sb_len - start).min(self.sb_window_limit);
+            let avail = sb_len - start;
+            let count = if self.sb_window_limit > 0 {
+                avail.min(self.sb_window_limit)
+            } else {
+                avail
+            };
             (start, count)
         } else {
             (0, sb_len)
@@ -348,18 +353,26 @@ impl BatchRenderer {
             .unwrap_or(false)
     }
 
-    fn is_buffer_scrollback_desynced(&self, env: &Env) -> Result<bool> {
-        if !self.initialized || self.alt_screen || self.sb_current <= 0 {
+    fn is_buffer_scrollback_desynced(&self, env: &Env, height: i64) -> Result<bool> {
+        if !self.initialized || self.alt_screen {
             return Ok(false);
         }
+        let total_expected = self.sb_current.max(0) + height.max(1);
         let saved: i64 = env.call("point", [])?.into_rust()?;
         let pmin = env.call("point-min", [])?;
+        let pmax: i64 = env.call("point-max", [])?.into_rust()?;
         env.call("goto-char", [pmin])?;
         let rem: i64 = env
-            .call("forward-line", [self.sb_current.into_lisp(env)?])?
+            .call("forward-line", [(total_expected - 1).into_lisp(env)?])?
             .into_rust()?;
+        let desynced = if rem != 0 {
+            true
+        } else {
+            let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+            line_end < pmax
+        };
         env.call("goto-char", [saved.into_lisp(env)?])?;
-        Ok(rem > 0)
+        Ok(desynced)
     }
 
     pub fn reset_for_method_switch(&mut self) {
@@ -544,6 +557,7 @@ impl BatchRenderer {
                     cols,
                     win,
                     user_scrolled_up,
+                    true,
                 )?;
             } else {
                 self.refresh_screen_with_scrollback(
@@ -574,6 +588,7 @@ impl BatchRenderer {
         cols: u16,
         win: Value<'_>,
         user_scrolled_up: bool,
+        render_screen: bool,
     ) -> Result<()> {
         if self.alt_screen {
             if self.needs_full_rebuild {
@@ -581,8 +596,11 @@ impl BatchRenderer {
                 // (row-diff / char-diff) so they render alt-screen once via
                 // their own overlay pipeline without double-rendering or
                 // leaving stale text-properties underneath overlays.
+                let nil = env.intern("nil")?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                let t_sym = env.intern("t")?;
+                env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
                 env.call("erase-buffer", [])?;
-                env.call("remove-overlays", [])?;
                 let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
                 if !empty_lines.is_empty() {
                     env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
@@ -594,12 +612,73 @@ impl BatchRenderer {
             return Ok(());
         }
 
-        let (_, expected_sb) = self.effective_sb_window(scrollback.len());
+        let (sb_start, expected_sb) = self.effective_sb_window(scrollback.len());
         if self.needs_full_rebuild
-            || self.is_buffer_scrollback_desynced(env)?
+            || self.is_buffer_scrollback_desynced(env, height)?
             || (self.sb_pending == 0 && self.sb_current != expected_sb as i64)
         {
-            self.rebuild_buffer_batched(env, backend, scrollback, height, cols, user_scrolled_up)?;
+            if render_screen {
+                self.rebuild_buffer_batched(
+                    env,
+                    backend,
+                    scrollback,
+                    height,
+                    cols,
+                    user_scrolled_up,
+                )?;
+            } else {
+                // Diff renderers (row-diff / char-diff): rebuild scrollback +
+                // empty screen skeleton once so the diff loop renders screen
+                // rows cleanly without double-rendering or leaving stale text
+                // properties under overlays.
+                let nil = env.intern("nil")?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                let t_sym = env.intern("t")?;
+                env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("erase-buffer", [])?;
+                if expected_sb > 0 {
+                    let sb_rows: Vec<Vec<Cell>> = scrollback
+                        .get_oldest_range(sb_start, expected_sb)
+                        .into_iter()
+                        .map(|line| line.cells)
+                        .collect();
+                    let (block_text, block_spans) =
+                        Self::build_rows_block_text_and_spans(&sb_rows, cols, true);
+                    let start_pos: i64 = env.call("point", [])?.into_rust()?;
+                    env.call("insert", [block_text.as_str().into_lisp(env)?])?;
+                    let face_sym = env.intern("face")?;
+                    for (s, e, fg, bg, attrs, ul_style, ul_color) in block_spans {
+                        let face = self.build_face_with_underline(
+                            env, &fg, &bg, &attrs, &ul_style, &ul_color,
+                        )?;
+                        if face.is_not_nil() {
+                            env.call(
+                                "put-text-property",
+                                [
+                                    (start_pos + s as i64).into_lisp(env)?,
+                                    (start_pos + e as i64).into_lisp(env)?,
+                                    face_sym,
+                                    face,
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
+                if !empty_lines.is_empty() {
+                    env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
+                }
+                self.sb_current = expected_sb as i64;
+                self.linenum = self.sb_current + height;
+                self.sb_pending = 0;
+                self.needs_full_rebuild = false;
+                if win.is_not_nil() && !user_scrolled_up {
+                    let screen_start_line = self.sb_current + 1;
+                    self.goto_line(env, screen_start_line)?;
+                    let screen_start_pos = env.call("point", [])?;
+                    env.call("set-window-start", [win, screen_start_pos, t_sym])?;
+                }
+            }
             self.prev_rows.clear();
             return Ok(());
         }
@@ -664,16 +743,24 @@ impl BatchRenderer {
                 self.linenum -= excess;
             }
 
-            // Refresh the entire visible screen so multi-line scrolls never leave stale rows.
-            let full_screen_damage = DamageRegion {
-                start_row: 0,
-                end_row: height as u16,
-                is_full_redraw: true,
-            };
-            self.refresh_damaged_screen_rows(env, backend, &full_screen_damage, height, cols)?;
-            // Invalidate diff row cache so subsequent row-diff/char-diff passes
-            // never diff against stale pre-scroll rows.
-            self.prev_rows.clear();
+            if render_screen {
+                // Refresh the entire visible screen so multi-line scrolls never leave stale rows.
+                let full_screen_damage = DamageRegion {
+                    start_row: 0,
+                    end_row: height as u16,
+                    is_full_redraw: true,
+                };
+                self.refresh_damaged_screen_rows(
+                    env,
+                    backend,
+                    &full_screen_damage,
+                    height,
+                    cols,
+                )?;
+                // Invalidate diff row cache so subsequent row-diff/char-diff passes
+                // never diff against stale pre-scroll rows.
+                self.prev_rows.clear();
+            }
 
             if win.is_not_nil() && !user_scrolled_up {
                 let screen_start_line = self.sb_current + 1;
@@ -708,7 +795,7 @@ impl BatchRenderer {
                 self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
             }
         } else if self.needs_full_rebuild
-            || self.is_buffer_scrollback_desynced(env)?
+            || self.is_buffer_scrollback_desynced(env, height)?
             || self.sb_current != self.effective_sb_window(scrollback.len()).1 as i64
         {
             // Structural rebuild only (initial scrollback, alt-screen exit, resize, or clear).
@@ -905,7 +992,7 @@ impl BatchRenderer {
         Ok(())
     }
 
-    fn build_rows_block_text_and_spans(
+    pub(crate) fn build_rows_block_text_and_spans(
         rows: &[Vec<Cell>],
         cols: u16,
         trailing_newline: bool,
@@ -945,8 +1032,34 @@ impl BatchRenderer {
             let mut last_ul_color: Option<Color> = None;
             let mut first_cell = true;
 
-            // Preserve full historical cell width for scrollback rows instead of truncating to cols
-            let max_col = cells.len();
+            // Preserve full historical cell width for scrollback rows, trimming only
+            // unstyled trailing ASCII spaces (preserving BCE bg / reverse / strike / underline).
+            let mut max_col = cells.len();
+            while max_col > 0 {
+                let c = &cells[max_col - 1];
+                let is_jamo = c.char_count > 0 && is_hangul_jamo(c.chars[0]);
+                if !is_jamo && c.width == 0 {
+                    max_col -= 1;
+                    continue;
+                }
+                let is_plain_space = c.char_count == 0
+                    || (c.char_count == 1 && matches!(c.chars[0], ' ' | '\0' | '\r' | '\n'));
+                let has_visible_bg_or_line = c.bg != Color::Default
+                    || c.attrs.contains(CellAttrs::REVERSE)
+                    || c.attrs.contains(CellAttrs::STRIKE)
+                    || c.attrs.contains(CellAttrs::UNDERLINE)
+                    || c.underline_style.is_underlined();
+                if is_plain_space && !has_visible_bg_or_line {
+                    max_col -= 1;
+                } else {
+                    break;
+                }
+            }
+            if !trailing_newline && r_idx + 1 == rows.len() && max_col == 0 && !cells.is_empty() {
+                // Keep 1 space on an otherwise-empty final screen line so Emacs
+                // `(count-lines (point-min) (point-max))` counts all terminal rows.
+                max_col = 1;
+            }
             let mut col = 0;
             while col < max_col {
                 let cell = &cells[col];
@@ -1092,7 +1205,12 @@ impl BatchRenderer {
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end = env.call("line-end-position", [])?;
 
-            env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+            let vtermrs_sym = env.intern("vtermrs")?;
+            let t_sym = env.intern("t")?;
+            env.call(
+                "remove-overlays",
+                [line_start.into_lisp(env)?, line_end, vtermrs_sym, t_sym],
+            )?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
             self.render_line_from_cells(env, row_cells, cols)?;
@@ -1108,8 +1226,11 @@ impl BatchRenderer {
         rows: i32,
         cols: u16,
     ) -> Result<()> {
+        let nil = env.intern("nil")?;
+        let vtermrs_sym = env.intern("vtermrs")?;
+        let t_sym = env.intern("t")?;
+        env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
         env.call("erase-buffer", [])?;
-        env.call("remove-overlays", [])?;
 
         let all_rows = backend.get_screen_rows_batch(0, rows as u16);
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
@@ -1489,7 +1610,9 @@ impl BatchRenderer {
         self.goto_line(env, end_linenr)?;
         let end_pos = env.call("line-end-position", [])?;
 
-        env.call("remove-overlays", [start_pos, end_pos])?;
+        let vtermrs_sym = env.intern("vtermrs")?;
+        let t_sym = env.intern("t")?;
+        env.call("remove-overlays", [start_pos, end_pos, vtermrs_sym, t_sym])?;
         Ok(())
     }
 
@@ -1700,112 +1823,16 @@ impl BatchRenderer {
             return Ok(());
         }
 
-        // Phase 1: Build NFC-normalized text and collect spans in Rust (O(N), no funcalls)
-        let mut text = String::with_capacity(cols as usize * 4);
-        let mut spans: Vec<(
-            usize,
-            usize,
-            Color,
-            Color,
-            CellAttrs,
-            UnderlineStyle,
-            Option<Color>,
-        )> = Vec::new();
-
-        let mut col = 0usize;
-        let mut char_pos = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = row_cells[0].fg.clone();
-        let mut last_bg = row_cells[0].bg.clone();
-        let mut last_attrs = row_cells[0].attrs;
-        let mut last_ul_style = row_cells[0].underline_style;
-        let mut last_ul_color = row_cells[0].underline_color.clone();
-        let mut first_cell = true;
-
-        let mut skip_next = false;
-        while col < row_cells.len() && col < cols as usize {
-            let cell = &row_cells[col];
-
-            // Skip continuation cells: width=0 only (preserve NFD Hangul jamo)
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-            if !is_jamo && cell.width == 0 {
-                skip_next = false;
-                col += 1;
-                continue;
-            }
-
-            // If previous was wide char, check if this is a continuation cell
-            if skip_next {
-                skip_next = false;
-                // Only skip if this looks like a true continuation cell (char_count=0 or null char)
-                if cell.char_count == 0 || (cell.char_count == 1 && cell.chars[0] == '\0') {
-                    col += 1;
-                    continue;
-                }
-                // Otherwise, it's a real character (including space) - don't skip
-            }
-
-            if !first_cell
-                && (cell.fg != last_fg
-                    || cell.bg != last_bg
-                    || cell.attrs != last_attrs
-                    || cell.underline_style != last_ul_style
-                    || cell.underline_color != last_ul_color)
-            {
-                if char_pos > span_start {
-                    spans.push((
-                        span_start,
-                        char_pos,
-                        last_fg.clone(),
-                        last_bg.clone(),
-                        last_attrs,
-                        last_ul_style,
-                        last_ul_color.clone(),
-                    ));
-                }
-                span_start = char_pos;
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            last_ul_style = cell.underline_style;
-            last_ul_color = cell.underline_color.clone();
-            first_cell = false;
-
-            let added = Self::append_cell_chars(cell, &mut text);
-            char_pos += added;
-            if cell.char_count > 0 {
-                let first = cell.chars[0];
-                if first != '\0' && first != '\n' && first != '\r' {
-                    use unicode_width::UnicodeWidthChar;
-                    if first.width().unwrap_or(1) > 1 {
-                        skip_next = true;
-                    }
-                }
-            }
-
-            col += 1;
-        }
-
-        if char_pos > span_start {
-            spans.push((
-                span_start,
-                char_pos,
-                last_fg,
-                last_bg,
-                last_attrs,
-                last_ul_style,
-                last_ul_color,
-            ));
-        }
-
-        let max_chars = char_pos;
+        let bounded: Vec<Cell> = row_cells.iter().take(cols as usize).cloned().collect();
+        let (text, spans) = Self::build_rows_block_text_and_spans(&[bounded], cols, false);
+        let max_chars = text.chars().count();
 
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        env.call("insert", [text.as_str().into_lisp(env)?])?;
+        if !text.is_empty() {
+            env.call("insert", [text.as_str().into_lisp(env)?])?;
+        }
 
-        // Phase 4: Apply text properties (ghostel-style: 1 FFI call/span, zero overlay overhead)
+        // Apply text properties (ghostel-style: 1 FFI call/span, zero overlay overhead)
         let face_sym = env.intern("face")?;
         for (span_start, span_end, fg, bg, attrs, ul_style, ul_color) in spans {
             let clamped_start = span_start.min(max_chars);
@@ -1934,7 +1961,19 @@ impl BatchRenderer {
                 }
             } else if let Some(fg_val) = self.color_to_value(env, fg)? {
                 props.push(env.intern(":foreground")?);
-                props.push(fg_val);
+                if attrs.contains(CellAttrs::BOLD) && attrs.contains(CellAttrs::DIM) {
+                    if let Ok(hex) = fg_val.into_rust::<String>() {
+                        if let Some(dimmed) = Self::dim_hex_color(&hex) {
+                            props.push(dimmed.into_lisp(env)?);
+                        } else {
+                            props.push(fg_val);
+                        }
+                    } else {
+                        props.push(fg_val);
+                    }
+                } else {
+                    props.push(fg_val);
+                }
             } else if attrs.contains(CellAttrs::DIM) {
                 props.push(env.intern(":foreground")?);
                 props.push("#808080".into_lisp(env)?);
@@ -1966,7 +2005,9 @@ impl BatchRenderer {
                 UnderlineStyle::Single
             };
             props.push(env.intern(":underline")?);
-            if style == UnderlineStyle::Single && underline_color.is_none() {
+            if style == UnderlineStyle::Single
+                && matches!(underline_color, None | Some(Color::Default))
+            {
                 props.push(env.intern("t")?);
             } else {
                 let mut ul_props: Vec<Value> = Vec::with_capacity(4);
@@ -2013,10 +2054,60 @@ impl BatchRenderer {
         env.call("list", &props)
     }
 
+    fn dim_hex_color(hex: &str) -> Option<String> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 7 || bytes[0] != b'#' {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
+        let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
+        let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
+        let buf = rgb_to_hex_buf(
+            ((r as u16) * 2 / 3) as u8,
+            ((g as u16) * 2 / 3) as u8,
+            ((b as u16) * 2 / 3) as u8,
+        );
+        Some(unsafe { std::str::from_utf8_unchecked(&buf) }.to_string())
+    }
+
     fn color_to_value<'a>(&self, env: &'a Env, color: &Color) -> Result<Option<Value<'a>>> {
         match color {
             Color::Default => Ok(None),
             Color::Indexed(idx) => {
+                // Consult buffer-local OSC 4 custom palette override first if set,
+                // then fall back to Rust ANSI_PALETTE (synced via vtermrs--set-ansi-palette)
+                // and xterm 256-color math.
+                if let Ok(sym) = env.intern("vtermrs--custom-palette") {
+                    if env
+                        .call("boundp", [sym])
+                        .map(|v| v.is_not_nil())
+                        .unwrap_or(false)
+                    {
+                        if let Ok(pal) = env.call("symbol-value", [sym]) {
+                            if env
+                                .call("vectorp", [pal])
+                                .map(|v| v.is_not_nil())
+                                .unwrap_or(false)
+                            {
+                                let len: i64 = env
+                                    .call("length", [pal])
+                                    .and_then(|v| v.into_rust())
+                                    .unwrap_or(0);
+                                if (*idx as i64) < len {
+                                    if let Ok(entry) =
+                                        env.call("aref", [pal, (*idx as i64).into_lisp(env)?])
+                                    {
+                                        if let Ok(s) = entry.into_rust::<String>() {
+                                            if !s.is_empty() {
+                                                return Ok(Some(s.into_lisp(env)?));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let i = *idx as i32;
                 if i < 16 {
                     let palette = ANSI_PALETTE.read();
@@ -2087,7 +2178,12 @@ impl BatchRenderer {
                     parts.push(":foreground \"bg:default\"".to_string());
                 }
             } else if let Some(fg_str) = color_token(fg) {
-                parts.push(format!(":foreground \"{}\"", fg_str));
+                let fg_out = if attrs.contains(CellAttrs::BOLD) && attrs.contains(CellAttrs::DIM) {
+                    Self::dim_hex_color(&fg_str).unwrap_or(fg_str)
+                } else {
+                    fg_str
+                };
+                parts.push(format!(":foreground \"{}\"", fg_out));
             } else if attrs.contains(CellAttrs::DIM) {
                 parts.push(":foreground \"#808080\"".to_string());
             }
@@ -2130,8 +2226,12 @@ impl BatchRenderer {
 
             match (style_str, underline_color) {
                 ("", _) => {}
-                ("line", None) => parts.push(":underline t".to_string()),
-                (s, None) => parts.push(format!(":underline (:style {})", s)),
+                ("line", None) | ("line", Some(Color::Default)) => {
+                    parts.push(":underline t".to_string())
+                }
+                (s, None) | (s, Some(Color::Default)) => {
+                    parts.push(format!(":underline (:style {})", s))
+                }
                 ("line", Some(color)) => {
                     if let Some(color_str) = ul_color_token(color) {
                         parts.push(format!(":underline (:color \"{}\")", color_str));
@@ -2471,12 +2571,19 @@ impl BatchRenderer {
         damage: &DamageRegion,
     ) -> Vec<(i32, RowHash)> {
         let rows = backend.get_rows();
-        let start_row = damage.start_row.min(rows) as i32;
-        let end_row = damage.end_row.min(rows) as i32;
-
-        if self.prev_rows.len() != rows as usize {
+        let was_reset = self.prev_rows.len() != rows as usize;
+        if was_reset {
             self.prev_rows = vec![None; rows as usize];
         }
+
+        let (start_row, end_row) = if was_reset || damage.is_full_redraw {
+            (0i32, rows as i32)
+        } else {
+            (
+                damage.start_row.min(rows) as i32,
+                damage.end_row.min(rows) as i32,
+            )
+        };
 
         if end_row <= start_row {
             return Vec::new();
@@ -2542,14 +2649,22 @@ impl BatchRenderer {
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-            let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
-            if !empty_lines.is_empty() {
-                env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
-            }
             self.prev_rows.clear();
             self.initialized = true;
+            if !self.alt_screen && !scrollback.is_empty() {
+                self.needs_full_rebuild = true;
+            } else {
+                let nil = env.intern("nil")?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                let t_sym = env.intern("t")?;
+                env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("erase-buffer", [])?;
+                let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
+                if !empty_lines.is_empty() {
+                    env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
+                }
+                self.needs_full_rebuild = false;
+            }
         }
 
         self.refresh_scrollback_from_ring(
@@ -2561,12 +2676,19 @@ impl BatchRenderer {
             cols,
             win,
             user_scrolled_up,
+            false,
         )?;
 
         let eff_damage = self.reconcile_padded_row_damage(cursor.row as usize, damage);
         let changed_rows = self.prerender_diff(backend, &eff_damage);
 
         if changed_rows.is_empty() {
+            if win.is_not_nil() && !user_scrolled_up && !self.alt_screen {
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos = env.call("point", [])?;
+                env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
+            }
             self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
             return Ok(());
         }
@@ -2627,6 +2749,12 @@ impl BatchRenderer {
             }
         }
 
+        if win.is_not_nil() && !user_scrolled_up && !self.alt_screen {
+            let screen_start_line = self.sb_current + 1;
+            self.goto_line(env, screen_start_line)?;
+            let screen_start_pos = env.call("point", [])?;
+            env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
+        }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
         Ok(())
@@ -3024,15 +3152,23 @@ impl BatchRenderer {
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-            let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
-            if !empty_lines.is_empty() {
-                env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
-            }
             self.prev_rows.clear();
             self.initialized = true;
             force_full = true;
+            if !self.alt_screen && !scrollback.is_empty() {
+                self.needs_full_rebuild = true;
+            } else {
+                let nil = env.intern("nil")?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                let t_sym = env.intern("t")?;
+                env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("erase-buffer", [])?;
+                let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
+                if !empty_lines.is_empty() {
+                    env.call("insert", [empty_lines.as_str().into_lisp(env)?])?;
+                }
+                self.needs_full_rebuild = false;
+            }
         }
 
         self.refresh_scrollback_from_ring(
@@ -3044,6 +3180,7 @@ impl BatchRenderer {
             cols,
             win,
             user_scrolled_up,
+            false,
         )?;
 
         let rows = backend.get_rows();
@@ -3088,101 +3225,121 @@ impl BatchRenderer {
                 continue;
             }
 
-            let linenr = self.row_to_linenr(row);
-            self.goto_line_incremental(env, &mut current_line, linenr)?;
-            let line_start: i64 = env.call("point", [])?.into_rust()?;
-            let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
-            let actual_line_len = (line_end - line_start).max(0) as usize;
-            let expected_prev_len = self.prev_rows[row as usize]
-                .as_ref()
-                .map(|p| p.content.chars().count());
-            let needs_line_resync = is_cache_miss || expected_prev_len != Some(actual_line_len);
+            let row_result: Result<()> = (|| {
+                let linenr = self.row_to_linenr(row);
+                self.goto_line_incremental(env, &mut current_line, linenr)?;
+                let line_start: i64 = env.call("point", [])?.into_rust()?;
+                let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                let actual_line_len = (line_end - line_start).max(0) as usize;
+                let expected_prev_len = self.prev_rows[row as usize]
+                    .as_ref()
+                    .map(|p| p.content.chars().count());
+                let needs_line_resync =
+                    is_cache_miss || expected_prev_len != Some(actual_line_len);
 
-            if needs_line_resync {
-                if line_end > line_start {
-                    env.call(
-                        "remove-overlays",
-                        [
-                            line_start.into_lisp(env)?,
-                            line_end.into_lisp(env)?,
-                            env.intern("vtermrs")?,
-                            true.into_lisp(env)?,
-                        ],
-                    )?;
-                    env.call(
-                        "delete-region",
-                        [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
-                    )?;
-                }
-                if !new_hash.content.is_empty() {
-                    env.call("goto-char", [line_start.into_lisp(env)?])?;
-                    env.call("insert", [new_hash.content.as_str().into_lisp(env)?])?;
-                }
-            } else {
-                let mut offset_adjustment: isize = 0;
+                if needs_line_resync {
+                    if line_end > line_start {
+                        env.call(
+                            "remove-overlays",
+                            [
+                                line_start.into_lisp(env)?,
+                                line_end.into_lisp(env)?,
+                                env.intern("vtermrs")?,
+                                true.into_lisp(env)?,
+                            ],
+                        )?;
+                        env.call(
+                            "delete-region",
+                            [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
+                        )?;
+                    }
+                    if !new_hash.content.is_empty() {
+                        env.call("goto-char", [line_start.into_lisp(env)?])?;
+                        env.call("insert", [new_hash.content.as_str().into_lisp(env)?])?;
+                    }
+                } else {
+                    let mut offset_adjustment: isize = 0;
 
-                for op in &char_diff.text_ops {
-                    match op {
-                        TextOp::Delete { start, end } => {
-                            let adj_start = (*start as isize + offset_adjustment).max(0) as i64;
-                            let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
-                            let del_start = line_start + adj_start;
-                            let del_end = line_start + adj_end;
-                            env.call(
-                                "delete-region",
-                                [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
-                            )?;
-                            offset_adjustment -= (end - start) as isize;
-                        }
-                        TextOp::Insert { offset, text } => {
-                            let adj_offset = (*offset as isize + offset_adjustment).max(0) as i64;
-                            let insert_pos = line_start + adj_offset;
-                            env.call("goto-char", [insert_pos.into_lisp(env)?])?;
-                            env.call("insert", [text.as_str().into_lisp(env)?])?;
-                            offset_adjustment += text.chars().count() as isize;
+                    for op in &char_diff.text_ops {
+                        match op {
+                            TextOp::Delete { start, end } => {
+                                let adj_start =
+                                    (*start as isize + offset_adjustment).max(0) as i64;
+                                let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
+                                let del_start = line_start + adj_start;
+                                let del_end = line_start + adj_end;
+                                env.call(
+                                    "delete-region",
+                                    [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
+                                )?;
+                                offset_adjustment -= (end - start) as isize;
+                            }
+                            TextOp::Insert { offset, text } => {
+                                let adj_offset =
+                                    (*offset as isize + offset_adjustment).max(0) as i64;
+                                let insert_pos = line_start + adj_offset;
+                                env.call("goto-char", [insert_pos.into_lisp(env)?])?;
+                                env.call("insert", [text.as_str().into_lisp(env)?])?;
+                                offset_adjustment += text.chars().count() as isize;
+                            }
                         }
                     }
                 }
-            }
 
-            // Re-apply authoritative face spans for this modified line after text_ops.
-            // Incremental delete/insert stretches or shifts existing Emacs overlays when
-            // line length changes (e.g., CJK <-> ASCII), so clearing 'vtermrs overlays on
-            // this line and applying `new_hash.spans` eliminates stretched/ghost colors.
-            env.call("goto-char", [line_start.into_lisp(env)?])?;
-            let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
-            let vtermrs_sym = env.intern("vtermrs")?;
-            let face_sym = env.intern("face")?;
-            env.call(
-                "remove-overlays",
-                [
-                    line_start.into_lisp(env)?,
-                    new_line_end.into_lisp(env)?,
-                    vtermrs_sym,
-                    true.into_lisp(env)?,
-                ],
-            )?;
-            for (start, end, face) in &new_hash.spans {
-                if !face.is_empty() && end > start {
-                    let span_start = (line_start + *start as i64).min(new_line_end);
-                    let span_end = (line_start + *end as i64).min(new_line_end);
-                    if span_end > span_start {
-                        let face_val = self.parse_face_string(env, face)?;
-                        if face_val.is_not_nil() {
-                            let overlay = env.call(
-                                "make-overlay",
-                                [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                            )?;
-                            env.call("overlay-put", [overlay, face_sym, face_val])?;
-                            env.call("overlay-put", [overlay, vtermrs_sym, true.into_lisp(env)?])?;
+                // Re-apply authoritative face spans for this modified line after text_ops.
+                // Incremental delete/insert stretches or shifts existing Emacs overlays when
+                // line length changes (e.g., CJK <-> ASCII), so clearing 'vtermrs overlays on
+                // this line and applying `new_hash.spans` eliminates stretched/ghost colors.
+                env.call("goto-char", [line_start.into_lisp(env)?])?;
+                let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                let vtermrs_sym = env.intern("vtermrs")?;
+                let face_sym = env.intern("face")?;
+                env.call(
+                    "remove-overlays",
+                    [
+                        line_start.into_lisp(env)?,
+                        new_line_end.into_lisp(env)?,
+                        vtermrs_sym,
+                        true.into_lisp(env)?,
+                    ],
+                )?;
+                for (start, end, face) in &new_hash.spans {
+                    if !face.is_empty() && end > start {
+                        let span_start = (line_start + *start as i64).min(new_line_end);
+                        let span_end = (line_start + *end as i64).min(new_line_end);
+                        if span_end > span_start {
+                            let face_val = self.parse_face_string(env, face)?;
+                            if face_val.is_not_nil() {
+                                let overlay = env.call(
+                                    "make-overlay",
+                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                                )?;
+                                env.call("overlay-put", [overlay, face_sym, face_val])?;
+                                env.call(
+                                    "overlay-put",
+                                    [overlay, vtermrs_sym, true.into_lisp(env)?],
+                                )?;
+                            }
                         }
                     }
                 }
+                Ok(())
+            })();
+            if let Err(e) = row_result {
+                self.needs_full_rebuild = true;
+                self.prev_rows.clear();
+                return Err(e);
             }
 
             self.prev_rows[row as usize] = Some(new_hash);
         }
 
+        if win.is_not_nil() && !user_scrolled_up && !self.alt_screen {
+            let screen_start_line = self.sb_current + 1;
+            self.goto_line(env, screen_start_line)?;
+            let screen_start_pos = env.call("point", [])?;
+            env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
+        }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
         Ok(())
@@ -4058,5 +4215,71 @@ mod empty_cell_tests {
         ];
         let cjk_hash = BatchRenderer::render_cells_to_hash_static(&cjk_sp_cells);
         assert_eq!(cjk_hash.content, "한\u{3000}");
+    }
+
+    #[test]
+    fn test_v0133_effective_sb_window_trim_and_bold_dim_and_underline_default() {
+        // 1. effective_sb_window honors sb_window_start even when sb_window_limit == 0
+        let mut r = BatchRenderer::new();
+        r.sb_window_trimmed = true;
+        r.sb_window_start = 4;
+        r.sb_window_limit = 0;
+        assert_eq!(r.effective_sb_window(10), (4, 6));
+        r.sb_window_limit = 3;
+        assert_eq!(r.effective_sb_window(10), (4, 3));
+
+        // 2. build_rows_block_text_and_spans trims plain trailing spaces while preserving BCE bg
+        let mut bce_space = Cell::new(' ');
+        bce_space.bg = Color::Rgb(10, 20, 30);
+        let row = vec![Cell::new('X'), bce_space, Cell::new(' '), Cell::new(' ')];
+        let (text, spans) = BatchRenderer::build_rows_block_text_and_spans(&[row], 4, false);
+        assert_eq!(text, "X ");
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].0, spans[0].1), (1, 2));
+
+        // 3. BOLD + DIM attenuates explicit foreground hex while preserving :weight bold
+        let bold_dim = BatchRenderer::build_face_string_with_underline(
+            &Color::Rgb(150, 90, 60),
+            &Color::Default,
+            &(CellAttrs::BOLD | CellAttrs::DIM),
+            &UnderlineStyle::Single,
+            &Some(Color::Default),
+        );
+        assert!(bold_dim.contains(":weight bold"));
+        assert!(bold_dim.contains(":foreground \"#643C28\"") || bold_dim.contains(":foreground \"#643c28\""));
+        assert!(bold_dim.contains(":underline t"));
+    }
+
+    #[cfg(feature = "backend-alacritty")]
+    #[test]
+    fn test_v0133_alacritty_get_damage_nondestructive_and_bce_eol() {
+        use crate::backend::alacritty::AlacrittyBackend;
+        let mut backend = AlacrittyBackend::new(5, 10).unwrap();
+        backend.process_input(b"\x1b[?2026hHello\x1b[?2026l").unwrap();
+        let d1 = backend.get_damage();
+        let d2 = backend.get_damage();
+        assert!(d1.is_full_redraw, "first get_damage after sync end must be full redraw");
+        assert!(d2.is_full_redraw, "repeated get_damage before clear_damage must not drop full redraw");
+        backend.clear_damage();
+        let d3 = backend.get_damage();
+        assert!(!d3.is_full_redraw, "clear_damage must reset sync_flushed_pending");
+
+        // BCE background space at col 5 must not be reported as EOL
+        backend.process_input(b"\x1b[2J\x1b[H\x1b[41m      \x1b[0m").unwrap();
+        assert!(!backend.is_screen_eol(0, 3), "BCE-styled space cell must not be EOL");
+    }
+
+    #[cfg(feature = "backend-wezterm")]
+    #[test]
+    fn test_v0133_wezterm_scroll_marks_full_damage_and_invalidated() {
+        use crate::backend::wezterm::WeztermBackend;
+        let mut backend = WeztermBackend::new(4, 20).unwrap();
+        backend.process_input(b"L1\r\nL2\r\nL3\r\nL4").unwrap();
+        backend.clear_damage();
+        // Scroll by 1 line so L1 enters scrollback
+        backend.process_input(b"\r\nL5").unwrap();
+        let dmg = backend.get_damage();
+        assert!(dmg.is_full_redraw, "WezTerm scrollback growth must mark full redraw damage");
+        assert!(backend.is_invalidated(), "WezTerm scrollback growth must mark backend invalidated");
     }
 }

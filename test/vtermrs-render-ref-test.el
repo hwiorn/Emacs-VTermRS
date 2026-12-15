@@ -8233,5 +8233,120 @@ with foreground color and curly underline style preserved."
   (let ((process-environment (cons "VTERMRS_SOCKET=/tmp/custom-vtermrs.sock" process-environment)))
     (should (equal (vtermrs--session-socket-path) "/tmp/custom-vtermrs.sock"))))
 
+;;; 367. v0.1.33 Rendering Audit Regression Suite (images, server mode, palette, timer, Jamo)
+(ert-deftest vtermrs-ref-v0133-rendering-audit-regressions ()
+  ;; 1. Inline image overlay does not mutate buffer text/lines and survives scoped 'vtermrs removal
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (insert "line1\nline2\nline3")
+      (goto-char (point-min))
+      (let* ((fake-img '(image :type png :data ""))
+             (ov (vtermrs--place-image-overlay fake-img "[img]" "/tmp/fake.png" 7)))
+        (should (overlayp ov))
+        (should (equal (buffer-string) "line1\nline2\nline3"))
+        (should (eq (overlay-get ov 'vtermrs-image) t))
+        (should (equal (overlay-get ov 'vtermrs-image-file) "/tmp/fake.png"))
+        (should (= (overlay-get ov 'vtermrs-kitty-id) 7))
+        ;; Scoped 'vtermrs overlay removal must preserve 'vtermrs-image overlay
+        (remove-overlays (point-min) (point-max) 'vtermrs t)
+        (should (overlay-buffer ov)))))
+
+  ;; 2. Server-mode: NFD Hangul Jamo preserved, bold+dim attenuates fg, height growth pads lines,
+  ;;    cursor move does not insert trailing spaces (no FORCE=t)
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (setq-local vtermrs--server-mode t)
+      ;; NFD Hangul Jamo (U+1100 U+1161) with width=0 must not be dropped
+      (let ((rendered (vtermrs--server-render-row
+                       `[((c . ,(string #x1100)) (w . 0))
+                         ((c . ,(string #x1161)) (w . 0))
+                         ((c . "A") (w . 1))])))
+        (should (= (length rendered) 3))
+        (should (= (aref rendered 0) #x1100))
+        (should (= (aref rendered 1) #x1161))
+        (should (= (aref rendered 2) ?A)))
+      ;; bold + dim preserves :weight bold and attenuates explicit foreground hex
+      (let ((face (vtermrs--server-cell-to-face
+                   '((f . ((t . "R") (r . 150) (g . 90) (b . 60))) (a . ((B . t) (D . t)))))))
+        (should (eq (plist-get face :weight) 'bold))
+        (should (equal (downcase (plist-get face :foreground)) "#643c28")))
+      ;; Height growth in diff frame pads buffer lines from 2 to 4
+      (vtermrs--server-render-frame
+       '((rows . [((i . 0) (c . [((c . "hi") (w . 1))]))])
+         (num_rows . 2) (num_cols . 10)
+         (cursor . ((row . 0) (col . 2) (visible . t))))
+       nil)
+      ;; Grow from 2 rows to 4 rows via diff frame
+      (vtermrs--server-render-frame
+       '((rows . [((i . 3) (c . [((c . "Z") (w . 1))]))])
+         (num_rows . 4) (num_cols . 10)
+         (cursor . ((row . 3) (col . 1) (visible . t))))
+       nil)
+      (should (= (count-lines (point-min) (point-max)) 4))))
+
+  ;; 3. vtermrs--do-render cancels active timer and defers image events until after redraw
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (order nil)
+          (cancelled nil))
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 6 20 50 nil nil nil nil nil)))
+        (setq vtermrs--term term
+              vtermrs--render-pending t
+              vtermrs--render-timer (run-at-time 60 nil #'ignore))
+        (unwind-protect
+            (cl-letf (((symbol-function 'vtermrs--poll-events)
+                       (lambda (_t)
+                         '((title-changed "T")
+                           (sixel-image 1 1 ""))))
+                      ((symbol-function 'vtermrs--handle-title-changed)
+                       (lambda (_title) (push 'title order)))
+                      ((symbol-function 'vtermrs--redraw)
+                       (lambda (_t) (push 'redraw order) nil))
+                      ((symbol-function 'vtermrs--handle-sixel-image)
+                       (lambda (_w _h _d) (push 'sixel order)))
+                      ((symbol-function 'cancel-timer)
+                       (lambda (tm) (setq cancelled tm))))
+              (let ((vtermrs-render-method 'normal))
+                (vtermrs--do-render))
+              (should cancelled)
+              (should-not vtermrs--render-timer)
+              (should (equal (nreverse order) '(title redraw sixel))))
+          (when (timerp vtermrs--render-timer)
+            (cancel-timer vtermrs--render-timer))
+          (setq vtermrs--term nil)))))
+
+  ;; 4. normal-mode color_to_value honors OSC 4 vtermrs--custom-palette overrides
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 5 20 50 nil nil nil nil nil))
+            (vtermrs-render-method 'normal))
+        (setq vtermrs--term term)
+        (let ((pal (make-vector 256 nil)))
+          (aset pal 1 "#123456")
+          (setq-local vtermrs--custom-palette pal))
+        (vtermrs--write-input term "\e[31mRED\e[0m")
+        (vtermrs--redraw term)
+        (goto-char (point-min))
+        (let ((face (get-text-property (point) 'face)))
+          (should (equal (downcase (or (plist-get face :foreground) "")) "#123456")))
+        (setq vtermrs--term nil))))
+
+  ;; 5. Server-mode resize clamps to 200x400 matching server binary
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (sent-size nil))
+      (vtermrs-mode)
+      (setq-local vtermrs--server-mode t)
+      (setq-local vtermrs--last-size nil)
+      (cl-letf (((symbol-function 'window-body-height) (lambda (&optional _w _p) 350))
+                ((symbol-function 'window-body-width) (lambda (&optional _w _p) 600))
+                ((symbol-function 'vtermrs--server-send-resize)
+                 (lambda (h w) (setq sent-size (cons h w)))))
+        (vtermrs--resize-to-window)
+        (should (equal sent-size '(200 . 400)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

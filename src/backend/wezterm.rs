@@ -417,6 +417,13 @@ mod imp {
                     }
                 }
 
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
+                self.is_invalidated = true;
+
                 if self.config.0.read().scrollback_size == 0 {
                     terminal.erase_scrollback();
                     self.prev_scrollback_len = 0;
@@ -432,6 +439,12 @@ mod imp {
             } else if actual_scrollback < self.prev_scrollback_len {
                 let delta = self.prev_scrollback_len - actual_scrollback;
                 self.prev_scrollback_len = actual_scrollback;
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
+                self.is_invalidated = true;
                 if from_resize {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.

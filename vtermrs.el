@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.32
+;; Version: 0.1.33
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.32"
+(defcustom vtermrs-version "0.1.33"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1283,7 +1283,7 @@ is provided (moving only windows that were following the bottom or when
 
 (defun vtermrs--do-render ()
   "Execute pending render."
-  (setq vtermrs--render-timer nil)
+  (vtermrs--cancel-render-timer)
   (when (and vtermrs--render-pending
              vtermrs--term
              (not (bound-and-true-p vtermrs-copy-mode))
@@ -1300,12 +1300,23 @@ is provided (moving only windows that were following the bottom or when
                                         (vtermrs--window-at-bottom-p selected-win)))
            (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
                                              (get-buffer-window-list (current-buffer) nil t)))
+           (deferred-image-events nil)
            (render-result nil))
-      ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
+      ;; Poll and handle intercepted events (clipboard, mouse mode, etc.).
+      ;; Defer inline image events until AFTER redraw so text redraws never
+      ;; wipe newly placed images and images anchor to the post-redraw cursor line.
       ;; Isolate hook errors so a failing user hook never aborts rendering.
       (condition-case err
-          (let ((events (vtermrs--poll-events vtermrs--term)))
-            (vtermrs--handle-events events))
+          (let ((events (vtermrs--poll-events vtermrs--term))
+                (pre-events nil))
+            (when (listp events)
+              (dolist (ev events)
+                (if (and (listp ev) (memq (car ev) '(inline-image kitty-image sixel-image)))
+                    (push ev deferred-image-events)
+                  (push ev pre-events)))
+              (setq deferred-image-events (nreverse deferred-image-events))
+              (when pre-events
+                (vtermrs--handle-events (nreverse pre-events)))))
         (error
          (message "vtermrs: Event handler error: %s" (error-message-string err))))
       ;; Render the terminal
@@ -1315,6 +1326,12 @@ is provided (moving only windows that were following the bottom or when
               ('row-diff (vtermrs--redraw-diff vtermrs--term))
               ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
               (_ (vtermrs--redraw vtermrs--term))))
+      ;; Place deferred inline images after redraw
+      (when deferred-image-events
+        (condition-case err
+            (vtermrs--handle-events deferred-image-events)
+          (error
+           (message "vtermrs: Image event handler error: %s" (error-message-string err)))))
       ;; Sync windows to live cursor point (preserving intentionally scrolled-up
       ;; selected viewports unless keyboard input requested scrolling to bottom).
       (unless (eq render-result 'sync-pending)
@@ -3213,6 +3230,16 @@ otherwise falls back to the standard xterm 256-color palette."
           (let ((gray (+ 8 (* (- index 232) 10))))
             (format "#%02x%02x%02x" gray gray gray)))))))
 
+(defun vtermrs--dim-hex-color (hex)
+  "Attenuate #RRGGBB HEX string to 2/3 brightness for combined bold+dim."
+  (when (and (stringp hex)
+             (= (length hex) 7)
+             (eq (aref hex 0) ?#))
+    (let ((r (string-to-number (substring hex 1 3) 16))
+          (g (string-to-number (substring hex 3 5) 16))
+          (b (string-to-number (substring hex 5 7) 16)))
+      (format "#%02x%02x%02x" (/ (* r 2) 3) (/ (* g 2) 3) (/ (* b 2) 3)))))
+
 (defun vtermrs--server-cell-to-face (cell)
   "Convert server CELL to Emacs face properties.
 Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
@@ -3221,15 +3248,24 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
            (bg (or (cdr (assoc 'b cell)) (cdr (assoc 'bg cell))))
            (raw-attrs (or (cdr (assoc 'a cell)) (cdr (assoc 'attrs cell))))
            (attrs (when (listp raw-attrs) raw-attrs))
+           (is-bold (eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t))
+           (is-dim (eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t))
            (face-props nil))
       (when-let* ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
-        (push fg-spec face-props))
+        (if (and is-bold is-dim)
+            (let ((dimmed (vtermrs--dim-hex-color (cadr fg-spec))))
+              (push (list :foreground (or dimmed (cadr fg-spec))) face-props))
+          (push fg-spec face-props)))
       (when-let* ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
         (push bg-spec face-props))
     (cond
-     ((eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
+     ((and is-bold is-dim)
+      (unless (cl-some (lambda (p) (eq (car p) :foreground)) face-props)
+        (push '(:foreground "#808080") face-props))
       (push '(:weight bold) face-props))
-     ((eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t)
+     (is-bold
+      (push '(:weight bold) face-props))
+     (is-dim
       (unless (cl-some (lambda (p) (eq (car p) :foreground)) face-props)
         (push '(:foreground "#808080") face-props))
       (push '(:weight light) face-props)))
@@ -3308,10 +3344,15 @@ continuation cells and normalizing empty cell strings to space."
     (dolist (cell cells-list)
       (when (listp cell)
         (let* ((raw-w (or (cdr (assoc 'w cell)) (cdr (assoc 'width cell)) 1))
-               (width (if (integerp raw-w) raw-w 1)))
-          (unless (= width 0)
-            (let* ((raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
-                   (char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
+               (width (if (integerp raw-w) raw-w 1))
+               (raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
+               (first-ch (and (stringp raw-char) (> (length raw-char) 0) (aref raw-char 0)))
+               (is-jamo (and first-ch
+                             (or (<= #x1100 first-ch #x11FF)
+                                 (<= #xA960 first-ch #xA97F)
+                                 (<= #xD7B0 first-ch #xD7FF)))))
+          (unless (and (= width 0) (not is-jamo))
+            (let* ((char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
                              (replace-regexp-in-string "[\r\n\0]" " " raw-char)
                            " "))
                    (face (vtermrs--server-cell-to-face cell)))
@@ -3436,6 +3477,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                                 (not (cdr (assoc 'i first-row))))))))
             (progn
               (clrhash vtermrs--server-row-cache)
+              (remove-overlays (point-min) (point-max) 'vtermrs t)
               (erase-buffer)
               (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
@@ -3452,6 +3494,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                 (safe-cols (max 0 (min 1000 (if (integerp num-cols) num-cols 80)))))
             (cond
              ((= (hash-table-count vtermrs--server-row-cache) 0)
+              (remove-overlays (point-min) (point-max) 'vtermrs t)
               (erase-buffer)
               (dotimes (i total-rows)
                 (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
@@ -3481,6 +3524,14 @@ for replay on exit while still applying non-buffer-mutating metadata."
                     (when (< trim-start (point-max))
                       (remove-overlays trim-start (point-max) 'vtermrs t)
                       (delete-region trim-start (point-max)))))))
+            ;; Ensure buffer has at least total-rows lines when terminal height grows
+            (when (> total-rows 0)
+              (save-excursion
+                (goto-char (point-min))
+                (let ((rem (forward-line (1- total-rows))))
+                  (when (> rem 0)
+                    (goto-char (point-max))
+                    (insert (make-string rem ?\n))))))
             (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
               (dolist (row-data rows-list)
                 (when (listp row-data)
@@ -3497,6 +3548,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                             (insert (make-string rem ?\n))))
                         (let ((line-start (point))
                               (line-end (line-end-position)))
+                          (remove-overlays line-start line-end 'vtermrs t)
                           (delete-region line-start line-end)
                           (insert rendered))))))))))
           (cond
@@ -4358,11 +4410,14 @@ This bypasses server detection and always uses the Rust module directly."
   "Resize terminal to WINDOW (default selected window) if dimensions changed."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
     (let* ((win (or window (selected-window)))
-           (height (min 500 (max (window-body-height win) 1)))
-           (width (min 1000 (max (window-body-width win) 2)))
+           (server-p (bound-and-true-p vtermrs--server-mode))
+           (max-h (if server-p 200 500))
+           (max-w (if server-p 400 1000))
+           (height (min max-h (max (window-body-height win) 1)))
+           (width (min max-w (max (window-body-width win) 2)))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
-        (if (bound-and-true-p vtermrs--server-mode)
+        (if server-p
             (progn
               (when vtermrs--term
                 (vtermrs--set-size vtermrs--term height width))
@@ -4700,6 +4755,24 @@ Clamps iterations to the actual stack depth so huge COUNT cannot freeze Emacs (R
     (when did-pop
       (setq vtermrs--custom-palette popped))))
 
+(defun vtermrs--place-image-overlay (image placeholder &optional file-path kitty-id)
+  "Display IMAGE as a non-destructive `vtermrs-image' overlay at line end.
+Does not insert raw text or newlines into the terminal buffer, so buffer line
+counts stay synchronized with the VT grid and scoped `vtermrs' text redraws
+do not wipe the image."
+  (let* ((anchor (save-excursion
+                   (end-of-line)
+                   (point)))
+         (ov (make-overlay anchor anchor nil t nil))
+         (str (concat "\n" (propertize (or placeholder "[image]") 'display image))))
+    (overlay-put ov 'vtermrs-image t)
+    (overlay-put ov 'after-string str)
+    (when file-path
+      (overlay-put ov 'vtermrs-image-file file-path))
+    (when kitty-id
+      (overlay-put ov 'vtermrs-kitty-id kitty-id))
+    ov))
+
 (defun vtermrs--handle-sixel-image (width height ppm-b64)
   "Render decoded Sixel P6 PPM image in GUI Emacs when inline images are enabled."
   (when (and vtermrs-enable-inline-images
@@ -4714,7 +4787,7 @@ Clamps iterations to the actual stack depth so huge COUNT cannot freeze Emacs (R
           (when img
             (let ((inhibit-read-only t)
                   (inhibit-modification-hooks t))
-              (insert-image img "[sixel]"))))
+              (vtermrs--place-image-overlay img "[sixel]"))))
       (error
        (message "vtermrs: Failed to render Sixel image: %s"
                 (error-message-string err))))))
@@ -5371,12 +5444,7 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
               (setq displayed t)
               (let ((inhibit-read-only t)
                     (inhibit-modification-hooks t))
-                (goto-char (point-max))
-                (insert-image image (or name "[image]"))
-                (insert "\n")
-                (when file-path
-                  (put-text-property (1- (point)) (point)
-                                     'vtermrs-image-file file-path)))))
+                (vtermrs--place-image-overlay image (or name "[image]") file-path))))
         (error (message "vtermrs: Failed to display image: %s" (error-message-string err))))
       (when (and is-temp (not displayed))
         (vtermrs--delete-owned-temp-image file-path t)))))
@@ -5540,12 +5608,8 @@ Returns non-nil if the image was displayed successfully."
                  (file-path (vtermrs--kitty-store-entry table key (cons 'file file-path))))))
             (let ((inhibit-read-only t)
                   (inhibit-modification-hooks t))
-              (goto-char (point-max))
-              (insert-image image (format "[kitty:%d]" (or id 0)))
-              (insert "\n")
-              (when file-path
-                (put-text-property (1- (point)) (point)
-                                   'vtermrs-image-file file-path)))
+              (vtermrs--place-image-overlay
+               image (format "[kitty:%d]" (or id 0)) file-path (or id 0)))
             t))
       (error
        (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))

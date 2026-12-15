@@ -260,6 +260,7 @@ unsafe extern "C" fn movecursor_callback(
         row: pos.row.max(0) as u16,
         col: pos.col.max(0) as u16,
     };
+    guard.is_invalidated = true;
     1
 }
 
@@ -279,6 +280,7 @@ unsafe extern "C" fn settermprop_callback(
             let mut guard = ctx.state.write();
             guard.alt_screen = is_alt;
             guard.is_invalidated = true;
+            guard.damage.is_full_redraw = true;
             Some(TermEvent::AltScreenChanged(is_alt))
         }
         VTermProp::Title => {

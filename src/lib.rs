@@ -1565,88 +1565,23 @@ fn get_scrollback_slice<'a>(
     let face_builder = BatchRenderer::new();
 
     for line in slice.iter() {
-        let mut spans_vec: Vec<Value> = Vec::new();
-        let mut text = String::with_capacity(line.cells.len());
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut last_ul_style = crate::backend::UnderlineStyle::None;
-        let mut last_ul_color: Option<Color> = None;
-        let mut first_cell = true;
-        let mut char_pos: usize = 0;
-
-        for cell in &line.cells {
-            if cell.width == 0 {
-                continue;
+        let cols = line.cells.len().min(u16::MAX as usize) as u16;
+        let (text, raw_spans) = BatchRenderer::build_rows_block_text_and_spans(
+            std::slice::from_ref(&line.cells),
+            cols,
+            false,
+        );
+        let mut spans_vec: Vec<Value> = Vec::with_capacity(raw_spans.len());
+        for (s, e, fg, bg, attrs, ul_style, ul_color) in raw_spans {
+            let face = face_builder.build_face_with_underline(
+                env, &fg, &bg, &attrs, &ul_style, &ul_color,
+            )?;
+            if face.is_not_nil() && e > s {
+                spans_vec.push(env.call(
+                    "vector",
+                    [(s as i64).into_lisp(env)?, (e as i64).into_lisp(env)?, face],
+                )?);
             }
-            if !first_cell
-                && (cell.fg != last_fg
-                    || cell.bg != last_bg
-                    || cell.attrs != last_attrs
-                    || cell.underline_style != last_ul_style
-                    || cell.underline_color != last_ul_color)
-            {
-                let face = face_builder.build_face_with_underline(
-                    env,
-                    &last_fg,
-                    &last_bg,
-                    &last_attrs,
-                    &last_ul_style,
-                    &last_ul_color,
-                )?;
-                if face.is_not_nil() && char_pos > span_start {
-                    spans_vec.push(env.call(
-                        "vector",
-                        [
-                            (span_start as i64).into_lisp(env)?,
-                            (char_pos as i64).into_lisp(env)?,
-                            face,
-                        ],
-                    )?);
-                }
-                span_start = char_pos;
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            last_ul_style = cell.underline_style;
-            last_ul_color = cell.underline_color.clone();
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                text.push(' ');
-                char_pos += 1;
-            } else {
-                for i in 0..cell.char_count as usize {
-                    let ch = match cell.chars[i] {
-                        '\0' | '\r' | '\n' => ' ',
-                        c => c,
-                    };
-                    text.push(ch);
-                    char_pos += 1;
-                }
-            }
-        }
-
-        let face = face_builder.build_face_with_underline(
-            env,
-            &last_fg,
-            &last_bg,
-            &last_attrs,
-            &last_ul_style,
-            &last_ul_color,
-        )?;
-        if face.is_not_nil() && char_pos > span_start {
-            spans_vec.push(env.call(
-                "vector",
-                [
-                    (span_start as i64).into_lisp(env)?,
-                    (char_pos as i64).into_lisp(env)?,
-                    face,
-                ],
-            )?);
         }
 
         let spans_val = env.call("vector", &spans_vec)?;

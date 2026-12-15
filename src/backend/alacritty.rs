@@ -753,7 +753,9 @@ mod imp {
             let grid_row = &grid[Line(row as i32)];
             for c in (col as usize)..(self.cols as usize) {
                 let cell = &grid_row[Column(c)];
-                if cell.c != ' ' && cell.c != '\0' {
+                if (cell.c != ' ' && cell.c != '\0')
+                    || cell.bg != AnsiColor::Named(NamedColor::Background)
+                {
                     return false;
                 }
             }
@@ -775,10 +777,12 @@ mod imp {
         fn get_damage(&self) -> DamageRegion {
             // Also check DEC 2026 sync expiry on redraw poll even when no further
             // PTY input arrives so an unclosed ?2026h never freezes the final screen.
+            // Use non-destructive load here; `clear_damage` resets `sync_flushed_pending`
+            // so multiple server clients (JSON + Binary) all observe the full-redraw damage.
             if self.flush_expired_sync()
                 || self
                     .sync_flushed_pending
-                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    .load(std::sync::atomic::Ordering::Acquire)
             {
                 return DamageRegion {
                     start_row: 0,
@@ -796,6 +800,8 @@ mod imp {
         fn clear_damage(&mut self) {
             self.damage = DamageRegion::default();
             self.is_invalidated = false;
+            self.sync_flushed_pending
+                .store(false, std::sync::atomic::Ordering::Release);
         }
 
         fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
