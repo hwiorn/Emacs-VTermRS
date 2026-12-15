@@ -18,10 +18,15 @@ if [ ! -f "$PROJECT_ROOT/target/release/$MODULE_FILE" ] && [ ! -f "$PROJECT_ROOT
 	exit 1
 fi
 
+RUST_BENCH_OUT="$(mktemp)"
+RAN_RUST_BENCH=0
+trap 'rm -f "$RUST_BENCH_OUT"' EXIT
+
 echo "=== Rust-Level Backend Benchmarks ==="
 echo ""
 if [ -f "$PROJECT_ROOT/target/release/backend_bench" ]; then
-	"$PROJECT_ROOT/target/release/backend_bench" | tee /tmp/rust_bench_output.txt
+	"$PROJECT_ROOT/target/release/backend_bench" | tee "$RUST_BENCH_OUT"
+	RAN_RUST_BENCH=1
 else
 	echo "[WARN] backend_bench not found. Skipping Rust benchmarks."
 	echo "       Run: cargo build --release --bin backend_bench --features 'backend-libvterm,backend-wezterm,backend-ghostty'"
@@ -36,27 +41,27 @@ emacs -Q --batch \
 	-L "$PROJECT_ROOT/test" \
 	-l test/vterm-bench-compare.el
 
-if [ -f /tmp/rust_bench_output.txt ]; then
+if [ "$RAN_RUST_BENCH" -eq 1 ] && [ -s "$RUST_BENCH_OUT" ]; then
 	echo ""
 	echo "# Rust-Level Backend Comparison"
 	echo ""
 
-	# Extract values using grep and sed (portable)
-	lib_process=$(grep "libvterm: process_input" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
-	gh_process=$(grep "ghostty: process_input" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
-	wez_process=$(grep "wezterm: process_input" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
+	# Extract values using grep and sed (portable); match libvterm(C), libvtermrs(Rust), or libvterm
+	lib_process=$(grep -E "libvterm(\(C\)|rs\(Rust\))?: process_input" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
+	gh_process=$(grep "ghostty: process_input" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
+	wez_process=$(grep "wezterm: process_input" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
 
-	lib_getcell=$(grep "libvterm: get_cell" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) cells.*/\1/' || echo "0")
-	gh_getcell=$(grep "ghostty: get_cell" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) cells.*/\1/' || echo "0")
-	wez_getcell=$(grep "wezterm: get_cell" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) cells.*/\1/' || echo "0")
+	lib_getcell=$(grep -E "libvterm(\(C\)|rs\(Rust\))?: get_cell" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) cells.*/\1/' || echo "0")
+	gh_getcell=$(grep "ghostty: get_cell" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) cells.*/\1/' || echo "0")
+	wez_getcell=$(grep "wezterm: get_cell" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) cells.*/\1/' || echo "0")
 
-	lib_large=$(grep "libvterm: large_output" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) MB.*/\1/' || echo "0")
-	gh_large=$(grep "ghostty: large_output" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) MB.*/\1/' || echo "0")
-	wez_large=$(grep "wezterm: large_output" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) MB.*/\1/' || echo "0")
+	lib_large=$(grep -E "libvterm(\(C\)|rs\(Rust\))?: large_output" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) MB.*/\1/' || echo "0")
+	gh_large=$(grep "ghostty: large_output" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) MB.*/\1/' || echo "0")
+	wez_large=$(grep "wezterm: large_output" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) MB.*/\1/' || echo "0")
 
-	lib_resize=$(grep "libvterm: resize" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
-	gh_resize=$(grep "ghostty: resize" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
-	wez_resize=$(grep "wezterm: resize" /tmp/rust_bench_output.txt | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
+	lib_resize=$(grep -E "libvterm(\(C\)|rs\(Rust\))?: resize" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
+	gh_resize=$(grep "ghostty: resize" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
+	wez_resize=$(grep "wezterm: resize" "$RUST_BENCH_OUT" | head -n 1 | sed 's/.*(\([0-9.]*\) ops.*/\1/' || echo "0")
 
 	echo "| Metric | libvterm | ghostty | wezterm | Best |"
 	echo "| :--- | ---: | ---: | ---: | :---: |"

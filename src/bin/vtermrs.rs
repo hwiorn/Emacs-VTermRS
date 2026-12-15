@@ -260,6 +260,9 @@ enum ClientMessage {
     Resync {
         session_id: String,
     },
+    ClearScrollback {
+        session_id: String,
+    },
     List,
     Kill {
         session_id: String,
@@ -1326,7 +1329,7 @@ impl Session {
     fn process_pty_output(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         const MAX_PENDING_EVENTS: usize = 2048;
 
-        let filtered = self.interceptor.lock().process(data);
+        let mut filtered = self.interceptor.lock().process(data);
 
         let mut replies = Vec::new();
         if !filtered.is_empty() {
@@ -1361,6 +1364,11 @@ impl Session {
                     }
                     TermEvent::KittyKeyboardQuery(bits) => {
                         replies.extend_from_slice(format!("\x1b[?{}u", bits).as_bytes());
+                    }
+                    TermEvent::KittyKeyboardPush(flags) | TermEvent::KittyKeyboardPop(flags) => {
+                        // Forward negotiated Kitty keyboard mode changes to Raw CLI clients
+                        // (after VT backend already processed `filtered`, keeping queries stripped).
+                        filtered.extend_from_slice(format!("\x1b[={}u", flags.to_bits()).as_bytes());
                     }
                     TermEvent::WindowSizeQuery => {
                         let (rows, cols) = self
@@ -3767,6 +3775,40 @@ impl Server {
                         }
                     }
                     remove_failed_clients(&self.sessions, &lookup_id, &clients, &failed_indices);
+                    Ok(ServerMessage::Ok)
+                } else {
+                    Ok(ServerMessage::Error {
+                        code: "SESSION_NOT_FOUND".to_string(),
+                        message: format!("Session {} does not exist", session_id),
+                    })
+                }
+            }
+            ClientMessage::ClearScrollback { session_id } => {
+                let lookup_id = self
+                    .find_session_id(&session_id)
+                    .unwrap_or_else(|| session_id.clone());
+                let pub_lock_opt = {
+                    let sessions = self.sessions.read();
+                    sessions
+                        .get(&lookup_id)
+                        .map(|s| Arc::clone(&s.frame_publish_lock))
+                };
+                let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
+                let cleared = {
+                    let sessions = self.sessions.read();
+                    if let Some(session) = sessions.get(&lookup_id) {
+                        if let Some(ref backend) = session.backend {
+                            backend.write().clear_scrollback();
+                        }
+                        session.raw_replay_buf.lock().clear();
+                        session.row_hashes.clear_all();
+                        session.binary_row_hashes.clear_all();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cleared {
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {

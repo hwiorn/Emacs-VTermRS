@@ -531,6 +531,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event "vtermrs-module")
+(declare-function vtermrs--encode-mouse-event-px "vtermrs-module")
 (declare-function vtermrs--get-mouse-mode "vtermrs-module")
 (declare-function vtermrs--set-mouse-mode "vtermrs-module")
 (declare-function vtermrs--encode-clipboard-response "vtermrs-module")
@@ -1794,9 +1795,21 @@ These keys will not be sent to the terminal."
   (vtermrs-send-key " "))
 
 (defun vtermrs-clear-scrollback ()
-  "Clear scrollback buffer."
+  "Clear scrollback buffer in both Direct and Server modes."
   (interactive)
-  (vtermrs-send-key "<clear_scrollback>"))
+  (if (bound-and-true-p vtermrs--server-mode)
+      (when (and vtermrs--server-session-id
+                 vtermrs--server-process
+                 (process-live-p vtermrs--server-process))
+        (process-send-string
+         vtermrs--server-process
+         (concat (json-encode `((type . "ClearScrollback")
+                                (session_id . ,vtermrs--server-session-id)))
+                 "\n"))
+        (let ((inhibit-read-only t)
+              (inhibit-modification-hooks t))
+          (setq vtermrs--server-row-cache nil)))
+    (vtermrs-send-key "<clear_scrollback>")))
 
 (defun vtermrs-clear (&optional arg)
   "Clear the terminal screen.
@@ -5488,17 +5501,24 @@ encoding flags like sgr/utf8 alone."
   (memq button '(wheel-up wheel-down wheel-left wheel-right
                           mouse-4 mouse-5 mouse-6 mouse-7)))
 
-(defun vtermrs--send-mouse-raw (button-num event-type row col shift meta ctrl)
-  "Encode and transmit a single mouse event to the active terminal process."
+(defun vtermrs--send-mouse-raw (button-num event-type row col shift meta ctrl &optional pixel-x pixel-y)
+  "Encode and transmit a single mouse event to the active terminal process.
+Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
   (cond
    ((and vtermrs--term vtermrs--process
          (or (not (processp vtermrs--process))
              (process-live-p vtermrs--process))
          (vtermrs-mouse-enabled-p))
-    (let ((encoded (vtermrs--encode-mouse-event
-                    vtermrs--term
-                    button-num event-type row col
-                    shift meta ctrl)))
+    (let ((encoded (if (and (fboundp 'vtermrs--encode-mouse-event-px)
+                            (integerp pixel-x) (integerp pixel-y))
+                       (vtermrs--encode-mouse-event-px
+                        vtermrs--term
+                        button-num event-type row col
+                        shift meta ctrl pixel-x pixel-y)
+                     (vtermrs--encode-mouse-event
+                      vtermrs--term
+                      button-num event-type row col
+                      shift meta ctrl))))
       (when (and encoded (> (length encoded) 0))
         (process-send-string vtermrs--process encoded))))
    ((and vtermrs--server-mode vtermrs--server-process
@@ -5536,8 +5556,12 @@ encoding flags like sgr/utf8 alone."
        (vtermrs--server-mouse-pixel
         (let* ((cw (max 1 (or (frame-char-width) 8)))
                (ch (max 1 (or (frame-char-height) 16)))
-               (px (max 1 (+ (* (max 0 col) cw) (/ cw 2))))
-               (py (max 1 (+ (* (max 0 row) ch) (/ ch 2))))
+               (px (if (and (integerp pixel-x) (>= pixel-x 0))
+                       (1+ pixel-x)
+                     (max 1 (+ (* (max 0 col) cw) (/ cw 2)))))
+               (py (if (and (integerp pixel-y) (>= pixel-y 0))
+                       (1+ pixel-y)
+                     (max 1 (+ (* (max 0 row) ch) (/ ch 2)))))
                (suffix (if (= event-type 1) "m" "M")))
           (vtermrs--server-send-input (format "\e[<%d;%d;%d%s" cb px py suffix))))
        (vtermrs--server-mouse-sgr
@@ -5584,7 +5608,10 @@ encoding flags like sgr/utf8 alone."
            (area (and (consp pos) (posn-area pos)))
            (col-row (and (consp pos) (posn-col-row pos)))
            (col (and (consp col-row) (car col-row)))
-           (row (and (consp col-row) (cdr col-row))))
+           (row (and (consp col-row) (cdr col-row)))
+           (xy (and (consp pos) (posn-x-y pos)))
+           (px (and (consp xy) (integerp (car xy)) (car xy)))
+           (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
       (when (and (window-live-p win) (null area)
                  (integerp col) (integerp row))
         (with-current-buffer (window-buffer win)
@@ -5596,7 +5623,8 @@ encoding flags like sgr/utf8 alone."
               (vtermrs--send-mouse-raw 0 3 row col
                                        (if (memq 'shift mods) t nil)
                                        (if (memq 'meta mods) t nil)
-                                       (if (memq 'control mods) t nil)))))))))
+                                       (if (memq 'control mods) t nil)
+                                       px py))))))))
 
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."
@@ -5611,7 +5639,10 @@ encoding flags like sgr/utf8 alone."
          (area (posn-area pos))
          (col-row (posn-col-row pos))
          (col (and (consp col-row) (car col-row)))
-         (row (and (consp col-row) (cdr col-row))))
+         (row (and (consp col-row) (cdr col-row)))
+         (xy (posn-x-y pos))
+         (px (and (consp xy) (integerp (car xy)) (car xy)))
+         (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
     (when (and (null area) (integerp col) (integerp row))
       (with-current-buffer (if (window-live-p window)
                                (window-buffer window)
@@ -5623,18 +5654,18 @@ encoding flags like sgr/utf8 alone."
                (ctrl (if (memq 'control modifiers) t nil)))
           (cond
            ((vtermrs--mouse-wheel-p button)
-            (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl))
+            (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl px py))
            (is-drag
             ;; Emacs fires drag-mouse-* on button release at event-end:
             ;; send Drag (if 1002/1003 active) followed by Release so TUI
             ;; buttons never stay stuck pressed.
             (when (vtermrs--mouse-motion-enabled-p)
-              (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))
-            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl))
+              (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))
+            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py))
            ((memq 'down modifiers)
-            (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl))
+            (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl px py))
            (t
-            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl)))))))))
+            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)))))))))
 
 (defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl)
   "Stream live Drag (1002/1003) events via `track-mouse' until button release."

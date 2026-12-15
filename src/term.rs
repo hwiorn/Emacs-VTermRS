@@ -493,6 +493,14 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         self.interceptor.lock().encode_mouse_event(event)
     }
 
+    pub fn encode_mouse_event_px(
+        &self,
+        event: &crate::osc_interceptor::MouseEvent,
+        pixel_xy: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        self.interceptor.lock().encode_mouse_event_px(event, pixel_xy)
+    }
+
     pub fn set_mouse_mode(&self, mode: u16, enabled: bool) {
         self.interceptor.lock().set_mouse_mode(mode, enabled);
     }

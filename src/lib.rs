@@ -3337,6 +3337,103 @@ fn encode_mouse_event<'a>(
 }
 
 #[defun]
+fn encode_mouse_event_px<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    button: i64,
+    event_type: i64,
+    row: i64,
+    col: i64,
+    shift: Value<'a>,
+    meta: Value<'a>,
+    ctrl: Value<'a>,
+    pixel_x: i64,
+    pixel_y: i64,
+) -> Result<Value<'a>> {
+    use crate::osc_interceptor::{MouseButton, MouseEvent, MouseEventType};
+
+    let handle_enum = verify_term_handle(term_handle)?;
+
+    let button = match button {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        4 => MouseButton::WheelUp,
+        5 => MouseButton::WheelDown,
+        6 => MouseButton::WheelLeft,
+        7 => MouseButton::WheelRight,
+        _ => MouseButton::Left,
+    };
+
+    let event_type = match event_type {
+        0 => MouseEventType::Press,
+        1 => MouseEventType::Release,
+        2 => MouseEventType::Drag,
+        3 => MouseEventType::Move,
+        _ => MouseEventType::Press,
+    };
+
+    let event = MouseEvent {
+        button,
+        event_type,
+        row: row.clamp(0, u16::MAX as i64) as u16,
+        col: col.clamp(0, u16::MAX as i64) as u16,
+        shift: shift.is_not_nil(),
+        meta: meta.is_not_nil(),
+        ctrl: ctrl.is_not_nil(),
+    };
+
+    let px = if pixel_x >= 0 && pixel_y >= 0 {
+        Some((
+            (pixel_x + 1).clamp(1, u32::MAX as i64) as u32,
+            (pixel_y + 1).clamp(1, u32::MAX as i64) as u32,
+        ))
+    } else {
+        None
+    };
+
+    let encoded = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event_px(&event, px)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event_px(&event, px)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event_px(&event, px)
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event_px(&event, px)
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event_px(&event, px)
+        }
+    };
+
+    if encoded.is_empty() {
+        return env.intern("nil");
+    }
+
+    if encoded.iter().any(|&b| b >= 0x80) {
+        let args: Result<Vec<Value<'a>>> = encoded.iter().map(|&b| (b as i64).into_lisp(env)).collect();
+        return env.call("unibyte-string", &args?);
+    }
+
+    String::from_utf8_lossy(&encoded)
+        .into_owned()
+        .into_lisp(env)
+}
+
+#[defun]
 fn get_kitty_keyboard_flags<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let handle_enum = verify_term_handle(term_handle)?;
     let flags = match handle_enum {

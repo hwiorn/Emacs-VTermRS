@@ -1239,7 +1239,11 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
     (vtermrs-detached-kill-session session))
   (let ((log-file (vtermrs-detached-session-log-file session)))
     (when (and log-file (file-exists-p log-file))
-      (ignore-errors (delete-file log-file))))
+      (condition-case err
+          (delete-file log-file)
+        (error
+         (user-error "vtermrs-detached: Failed to delete log file %s (%s); session preserved"
+                     log-file (error-message-string err))))))
   (let ((sid (vtermrs-detached-session-id session)))
     (puthash sid t vtermrs-detached--deleted-ids)
     (remhash sid vtermrs-detached--dirty-ids)
@@ -1261,21 +1265,36 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
                (unless (vtermrs-detached-session-active-p s)
                  (push s to-delete)))
              vtermrs-detached--sessions)
-    (dolist (s to-delete)
-      (let ((log-file (vtermrs-detached-session-log-file s))
-            (sid (vtermrs-detached-session-id s)))
-        (when (and log-file (file-exists-p log-file))
-          (ignore-errors (delete-file log-file)))
-        (puthash sid t vtermrs-detached--deleted-ids)
-        (remhash sid vtermrs-detached--dirty-ids)
-        (remhash sid vtermrs-detached--annotation-dirty-ids)
-        (remhash sid vtermrs-detached--loaded-ids)
-        (remhash sid vtermrs-detached--sessions)))
-    (vtermrs-detached--save-db)
-    (when vtermrs-detached-list-auto-refresh
-      (vtermrs-detached--refresh-list-buffer))
-    (message "vtermrs-detached: Deleted %d inactive session(s)" (length to-delete))
-    (length to-delete)))
+    (let ((deleted 0)
+          (failed 0))
+      (dolist (s to-delete)
+        (let ((log-file (vtermrs-detached-session-log-file s))
+              (sid (vtermrs-detached-session-id s))
+              (log-ok t))
+          (when (and log-file (file-exists-p log-file))
+            (condition-case err
+                (delete-file log-file)
+              (error
+               (setq log-ok nil
+                     failed (1+ failed))
+               (message "vtermrs-detached: Failed to delete log %s (%s); preserving session %s"
+                        log-file (error-message-string err) sid))))
+          (when log-ok
+            (setq deleted (1+ deleted))
+            (puthash sid t vtermrs-detached--deleted-ids)
+            (remhash sid vtermrs-detached--dirty-ids)
+            (remhash sid vtermrs-detached--annotation-dirty-ids)
+            (remhash sid vtermrs-detached--loaded-ids)
+            (remhash sid vtermrs-detached--sessions))))
+      (when (> deleted 0)
+        (vtermrs-detached--save-db))
+      (when vtermrs-detached-list-auto-refresh
+        (vtermrs-detached--refresh-list-buffer))
+      (if (> failed 0)
+          (message "vtermrs-detached: Deleted %d inactive session(s); %d preserved due to log deletion errors"
+                   deleted failed)
+        (message "vtermrs-detached: Deleted %d inactive session(s)" deleted))
+      deleted)))
 
 ;;;###autoload
 (defun vtermrs-detached-copy-output (session)

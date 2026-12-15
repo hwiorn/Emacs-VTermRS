@@ -1125,7 +1125,7 @@ impl OscInterceptor {
                 false
             }
             // CSI 3 J - Erase saved scrollback lines (xterm / `clear` command)
-            (b'J', false, false, false, false) if self.csi_params.contains(&3) => {
+            (b'J', false, false, false, false) if self.csi_params.first() == Some(&3) => {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ScrollbackClear);
                 }
@@ -3019,7 +3019,7 @@ impl OscInterceptor {
             return self.handle_iterm2_badge(rest);
         }
 
-        if payload.starts_with("ClearScrollback") {
+        if payload == "ClearScrollback" {
             self.clear_scrollback_seen = true;
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::ScrollbackClear);
@@ -4133,6 +4133,10 @@ impl OscInterceptor {
     }
 
     pub fn encode_mouse_event(&self, event: &MouseEvent) -> Vec<u8> {
+        self.encode_mouse_event_px(event, None)
+    }
+
+    pub fn encode_mouse_event_px(&self, event: &MouseEvent, pixel_xy: Option<(u32, u32)>) -> Vec<u8> {
         if !self.mouse_mode.is_enabled() {
             return Vec::new();
         }
@@ -4201,17 +4205,23 @@ impl OscInterceptor {
         let row = event.row.saturating_add(1);
 
         if self.mouse_mode.pixel {
-            // DEC 1016 (SGR-Pixels): report 1-based pixel coordinates using nominal cell metrics.
+            // DEC 1016 (SGR-Pixels): prefer real host pixel coordinates when provided,
+            // falling back to nominal 8x16 cell metrics when unavailable.
             const DEFAULT_CELL_PX_W: u32 = 8;
             const DEFAULT_CELL_PX_H: u32 = 16;
-            let px_x = (event.col as u32)
-                .saturating_mul(DEFAULT_CELL_PX_W)
-                .saturating_add(DEFAULT_CELL_PX_W / 2)
-                .max(1);
-            let px_y = (event.row as u32)
-                .saturating_mul(DEFAULT_CELL_PX_H)
-                .saturating_add(DEFAULT_CELL_PX_H / 2)
-                .max(1);
+            let (px_x, px_y) = match pixel_xy {
+                Some((x, y)) => (x.max(1), y.max(1)),
+                None => (
+                    (event.col as u32)
+                        .saturating_mul(DEFAULT_CELL_PX_W)
+                        .saturating_add(DEFAULT_CELL_PX_W / 2)
+                        .max(1),
+                    (event.row as u32)
+                        .saturating_mul(DEFAULT_CELL_PX_H)
+                        .saturating_add(DEFAULT_CELL_PX_H / 2)
+                        .max(1),
+                ),
+            };
             let suffix = match event.event_type {
                 MouseEventType::Release => 'm',
                 _ => 'M',
