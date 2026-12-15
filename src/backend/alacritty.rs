@@ -417,13 +417,29 @@ mod imp {
                 // BEFORE any subsequent primary-screen output in the same chunk can scroll.
                 while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
                     let split = memchr::memchr(b'l', rest).map_or(rest.len(), |i| i + 1);
-                    self.parser.lock().advance(&mut *term, &rest[..split]);
+                    let chunk = &rest[..split];
+                    self.parser.lock().advance(&mut *term, chunk);
                     rest = &rest[split..];
+                    // If ?1049l/?1047l/?47l arrived inside an active DEC 2026 synchronized
+                    // update block, alacritty_terminal buffers it until ?2026l; flush the
+                    // sync block at this boundary so primary history is cleared BEFORE any
+                    // subsequent primary-screen output in the same sync block can scroll.
+                    let is_alt_exit = chunk.ends_with(b"\x1b[?1049l")
+                        || chunk.ends_with(b"\x1b[?1047l")
+                        || chunk.ends_with(b"\x1b[?47l");
+                    let mut resumed_sync = false;
+                    if is_alt_exit && term.mode().contains(TermMode::ALT_SCREEN) {
+                        self.parser.lock().advance(&mut *term, b"\x1b[?2026l");
+                        resumed_sync = true;
+                    }
                     if !term.mode().contains(TermMode::ALT_SCREEN) {
                         term.grid_mut().clear_history();
                         self.prev_scrollback_len = 0;
                         self.pending_clear_scrollback_on_primary = false;
                         self.capture_scrollback_locked(&mut term, false);
+                    }
+                    if resumed_sync {
+                        self.parser.lock().advance(&mut *term, b"\x1b[?2026h");
                     }
                 }
             }

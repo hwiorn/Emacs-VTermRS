@@ -4718,15 +4718,28 @@ impl DetachEscapeFilter {
     }
 
     /// Flush buffered partial ESC bytes (and any preceding pending Ctrl+B) once
-    /// `timeout` has elapsed without completing a Kitty CSI-u sequence, so bare
-    /// `Esc` keys reach Vim/fzf/TUI apps promptly.
-    fn flush_expired_partial(&mut self, timeout: Duration) -> Vec<u8> {
+    /// the applicable timeout has elapsed:
+    /// - Bare `Esc` (`partial.len() == 1`): short `bare_esc_timeout` (e.g. 30ms)
+    ///   so Vim/fzf/TUI mode switching feels instant.
+    /// - In-progress CSI sequence (`partial.len() > 1`, e.g. `\x1b[98;`): longer
+    ///   `csi_timeout` (e.g. 500ms) so slow/SSH links splitting Kitty CSI-u bytes
+    ///   across >30ms never leak the prefix or break detach.
+    fn flush_expired_partial(
+        &mut self,
+        bare_esc_timeout: Duration,
+        csi_timeout: Duration,
+    ) -> Vec<u8> {
         if self.partial.is_empty() {
             return Vec::new();
         }
+        let limit = if self.partial.len() == 1 {
+            bare_esc_timeout
+        } else {
+            csi_timeout
+        };
         let expired = self
             .partial_since
-            .map_or(true, |since| since.elapsed() >= timeout);
+            .map_or(true, |since| since.elapsed() >= limit);
         if !expired {
             return Vec::new();
         }
@@ -4918,7 +4931,8 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
             && input_tracker.retry_queue.is_empty()
             && input_tracker.has_credit();
         if can_read_stdin {
-            let expired = detach_filter.flush_expired_partial(Duration::from_millis(30));
+            let expired = detach_filter
+                .flush_expired_partial(Duration::from_millis(30), Duration::from_millis(500));
             if !expired.is_empty() {
                 let seq = input_tracker.register_sent(expired.clone());
                 enqueue_cli_message(
@@ -5519,7 +5533,8 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
                 continue;
             }
 
-            let expired = detach_filter.flush_expired_partial(Duration::from_millis(30));
+            let expired = detach_filter
+                .flush_expired_partial(Duration::from_millis(30), Duration::from_millis(500));
             if !expired.is_empty() {
                 let seq = tracker_sender.lock().register_sent(expired.clone());
                 if !send_input_chunk(seq, expired) {
@@ -6062,13 +6077,25 @@ mod tests {
         assert_eq!(a1, b"\x1b[A");
         assert!(!ad1);
 
-        // Bare ESC (0x1b) flushes once escape timeout elapses (so Vim/fzf never hang)
+        // Bare ESC (0x1b) flushes after short bare_esc_timeout, while an in-progress
+        // CSI prefix (`\x1b[98;`) waits for the longer csi_timeout so slow links don't break detach.
         let (e1, ed1) = filter.filter(b"\x1b");
         assert!(e1.is_empty() && !ed1 && filter.has_partial());
         assert!(filter
-            .flush_expired_partial(Duration::from_secs(10))
+            .flush_expired_partial(Duration::from_secs(10), Duration::from_secs(10))
             .is_empty());
-        assert_eq!(filter.flush_expired_partial(Duration::ZERO), b"\x1b");
+        assert_eq!(
+            filter.flush_expired_partial(Duration::ZERO, Duration::from_secs(10)),
+            b"\x1b"
+        );
         assert!(!filter.has_partial());
+
+        let (p1, pd1) = filter.filter(b"\x1b[98;");
+        assert!(p1.is_empty() && !pd1 && filter.has_partial());
+        assert!(filter
+            .flush_expired_partial(Duration::ZERO, Duration::from_secs(10))
+            .is_empty());
+        let (p2, pd2) = filter.filter(b"5ud");
+        assert!(p2.is_empty() && pd2);
     }
 }
