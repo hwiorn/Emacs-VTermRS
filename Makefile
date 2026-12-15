@@ -11,17 +11,17 @@ endif
 # Target library name expected by vterm.el
 MODULE_NAME = vterm-module.so
 
-all: build copy
+all: copy
 
 build:
 	cargo build
 
-copy:
+copy: build
 	cp target/debug/libemacs_vtermrs.$(EXT) $(MODULE_NAME)
 
-# Run full ERT test suite
+# Run full ERT test suite against the freshly built module
 test: all
-	./run_test.sh
+	VTERMRS_TEST_MODULE=target/debug/libemacs_vtermrs.$(EXT) ./run_test.sh
 
 .PHONY: ci ci-quick
 ci:

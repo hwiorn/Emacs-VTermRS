@@ -109,6 +109,11 @@ if [[ "${#CARGO_PATCH_ARGS[@]}" -gt 0 ]]; then
   echo "Sibling patch: ../libvterm-rs (auto-detected)"
 fi
 
+if [[ "${RUST_ONLY}" -eq 1 && "${ELISP_ONLY}" -eq 1 ]]; then
+  echo "[ERROR] --rust-only and --elisp-only cannot be used together." >&2
+  exit 1
+fi
+
 if [[ "${ELISP_ONLY}" -eq 0 ]]; then
   run_step "Rust release build (--lib --bin vtermrs)" \
     cargo build --release --lib --bin vtermrs "${CARGO_FEATURE_ARGS[@]}" "${CARGO_PATCH_ARGS[@]}"

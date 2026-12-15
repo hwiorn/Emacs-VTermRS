@@ -954,6 +954,17 @@ impl OscInterceptor {
         }
     }
 
+    /// Returns true if the interceptor is currently inside an incomplete OSC sequence.
+    pub fn is_in_osc(&self) -> bool {
+        matches!(
+            self.state,
+            ParserState::OscStart
+                | ParserState::OscParam
+                | ParserState::OscPayload
+                | ParserState::OscEscape
+        )
+    }
+
     fn handle_escape_intermediate(&mut self, byte: u8) {
         if (0x20..=0x2F).contains(&byte) {
             self.passthrough.push(byte);

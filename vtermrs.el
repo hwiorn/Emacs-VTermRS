@@ -240,8 +240,10 @@ so local source builds succeed out of the box."
   "Install compiled module to `vtermrs-install-dir'."
   (let* ((ext (vtermrs--module-extension))
          (lib-prefix (if (eq system-type 'windows-nt) "" "lib"))
-         (src (expand-file-name (concat "target/release/" lib-prefix "emacs_vtermrs" ext)
-                                vtermrs--source-dir))
+         (target-dir (or (vtermrs--non-empty-string (getenv "CARGO_TARGET_DIR"))
+                         (expand-file-name "target" vtermrs--source-dir)))
+         (src (expand-file-name (concat "release/" lib-prefix "emacs_vtermrs" ext)
+                                target-dir))
          (dest (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir)))
     (when (file-exists-p src)
       (make-directory vtermrs-install-dir t)
@@ -498,8 +500,12 @@ Downloads and installs the server if not found."
     (when binary
       ;; Start server directly on remote host via TRAMP process-file (no double-SSH) (R19-H05)
       (let* ((local-bin (if (file-remote-p binary) (file-local-name binary) binary))
+             (quoted-bin (if (string-prefix-p "~/" local-bin)
+                             (format "\"$HOME\"/%s"
+                                     (shell-quote-argument (substring local-bin 2)))
+                           (shell-quote-argument local-bin)))
              (remote-cmd (format "nohup %s -d </dev/null >/dev/null 2>&1 &"
-                                 (shell-quote-argument local-bin))))
+                                 quoted-bin)))
         (process-file "sh" nil nil nil "-c" remote-cmd)
         (sleep-for 1)
         (if (vtermrs--tramp-check-remote-server)
@@ -1524,25 +1530,28 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
   (when (and (integerp flags) (> flags 0) (stringp key) (> (length key) 0))
     (let* ((report-all (not (zerop (logand flags 8))))
            (disambiguate (not (zerop (logand flags 1))))
+           (is-backtab (member key '("<backtab>" "<iso-lefttab>")))
+           (eff-shift (or shift is-backtab))
            (cp (cond
                 ((member key '("RET" "<return>")) 13)
-                ((member key '("TAB" "<tab>")) 9)
+                ((member key '("TAB" "<tab>" "<backtab>" "<iso-lefttab>")) 9)
+                ((member key '("SPC" "<space>")) 32)
                 ((member key '("ESC" "<escape>")) 27)
                 ((member key '("DEL" "backspace" "<backspace>")) 127)
                 ((= (length key) 1)
                  (let ((ch (aref key 0)))
-                   (if (and shift (>= ch ?A) (<= ch ?Z))
+                   (if (and eff-shift (>= ch ?A) (<= ch ?Z))
                        (+ ch 32)
                      ch)))
                 (t nil)))
-           (mod (+ 1 (if shift 1 0) (if meta 2 0) (if ctrl 4 0))))
+           (mod (+ 1 (if eff-shift 1 0) (if meta 2 0) (if ctrl 4 0))))
       (when (and cp
                  (or report-all
                      (and disambiguate
                           (or (= cp 27)
                               ctrl
                               meta
-                              (and (> mod 1) (memq cp '(9 13 127)))))))
+                              (and (> mod 1) (memq cp '(9 13 32 127)))))))
         (if (= mod 1)
             (format "\e[%du" cp)
           (format "\e[%d;%du" cp mod))))))
@@ -4651,13 +4660,50 @@ Sends the clipboard content back to the terminal."
       (when response
         (process-send-string vtermrs--process response)))))
 
+(defvar-local vtermrs--hyperlink-start-pos nil
+  "Buffer position where the current OSC 8 hyperlink started.")
+
+(defun vtermrs-open-hyperlink-at-point (&optional event)
+  "Open the OSC 8 hyperlink at point or mouse EVENT via `browse-url'."
+  (interactive (list last-nonmenu-event))
+  (let* ((pos (if (and (consp event) (consp (event-start event)))
+                  (posn-point (event-start event))
+                (point)))
+         (uri (and (integerp pos) (get-text-property pos 'vtermrs-hyperlink))))
+    (when (and (stringp uri) (not (string-empty-p uri)))
+      (browse-url uri))))
+
+(defvar vtermrs-hyperlink-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mouse-1] #'vtermrs-open-hyperlink-at-point)
+    (define-key map [mouse-2] #'vtermrs-open-hyperlink-at-point)
+    (define-key map (kbd "C-c C-o") #'vtermrs-open-hyperlink-at-point)
+    map)
+  "Keymap active on OSC 8 hyperlink spans.")
+
 (defun vtermrs--handle-hyperlink-start (id uri)
   "Handle hyperlink start with ID and URI."
-  (setq vtermrs--current-hyperlink (cons id uri)))
+  (setq vtermrs--current-hyperlink (cons id uri)
+        vtermrs--hyperlink-start-pos (point)))
 
 (defun vtermrs--handle-hyperlink-end ()
-  "Handle hyperlink end."
-  (setq vtermrs--current-hyperlink nil))
+  "Handle hyperlink end, applying clickable properties to the recorded span."
+  (let ((uri (cdr-safe vtermrs--current-hyperlink))
+        (start vtermrs--hyperlink-start-pos)
+        (end (point)))
+    (when (and (stringp uri) (not (string-empty-p uri))
+               (integerp start) (>= start (point-min)) (< start end) (<= end (point-max)))
+      (let ((inhibit-read-only t)
+            (inhibit-modification-hooks t))
+        (add-text-properties
+         start end
+         (list 'vtermrs-hyperlink uri
+               'help-echo uri
+               'mouse-face 'highlight
+               'follow-link t
+               'keymap vtermrs-hyperlink-map)))))
+  (setq vtermrs--current-hyperlink nil
+        vtermrs--hyperlink-start-pos nil))
 
 (defun vtermrs--handle-mouse-mode-changed (_mode _enabled)
   "Handle mouse mode change event by refreshing cached mouse state."
@@ -5010,7 +5056,13 @@ active default theme colors so applications like Vim detect dark/light mode."
                                     "#1D1F21"))
                    ('cursor (or (vtermrs--color-to-hex vtermrs--cursor-color)
                                 (vtermrs--color-to-hex (face-background 'cursor nil t))
-                                "#C5C8C6")))))
+                                "#C5C8C6"))
+                   ('mouse-fg (or (vtermrs--color-to-hex vtermrs--foreground-color)
+                                  (vtermrs--color-to-hex (face-foreground 'default nil t))
+                                  "#C5C8C6"))
+                   ('mouse-bg (or (vtermrs--color-to-hex vtermrs--background-color)
+                                  (vtermrs--color-to-hex (face-background 'default nil t))
+                                  "#1D1F21")))))
       (when color
         (let ((response (vtermrs--encode-color-response target index color)))
           (when response
@@ -5034,7 +5086,9 @@ Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format, with deterministic
             ('palette (format "\e]4;%d;%s\e\\" index color-str))
             ('foreground (format "\e]10;%s\e\\" color-str))
             ('background (format "\e]11;%s\e\\" color-str))
-            ('cursor (format "\e]12;%s\e\\" color-str))))))))
+            ('cursor (format "\e]12;%s\e\\" color-str))
+            ('mouse-fg (format "\e]13;%s\e\\" color-str))
+            ('mouse-bg (format "\e]14;%s\e\\" color-str))))))))
 
 (defun vtermrs--handle-cursor-shape-changed (shape)
   "Handle cursor shape change to SHAPE.

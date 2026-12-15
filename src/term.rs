@@ -72,7 +72,27 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         Ok(())
     }
 
-    pub fn write_input(&self, data: &[u8]) -> Result<()> {
+    pub fn write_input(&self, mut data: &[u8]) -> Result<()> {
+        // If an OSC sequence (such as a split OSC 1337 ClearScrollback) is already
+        // in progress from the previous chunk, flush up to and including its BEL/ST
+        // terminator first so clear_scrollback() executes BEFORE any subsequent text.
+        if !data.is_empty() && self.interceptor.lock().is_in_osc() {
+            let bel_pos = memchr::memchr(0x07, data).map(|i| i + 1);
+            let st_pos = memchr::memmem::find(data, b"\x1b\\").map(|i| i + 2);
+            let term_end = match (bel_pos, st_pos) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(end) = term_end {
+                self.write_input_chunk(&data[..end])?;
+                data = &data[end..];
+                if data.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
         // Split around CSI 3 J (`\x1b[3J`) and OSC 1337 ClearScrollback
         // (`\x1b]1337;ClearScrollback\x07` / `\x1b\\`) so lines emitted BEFORE
         // the clear are processed first, backend + shared scrollback are cleared

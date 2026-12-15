@@ -95,7 +95,11 @@ echo ""
 if [ -n "$BUILD_MODE" ]; then
 	echo "Building vtermrs module..."
 	cd "$PROJECT_ROOT"
-	cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
+	BUILD_FEATURES="backend-libvtermrs,backend-wezterm,backend-alacritty"
+	if [ "${BACKEND:-}" = "ghostty" ]; then
+		BUILD_FEATURES="${BUILD_FEATURES},backend-ghostty"
+	fi
+	cargo build --release --no-default-features --features "$BUILD_FEATURES"
 	echo -e "${GREEN}Build complete${NC}"
 	echo ""
 fi

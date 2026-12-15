@@ -2971,6 +2971,11 @@ impl Server {
                         }
                     };
 
+                    let attach_force = matches!(
+                        &msg,
+                        ClientMessage::Attach { force: true, .. }
+                            | ClientMessage::AttachBinary { force: true, .. }
+                    );
                     let response = match self.handle_message(
                         msg,
                         &writer,
@@ -3088,12 +3093,26 @@ impl Server {
                         }
 
                         // Register client ONLY AFTER Attached + Initial Snapshot are sent (H-02).
+                        // When force=true, atomically evict all other clients under the SAME
+                        // frame_publish_lock and shut down their sockets so displaced clients
+                        // cannot continue sending Input without output.
                         // Gate on `output_finished` (not `is_alive()`) so a session whose child
                         // exited while PTY output is still draining still delivers its final
                         // frames and SessionExit (R11-H01).
+                        let mut displaced_writers: Vec<Arc<Mutex<IpcStream>>> = Vec::new();
                         let already_exited: Option<Option<i32>> = {
                             let mut sessions = self.sessions.write();
                             if let Some(session) = sessions.get_mut(session_id) {
+                                if attach_force {
+                                    for c in &session.attached_clients {
+                                        if !Arc::ptr_eq(&c.writer, &writer) {
+                                            displaced_writers.push(Arc::clone(&c.writer));
+                                        }
+                                    }
+                                    session
+                                        .attached_clients
+                                        .retain(|c| Arc::ptr_eq(&c.writer, &writer));
+                                }
                                 if !session.output_finished {
                                     session
                                         .attached_clients
@@ -3110,6 +3129,11 @@ impl Server {
                                 Some(None)
                             }
                         };
+                        for dw in displaced_writers {
+                            if let Ok(s) = dw.lock() {
+                                let _ = s.shutdown(std::net::Shutdown::Both);
+                            }
+                        }
                         if let Some(exit_code) = already_exited {
                             attached_session = None;
                             let _ = send_message(
@@ -3195,23 +3219,10 @@ impl Server {
             }
         }
 
-        // When force=true, detach any other clients currently attached to actual_id
-        // under its frame_publish_lock before attaching this client.
-        if force {
-            let target_lock_opt = {
-                let sessions = self.sessions.read();
-                sessions
-                    .get(&actual_id)
-                    .map(|s| Arc::clone(&s.frame_publish_lock))
-            };
-            let _target_guard = target_lock_opt.as_ref().map(|l| l.lock());
-            let mut sessions = self.sessions.write();
-            if let Some(session) = sessions.get_mut(&actual_id) {
-                session
-                    .attached_clients
-                    .retain(|c| Arc::ptr_eq(&c.writer, writer));
-            }
-        }
+        // Note: force eviction is serialized atomically with client registration
+        // inside handle_client's frame_publish_lock section so concurrent force-attaches
+        // cannot race and displaced sockets are immediately shut down.
+        let _ = force;
 
         let mut sessions = self.sessions.write();
         if let Some(session) = sessions.get_mut(&actual_id) {

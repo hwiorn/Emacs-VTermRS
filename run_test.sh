@@ -9,14 +9,26 @@ else
 	EXT="so"
 fi
 
-ARTIFACT="$PROJECT_ROOT/target/release/libemacs_vtermrs.$EXT"
-if [ ! -f "$ARTIFACT" ]; then
-	ARTIFACT="$PROJECT_ROOT/target/debug/libemacs_vtermrs.$EXT"
+if [ -n "${VTERMRS_TEST_MODULE:-}" ]; then
+	if [[ "$VTERMRS_TEST_MODULE" = /* ]]; then
+		ARTIFACT="$VTERMRS_TEST_MODULE"
+	else
+		ARTIFACT="$PROJECT_ROOT/$VTERMRS_TEST_MODULE"
+	fi
 	if [ ! -f "$ARTIFACT" ]; then
-		echo "Error: No build artifact found. Please run 'cargo build --release' first."
+		echo "Error: VTERMRS_TEST_MODULE not found: $ARTIFACT"
 		exit 1
 	fi
-	echo "Warning: Using debug build. Run 'cargo build --release' for better performance."
+else
+	ARTIFACT="$PROJECT_ROOT/target/release/libemacs_vtermrs.$EXT"
+	if [ ! -f "$ARTIFACT" ]; then
+		ARTIFACT="$PROJECT_ROOT/target/debug/libemacs_vtermrs.$EXT"
+		if [ ! -f "$ARTIFACT" ]; then
+			echo "Error: No build artifact found. Please run 'cargo build --release' first."
+			exit 1
+		fi
+		echo "Warning: Using debug build. Run 'cargo build --release' for better performance."
+	fi
 fi
 
 ln -sf "$ARTIFACT" "$PROJECT_ROOT/vtermrs-module.so"
