@@ -99,6 +99,7 @@ mod imp {
         max_scrollback: usize,
         was_alt_screen: bool,
         pending_clear_scrollback_on_primary: bool,
+        pending_alt_exit_tail: Vec<u8>,
     }
 
     impl AlacrittyBackend {
@@ -401,6 +402,7 @@ mod imp {
                 max_scrollback: 1000,
                 was_alt_screen: false,
                 pending_clear_scrollback_on_primary: false,
+                pending_alt_exit_tail: Vec::new(),
             })
         }
 
@@ -418,27 +420,41 @@ mod imp {
                 while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
                     let split = memchr::memchr(b'l', rest).map_or(rest.len(), |i| i + 1);
                     let chunk = &rest[..split];
+                    // Track a rolling 16-byte tail across process_input() calls so a split
+                    // `\x1b[?1049l` / `\x1b[?1047l` / `\x1b[?47l` is still recognized.
+                    if chunk.len() >= 16 {
+                        self.pending_alt_exit_tail.clear();
+                        self.pending_alt_exit_tail
+                            .extend_from_slice(&chunk[chunk.len() - 16..]);
+                    } else {
+                        self.pending_alt_exit_tail.extend_from_slice(chunk);
+                        if self.pending_alt_exit_tail.len() > 16 {
+                            let excess = self.pending_alt_exit_tail.len() - 16;
+                            self.pending_alt_exit_tail.drain(..excess);
+                        }
+                    }
                     self.parser.lock().advance(&mut *term, chunk);
                     rest = &rest[split..];
                     // If ?1049l/?1047l/?47l arrived inside an active DEC 2026 synchronized
-                    // update block, alacritty_terminal buffers it until ?2026l; flush the
-                    // sync block at this boundary so primary history is cleared BEFORE any
-                    // subsequent primary-screen output in the same sync block can scroll.
-                    let is_alt_exit = chunk.ends_with(b"\x1b[?1049l")
-                        || chunk.ends_with(b"\x1b[?1047l")
-                        || chunk.ends_with(b"\x1b[?47l");
-                    let mut resumed_sync = false;
+                    // update block, alacritty_terminal buffers it until ?2026l. Only resume
+                    // ?2026h if flushing ?2026l actually caused ALT_SCREEN to exit (proving
+                    // DEC 2026 was genuinely active rather than e.g. an OSC/DCS string).
+                    let is_alt_exit = self.pending_alt_exit_tail.ends_with(b"\x1b[?1049l")
+                        || self.pending_alt_exit_tail.ends_with(b"\x1b[?1047l")
+                        || self.pending_alt_exit_tail.ends_with(b"\x1b[?47l");
+                    let mut exited_via_sync_flush = false;
                     if is_alt_exit && term.mode().contains(TermMode::ALT_SCREEN) {
                         self.parser.lock().advance(&mut *term, b"\x1b[?2026l");
-                        resumed_sync = true;
+                        exited_via_sync_flush = !term.mode().contains(TermMode::ALT_SCREEN);
                     }
                     if !term.mode().contains(TermMode::ALT_SCREEN) {
                         term.grid_mut().clear_history();
                         self.prev_scrollback_len = 0;
                         self.pending_clear_scrollback_on_primary = false;
+                        self.pending_alt_exit_tail.clear();
                         self.capture_scrollback_locked(&mut term, false);
                     }
-                    if resumed_sync {
+                    if exited_via_sync_flush {
                         self.parser.lock().advance(&mut *term, b"\x1b[?2026h");
                     }
                 }
@@ -742,9 +758,11 @@ mod imp {
                 // alternate screen when re-entering it. Defer primary history clear until
                 // exiting ALT_SCREEN so the active alternate screen is never wiped.
                 self.pending_clear_scrollback_on_primary = true;
+                self.pending_alt_exit_tail.clear();
             } else {
                 term.grid_mut().clear_history();
                 self.pending_clear_scrollback_on_primary = false;
+                self.pending_alt_exit_tail.clear();
             }
             self.prev_scrollback_len = 0;
         }
