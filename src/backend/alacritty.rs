@@ -85,25 +85,40 @@ mod imp {
     }
 
     /// Zero-allocation streaming CSI detector for `CSI ? ... 1049 ... l`
-    /// (Alacritty / vte 0.15 alt-screen exit mode). Handles arbitrary chunk
-    /// splits, leading zeros (`?01049l`), and unbounded compound params.
+    /// (Alacritty / vte 0.15 alt-screen exit mode). Matches VTE's C0 execute
+    /// handling inside CSI, 32-parameter limit, leading zeros (`?01049l`), and
+    /// arbitrary chunk splits.
     #[derive(Default)]
     struct AltExitCsiDetector {
         state: u8, // 0=Ground, 1=Esc, 2=CsiStart, 3=CsiPrivateParams
         cur_param: u32,
+        param_idx: u8,
         has_digit: bool,
         saw_1049: bool,
     }
 
     impl AltExitCsiDetector {
+        const VTE_MAX_PARAMS: u8 = 32;
+
         fn reset(&mut self) {
             self.state = 0;
             self.cur_param = 0;
+            self.param_idx = 0;
             self.has_digit = false;
             self.saw_1049 = false;
         }
 
         fn feed(&mut self, b: u8) -> bool {
+            // VTE executes C0 controls (0x00..=0x17, 0x19, 0x1c..=0x1f) in-place
+            // without disturbing ESC/CSI parser state; CAN (0x18) / SUB (0x1a) cancel.
+            match b {
+                0x00..=0x17 | 0x19 | 0x1c..=0x1f => return false,
+                0x18 | 0x1a => {
+                    self.reset();
+                    return false;
+                }
+                _ => {}
+            }
             match self.state {
                 0 => {
                     if b == 0x1b {
@@ -123,6 +138,7 @@ mod imp {
                     if b == b'?' {
                         self.state = 3;
                         self.cur_param = 0;
+                        self.param_idx = 0;
                         self.has_digit = false;
                         self.saw_1049 = false;
                     } else if b == 0x1b {
@@ -134,23 +150,31 @@ mod imp {
                 }
                 _ => match b {
                     b'0'..=b'9' => {
-                        self.cur_param = self
-                            .cur_param
-                            .saturating_mul(10)
-                            .saturating_add((b - b'0') as u32);
-                        self.has_digit = true;
+                        if self.param_idx < Self::VTE_MAX_PARAMS {
+                            self.cur_param = self
+                                .cur_param
+                                .saturating_mul(10)
+                                .saturating_add((b - b'0') as u32);
+                            self.has_digit = true;
+                        }
                         false
                     }
                     b';' => {
-                        if self.has_digit && self.cur_param == 1049 {
-                            self.saw_1049 = true;
+                        if self.param_idx < Self::VTE_MAX_PARAMS {
+                            if self.has_digit && self.cur_param == 1049 {
+                                self.saw_1049 = true;
+                            }
+                            self.param_idx += 1;
                         }
                         self.cur_param = 0;
                         self.has_digit = false;
                         false
                     }
                     b'l' => {
-                        let matched = self.saw_1049 || (self.has_digit && self.cur_param == 1049);
+                        let matched = self.saw_1049
+                            || (self.param_idx < Self::VTE_MAX_PARAMS
+                                && self.has_digit
+                                && self.cur_param == 1049);
                         self.reset();
                         matched
                     }
@@ -533,6 +557,13 @@ mod imp {
                 }
             }
             if !rest.is_empty() {
+                if term.mode().contains(TermMode::ALT_SCREEN) {
+                    for &b in rest {
+                        let _ = self.alt_exit_detector.feed(b);
+                    }
+                } else {
+                    self.alt_exit_detector.reset();
+                }
                 if rest.len() <= INPUT_CHUNK_BYTES {
                     self.parser.lock().advance(&mut *term, rest);
                     if self.pending_clear_scrollback_on_primary
@@ -830,8 +861,9 @@ mod imp {
                 // Do NOT call swap_alt(): alacritty_terminal::Term::swap_alt() clears the
                 // alternate screen when re-entering it. Defer primary history clear until
                 // exiting ALT_SCREEN so the active alternate screen is never wiped.
+                // Preserve alt_exit_detector state in case clear_scrollback() arrived
+                // mid-CSI sequence.
                 self.pending_clear_scrollback_on_primary = true;
-                self.alt_exit_detector.reset();
             } else {
                 term.grid_mut().clear_history();
                 self.pending_clear_scrollback_on_primary = false;
