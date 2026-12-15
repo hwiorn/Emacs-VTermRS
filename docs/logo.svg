@@ -24,7 +24,7 @@
   <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
 
   <!-- Geometric terminal prompt chevron (Emacs violet-blue) -->
-  <path d="M 134 176 L 236 256 L 134 336"
+  <path d="M 140 176 L 242 256 L 140 336"
         fill="none"
         stroke="url(#emacs-chevron)"
         stroke-width="36"
@@ -32,5 +32,13 @@
         stroke-linejoin="round"/>
 
   <!-- Solid Emacs block cursor (Rust terracotta) -->
-  <rect x="284" y="172" width="84" height="168" rx="18" fill="url(#rust-cursor)"/>
+  <rect x="286" y="170" width="96" height="172" rx="18" fill="url(#rust-cursor)"/>
+
+  <!-- Inverse-video geometric "R" inside the block cursor -->
+  <path d="M 310 300 L 310 212 L 336 212 A 22 22 0 0 1 336 256 L 310 256 M 336 256 L 358 300"
+        fill="none"
+        stroke="#151722"
+        stroke-width="16"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
 </svg>
