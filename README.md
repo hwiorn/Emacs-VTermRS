@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.webp" alt="emacs-vtermrs logo" width="128" height="128">
+  <img src="docs/logo.svg" alt="emacs-vtermrs logo" width="128" height="128">
 </p>
 
 <h1 align="center">emacs-vtermrs</h1>

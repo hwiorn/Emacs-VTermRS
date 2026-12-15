@@ -37,3 +37,4 @@ perf.data.old
 *_stat.txt
 flamegraph*.svg
 *.svg
+!docs/logo.svg
