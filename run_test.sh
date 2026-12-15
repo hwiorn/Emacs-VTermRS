@@ -32,9 +32,11 @@ else
 fi
 
 ln -sf "$ARTIFACT" "$PROJECT_ROOT/vtermrs-module.so"
+PRELOAD_MOD="(progn (setq vtermrs-install-dir \"$PROJECT_ROOT\") (module-load \"$ARTIFACT\") (setq vtermrs--module-loaded t))"
 
 echo "=== Test 1: vtermrs standalone ==="
 emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "$PRELOAD_MOD" \
 	--eval "(condition-case err
                 (progn
                   (require 'vtermrs)
@@ -47,6 +49,7 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
 echo ""
 echo "=== Test 2: vtermrs-compat provides vterm command ==="
 emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "$PRELOAD_MOD" \
 	--eval "(condition-case err
                 (progn
                   (require 'vtermrs-compat)
@@ -59,6 +62,7 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
 echo ""
 echo "=== Test 3: Coexistence - C vterm + vtermrs-compat ==="
 emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "$PRELOAD_MOD" \
 	--eval "(condition-case err
                 (progn
                   ;; Simulate C vterm-module already loaded
@@ -84,6 +88,7 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
 echo ""
 echo "=== Test 4: ERT tests ==="
 emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
+	--eval "$PRELOAD_MOD" \
 	-l vtermrs \
 	-l ert \
 	-l vterm-test.el \
@@ -96,6 +101,7 @@ emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
 echo ""
 echo "=== Test 5: Byte-compile undefined internal function audit ==="
 emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "$PRELOAD_MOD" \
 	-l bytecomp \
 	-l vtermrs \
 	--eval "(let* ((tmp-elc (make-temp-file \"vtermrs-bc-\" nil \".elc\"))

@@ -1805,10 +1805,7 @@ These keys will not be sent to the terminal."
          vtermrs--server-process
          (concat (json-encode `((type . "ClearScrollback")
                                 (session_id . ,vtermrs--server-session-id)))
-                 "\n"))
-        (let ((inhibit-read-only t)
-              (inhibit-modification-hooks t))
-          (setq vtermrs--server-row-cache nil)))
+                 "\n")))
     (vtermrs-send-key "<clear_scrollback>")))
 
 (defun vtermrs-clear (&optional arg)
@@ -2340,15 +2337,14 @@ Returns a list of plists with session information."
   (setq vtermrs--session-name-counter (1+ vtermrs--session-name-counter))
   (format "%s-%d-%d" vtermrs-zellij-session-prefix (emacs-pid) vtermrs--session-name-counter))
 
-(defun vtermrs--zellij-create-session (session-name)
-  "Create a new Zellij session with SESSION-NAME."
-  (let ((cmd (format "zellij --session %s" (shell-quote-argument session-name))))
-    (= 0 (shell-command cmd))))
+(defun vtermrs--zellij-create-session (_session-name)
+  "Mark Zellij session for creation on attach (`zellij attach --create') inside a live PTY."
+  t)
 
 (defun vtermrs--zellij-attach-session (session-name)
-  "Attach to Zellij session SESSION-NAME in current vtermrs buffer."
+  "Attach to or create Zellij session SESSION-NAME in current vtermrs buffer."
   (when vtermrs--process
-    (let ((cmd (format "zellij attach %s\n" (shell-quote-argument session-name))))
+    (let ((cmd (format "zellij attach --create %s\n" (shell-quote-argument session-name))))
       (vtermrs-send-string cmd))))
 
 (defun vtermrs--zellij-kill-session (session-name)
@@ -2660,10 +2656,10 @@ If SESSION-NAME is provided, attach to or create that session.
 Otherwise, auto-detect and attach to existing session or create new one."
   (interactive)
   (let ((backend (vtermrs--get-session-backend)))
-    (if (eq backend 'none)
+    (if (or (null backend) (eq backend 'none))
         (progn
           (message "No session backend available, starting regular vtermrs")
-          (vtermrs))
+          (vtermrs-direct))
       (pcase backend
         ('server
          ;; Server mode: Create session on server, then connect with Server mode buffer
@@ -3734,7 +3730,7 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
 (defun vtermrs--session-list-command-bar-items ()
   "Return top command bar items for `vtermrs-session-list-mode'."
   '(("RET" "Attach" vtermrs-session-attach)
-    ("n" "New" vtermrs)
+    ("n" "New" vtermrs-session-new)
     ("!" "Detached Cmd" vtermrs-session-detached-command)
     ("D" "Detached List" vtermrs-session-detached-list)
     ("d" "Kill" vtermrs-session-kill)
@@ -3764,7 +3760,16 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   (if (and (not vtermrs-enable-session-management)
            (not (vtermrs--session-server-running-p)))
       (user-error "Session management not enabled and no vtermrs server running")
-    (let ((sessions (vtermrs--session-server-list-sessions)))
+    (let* ((backend (vtermrs--get-session-backend))
+           (sessions (cond
+                      ((memq vtermrs-session-backend '(tmux zellij))
+                       (vtermrs-list-all-sessions))
+                      ((eq backend 'server)
+                       (vtermrs--session-server-list-sessions))
+                      (t
+                       (or (vtermrs--session-server-list-sessions)
+                           (and (memq backend '(tmux zellij))
+                                (vtermrs-list-all-sessions)))))))
       (with-current-buffer (get-buffer-create "*vtermrs-sessions*")
         (vtermrs-session-list-mode)
         (setq tabulated-list-entries
@@ -3807,17 +3812,46 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
 (defun vtermrs-session-attach ()
   "Attach to session at point."
   (interactive)
-  (let ((session-id (tabulated-list-get-id)))
+  (let ((session-id (tabulated-list-get-id))
+        (backend (vtermrs--get-session-backend)))
     (when session-id
-      (vtermrs--server-mode-create session-id))))
+      (pcase backend
+        ((or 'tmux 'zellij)
+         (vtermrs-with-session session-id))
+        (_
+         (vtermrs--server-mode-create session-id))))))
+
+(defun vtermrs-session-new ()
+  "Explicitly create a brand-new session using the active session backend."
+  (interactive)
+  (let ((backend (vtermrs--get-session-backend)))
+    (pcase backend
+      ('server
+       (let ((session-id (vtermrs--server-create-session)))
+         (when session-id
+           (vtermrs--server-mode-create session-id))))
+      ((or 'tmux 'zellij)
+       (let ((session-id (vtermrs-create-session)))
+         (when session-id
+           (vtermrs-direct)
+           (vtermrs-attach-session session-id))))
+      (_
+       (if (vtermrs--session-server-running-p)
+           (let ((session-id (vtermrs--server-create-session)))
+             (when session-id
+               (vtermrs--server-mode-create session-id)))
+         (vtermrs-direct))))))
 
 (defun vtermrs-session-kill ()
   "Kill session at point."
   (interactive)
-  (let ((session-id (tabulated-list-get-id)))
+  (let ((session-id (tabulated-list-get-id))
+        (backend (vtermrs--get-session-backend)))
     (when (and session-id
                (yes-or-no-p (format "Kill session %s? " session-id)))
-      (vtermrs--session-server-kill-session session-id)
+      (if (and backend (not (eq backend 'none)))
+          (vtermrs-kill-session session-id)
+        (vtermrs--session-server-kill-session session-id))
       (vtermrs-list-sessions))))
 
 (define-derived-mode vtermrs-session-list-mode tabulated-list-mode "VTermRS Sessions"
@@ -3836,7 +3870,7 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   ;; Keybindings
   (define-key vtermrs-session-list-mode-map (kbd "RET") #'vtermrs-session-attach)
   (define-key vtermrs-session-list-mode-map (kbd "d") #'vtermrs-session-kill)
-  (define-key vtermrs-session-list-mode-map (kbd "n") #'vtermrs)
+  (define-key vtermrs-session-list-mode-map (kbd "n") #'vtermrs-session-new)
   (define-key vtermrs-session-list-mode-map (kbd "!") #'vtermrs-session-detached-command)
   (define-key vtermrs-session-list-mode-map (kbd "D") #'vtermrs-session-detached-list)
   (define-key vtermrs-session-list-mode-map (kbd "g") #'vtermrs-list-sessions))
@@ -4124,8 +4158,9 @@ To force a specific mode, use:
             (vtermrs-direct arg))
         (user-error "Remote vtermrs server not running on %s (set vtermrs-tramp-fallback-to-direct to t to use Direct mode)"
                     (vtermrs--tramp-get-host)))))
-   ;; Case 2: Local vtermrs server running (only when session management is enabled)
+   ;; Case 2: Local vtermrs server running (only when session management is enabled and not 'none)
    ((and vtermrs-enable-session-management
+         (not (eq vtermrs-session-backend 'none))
          (vtermrs--session-server-running-p))
     (condition-case err
         (or (vtermrs--dwim-server-mode)
@@ -5667,10 +5702,19 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
            (t
             (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)))))))))
 
-(defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl)
+(defun vtermrs--pixel-mouse-enabled-p ()
+  "Return non-nil if DEC 1016 (SGR-Pixels) mouse reporting is active."
+  (or (and vtermrs--term
+           (memq 'pixel (vtermrs--get-mouse-mode vtermrs--term)))
+      (and vtermrs--server-mode
+           vtermrs--server-mouse-pixel)))
+
+(defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl &optional start-px start-py)
   "Stream live Drag (1002/1003) events via `track-mouse' until button release."
   (let ((last-row start-row)
         (last-col start-col)
+        (last-px start-px)
+        (last-py start-py)
         (done nil))
     (track-mouse
       (while (not done)
@@ -5682,12 +5726,19 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                    (area (posn-area pos))
                    (col-row (posn-col-row pos))
                    (col (and (consp col-row) (car col-row)))
-                   (row (and (consp col-row) (cdr col-row))))
+                   (row (and (consp col-row) (cdr col-row)))
+                   (xy (posn-x-y pos))
+                   (px (and (consp xy) (integerp (car xy)) (car xy)))
+                   (py (and (consp xy) (integerp (cdr xy)) (cdr xy)))
+                   (pixel-mode (vtermrs--pixel-mouse-enabled-p))
+                   (moved (if (and pixel-mode px py)
+                              (or (not (eql px last-px)) (not (eql py last-py)))
+                            (or (/= row last-row) (/= col last-col)))))
               (when (and (eq ev-win win) (null area)
                          (integerp col) (integerp row)
-                         (or (/= row last-row) (/= col last-col)))
-                (setq last-row row last-col col)
-                (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))))
+                         moved)
+                (setq last-row row last-col col last-px px last-py py)
+                (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))))
            ((mouse-event-p ev)
             (let* ((ev-btn (event-basic-type ev))
                    (ev-btn-num (vtermrs--mouse-button-num ev-btn))
@@ -5699,22 +5750,29 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                    (col (if (and (consp col-row) (integerp (car col-row)))
                             (car col-row) last-col))
                    (row (if (and (consp col-row) (integerp (cdr col-row)))
-                            (cdr col-row) last-row)))
+                            (cdr col-row) last-row))
+                   (xy (and (consp pos) (posn-x-y pos)))
+                   (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
+                   (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
+                   (pixel-mode (vtermrs--pixel-mouse-enabled-p))
+                   (moved (if (and pixel-mode px py)
+                              (or (not (eql px last-px)) (not (eql py last-py)))
+                            (or (/= row last-row) (/= col last-col)))))
               (cond
                ;; Wheel scroll during drag: forward wheel without aborting drag
                ((vtermrs--mouse-wheel-p ev-btn)
-                (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl))
+                (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl px py))
                ;; Matching button release/click/drag ends the drag
                ((and (eq ev-btn-num button-num) (not (memq 'down mods)))
-                (when (or (/= row last-row) (/= col last-col))
-                  (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))
-                (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl)
+                (when moved
+                  (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))
+                (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)
                 (setq done t))
                ;; Other button down/up during drag: ignore without killing active drag
                (t nil))))
            (t
             ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
-            (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl)
+            (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)
             (push ev unread-command-events)
             (setq done t))))))))
 
@@ -5738,6 +5796,9 @@ Emacs mouse window-focus, drag selection, or context menu."
                        (col-row (posn-col-row pos))
                        (col (and (consp col-row) (car col-row)))
                        (row (and (consp col-row) (cdr col-row)))
+                       (xy (posn-x-y pos))
+                       (px (and (consp xy) (integerp (car xy)) (car xy)))
+                       (py (and (consp xy) (integerp (cdr xy)) (cdr xy)))
                        (mods (event-modifiers event)))
                   (when (and (null (posn-area pos)) (integerp col) (integerp row))
                     (vtermrs--track-mouse-drag
@@ -5746,7 +5807,8 @@ Emacs mouse window-focus, drag selection, or context menu."
                      row col
                      (if (memq 'shift mods) t nil)
                      (if (memq 'meta mods) t nil)
-                     (if (memq 'control mods) t nil))))))))
+                     (if (memq 'control mods) t nil)
+                     px py)))))))
       (let ((btn (event-basic-type event)))
         (cond
          ((and (eq btn 'mouse-3) (bound-and-true-p context-menu-mode)

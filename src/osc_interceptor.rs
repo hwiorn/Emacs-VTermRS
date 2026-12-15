@@ -784,13 +784,14 @@ impl OscInterceptor {
     }
 
     /// Returns true while DEC Mode 2026 (Synchronized Output) is active and within
-    /// the 100ms safety timeout (so a hung app can never freeze rendering).
+    /// the 160ms safety timeout (exceeding Alacritty's 150ms expiry so final output
+    /// is never dropped while still preventing hung apps from freezing rendering).
     pub fn is_sync_output_active(&self) -> bool {
         if !self.sync_output {
             return false;
         }
         match self.sync_output_since {
-            Some(since) => since.elapsed() < std::time::Duration::from_millis(100),
+            Some(since) => since.elapsed() < std::time::Duration::from_millis(160),
             None => false,
         }
     }
@@ -983,6 +984,9 @@ impl OscInterceptor {
             }
             b';' | b':' => {
                 self.csi_raw.push(byte);
+                // Leading separator means omitted first param (0) followed by a new param slot (0)
+                // so e.g. `CSI ;3J` parses as `[0, 3]` rather than `[3]`.
+                self.csi_params.push(0);
                 self.csi_params.push(0);
                 self.state = ParserState::CsiParam;
             }

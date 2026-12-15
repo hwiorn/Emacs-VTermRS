@@ -135,7 +135,11 @@ else
 	echo ""
 	echo "Attempting to build..."
 	cd "$PROJECT_ROOT"
-	cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
+	AUTO_BUILD_FEATURES="backend-libvtermrs,backend-wezterm,backend-alacritty"
+	if [ "${BACKEND:-}" = "ghostty" ]; then
+		AUTO_BUILD_FEATURES="${AUTO_BUILD_FEATURES},backend-ghostty"
+	fi
+	cargo build --release --no-default-features --features "$AUTO_BUILD_FEATURES"
 	MODULE_PATH="$PROJECT_ROOT/target/release/libemacs_vtermrs$MODULE_EXT"
 	if [ -f "$MODULE_PATH" ]; then
 		echo -e "${GREEN}✓ Build successful${NC}"

@@ -3077,8 +3077,18 @@ impl Server {
                                         )
                                     }
                                     ClientMode::Raw => {
-                                        let replay: Vec<u8> =
+                                        let mut replay: Vec<u8> =
                                             session.raw_replay_buf.lock().iter().copied().collect();
+                                        let kitty_bits = session
+                                            .interceptor
+                                            .lock()
+                                            .kitty_keyboard_flags()
+                                            .to_bits();
+                                        if kitty_bits != 0 {
+                                            replay.extend_from_slice(
+                                                format!("\x1b[={}u", kitty_bits).as_bytes(),
+                                            );
+                                        }
                                         if replay.is_empty() {
                                             (None, None)
                                         } else {
@@ -3800,9 +3810,15 @@ impl Server {
                         if let Some(ref backend) = session.backend {
                             backend.write().clear_scrollback();
                         }
-                        session.raw_replay_buf.lock().clear();
-                        session.row_hashes.clear_all();
-                        session.binary_row_hashes.clear_all();
+                        // Preserve current visible screen replay & row hashes; append CSI 3 J
+                        // to raw replay buffer so raw reattach clears scrollback without wiping screen.
+                        let mut replay = session.raw_replay_buf.lock();
+                        for &b in b"\x1b[3J" {
+                            if replay.len() >= 64 * 1024 {
+                                replay.pop_front();
+                            }
+                            replay.push_back(b);
+                        }
                         true
                     } else {
                         false
@@ -4479,11 +4495,25 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
         &raw_termios,
     )?;
 
+    // Push baseline Kitty keyboard mode (0) on host terminal so any Kitty mode
+    // activated during the session is cleanly popped on detach/exit.
+    {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(b"\x1b[>0u");
+        let _ = stdout.flush();
+    }
+
     // Do NOT set O_NONBLOCK on stdin_fd: on a TTY stdin and stdout share the same
     // open file description, so setting O_NONBLOCK on stdin makes stdout non-blocking
     // and causes stdout.write_all() to fail with WouldBlock and drop output (R14-H06).
     // run_interactive_loop uses poll(POLLIN) before reading stdin_fd.
     let result = run_interactive_loop(client, session_id);
+
+    {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(b"\x1b[<u");
+        let _ = stdout.flush();
+    }
 
     let stdin_borrowed = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
     let _ = nix::sys::termios::tcsetattr(
@@ -4582,27 +4612,54 @@ impl CliInputTracker {
     }
 }
 
-/// Filter CLI stdin bytes for the `Ctrl+B d` detach sequence.
-/// Buffers a trailing `0x02` across reads so `Ctrl+B` is never leaked to the PTY
-/// before seeing whether the next byte is `b'd'`. Returns `(bytes_to_forward, should_detach)`.
+/// Filter CLI stdin bytes for the `Ctrl+B d` detach sequence (both legacy `0x02 d`
+/// and Kitty CSI-u `\x1b[98;5u` / `\x1b[98;5:1u` followed by `d` / `\x1b[100u` / `\x1b[100;1u`).
+/// Buffers a trailing `Ctrl+B` across reads so it is never leaked to the PTY
+/// before seeing whether the next key is `d`. Returns `(bytes_to_forward, should_detach)`.
 fn filter_detach_escape(data: &[u8], pending_ctrl_b: &mut bool) -> (Vec<u8>, bool) {
+    const KITTY_CTRL_B_SEQS: &[&[u8]] = &[b"\x1b[98;5u", b"\x1b[98;5:1u"];
+    const KITTY_D_SEQS: &[&[u8]] = &[b"\x1b[100u", b"\x1b[100;1u", b"\x1b[100;1:1u"];
+
     let mut out = Vec::with_capacity(data.len() + usize::from(*pending_ctrl_b));
-    for &byte in data {
+    let mut i = 0;
+    while i < data.len() {
+        let rest = &data[i..];
+        let matched_ctrl_b_len = if rest[0] == 0x02 {
+            Some(1)
+        } else {
+            KITTY_CTRL_B_SEQS
+                .iter()
+                .find(|seq| rest.starts_with(seq))
+                .map(|seq| seq.len())
+        };
+        let matched_d_len = if rest[0] == b'd' {
+            Some(1)
+        } else {
+            KITTY_D_SEQS
+                .iter()
+                .find(|seq| rest.starts_with(seq))
+                .map(|seq| seq.len())
+        };
+
         if *pending_ctrl_b {
             *pending_ctrl_b = false;
-            if byte == b'd' {
+            if matched_d_len.is_some() {
                 return (out, true);
-            } else if byte == 0x02 {
+            } else if let Some(cb_len) = matched_ctrl_b_len {
                 out.push(0x02);
                 *pending_ctrl_b = true;
+                i += cb_len;
             } else {
                 out.push(0x02);
-                out.push(byte);
+                out.push(rest[0]);
+                i += 1;
             }
-        } else if byte == 0x02 {
+        } else if let Some(cb_len) = matched_ctrl_b_len {
             *pending_ctrl_b = true;
+            i += cb_len;
         } else {
-            out.push(byte);
+            out.push(rest[0]);
+            i += 1;
         }
     }
     (out, false)

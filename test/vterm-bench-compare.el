@@ -16,9 +16,20 @@
 
 ;;; Load vtermrs module directly (bypass vtermrs.el auto-detection)
 (let* ((module-dir (expand-file-name ".." vterm-bench-vtermrs-path))
-       (module-path (expand-file-name "target/release/libemacs_vtermrs.dylib" module-dir)))
-  (unless (file-exists-p module-path)
-    (error "vtermrs module not found at %s. Run `cargo build --release` first" module-path))
+       (ext (pcase system-type
+              ('darwin ".dylib")
+              ('windows-nt ".dll")
+              (_ ".so")))
+       (lib-prefix (if (eq system-type 'windows-nt) "" "lib"))
+       (lib-name (concat lib-prefix "emacs_vtermrs" ext))
+       (env-mod (getenv "VTERMRS_BENCH_MODULE"))
+       (candidates (delq nil
+                         (list (and env-mod (not (string-empty-p env-mod)) env-mod)
+                               (expand-file-name (concat "target/release/" lib-name) module-dir)
+                               (expand-file-name (concat "target/debug/" lib-name) module-dir))))
+       (module-path (cl-find-if #'file-exists-p candidates)))
+  (unless module-path
+    (error "vtermrs module not found (checked %S). Run `cargo build --release` first" candidates))
   (message "Loading vtermrs module from %s" module-path)
   (module-load module-path))
 

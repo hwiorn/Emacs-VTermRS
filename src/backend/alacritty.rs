@@ -683,7 +683,14 @@ mod imp {
         }
 
         fn clear_scrollback(&mut self) {
-            self.term.write().grid_mut().clear_history();
+            let mut term = self.term.write();
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                term.swap_alt();
+                term.grid_mut().clear_history();
+                term.swap_alt();
+            } else {
+                term.grid_mut().clear_history();
+            }
             self.prev_scrollback_len = 0;
         }
 
