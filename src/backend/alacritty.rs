@@ -84,6 +84,90 @@ mod imp {
         }
     }
 
+    /// Zero-allocation streaming CSI detector for `CSI ? ... 1049 ... l`
+    /// (Alacritty / vte 0.15 alt-screen exit mode). Handles arbitrary chunk
+    /// splits, leading zeros (`?01049l`), and unbounded compound params.
+    #[derive(Default)]
+    struct AltExitCsiDetector {
+        state: u8, // 0=Ground, 1=Esc, 2=CsiStart, 3=CsiPrivateParams
+        cur_param: u32,
+        has_digit: bool,
+        saw_1049: bool,
+    }
+
+    impl AltExitCsiDetector {
+        fn reset(&mut self) {
+            self.state = 0;
+            self.cur_param = 0;
+            self.has_digit = false;
+            self.saw_1049 = false;
+        }
+
+        fn feed(&mut self, b: u8) -> bool {
+            match self.state {
+                0 => {
+                    if b == 0x1b {
+                        self.state = 1;
+                    }
+                    false
+                }
+                1 => {
+                    if b == b'[' {
+                        self.state = 2;
+                    } else if b != 0x1b {
+                        self.state = 0;
+                    }
+                    false
+                }
+                2 => {
+                    if b == b'?' {
+                        self.state = 3;
+                        self.cur_param = 0;
+                        self.has_digit = false;
+                        self.saw_1049 = false;
+                    } else if b == 0x1b {
+                        self.state = 1;
+                    } else {
+                        self.state = 0;
+                    }
+                    false
+                }
+                _ => match b {
+                    b'0'..=b'9' => {
+                        self.cur_param = self
+                            .cur_param
+                            .saturating_mul(10)
+                            .saturating_add((b - b'0') as u32);
+                        self.has_digit = true;
+                        false
+                    }
+                    b';' => {
+                        if self.has_digit && self.cur_param == 1049 {
+                            self.saw_1049 = true;
+                        }
+                        self.cur_param = 0;
+                        self.has_digit = false;
+                        false
+                    }
+                    b'l' => {
+                        let matched = self.saw_1049 || (self.has_digit && self.cur_param == 1049);
+                        self.reset();
+                        matched
+                    }
+                    0x1b => {
+                        self.reset();
+                        self.state = 1;
+                        false
+                    }
+                    _ => {
+                        self.reset();
+                        false
+                    }
+                },
+            }
+        }
+    }
+
     pub struct AlacrittyBackend {
         term: Arc<RwLock<Term<AlacrittyEventProxy>>>,
         parser: parking_lot::Mutex<Processor>,
@@ -99,7 +183,7 @@ mod imp {
         max_scrollback: usize,
         was_alt_screen: bool,
         pending_clear_scrollback_on_primary: bool,
-        pending_alt_exit_tail: Vec<u8>,
+        alt_exit_detector: AltExitCsiDetector,
     }
 
     impl AlacrittyBackend {
@@ -402,7 +486,7 @@ mod imp {
                 max_scrollback: 1000,
                 was_alt_screen: false,
                 pending_clear_scrollback_on_primary: false,
-                pending_alt_exit_tail: Vec::new(),
+                alt_exit_detector: AltExitCsiDetector::default(),
             })
         }
 
@@ -417,48 +501,20 @@ mod imp {
                 // Advance up to each potential CSI mode-reset terminator (`l`) so
                 // primary history is cleared at the exact byte boundary of ?1049l/?1047l/?47l
                 // BEFORE any subsequent primary-screen output in the same chunk can scroll.
-                fn tail_ends_with_alacritty_alt_exit(tail: &[u8]) -> bool {
-                    if !tail.ends_with(b"l") {
-                        return false;
-                    }
-                    let Some(esc_pos) = memchr::memmem::rfind(tail, b"\x1b[?") else {
-                        return false;
-                    };
-                    let params = &tail[esc_pos + 3..tail.len() - 1];
-                    if params.is_empty()
-                        || !params.iter().all(|&b| b.is_ascii_digit() || b == b';')
-                    {
-                        return false;
-                    }
-                    // Alacritty supports DEC private modes 1049 and 1047 (not 47) for alt-screen exit.
-                    params
-                        .split(|&b| b == b';')
-                        .any(|p| p == b"1049" || p == b"1047")
-                }
-
                 while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
                     let split = memchr::memchr(b'l', rest).map_or(rest.len(), |i| i + 1);
                     let chunk = &rest[..split];
-                    // Track a rolling 64-byte tail across process_input() calls so split or
-                    // compound CSI ?...l sequences (e.g. `\x1b[?1049;25l`) are recognized.
-                    if chunk.len() >= 64 {
-                        self.pending_alt_exit_tail.clear();
-                        self.pending_alt_exit_tail
-                            .extend_from_slice(&chunk[chunk.len() - 64..]);
-                    } else {
-                        self.pending_alt_exit_tail.extend_from_slice(chunk);
-                        if self.pending_alt_exit_tail.len() > 64 {
-                            let excess = self.pending_alt_exit_tail.len() - 64;
-                            self.pending_alt_exit_tail.drain(..excess);
+                    let mut is_alt_exit = false;
+                    for &b in chunk {
+                        if self.alt_exit_detector.feed(b) {
+                            is_alt_exit = true;
                         }
                     }
                     self.parser.lock().advance(&mut *term, chunk);
                     rest = &rest[split..];
-                    // If ?1049l/?1047l (including compound params) arrived inside an active
-                    // DEC 2026 synchronized update block, alacritty_terminal buffers it until
-                    // ?2026l. Only resume ?2026h if flushing ?2026l actually exited ALT_SCREEN.
-                    let is_alt_exit =
-                        tail_ends_with_alacritty_alt_exit(&self.pending_alt_exit_tail);
+                    // If CSI ?...1049...l arrived inside an active DEC 2026 synchronized
+                    // update block, alacritty_terminal buffers it until ?2026l. Only resume
+                    // ?2026h if flushing ?2026l actually exited ALT_SCREEN.
                     let mut exited_via_sync_flush = false;
                     if is_alt_exit && term.mode().contains(TermMode::ALT_SCREEN) {
                         self.parser.lock().advance(&mut *term, b"\x1b[?2026l");
@@ -468,7 +524,7 @@ mod imp {
                         term.grid_mut().clear_history();
                         self.prev_scrollback_len = 0;
                         self.pending_clear_scrollback_on_primary = false;
-                        self.pending_alt_exit_tail.clear();
+                        self.alt_exit_detector.reset();
                         self.capture_scrollback_locked(&mut term, false);
                     }
                     if exited_via_sync_flush {
@@ -775,11 +831,11 @@ mod imp {
                 // alternate screen when re-entering it. Defer primary history clear until
                 // exiting ALT_SCREEN so the active alternate screen is never wiped.
                 self.pending_clear_scrollback_on_primary = true;
-                self.pending_alt_exit_tail.clear();
+                self.alt_exit_detector.reset();
             } else {
                 term.grid_mut().clear_history();
                 self.pending_clear_scrollback_on_primary = false;
-                self.pending_alt_exit_tail.clear();
+                self.alt_exit_detector.reset();
             }
             self.prev_scrollback_len = 0;
         }
