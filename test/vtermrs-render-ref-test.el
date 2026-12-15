@@ -8348,5 +8348,78 @@ with foreground color and curly underline style preserved."
         (vtermrs--resize-to-window)
         (should (equal sent-size '(200 . 400)))))))
 
+;;; 368. v0.1.34 3rd-Pass Rendering Audit Regression Suite
+(ert-deftest vtermrs-ref-v0134-rendering-audit-regressions ()
+  ;; 1. Kitty delete removes matching 'vtermrs-kitty-id overlay (and key=0 removes all)
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (tbl (make-hash-table :test 'eql)))
+      (insert "row1\nrow2")
+      (goto-char (point-min))
+      (let* ((img '(image :type png :data ""))
+             (ov1 (vtermrs--place-image-overlay img "[k1]" nil 11))
+             (ov2 (vtermrs--place-image-overlay img "[k2]" nil 22)))
+        (puthash 11 '(data . "abc") tbl)
+        (puthash 22 '(data . "def") tbl)
+        (vtermrs--kitty-delete-entry tbl 11)
+        (should-not (overlay-buffer ov1))
+        (should (overlay-buffer ov2))
+        ;; Single-entry/FIFO eviction of key=0 must NOT wipe named image ov2
+        (vtermrs--kitty-delete-entry tbl 0)
+        (should (overlay-buffer ov2))
+        ;; Explicit delete-all (remove-all=t) removes all 'vtermrs-image overlays
+        (vtermrs--kitty-delete-entry tbl 0 t)
+        (should-not (overlay-buffer ov2)))))
+
+  ;; 2. Server-mode list-parsed JSON full frame is recognized by vtermrs--server-rows-full-p
+  (should (vtermrs--server-rows-full-p nil '((((c . "A") (w . 1))))))
+  (should-not (vtermrs--server-rows-full-p nil '(((i . 0) (c . (((c . "A") (w . 1))))))))
+
+  ;; 3. Server-mode vtermrs--indexed-color-to-hex honors vtermrs--theme-palette when enabled
+  (let ((vtermrs-server-use-theme-palette t)
+        (vtermrs--theme-palette (vconcat (list "#010203" "#112233" "#00ff00" "#ffff00"
+                                               "#0000ff" "#ff00ff" "#00ffff" "#ffffff"
+                                               "#808080" "#ff0000" "#00ff00" "#ffff00"
+                                               "#0000ff" "#ff00ff" "#00ffff" "#ffffff"))))
+    (should (equal (downcase (vtermrs--indexed-color-to-hex 1)) "#112233")))
+
+  ;; 4. Server-mode cleans up cursor-padded row when cursor moves away & handles CursorShapeChanged
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (setq-local vtermrs--server-mode t)
+      (vtermrs--server-render-frame
+       '((rows . ((((c . "hi") (w . 1)))
+                  (((c . "lo") (w . 1)))))
+         (num_rows . 2) (num_cols . 10)
+         (cursor_row . 0) (cursor_col . 6) (cursor_visible . t))
+       '(((event_type . "CursorShapeChanged") (shape . "bar"))))
+      (should (eq vtermrs--cursor-shape 'bar))
+      (should (= (current-column) 6))
+      ;; Move cursor to row 1; row 0 padded spaces must be restored to "hi"
+      (vtermrs--server-render-frame
+       '((rows . nil)
+         (num_rows . 2) (num_cols . 10)
+         (cursor_row . 1) (cursor_col . 2) (cursor_visible . t))
+       nil)
+      (save-excursion
+        (goto-char (point-min))
+        (should (equal (buffer-substring-no-properties (point) (line-end-position)) "hi")))))
+
+  ;; 5. char-diff clears stale 'face text-properties when a styled cell becomes unstyled
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 4 20 50 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (vtermrs--write-input term "\e[31mHELLO\e[0m")
+        (vtermrs--redraw term)
+        ;; Switch to char-diff and overwrite with unstyled text
+        (vtermrs--write-input term "\e[HHELLO")
+        (vtermrs--redraw-char-diff term)
+        (goto-char (point-min))
+        (should-not (get-text-property (point) 'face))
+        (setq vtermrs--term nil)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

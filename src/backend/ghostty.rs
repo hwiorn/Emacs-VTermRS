@@ -38,6 +38,8 @@ mod imp {
         event_tx: Option<EventSender>,
         dirty_rows: BTreeSet<u16>,
         full_redraw: bool,
+        cache_dirty_rows: BTreeSet<u16>,
+        cache_full_rebuild: bool,
         is_invalidated: bool,
         cached_rows: Vec<Vec<Cell>>,
         cache_valid: bool,
@@ -90,16 +92,20 @@ mod imp {
         graphemes: &[char],
     ) -> Cell {
         let wide = raw_cell.wide().unwrap_or(CellWide::Narrow);
-        let width: u8 = match wide {
-            CellWide::Narrow => 1,
-            CellWide::Wide => 2,
-            CellWide::SpacerTail | CellWide::SpacerHead => 0,
+        let (width, is_spacer_head): (u8, bool) = match wide {
+            CellWide::Narrow => (1, false),
+            CellWide::Wide => (2, false),
+            CellWide::SpacerTail => (0, false),
+            CellWide::SpacerHead => (1, true),
         };
 
         let mut chars = ['\0'; 6];
         let mut char_count: u8 = 0;
 
-        if width > 0 {
+        if is_spacer_head {
+            chars[0] = ' ';
+            char_count = 1;
+        } else if width > 0 {
             if !graphemes.is_empty() {
                 for &ch in graphemes.iter().take(6) {
                     if ch != '\0' {
@@ -211,7 +217,7 @@ mod imp {
     fn read_history_line(terminal: &Terminal, y: u32, cols: u16) -> Option<ScrollbackLine> {
         let mut cells = Vec::with_capacity(cols as usize);
         let mut wrapped = false;
-        let mut grapheme_buf = ['\0'; 6];
+        let mut grapheme_buf = ['\0'; 32];
 
         for x in 0..cols {
             let gref = match terminal.grid_ref(Point::History(PointCoordinate { x, y })) {
@@ -223,7 +229,10 @@ mod imp {
             }
             let raw_cell = gref.cell().ok()?;
             let style = gref.style().unwrap_or_default();
-            let g_len = gref.graphemes(&mut grapheme_buf).unwrap_or(0).min(6);
+            let g_len = gref
+                .graphemes(&mut grapheme_buf)
+                .unwrap_or(0)
+                .min(grapheme_buf.len());
             cells.push(build_cell(raw_cell, style, &grapheme_buf[..g_len]));
         }
 
@@ -367,6 +376,8 @@ mod imp {
                 ref mut row_iter,
                 ref mut dirty_rows,
                 ref mut full_redraw,
+                ref mut cache_dirty_rows,
+                ref mut cache_full_rebuild,
                 ref mut is_invalidated,
                 rows,
                 ..
@@ -377,9 +388,11 @@ mod imp {
                     Dirty::Clean => {}
                     Dirty::Full => {
                         *full_redraw = true;
+                        *cache_full_rebuild = true;
                         *is_invalidated = true;
                         for r in 0..rows {
                             dirty_rows.insert(r);
+                            cache_dirty_rows.insert(r);
                         }
                     }
                     Dirty::Partial => {
@@ -388,6 +401,7 @@ mod imp {
                             while let Some((y, _row)) = rows_view.next_dirty() {
                                 if y < rows {
                                     dirty_rows.insert(y);
+                                    cache_dirty_rows.insert(y);
                                 }
                             }
                         }
@@ -396,6 +410,7 @@ mod imp {
                 let _ = snapshot.clean();
             } else {
                 *full_redraw = true;
+                *cache_full_rebuild = true;
                 *is_invalidated = true;
             }
         }
@@ -462,6 +477,8 @@ mod imp {
                     event_tx: None,
                     dirty_rows: BTreeSet::new(),
                     full_redraw: true,
+                    cache_dirty_rows: BTreeSet::new(),
+                    cache_full_rebuild: true,
                     is_invalidated: true,
                     cached_rows: Vec::new(),
                     cache_valid: false,
@@ -512,6 +529,7 @@ mod imp {
                 if is_alt != inner.was_alt_screen {
                     inner.was_alt_screen = is_alt;
                     inner.full_redraw = true;
+                    inner.cache_full_rebuild = true;
                     inner.is_invalidated = true;
                     if let Some(ref tx) = inner.event_tx {
                         let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
@@ -551,9 +569,11 @@ mod imp {
             } else {
                 None
             };
-            let mut grapheme_buf = ['\0'; 6];
+            let mut grapheme_buf = ['\0'; 32];
             let g_len = if matches!(raw_cell.content_tag(), Ok(CellContentTag::CodepointGrapheme)) {
-                gref.graphemes(&mut grapheme_buf).unwrap_or(0).min(6)
+                gref.graphemes(&mut grapheme_buf)
+                    .unwrap_or(0)
+                    .min(grapheme_buf.len())
             } else {
                 0
             };
@@ -567,7 +587,7 @@ mod imp {
                 return vec![Cell::new(' '); cols as usize];
             }
             let mut cells = Vec::with_capacity(cols as usize);
-            let mut grapheme_buf = ['\0'; 6];
+            let mut grapheme_buf = ['\0'; 32];
             for col in 0..cols {
                 if let Ok(gref) = inner.terminal.grid_ref(Point::Active(PointCoordinate {
                     x: col,
@@ -575,7 +595,10 @@ mod imp {
                 })) {
                     if let Ok(raw_cell) = gref.cell() {
                         let style = gref.style().unwrap_or_default();
-                        let g_len = gref.graphemes(&mut grapheme_buf).unwrap_or(0).min(6);
+                        let g_len = gref
+                            .graphemes(&mut grapheme_buf)
+                            .unwrap_or(0)
+                            .min(grapheme_buf.len());
                         cells.push(build_cell(raw_cell, style, &grapheme_buf[..g_len]));
                         continue;
                     }
@@ -611,11 +634,16 @@ mod imp {
                 ref mut cache_valid,
                 ref dirty_rows,
                 full_redraw,
+                ref mut cache_dirty_rows,
+                ref mut cache_full_rebuild,
                 ..
             } = *inner;
 
             if let Ok(snapshot) = render_state.update(terminal) {
-                let full_rebuild = full_redraw || cached_rows.len() != rows as usize;
+                let full_rebuild = full_redraw
+                    || *cache_full_rebuild
+                    || !*cache_valid
+                    || cached_rows.len() != rows as usize;
                 if full_rebuild {
                     cached_rows.resize_with(rows as usize, || vec![Cell::new(' '); cols as usize]);
                 }
@@ -631,6 +659,7 @@ mod imp {
                         }
                         let row_needs_read = full_rebuild
                             || dirty_rows.contains(&current_row)
+                            || cache_dirty_rows.contains(&current_row)
                             || row.dirty().unwrap_or(false);
                         if row_needs_read {
                             let raw_row = row.raw_row().ok();
@@ -696,6 +725,8 @@ mod imp {
                     }
                     if !snapshot_failed {
                         let _ = snapshot.clean();
+                        cache_dirty_rows.clear();
+                        *cache_full_rebuild = false;
                         *cache_valid = true;
                         return cached_rows[clamped_start as usize..clamped_end as usize].to_vec();
                     }
@@ -706,7 +737,7 @@ mod imp {
 
             // Fallback to GridRef per-cell read.
             let mut result = Vec::with_capacity((clamped_end - clamped_start) as usize);
-            let mut grapheme_buf = ['\0'; 6];
+            let mut grapheme_buf = ['\0'; 32];
             for row in clamped_start..clamped_end {
                 let mut row_cells = Vec::with_capacity(cols as usize);
                 for col in 0..cols {
@@ -716,7 +747,10 @@ mod imp {
                     })) {
                         if let Ok(raw_cell) = gref.cell() {
                             let style = gref.style().unwrap_or_default();
-                            let g_len = gref.graphemes(&mut grapheme_buf).unwrap_or(0).min(6);
+                            let g_len = gref
+                                .graphemes(&mut grapheme_buf)
+                                .unwrap_or(0)
+                                .min(grapheme_buf.len());
                             row_cells.push(build_cell(raw_cell, style, &grapheme_buf[..g_len]));
                             continue;
                         }
@@ -747,6 +781,7 @@ mod imp {
             inner.cached_rows.clear();
             inner.cache_valid = false;
             inner.full_redraw = true;
+            inner.cache_full_rebuild = true;
             inner.is_invalidated = true;
             inner.dirty_rows.clear();
             for r in 0..safe_rows {
@@ -815,6 +850,23 @@ mod imp {
                             let cp = cell.codepoint().unwrap_or(0);
                             if cp != 0 && cp != b' ' as u32 {
                                 return false;
+                            }
+                        }
+                        if matches!(
+                            cell.content_tag(),
+                            Ok(CellContentTag::BgColorPalette | CellContentTag::BgColorRgb)
+                        ) {
+                            return false;
+                        }
+                        if cell.has_styling().unwrap_or(false) {
+                            if let Ok(style) = gref.style() {
+                                if !matches!(style.bg_color, StyleColor::None)
+                                    || style.inverse
+                                    || style.strikethrough
+                                    || !matches!(style.underline, Underline::None)
+                                {
+                                    return false;
+                                }
                             }
                         }
                     }

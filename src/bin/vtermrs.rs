@@ -595,6 +595,9 @@ enum SerializableTermEvent {
     KittyKeyboardFlagsChanged {
         flags: u32,
     },
+    CursorShapeChanged {
+        shape: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1493,7 +1496,8 @@ impl Session {
                     | TermEvent::BracketedPasteChanged(_)
                     | TermEvent::ApplicationCursorKeysChanged(_)
                     | TermEvent::KittyKeyboardPush(_)
-                    | TermEvent::KittyKeyboardPop(_) => 32,
+                    | TermEvent::KittyKeyboardPop(_)
+                    | TermEvent::CursorShapeChanged(_) => 32,
                     TermEvent::TitleChanged(s)
                     | TermEvent::WindowTitleChanged(s)
                     | TermEvent::DirectoryChanged(s) => 32 + s.len(),
@@ -1621,6 +1625,11 @@ impl Session {
             },
             other => other,
         };
+        if let Some(Color::Indexed(idx)) = cell.underline_color {
+            if let Some((r, g, b)) = palette[idx as usize] {
+                cell.underline_color = Some(Color::Rgb(r, g, b));
+            }
+        }
         cell
     }
 
@@ -1759,6 +1768,17 @@ impl Session {
                 TermEvent::KittyKeyboardPush(flags) | TermEvent::KittyKeyboardPop(flags) => {
                     Some(SerializableTermEvent::KittyKeyboardFlagsChanged {
                         flags: flags.to_bits() as u32,
+                    })
+                }
+                TermEvent::CursorShapeChanged(shape) => {
+                    let shape_str = match shape {
+                        emacs_vtermrs::event::CursorShape::Default => "default",
+                        emacs_vtermrs::event::CursorShape::Block => "block",
+                        emacs_vtermrs::event::CursorShape::Underline => "underline",
+                        emacs_vtermrs::event::CursorShape::Bar => "bar",
+                    };
+                    Some(SerializableTermEvent::CursorShapeChanged {
+                        shape: shape_str.to_string(),
                     })
                 }
                 _ => None,

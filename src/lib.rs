@@ -1566,11 +1566,8 @@ fn get_scrollback_slice<'a>(
 
     for line in slice.iter() {
         let cols = line.cells.len().min(u16::MAX as usize) as u16;
-        let (text, raw_spans) = BatchRenderer::build_rows_block_text_and_spans(
-            std::slice::from_ref(&line.cells),
-            cols,
-            false,
-        );
+        let (text, raw_spans) =
+            BatchRenderer::build_scrollback_line_text_and_spans(&line.cells, cols);
         let mut spans_vec: Vec<Value> = Vec::with_capacity(raw_spans.len());
         for (s, e, fg, bg, attrs, ul_style, ul_color) in raw_spans {
             let face = face_builder.build_face_with_underline(

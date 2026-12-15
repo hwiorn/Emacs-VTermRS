@@ -713,6 +713,7 @@ pub struct OscInterceptor {
     apc_payload: Vec<u8>,
     dcs_payload: Vec<u8>,
     dcs_overflowed: bool,
+    apc_overflowed: bool,
     passthrough: Vec<u8>,
     event_sender: Option<EventSender>,
     mouse_mode: MouseMode,
@@ -763,6 +764,7 @@ impl OscInterceptor {
             apc_payload: Vec::with_capacity(65536),
             dcs_payload: Vec::with_capacity(65536),
             dcs_overflowed: false,
+            apc_overflowed: false,
             passthrough: Vec::with_capacity(8192),
             event_sender: None,
             mouse_mode: MouseMode::default(),
@@ -3321,23 +3323,33 @@ impl OscInterceptor {
             0x1B => self.state = ParserState::ApcEscape,
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress APC sequence
+                self.apc_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.state = ParserState::Ground;
             }
             0x07 => {
-                self.handle_apc_complete();
+                if !self.apc_overflowed {
+                    self.handle_apc_complete();
+                }
+                self.apc_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.state = ParserState::Ground;
             }
             0x9C if !Self::is_utf8_continuation_in(&self.apc_payload) => {
-                self.handle_apc_complete();
+                if !self.apc_overflowed {
+                    self.handle_apc_complete();
+                }
+                self.apc_overflowed = false;
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.state = ParserState::Ground;
             }
             _ => {
+                if self.apc_overflowed {
+                    return;
+                }
                 if self.apc_payload.len() >= MAX_APC_PAYLOAD_LEN {
                     Self::clear_and_shrink_payload(&mut self.apc_payload);
-                    self.state = ParserState::Ground;
+                    self.apc_overflowed = true;
                 } else {
                     self.apc_payload.push(byte);
                 }
@@ -3347,19 +3359,28 @@ impl OscInterceptor {
 
     fn handle_apc_escape(&mut self, byte: u8) {
         if byte == b'\\' {
-            self.handle_apc_complete();
+            if !self.apc_overflowed {
+                self.handle_apc_complete();
+            }
+            self.apc_overflowed = false;
             Self::clear_and_shrink_payload(&mut self.apc_payload);
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
+            if self.apc_overflowed {
+                return;
+            }
             if self.apc_payload.len() + 1 > MAX_APC_PAYLOAD_LEN {
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
-                self.state = ParserState::Ground;
+                self.apc_overflowed = true;
             } else {
                 self.apc_payload.push(0x1B);
             }
+        } else if self.apc_overflowed {
+            self.state = ParserState::ApcPayload;
         } else if self.apc_payload.len() + 2 > MAX_APC_PAYLOAD_LEN {
             Self::clear_and_shrink_payload(&mut self.apc_payload);
-            self.state = ParserState::Ground;
+            self.apc_overflowed = true;
+            self.state = ParserState::ApcPayload;
         } else {
             self.apc_payload.push(0x1B);
             self.apc_payload.push(byte);
@@ -3822,7 +3843,10 @@ impl OscInterceptor {
     fn handle_dcs_complete(&mut self) {
         // Legacy Synchronized Output (iTerm2 / Zellij): DCS =1s (begin) / DCS =2s (end)
         if self.dcs_payload.as_slice() == b"=1s" {
-            if !self.sync_output {
+            let expired = self
+                .sync_output_since
+                .is_some_and(|t| t.elapsed() >= Self::SYNC_OUTPUT_TIMEOUT);
+            if !self.sync_output || expired {
                 self.sync_output = true;
                 self.sync_output_since = Some(std::time::Instant::now());
             }

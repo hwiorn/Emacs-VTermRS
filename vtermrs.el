@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.33
+;; Version: 0.1.34
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.33"
+(defcustom vtermrs-version "0.1.34"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1128,7 +1128,7 @@ Returns non-nil if successful."
              vtermrs--term
              vtermrs--sb-window-limit
              vtermrs--sb-window-start
-             (+ vtermrs--sb-window-start vtermrs--sb-window-limit)))
+             vtermrs--sb-window-limit))
           ;; Keep viewport anchored at newly prepended lines only when user
           ;; is actually browsing the top of scrollback (never jump on input).
           (let ((win (get-buffer-window (current-buffer))))
@@ -1153,6 +1153,7 @@ Returns non-nil if successful."
           ;; Remove overlays BEFORE delete-region; calling remove-overlays after
           ;; delete-region shifts del-end into surviving lines and wipes their colors!
           (remove-overlays del-start del-end 'vtermrs t)
+          (remove-overlays del-start del-end 'vtermrs-image t)
           (delete-region del-start del-end)
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
           (setq vtermrs--sb-window-limit
@@ -1167,7 +1168,7 @@ Returns non-nil if successful."
              vtermrs--term
              vtermrs--sb-window-limit
              vtermrs--sb-window-start
-             (+ vtermrs--sb-window-start vtermrs--sb-window-limit))))))))
+             vtermrs--sb-window-limit)))))))
 
 (defun vtermrs--setup-virtual-scrollback ()
   "Initialize virtual scrollback window tracking."
@@ -1311,7 +1312,9 @@ is provided (moving only windows that were following the bottom or when
                 (pre-events nil))
             (when (listp events)
               (dolist (ev events)
-                (if (and (listp ev) (memq (car ev) '(inline-image kitty-image sixel-image)))
+                (if (and (listp ev)
+                         (memq (car ev) '(inline-image kitty-image sixel-image
+                                          hyperlink-start hyperlink-end)))
                     (push ev deferred-image-events)
                   (push ev pre-events)))
               (setq deferred-image-events (nreverse deferred-image-events))
@@ -1922,6 +1925,15 @@ before sending to prevent paste-escape injection."
     (use-local-map vtermrs-mode-map)
     (setq-local cursor-type (if vtermrs--cursor-visible vtermrs--cursor-shape nil))
     (vtermrs--scroll-to-bottom)
+    ;; When exiting copy-mode on an idle terminal (no new output during copy-mode),
+    ;; restore point directly to the last known live cursor position instead of
+    ;; leaving it parked at `(point-max)`.
+    (when (and vtermrs--cursor-visible
+               (integerp vtermrs--last-cursor-point)
+               (>= vtermrs--last-cursor-point (point-min))
+               (<= vtermrs--last-cursor-point (point-max)))
+      (goto-char vtermrs--last-cursor-point)
+      (vtermrs--sync-windows-to-cursor vtermrs--last-cursor-point t))
     (cond
      ((and vtermrs--server-mode
            (or vtermrs--server-deferred-frames vtermrs--server-deferred-overflow)
@@ -3199,14 +3211,25 @@ Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
              (list type hex))))
         (_ nil)))))
 
+(defcustom vtermrs-server-use-theme-palette nil
+  "When non-nil, server mode resolves ANSI 0..15 via `vtermrs--theme-palette'."
+  :type 'boolean
+  :group 'vtermrs)
+
 (defun vtermrs--indexed-color-to-hex (index)
   "Convert terminal color INDEX (0..255) to hex color string, or nil if out of range.
-Honors buffer-local OSC 4 overrides (`vtermrs--custom-palette') when set,
-otherwise falls back to the standard xterm 256-color palette."
+Honors buffer-local OSC 4 overrides (`vtermrs--custom-palette') first,
+optionally `vtermrs--theme-palette' when `vtermrs-server-use-theme-palette' is
+non-nil, otherwise falls back to the standard xterm 256-color palette."
   (when (and (integerp index) (>= index 0) (< index 256))
     (or (and (vectorp vtermrs--custom-palette)
              (< index (length vtermrs--custom-palette))
              (aref vtermrs--custom-palette index))
+        (and vtermrs-server-use-theme-palette
+             (< index 16)
+             (vectorp vtermrs--theme-palette)
+             (= (length vtermrs--theme-palette) 16)
+             (aref vtermrs--theme-palette index))
         (cond
          ;; Standard 16 colors
          ((< index 8)
@@ -3415,6 +3438,22 @@ Each function is called with one argument: the status plist, or nil on clear."
 (defvar-local vtermrs--server-deferred-overflow nil
   "Non-nil when incremental frames were evicted during `vtermrs-copy-mode'.")
 
+(defvar-local vtermrs--server-padded-row nil
+  "Row index padded with trailing spaces by `move-to-column' in server mode.")
+
+(defun vtermrs--server-rows-full-p (is-full-frame rows)
+  "Return non-nil if server ROWS represent a full frame (list or vector JSON)."
+  (or (eq is-full-frame t)
+      (and (not (eq is-full-frame :json-false))
+           (let ((first-row (cond
+                             ((and (vectorp rows) (> (length rows) 0)) (aref rows 0))
+                             ((consp rows) (car rows))
+                             (t nil))))
+             (and first-row
+                  (or (vectorp first-row)
+                      (and (listp first-row)
+                           (not (assoc 'i first-row)))))))))
+
 (defun vtermrs--server-render-frame (frame events)
   "Render FRAME data and process EVENTS from server.
 Supports diff-based updates: only changed rows are sent.
@@ -3443,13 +3482,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
         (vtermrs--handle-cursor-visibility visible-p))
       (if vtermrs-copy-mode
           (progn
-            (when (or (eq is-full-frame t)
-                      (and (not (eq is-full-frame :json-false))
-                           (vectorp rows) (> (length rows) 0)
-                           (let ((first-row (aref rows 0)))
-                             (or (vectorp first-row)
-                                 (and (listp first-row)
-                                      (not (cdr (assoc 'i first-row))))))))
+            (when (vtermrs--server-rows-full-p is-full-frame rows)
               (setq vtermrs--server-deferred-frames nil
                     vtermrs--server-deferred-overflow nil))
             (push frame vtermrs--server-deferred-frames)
@@ -3468,16 +3501,12 @@ for replay on exit while still applying non-buffer-mutating metadata."
           (when rows
         (unless vtermrs--server-row-cache
           (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
-        (if (or (eq is-full-frame t)
-                (and (not (eq is-full-frame :json-false))
-                     (vectorp rows) (> (length rows) 0)
-                     (let ((first-row (aref rows 0)))
-                       (or (vectorp first-row)
-                           (and (listp first-row)
-                                (not (cdr (assoc 'i first-row))))))))
+        (if (vtermrs--server-rows-full-p is-full-frame rows)
             (progn
               (clrhash vtermrs--server-row-cache)
+              (setq vtermrs--server-padded-row nil)
               (remove-overlays (point-min) (point-max) 'vtermrs t)
+              (remove-overlays (point-min) (point-max) 'vtermrs-image t)
               (erase-buffer)
               (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
@@ -3494,7 +3523,9 @@ for replay on exit while still applying non-buffer-mutating metadata."
                 (safe-cols (max 0 (min 1000 (if (integerp num-cols) num-cols 80)))))
             (cond
              ((= (hash-table-count vtermrs--server-row-cache) 0)
+              (setq vtermrs--server-padded-row nil)
               (remove-overlays (point-min) (point-max) 'vtermrs t)
+              (remove-overlays (point-min) (point-max) 'vtermrs-image t)
               (erase-buffer)
               (dotimes (i total-rows)
                 (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
@@ -3523,6 +3554,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                   (let ((trim-start (line-end-position)))
                     (when (< trim-start (point-max))
                       (remove-overlays trim-start (point-max) 'vtermrs t)
+                      (remove-overlays trim-start (point-max) 'vtermrs-image t)
                       (delete-region trim-start (point-max)))))))
             ;; Ensure buffer has at least total-rows lines when terminal height grows
             (when (> total-rows 0)
@@ -3550,7 +3582,24 @@ for replay on exit while still applying non-buffer-mutating metadata."
                               (line-end (line-end-position)))
                           (remove-overlays line-start line-end 'vtermrs t)
                           (delete-region line-start line-end)
-                          (insert rendered))))))))))
+                          (insert rendered)))))))))))
+          ;; Restore any previously cursor-padded row when cursor moves away
+          ;; (runs even on cursor-only diff frames where `rows' is empty/nil)
+          (when (and (integerp vtermrs--server-padded-row)
+                     (or (not visible-p)
+                         (not (equal vtermrs--server-padded-row cursor-row))))
+            (let ((cached (and vtermrs--server-row-cache
+                               (gethash vtermrs--server-padded-row vtermrs--server-row-cache))))
+              (when (stringp cached)
+                (save-excursion
+                  (goto-char (point-min))
+                  (when (= (forward-line vtermrs--server-padded-row) 0)
+                    (let ((ls (point))
+                          (le (line-end-position)))
+                      (remove-overlays ls le 'vtermrs t)
+                      (delete-region ls le)
+                      (insert cached))))))
+            (setq vtermrs--server-padded-row nil))
           (cond
            ((and visible-p
                  (integerp cursor-row) (integerp cursor-col)
@@ -3558,7 +3607,10 @@ for replay on exit while still applying non-buffer-mutating metadata."
             (let ((max-col (max 0 (min 1000 (if (integerp num-cols) num-cols 1000)))))
               (goto-char (point-min))
               (when (= (forward-line cursor-row) 0)
-                (move-to-column (min cursor-col max-col) t))
+                (let ((old-end (line-end-position)))
+                  (move-to-column (min cursor-col max-col) t)
+                  (when (> (line-end-position) old-end)
+                    (setq vtermrs--server-padded-row cursor-row))))
               (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))
            ((not visible-p)
             ;; Cursor hidden: keep stationary at saved-pt across consecutive hidden frames
@@ -3567,7 +3619,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                                (min (max saved-pt (point-min)) (point-max))
                              (point-min))))
               (goto-char park-pt)
-              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom)))))))))
+              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom))))))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))
@@ -3637,7 +3689,11 @@ for replay on exit while still applying non-buffer-mutating metadata."
               ("KittyKeyboardFlagsChanged"
                (let ((fl (cdr (assoc 'flags event))))
                  (setq vtermrs--server-kitty-keyboard-flags
-                       (if (integerp fl) fl 0)))))))))))
+                       (if (integerp fl) fl 0))))
+              ("CursorShapeChanged"
+               (let ((shape (cdr (assoc 'shape event))))
+                 (when (stringp shape)
+                   (vtermrs--handle-cursor-shape-changed (intern shape))))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
@@ -4104,8 +4160,10 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
   :type 'integer
   :group 'vtermrs)
 
-(defun vtermrs--kitty-delete-entry (table key)
-  "Remove KEY from Kitty image TABLE, updating byte accounting, FIFO order, and owned temp files (R20-H02)."
+(defun vtermrs--kitty-delete-entry (table key &optional remove-all)
+  "Remove KEY from Kitty image TABLE, updating byte accounting, FIFO order, and owned temp files (R20-H02).
+When REMOVE-ALL is non-nil (explicit Kitty a=d delete-all), remove all
+`vtermrs-image' overlays; otherwise remove only overlays matching KEY."
   (when-let* ((val (gethash key table)))
     (when (and (consp val) (eq (car val) 'data) (stringp (cdr val)))
       (setq vtermrs--kitty-image-bytes
@@ -4113,7 +4171,12 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
     (when (and (consp val) (eq (car val) 'file))
       (vtermrs--delete-owned-temp-image (cdr val)))
     (remhash key table))
-  (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order)))
+  (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order))
+  (cond
+   (remove-all
+    (remove-overlays (point-min) (point-max) 'vtermrs-image t))
+   (key
+    (remove-overlays (point-min) (point-max) 'vtermrs-kitty-id key))))
 
 (defun vtermrs--kitty-store-entry (table key entry)
   "Store ENTRY under KEY in Kitty image TABLE with byte- and entry-bounded FIFO eviction (R19-H02, R20-H02)."
@@ -4126,7 +4189,9 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
                       0)))
     (when old
       (setq vtermrs--kitty-image-bytes (max 0 (- vtermrs--kitty-image-bytes old-bytes)))
-      (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order)))
+      (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order))
+      (when key
+        (remove-overlays (point-min) (point-max) 'vtermrs-kitty-id key)))
     (puthash key entry table)
     (setq vtermrs--kitty-image-order (nconc vtermrs--kitty-image-order (list key)))
     (setq vtermrs--kitty-image-bytes (+ vtermrs--kitty-image-bytes new-bytes))
@@ -5129,7 +5194,10 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
        (when (and (integerp index) (>= index 0) (< index 256))
          (unless (vectorp vtermrs--custom-palette)
            (setq vtermrs--custom-palette (make-vector 256 nil)))
-         (aset vtermrs--custom-palette index color)))
+         (aset vtermrs--custom-palette index color)
+         (when (and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
+           (vtermrs--reset-render-cache vtermrs--term)
+           (vtermrs--schedule-render))))
       ('foreground
        (setq vtermrs--foreground-color color)
        (when vtermrs--fg-remap-cookie
@@ -5219,6 +5287,21 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
     (setq vtermrs--theme-palette (vconcat palette))
     (when (fboundp 'vtermrs--set-ansi-palette)
       (vtermrs--set-ansi-palette palette))))
+
+(defun vtermrs--on-theme-change (&rest _args)
+  "Re-sync ANSI theme palette and invalidate render caches on Emacs theme switch."
+  (vtermrs--sync-theme-palette)
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (and (derived-mode-p 'vtermrs-mode)
+                   vtermrs--term
+                   (fboundp 'vtermrs--reset-render-cache))
+          (vtermrs--reset-render-cache vtermrs--term)
+          (vtermrs--schedule-render))))))
+
+(when (boundp 'enable-theme-functions)
+  (add-hook 'enable-theme-functions #'vtermrs--on-theme-change))
 
 (defun vtermrs--handle-kitty-keyboard-query (&optional flags)
   "Reply to CSI ? u (Kitty keyboard protocol query) with FLAGS snapshot."
@@ -5572,7 +5655,7 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                    (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil))
                    ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil))))))
             ("Delete"
-             (vtermrs--kitty-delete-entry table (or id 0)))
+             (vtermrs--kitty-delete-entry table (or id 0) (or (null id) (equal id 0))))
             (_ nil)))))
       (when (and is-temp (not retained))
         (vtermrs--delete-owned-temp-image file-path t)))))

@@ -598,8 +598,10 @@ impl BatchRenderer {
                 // leaving stale text-properties underneath overlays.
                 let nil = env.intern("nil")?;
                 let vtermrs_sym = env.intern("vtermrs")?;
+                let img_sym = env.intern("vtermrs-image")?;
                 let t_sym = env.intern("t")?;
                 env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
                 env.call("erase-buffer", [])?;
                 let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
                 if !empty_lines.is_empty() {
@@ -633,8 +635,10 @@ impl BatchRenderer {
                 // properties under overlays.
                 let nil = env.intern("nil")?;
                 let vtermrs_sym = env.intern("vtermrs")?;
+                let img_sym = env.intern("vtermrs-image")?;
                 let t_sym = env.intern("t")?;
                 env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
                 env.call("erase-buffer", [])?;
                 if expected_sb > 0 {
                     let sb_rows: Vec<Vec<Cell>> = scrollback
@@ -736,11 +740,19 @@ impl BatchRenderer {
                 env.call("forward-line", [excess.into_lisp(env)?])?;
                 let del_end = env.call("point", [])?;
                 let vtermrs_sym = env.intern("vtermrs")?;
+                let img_sym = env.intern("vtermrs-image")?;
                 let t_sym = env.intern("t")?;
                 env.call("remove-overlays", [pmin, del_end, vtermrs_sym, t_sym])?;
+                env.call("remove-overlays", [pmin, del_end, img_sym, t_sym])?;
                 env.call("delete-region", [pmin, del_end])?;
                 self.sb_current -= excess;
                 self.linenum -= excess;
+                if self.sb_window_trimmed {
+                    self.sb_window_start = self
+                        .sb_window_start
+                        .saturating_add(excess as usize)
+                        .min(sb_len);
+                }
             }
 
             if render_screen {
@@ -757,10 +769,10 @@ impl BatchRenderer {
                     height,
                     cols,
                 )?;
-                // Invalidate diff row cache so subsequent row-diff/char-diff passes
-                // never diff against stale pre-scroll rows.
-                self.prev_rows.clear();
             }
+            // Always invalidate diff row cache after scrollback insertion so row-diff/char-diff
+            // never diff against stale pre-scroll rows even with partial backend damage.
+            self.prev_rows.clear();
 
             if win.is_not_nil() && !user_scrolled_up {
                 let screen_start_line = self.sb_current + 1;
@@ -990,6 +1002,32 @@ impl BatchRenderer {
             env.call("set-window-start", [win, screen_start_pos])?;
         }
         Ok(())
+    }
+
+    pub(crate) fn build_scrollback_line_text_and_spans(
+        cells: &[Cell],
+        cols: u16,
+    ) -> (
+        String,
+        Vec<(
+            usize,
+            usize,
+            Color,
+            Color,
+            CellAttrs,
+            UnderlineStyle,
+            Option<Color>,
+        )>,
+    ) {
+        let (mut text, spans) = Self::build_rows_block_text_and_spans(
+            std::slice::from_ref(&cells.to_vec()),
+            cols,
+            true,
+        );
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        (text, spans)
     }
 
     pub(crate) fn build_rows_block_text_and_spans(
@@ -1228,8 +1266,10 @@ impl BatchRenderer {
     ) -> Result<()> {
         let nil = env.intern("nil")?;
         let vtermrs_sym = env.intern("vtermrs")?;
+        let img_sym = env.intern("vtermrs-image")?;
         let t_sym = env.intern("t")?;
         env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+        env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
         env.call("erase-buffer", [])?;
 
         let all_rows = backend.get_screen_rows_batch(0, rows as u16);
@@ -1767,17 +1807,9 @@ impl BatchRenderer {
                     col += 1;
                     continue;
                 }
-                let count = (cell.char_count as usize).min(cell.chars.len());
-                let mut pushed_any = false;
-                for &c in &cell.chars[..count] {
-                    if c != '\0' && c != '\n' && c != '\r' {
-                        prefix.push(c);
-                        pushed_any = true;
-                    }
-                }
-                if !pushed_any {
-                    prefix.push(' ');
-                }
+                // Use append_cell_chars so multi-codepoint clusters (>6 chars via extra_chars)
+                // match the exact buffer text inserted by the renderer.
+                Self::append_cell_chars(cell, &mut prefix);
                 col += if is_jamo {
                     1
                 } else {
@@ -2179,7 +2211,11 @@ impl BatchRenderer {
                 }
             } else if let Some(fg_str) = color_token(fg) {
                 let fg_out = if attrs.contains(CellAttrs::BOLD) && attrs.contains(CellAttrs::DIM) {
-                    Self::dim_hex_color(&fg_str).unwrap_or(fg_str)
+                    if let Some(rest) = fg_str.strip_prefix("idx:") {
+                        format!("dim-idx:{}", rest)
+                    } else {
+                        Self::dim_hex_color(&fg_str).unwrap_or(fg_str)
+                    }
                 } else {
                     fg_str
                 };
@@ -2656,8 +2692,10 @@ impl BatchRenderer {
             } else {
                 let nil = env.intern("nil")?;
                 let vtermrs_sym = env.intern("vtermrs")?;
+                let img_sym = env.intern("vtermrs-image")?;
                 let t_sym = env.intern("t")?;
                 env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
                 env.call("erase-buffer", [])?;
                 let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
                 if !empty_lines.is_empty() {
@@ -2771,7 +2809,24 @@ impl BatchRenderer {
                     if i + 1 < parts.len() {
                         let key = env.intern(parts[i])?;
                         let val_str = parts[i + 1].trim_matches('"');
-                        if val_str.starts_with("idx:") {
+                        if let Some(rest) = val_str.strip_prefix("dim-idx:") {
+                            let idx: i64 = rest.parse().unwrap_or(0);
+                            let args = env.call("list", &[])?;
+                            let color =
+                                env.call("vtermrs--get-color", [idx.into_lisp(env)?, args])?;
+                            if color.is_not_nil() {
+                                props.push(key);
+                                if let Ok(hex) = color.into_rust::<String>() {
+                                    if let Some(dimmed) = Self::dim_hex_color(&hex) {
+                                        props.push(dimmed.into_lisp(env)?);
+                                    } else {
+                                        props.push(color);
+                                    }
+                                } else {
+                                    props.push(color);
+                                }
+                            }
+                        } else if val_str.starts_with("idx:") {
                             let idx: i64 = val_str[4..].parse().unwrap_or(0);
                             let args = env.call("list", &[])?;
                             let color =
@@ -3160,8 +3215,10 @@ impl BatchRenderer {
             } else {
                 let nil = env.intern("nil")?;
                 let vtermrs_sym = env.intern("vtermrs")?;
+                let img_sym = env.intern("vtermrs-image")?;
                 let t_sym = env.intern("t")?;
                 env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
                 env.call("erase-buffer", [])?;
                 let empty_lines = "\n".repeat(height.saturating_sub(1) as usize);
                 if !empty_lines.is_empty() {
@@ -3294,6 +3351,18 @@ impl BatchRenderer {
                 let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                 let vtermrs_sym = env.intern("vtermrs")?;
                 let face_sym = env.intern("face")?;
+                if new_line_end > line_start {
+                    let nil_sym = env.intern("nil")?;
+                    let props = env.call("list", [face_sym, nil_sym])?;
+                    env.call(
+                        "remove-text-properties",
+                        [
+                            line_start.into_lisp(env)?,
+                            new_line_end.into_lisp(env)?,
+                            props,
+                        ],
+                    )?;
+                }
                 env.call(
                     "remove-overlays",
                     [
@@ -4281,5 +4350,75 @@ mod empty_cell_tests {
         let dmg = backend.get_damage();
         assert!(dmg.is_full_redraw, "WezTerm scrollback growth must mark full redraw damage");
         assert!(backend.is_invalidated(), "WezTerm scrollback growth must mark backend invalidated");
+    }
+
+    #[test]
+    fn test_v0134_scrollback_empty_line_and_dim_idx_and_apc_overflow() {
+        // 1. build_scrollback_line_text_and_spans returns "" (no spurious space) on empty row
+        let empty_row = vec![Cell::new(' '), Cell::new(' '), Cell::new(' ')];
+        let (text, spans) = BatchRenderer::build_scrollback_line_text_and_spans(&empty_row, 3);
+        assert_eq!(text, "");
+        assert!(spans.is_empty());
+
+        // 2. BOLD + DIM on Color::Indexed emits dim-idx:N token
+        let face_str = BatchRenderer::build_face_string_with_underline(
+            &Color::Indexed(1),
+            &Color::Default,
+            &(CellAttrs::BOLD | CellAttrs::DIM),
+            &UnderlineStyle::None,
+            &None,
+        );
+        assert!(face_str.contains(":foreground \"dim-idx:1\""));
+        assert!(face_str.contains(":weight bold"));
+
+        // 3. Oversized APC payload (> MAX_APC_PAYLOAD_LEN = 32 MiB) stays in ApcPayload
+        //    until ST without leaking raw Base64 to terminal output.
+        let mut osc = crate::osc_interceptor::OscInterceptor::new();
+        assert!(osc.process(b"\x1b_Ga=T,f=100;").is_empty());
+        let chunk = vec![b'A'; 1024 * 1024];
+        for _ in 0..33 {
+            assert!(osc.process(&chunk).is_empty());
+        }
+        let passthrough = osc.process(b"TAIL\x1b\\OK");
+        assert_eq!(passthrough, b"OK");
+    }
+
+    #[cfg(feature = "backend-ghostty")]
+    #[test]
+    fn test_v0134_ghostty_cache_survives_clear_damage_and_bce_eol() {
+        use crate::backend::ghostty::GhosttyBackend;
+        let mut backend = GhosttyBackend::new(4, 20).unwrap();
+        backend.process_input(b"FIRST").unwrap();
+        let _ = backend.get_screen_rows_batch(0, 4);
+        backend.process_input(b"\x1b[HSECOND").unwrap();
+        // Clearing damage BEFORE reading rows must not lock in stale cached_rows
+        backend.clear_damage();
+        let rows = backend.get_screen_rows_batch(0, 1);
+        let text: String = rows[0].iter().take(6).map(|c| c.chars[0]).collect();
+        assert_eq!(text, "SECOND");
+
+        // BCE background space must not be reported as EOL
+        backend.process_input(b"\x1b[2J\x1b[H\x1b[41m      \x1b[0m").unwrap();
+        assert!(!backend.is_screen_eol(0, 2));
+    }
+
+    #[cfg(feature = "backend-wezterm")]
+    #[test]
+    fn test_v0134_wezterm_bce_eol() {
+        use crate::backend::wezterm::WeztermBackend;
+        let mut backend = WeztermBackend::new(4, 20).unwrap();
+        backend.process_input(b"\x1b[2J\x1b[H\x1b[41m      \x1b[0m").unwrap();
+        assert!(!backend.is_screen_eol(0, 2));
+    }
+
+    #[cfg(feature = "backend-alacritty")]
+    #[test]
+    fn test_v0134_alacritty_alt_screen_invalidates() {
+        use crate::backend::alacritty::AlacrittyBackend;
+        let mut backend = AlacrittyBackend::new(4, 20).unwrap();
+        backend.clear_damage();
+        backend.process_input(b"\x1b[?1049h").unwrap();
+        assert!(backend.is_invalidated());
+        assert!(backend.get_damage().is_full_redraw);
     }
 }

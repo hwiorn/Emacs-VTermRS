@@ -161,7 +161,9 @@ mod imp {
                     }
                     b';' => {
                         if self.param_idx < Self::VTE_MAX_PARAMS {
-                            if self.has_digit && self.cur_param == 1049 {
+                            if self.has_digit
+                                && matches!(self.cur_param, 1049 | 1047 | 47)
+                            {
                                 self.saw_1049 = true;
                             }
                             self.param_idx += 1;
@@ -174,7 +176,7 @@ mod imp {
                         let matched = self.saw_1049
                             || (self.param_idx < Self::VTE_MAX_PARAMS
                                 && self.has_digit
-                                && self.cur_param == 1049);
+                                && matches!(self.cur_param, 1049 | 1047 | 47));
                         self.reset();
                         matched
                     }
@@ -203,9 +205,9 @@ mod imp {
         damage: DamageRegion,
         is_invalidated: bool,
         sync_flushed_pending: std::sync::atomic::AtomicBool,
-        prev_scrollback_len: usize,
+        prev_scrollback_len: std::sync::atomic::AtomicUsize,
         max_scrollback: usize,
-        was_alt_screen: bool,
+        was_alt_screen: std::sync::atomic::AtomicBool,
         pending_clear_scrollback_on_primary: bool,
         alt_exit_detector: AltExitCsiDetector,
     }
@@ -225,6 +227,7 @@ mod imp {
             {
                 let mut term = self.term.write();
                 parser.stop_sync(&mut *term);
+                self.capture_scrollback_shared(&mut term, false);
                 self.sync_flushed_pending
                     .store(true, std::sync::atomic::Ordering::Release);
                 return true;
@@ -347,17 +350,20 @@ mod imp {
             let mut chars = ['\0'; 6];
             let mut char_count = 0u8;
 
-            let width = if flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else if flags.contains(Flags::WIDE_CHAR_SPACER)
-                || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                0
+            let (width, is_leading_spacer) = if flags.contains(Flags::WIDE_CHAR) {
+                (2, false)
+            } else if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                (0, false)
+            } else if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                (1, true)
             } else {
-                1
+                (1, false)
             };
 
-            if width > 0 {
+            if is_leading_spacer {
+                chars[0] = ' ';
+                char_count = 1;
+            } else if width > 0 {
                 let c = if cell.c == '\t' { ' ' } else { cell.c };
                 if c != '\0' {
                     chars[0] = c;
@@ -388,30 +394,31 @@ mod imp {
             }
         }
 
-        fn capture_scrollback_locked(
-            &mut self,
+        fn capture_scrollback_shared(
+            &self,
             term: &mut Term<AlacrittyEventProxy>,
             from_resize: bool,
-        ) {
+        ) -> bool {
             let is_alt = term.mode().contains(TermMode::ALT_SCREEN);
-            if is_alt != self.was_alt_screen {
-                self.was_alt_screen = is_alt;
-                self.damage = DamageRegion {
-                    start_row: 0,
-                    end_row: self.rows,
-                    is_full_redraw: true,
-                };
+            let prev_alt = self
+                .was_alt_screen
+                .swap(is_alt, std::sync::atomic::Ordering::AcqRel);
+            let alt_changed = is_alt != prev_alt;
+            if alt_changed {
                 if let Some(ref tx) = *self.event_tx.read() {
                     let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
                 }
             }
             if is_alt {
-                return;
+                return alt_changed;
             }
 
             let history_size = term.grid().history_size();
-            if history_size > self.prev_scrollback_len {
-                let delta = history_size - self.prev_scrollback_len;
+            let prev_sb = self
+                .prev_scrollback_len
+                .load(std::sync::atomic::Ordering::Acquire);
+            if history_size > prev_sb {
+                let delta = history_size - prev_sb;
                 let tx_guard = self.event_tx.read();
                 if let Some(ref tx) = *tx_guard {
                     let cols = self.cols as usize;
@@ -425,7 +432,8 @@ mod imp {
                         for col in 0..cols {
                             cells.push(Self::cell_from_alacritty(&row[Column(col)]));
                         }
-                        let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                        let wrapped =
+                            cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
                         lines_to_send.push(ScrollbackLine { cells, wrapped });
                     }
 
@@ -441,19 +449,23 @@ mod imp {
 
                 if self.max_scrollback == 0 {
                     term.grid_mut().clear_history();
-                    self.prev_scrollback_len = 0;
-                    return;
+                    self.prev_scrollback_len
+                        .store(0, std::sync::atomic::Ordering::Release);
+                    return alt_changed;
                 }
-                self.prev_scrollback_len = history_size;
+                self.prev_scrollback_len
+                    .store(history_size, std::sync::atomic::Ordering::Release);
 
                 // Prevent hitting the internal scrolling_history cap (10,000) so scrollback never stops.
                 if history_size >= HISTORY_FLUSH_THRESHOLD {
                     term.grid_mut().clear_history();
-                    self.prev_scrollback_len = 0;
+                    self.prev_scrollback_len
+                        .store(0, std::sync::atomic::Ordering::Release);
                 }
-            } else if history_size < self.prev_scrollback_len {
-                let delta = self.prev_scrollback_len - history_size;
-                self.prev_scrollback_len = history_size;
+            } else if history_size < prev_sb {
+                let delta = prev_sb - history_size;
+                self.prev_scrollback_len
+                    .store(history_size, std::sync::atomic::Ordering::Release);
                 if from_resize {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.
@@ -467,6 +479,22 @@ mod imp {
                         let _ = tx.send(TermEvent::ScrollbackClear);
                     }
                 }
+            }
+            alt_changed
+        }
+
+        fn capture_scrollback_locked(
+            &mut self,
+            term: &mut Term<AlacrittyEventProxy>,
+            from_resize: bool,
+        ) {
+            if self.capture_scrollback_shared(term, from_resize) {
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
+                self.is_invalidated = true;
             }
         }
     }
@@ -506,9 +534,9 @@ mod imp {
                 },
                 is_invalidated: true,
                 sync_flushed_pending: std::sync::atomic::AtomicBool::new(false),
-                prev_scrollback_len: 0,
+                prev_scrollback_len: std::sync::atomic::AtomicUsize::new(0),
                 max_scrollback: 1000,
-                was_alt_screen: false,
+                was_alt_screen: std::sync::atomic::AtomicBool::new(false),
                 pending_clear_scrollback_on_primary: false,
                 alt_exit_detector: AltExitCsiDetector::default(),
             })
@@ -546,7 +574,7 @@ mod imp {
                     }
                     if !term.mode().contains(TermMode::ALT_SCREEN) {
                         term.grid_mut().clear_history();
-                        self.prev_scrollback_len = 0;
+                        self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
                         self.pending_clear_scrollback_on_primary = false;
                         self.alt_exit_detector.reset();
                         self.capture_scrollback_locked(&mut term, false);
@@ -570,7 +598,7 @@ mod imp {
                         && !term.mode().contains(TermMode::ALT_SCREEN)
                     {
                         term.grid_mut().clear_history();
-                        self.prev_scrollback_len = 0;
+                        self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
                         self.pending_clear_scrollback_on_primary = false;
                     }
                     self.capture_scrollback_locked(&mut term, false);
@@ -581,7 +609,7 @@ mod imp {
                             && !term.mode().contains(TermMode::ALT_SCREEN)
                         {
                             term.grid_mut().clear_history();
-                            self.prev_scrollback_len = 0;
+                            self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
                             self.pending_clear_scrollback_on_primary = false;
                         }
                         self.capture_scrollback_locked(&mut term, false);
@@ -875,14 +903,14 @@ mod imp {
                 self.pending_clear_scrollback_on_primary = false;
                 self.alt_exit_detector.reset();
             }
-            self.prev_scrollback_len = 0;
+            self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
         }
 
         fn set_max_scrollback(&mut self, max: usize) {
             self.max_scrollback = max;
             if max == 0 {
                 self.term.write().grid_mut().clear_history();
-                self.prev_scrollback_len = 0;
+                self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
             }
         }
     }

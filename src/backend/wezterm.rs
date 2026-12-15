@@ -779,6 +779,14 @@ mod imp {
                 if !s.is_empty() && s != " " {
                     return false;
                 }
+                let attrs = cell.attrs();
+                if attrs.background() != ColorAttribute::Default
+                    || attrs.reverse()
+                    || attrs.strikethrough()
+                    || attrs.underline() != Underline::None
+                {
+                    return false;
+                }
             }
             true
         }
