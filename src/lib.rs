@@ -1459,6 +1459,11 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
         backend.clear_damage();
         backend.clear_invalidated();
+    } else {
+        let mut renderer = term.renderer.lock();
+        if renderer.needs_cursor_sync(env, &*backend) {
+            renderer.sync_cursor_only(env, &*backend)?;
+        }
     }
 
     env.intern("nil")
@@ -2878,6 +2883,11 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
         backend.clear_damage();
         backend.clear_invalidated();
+    } else {
+        let mut renderer = term.renderer.lock();
+        if renderer.needs_cursor_sync(env, &*backend) {
+            renderer.sync_cursor_only(env, &*backend)?;
+        }
     }
 
     env.intern("nil")
@@ -3036,6 +3046,11 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
         backend.clear_damage();
         backend.clear_invalidated();
+    } else {
+        let mut renderer = term.renderer.lock();
+        if renderer.needs_cursor_sync(env, &*backend) {
+            renderer.sync_cursor_only(env, &*backend)?;
+        }
     }
 
     env.intern("nil")

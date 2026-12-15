@@ -154,6 +154,8 @@ pub struct BatchRenderer {
     sb_window_limit: usize,
     sb_window_trimmed: bool,
     needs_full_rebuild: bool,
+    last_cursor_hidden: bool,
+    alt_screen_just_entered: bool,
 }
 
 /// Map a 0-based pre-NFC character range `(start, end)` in `orig` to its exact
@@ -227,6 +229,8 @@ impl BatchRenderer {
             sb_window_limit: 0,
             sb_window_trimmed: false,
             needs_full_rebuild: false,
+            last_cursor_hidden: false,
+            alt_screen_just_entered: false,
         }
     }
 
@@ -253,10 +257,12 @@ impl BatchRenderer {
             self.sb_pending = 0;
             self.linenum = height;
             self.needs_full_rebuild = true;
+            self.alt_screen_just_entered = true;
         } else if !active && self.alt_screen {
             self.sb_current = self.saved_sb_current;
             self.linenum = self.sb_current + height;
             self.needs_full_rebuild = true;
+            self.alt_screen_just_entered = false;
         }
         self.alt_screen = active;
         changed
@@ -348,6 +354,26 @@ impl BatchRenderer {
         Ok(rem > 0)
     }
 
+    pub fn needs_cursor_sync(&self, env: &Env, backend: &dyn VtBackend) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let hidden = Self::is_cursor_hidden(env);
+        if hidden {
+            return false;
+        }
+        self.last_cursor_hidden || backend.get_cursor() != self.last_cursor
+    }
+
+    pub fn sync_cursor_only(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+        let cursor = backend.get_cursor();
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let saved_point: i64 = env.call("point", [])?.into_rust()?;
+        let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
+        self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
+        Ok(())
+    }
+
     fn park_cursor_or_adjust(
         &mut self,
         env: &Env,
@@ -360,17 +386,28 @@ impl BatchRenderer {
             let pmax: i64 = env.call("point-max", [])?.into_rust()?;
             env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
         } else if Self::is_cursor_hidden(env) {
-            if self.alt_screen {
-                // Pin to point-min (1) in alt-screen when cursor is hidden (e.g. htop)
-                // so line-length changes never drift point or trigger smooth-cursor animations.
+            self.last_cursor_hidden = true;
+            if self.alt_screen && self.alt_screen_just_entered {
+                // Entering alt-screen with hidden cursor (e.g. htop startup):
+                // pin to (0, 0) / point-min (1) once instead of stale shell position.
+                self.last_cursor = CursorPos { row: 0, col: 0 };
                 env.call("goto-char", [1_i64.into_lisp(env)?])?;
+            } else if self.alt_screen {
+                // Already in alt-screen (e.g. vim mid-redraw ?25l or subsequent htop ticks):
+                // keep Emacs point at the exact last visible (row, col) so row-length
+                // changes never clamp point to point-max and vim never teleports to (1,1).
+                let pinned = self.last_cursor;
+                self.adjust_cursor(env, backend, pinned)?;
             } else {
                 let pmax: i64 = env.call("point-max", [])?.into_rust()?;
                 env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
             }
         } else {
+            self.last_cursor_hidden = false;
             self.adjust_cursor(env, backend, cursor)?;
+            self.last_cursor = cursor;
         }
+        self.alt_screen_just_entered = false;
         Ok(())
     }
 
@@ -479,7 +516,6 @@ impl BatchRenderer {
             }
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-        self.last_cursor = cursor;
 
         Ok(())
     }
@@ -2506,7 +2542,6 @@ impl BatchRenderer {
         }
 
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-        self.last_cursor = cursor;
 
         Ok(())
     }
@@ -3062,7 +3097,6 @@ impl BatchRenderer {
         }
 
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-        self.last_cursor = cursor;
 
         Ok(())
     }

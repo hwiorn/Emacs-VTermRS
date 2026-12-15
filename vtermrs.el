@@ -1232,7 +1232,7 @@ animations to `(point-max)' (screen end). Only snaps to bottom when scrolled up.
           (unless (= (point) target)
             (goto-char target))
           (dolist (win (get-buffer-window-list (current-buffer) nil t))
-            (unless (and (window-live-p win) (= (window-point win) target))
+            (when (and (window-live-p win) (/= (window-point win) target))
               (set-window-point win target))
             (when (and (eq win sel)
                        (window-live-p win)
@@ -1245,26 +1245,27 @@ animations to `(point-max)' (screen end). Only snaps to bottom when scrolled up.
   "Sync windows displaying the current vtermrs buffer to cursor position PT.
 Moves `selected-window' to PT when `vtermrs--scroll-to-bottom-pending' or
 SELECTED-WAS-AT-BOTTOM is non-nil; preserves scrolled-up viewports otherwise.
-When the terminal cursor is hidden (DECTCEM ?25l, e.g. htop), keeps window
-points stationary unless `vtermrs--scroll-to-bottom-pending' was requested."
+When the terminal cursor is hidden (DECTCEM ?25l, e.g. htop or vim mid-redraw),
+still restores `window-point' to PT so buffer edits never drift window-point,
+without overwriting `vtermrs--last-cursor-point' or forcing recenter."
   (let ((force-bottom vtermrs--scroll-to-bottom-pending))
     (setq vtermrs--scroll-to-bottom-pending nil)
     (when (and vtermrs--cursor-visible
                (or force-bottom selected-was-at-bottom (null vtermrs--last-cursor-point)))
       (setq vtermrs--last-cursor-point pt))
-    (when (or vtermrs--cursor-visible force-bottom)
-      (dolist (win (get-buffer-window-list (current-buffer) nil t))
-        (if (eq win (selected-window))
-            (when (or force-bottom selected-was-at-bottom)
-              (unless (and (window-live-p win) (= (window-point win) pt))
-                (set-window-point win pt))
-              (when (and (window-live-p win)
-                         (not (pos-visible-in-window-p pt win)))
-                (ignore-errors
-                  (with-selected-window win
-                    (recenter -1)))))
-          (unless (and (window-live-p win) (= (window-point win) pt))
-            (set-window-point win pt)))))))
+    (dolist (win (get-buffer-window-list (current-buffer) nil t))
+      (if (eq win (selected-window))
+          (when (or force-bottom selected-was-at-bottom)
+            (when (and (window-live-p win) (/= (window-point win) pt))
+              (set-window-point win pt))
+            (when (and (or vtermrs--cursor-visible force-bottom)
+                       (window-live-p win)
+                       (not (pos-visible-in-window-p pt win)))
+              (ignore-errors
+                (with-selected-window win
+                  (recenter -1)))))
+        (unless (and (window-live-p win) (= (window-point win) pt))
+          (set-window-point win pt))))))
 
 (defun vtermrs--do-render ()
   "Execute pending render."
@@ -3370,7 +3371,9 @@ for replay on exit while still applying non-buffer-mutating metadata."
            (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
            (is-full-frame (cdr (assoc 'full frame)))
            (has-cv (or (assoc 'cv frame) (assoc 'cursor_visible frame)))
-           (visible-p (and cursor-visible (not (eq cursor-visible :json-false)))))
+           (visible-p (and cursor-visible (not (eq cursor-visible :json-false))))
+           (prev-cursor-visible vtermrs--cursor-visible)
+           (saved-pt (point)))
       (when title
         (vtermrs--handle-window-title-changed title))
       (when (and directory (stringp directory) (> (length directory) 0))
@@ -3486,11 +3489,15 @@ for replay on exit while still applying non-buffer-mutating metadata."
                 (move-to-column (min cursor-col max-col) t))
               (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))
            ((and has-cv (not visible-p))
-            ;; Cursor hidden (e.g. htop in server mode): park at point-min so
-            ;; full-frame/diff updates never drift point or bounce smooth cursors.
-            (goto-char (point-min))
-            (dolist (win (get-buffer-window-list (current-buffer) nil t))
-              (set-window-point win (point-min))))))))))
+            ;; Cursor hidden: keep stationary at saved-pt on mid-redraw ?25l (e.g. vim),
+            ;; or park at point-min when already hidden/empty (e.g. htop startup).
+            (let ((park-pt (if (and prev-cursor-visible (> saved-pt (point-min)))
+                               (min (max saved-pt (point-min)) (point-max))
+                             (point-min))))
+              (goto-char park-pt)
+              (dolist (win (get-buffer-window-list (current-buffer) nil t))
+                (when (and (window-live-p win) (/= (window-point win) park-pt))
+                  (set-window-point win park-pt)))))))))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))

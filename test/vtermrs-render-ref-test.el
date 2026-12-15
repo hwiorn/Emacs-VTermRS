@@ -6383,6 +6383,86 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest vtermrs-ref-vim-split-25l-25h-no-jump-to-top-left-and-recovers-cursor ()
+  "Ref test: vim split ?25l statusline redraw never teleports to (1,1) and ?25h without cell damage moves cursor."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method)
+          (vtermrs-enable-frame-coalescing nil)
+          (buf (generate-new-buffer (format " *vtermrs-ref-vim-split-%s*" method))))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer buf)
+            (vtermrs-mode)
+            (let ((term (vtermrs--new 24 80 100 nil nil nil nil nil))
+                  (win (selected-window)))
+              (setq vtermrs--term term)
+              ;; Frame 1: vim alt-screen with visible cursor at row 5 col 10
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\033[?1049h\033[1;1Hline1\r\nline2\r\nline3\r\nline4\r\nline5_cursor_here\r\nline6_target_here\033[5;10H"))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (let ((pt-before (point)))
+                (should (= (line-number-at-pos pt-before) 5))
+                (should (= (window-point win) pt-before))
+                ;; Frame 2 (chunk 1): vim hides cursor and updates bottom statusline
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\033[?25l\033[24;60H5,10          Top"))
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                (should (null vtermrs--cursor-visible))
+                ;; Must NOT jump to (1,1) top-left or row 24 statusline!
+                ;; Must remain on exact visual row 5 col 9 (0-based for 1-based col 10).
+                (should (= (line-number-at-pos (point)) 5))
+                (should (= (current-column) 9))
+                (should (= (window-point win) (point)))
+                ;; Frame 3 (chunk 2): vim moves cursor to row 6 col 10 and shows cursor (NO cell damage)
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\033[6;10H\033[?25h"))
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                (should vtermrs--cursor-visible)
+                (should (= (line-number-at-pos (point)) 6))
+                (should (= (window-point win) (point))))))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))))
+
+(ert-deftest vtermrs-ref-htop-hidden-cursor-syncs-window-point-in-split-window ()
+  "Ref test: htop hidden-cursor redraws keep window-point pinned at 1 even in non-selected split windows."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method)
+          (vtermrs-enable-frame-coalescing nil)
+          (buf (generate-new-buffer (format " *vtermrs-ref-htop-win-%s*" method)))
+          (other (generate-new-buffer " *vtermrs-ref-htop-other*")))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (switch-to-buffer buf)
+            (vtermrs-mode)
+            (let* ((term (vtermrs--new 6 40 100 nil nil nil nil nil))
+                   (vterm-win (selected-window))
+                   (other-win (split-window-below)))
+              (setq vtermrs--term term)
+              (set-window-buffer other-win other)
+              ;; Startup htop (?1049h + ?25l)
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\033[?1049h\033[?25l\033[1;1HCPU [|||   10%]\033[3;1HPID  USER"))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (should (= (window-point vterm-win) 1))
+              ;; Focus other window and refresh htop in background (like timer render)
+              (select-window other-win)
+              (with-current-buffer buf
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\033[1;1HCPU [|||||| 95%]\033[6;1HF10Quit"))
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render))
+              ;; Non-selected window displaying htop must still have window-point == 1 (no drift!)
+              (should (= (window-point vterm-win) 1))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (when (buffer-live-p other) (kill-buffer other))))))
+
 ;;; 306. Resize Respects vtermrs-render-method and vtermrs-copy-mode
 (ert-deftest vtermrs-ref-resize-to-window-respects-render-method-and-copy-mode ()
   "Ref test: vtermrs--resize-to-window respects normal render method (no overlays) and skips redraw in copy-mode."
