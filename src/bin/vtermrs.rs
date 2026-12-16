@@ -4002,10 +4002,16 @@ fn send_message(writer: &Arc<Mutex<IpcStream>>, msg: &ServerMessage) -> Result<(
     Ok(())
 }
 
+/// Unambiguous 4-byte magic prefix for binary rkyv frames on the IPC stream.
+/// JSON lines always start with `{` (0x7B) and never `0x00`, so clients can
+/// demultiplex binary frames and JSON control replies without length collisions.
+const BINARY_FRAME_MAGIC: &[u8; 4] = b"\x00VTB";
+
 fn send_binary_frame(writer: &Arc<Mutex<IpcStream>>, frame: &BinaryFrameData) -> Result<()> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(frame)?;
     let len = bytes.len() as u32;
     let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+    stream.write_all(BINARY_FRAME_MAGIC)?;
     stream.write_all(&len.to_le_bytes())?;
     stream.write_all(&bytes)?;
     stream.flush()?;

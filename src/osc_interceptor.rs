@@ -4133,8 +4133,9 @@ impl OscInterceptor {
                     if i < data.len() && data[i] >= 0x3F && data[i] <= 0x7E {
                         let sixel = data[i] - 0x3F;
                         i += 1;
-                        // Cap repeat count to remaining image width (max 4096) to prevent CPU freeze bombs
-                        let capped_repeat = repeat.min(width.saturating_sub(x)).min(4096);
+                        // Cap repeat count to remaining image width (max 4096) to prevent CPU freeze bombs.
+                        // Per DEC Sixel spec, omitted/zero Pn repeats once.
+                        let capped_repeat = repeat.max(1).min(width.saturating_sub(x)).min(4096);
                         for _ in 0..capped_repeat {
                             self.draw_sixel_column(
                                 &mut pixels,

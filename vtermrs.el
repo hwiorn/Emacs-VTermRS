@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.37
+;; Version: 0.1.38
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.37"
+(defcustom vtermrs-version "0.1.38"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -2722,21 +2722,33 @@ sorted by most recently attached or started."
                  (and (eq (plist-get s :alive) t)
                       (not (plist-get s :command))))
                sessions)))
-    (sort (copy-sequence live)
-          (lambda (a b)
-            (let ((ta (or (plist-get a :last-attached)
-                          (plist-get a :last_attached)
-                          (plist-get a :started-at)
-                          (plist-get a :started_at)
-                          0))
-                  (tb (or (plist-get b :last-attached)
-                          (plist-get b :last_attached)
-                          (plist-get b :started-at)
-                          (plist-get b :started_at)
-                          0)))
-              (if (and (numberp ta) (numberp tb))
-                  (> ta tb)
-                (string> (format "%s" ta) (format "%s" tb))))))))
+    (let ((to-epoch
+           (lambda (v)
+             (cond
+              ((numberp v) (float v))
+              ((and (stringp v) (> (length v) 0))
+               (if (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'" v)
+                   (float (string-to-number v))
+                 (or (ignore-errors
+                       (require 'parse-time nil t)
+                       (when (fboundp 'parse-iso8601-time-string)
+                         (let ((parsed (parse-iso8601-time-string v)))
+                           (and parsed (float-time parsed)))))
+                     0.0)))
+              (t 0.0)))))
+      (sort (copy-sequence live)
+            (lambda (a b)
+              (let ((ta (or (plist-get a :last-attached)
+                            (plist-get a :last_attached)
+                            (plist-get a :started-at)
+                            (plist-get a :started_at)
+                            0))
+                    (tb (or (plist-get b :last-attached)
+                            (plist-get b :last_attached)
+                            (plist-get b :started-at)
+                            (plist-get b :started_at)
+                            0)))
+                (> (funcall to-epoch ta) (funcall to-epoch tb))))))))
 
 (defun vtermrs-with-session (&optional session-name)
   "Start vtermrs with session management.
@@ -3169,7 +3181,12 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
            (setq vtermrs--server-process nil)
            (vtermrs--server-clear-input-queues)
            (when (fboundp 'vtermrs-detached-sync-server-sessions)
-             (ignore-errors (vtermrs-detached-sync-server-sessions))))))
+             (ignore-errors (vtermrs-detached-sync-server-sessions)))
+           (run-hook-with-args 'vtermrs-exit-functions
+                               (current-buffer)
+                               (if (integerp code)
+                                   (format "exited with code %d" code)
+                                 "exited")))))
       ("InputAck"
        (let ((seq (cdr (assoc 'seq msg))))
          (when (integerp seq)
@@ -3940,7 +3957,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
            (sessions (cond
                       ((memq vtermrs-session-backend '(tmux zellij))
                        (setq resolved-backend vtermrs-session-backend)
-                       (vtermrs-list-all-sessions))
+                       (let ((vtermrs-enable-session-management t))
+                         (vtermrs-list-all-sessions)))
                       ((eq detected 'server)
                        (setq resolved-backend 'server)
                        (vtermrs--session-server-list-sessions))
@@ -3952,7 +3970,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
                                srv)
                            (when (memq detected '(tmux zellij))
                              (setq resolved-backend detected)
-                             (let ((vtermrs-session-backend detected))
+                             (let ((vtermrs-enable-session-management t)
+                                   (vtermrs-session-backend detected))
                                (vtermrs-list-all-sessions)))))))))
       (with-current-buffer (get-buffer-create "*vtermrs-sessions*")
         (vtermrs-session-list-mode)
@@ -4000,7 +4019,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   (let ((session-id (tabulated-list-get-id))
         (backend (or vtermrs--session-list-backend (vtermrs--get-session-backend))))
     (when session-id
-      (let ((vtermrs-session-backend backend))
+      (let ((vtermrs-enable-session-management t)
+            (vtermrs-session-backend backend))
         (pcase backend
           ((or 'tmux 'zellij)
            (vtermrs-with-session session-id))
@@ -4011,6 +4031,7 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   "Explicitly create a brand-new session using the active session backend."
   (interactive)
   (let* ((backend (or vtermrs--session-list-backend (vtermrs--get-session-backend)))
+         (vtermrs-enable-session-management t)
          (vtermrs-session-backend backend))
     (pcase backend
       ('server
@@ -4302,7 +4323,8 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
           (setq vtermrs--cursor-visible t)
           (setq-local cursor-type t)
           (goto-char (point-max))
-          (insert (format "\n\nProcess %s\n" (string-trim-right event)))))))))
+          (insert (format "\n\nProcess %s\n" (string-trim-right event)))
+          (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event)))))))
 
 ;;;###autoload
 (defun vtermrs-switch-backend (backend)

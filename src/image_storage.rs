@@ -7,7 +7,7 @@
 //! - Separation of image data from scrollback
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,14 +132,44 @@ impl ImageSource {
                 Ok(data.clone())
             }
             Self::TempFile(path) | Self::LocalFile(path) => {
-                let len = fs::metadata(path)?.len() as usize;
-                if len > max_bytes {
+                // Open non-blocking on Unix so FIFOs / device nodes never block the thread,
+                // then fstat the open fd to reject special files (e.g. /dev/zero) and read
+                // with a hard `take(max_bytes + 1)` cap to eliminate TOCTOU / OOM.
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NONBLOCK);
+                }
+                let file = opts.open(path)?;
+                let meta = file.metadata()?;
+                if !meta.file_type().is_file() {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Image file exceeds max size ({} > {})", len, max_bytes),
+                        io::ErrorKind::InvalidInput,
+                        "Image path is not a regular file",
                     ));
                 }
-                fs::read(path)
+                if meta.len() > max_bytes as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Image file exceeds max size ({} > {})",
+                            meta.len(),
+                            max_bytes
+                        ),
+                    ));
+                }
+                let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+                let mut limited = std::io::Read::take(file, (max_bytes as u64).saturating_add(1));
+                std::io::Read::read_to_end(&mut limited, &mut buf)?;
+                if buf.len() > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Image file exceeds max size ({} > {})", buf.len(), max_bytes),
+                    ));
+                }
+                Ok(buf)
             }
             Self::SharedMemory { name, offset, size } => {
                 Self::read_shared_memory(name, *offset, *size, max_bytes)

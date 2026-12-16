@@ -4570,4 +4570,32 @@ mod empty_cell_tests {
             .unwrap();
         assert_eq!(archived.events.len(), 1);
     }
+
+    #[test]
+    fn test_v0138_image_rejects_special_file_and_sixel_repeat_zero() {
+        // 1. ImageSource::LocalFile("/dev/zero") must be rejected immediately (no OOM)
+        #[cfg(unix)]
+        {
+            let dev_zero =
+                crate::image_storage::ImageSource::LocalFile(std::path::PathBuf::from("/dev/zero"));
+            let err = dev_zero.read_data_with_limit(1024).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // 2. Sixel repeat !0~ and !~ must draw 1 column (matching DEC spec & scan_sixel_bounds)
+        let ch = crate::event::create_event_channel();
+        let mut osc = crate::osc_interceptor::OscInterceptor::new();
+        osc.set_event_sender(ch.sender());
+        let _ = osc.process(b"\x1bPq#1;2;100;0;0!0~!\x7e\x1b\\");
+        let events = ch.drain();
+        let sixel = events.into_iter().find_map(|e| match e {
+            crate::event::TermEvent::SixelImage(img) => Some(img),
+            _ => None,
+        });
+        let img = sixel.expect("Sixel with !0~ and !~ must parse");
+        assert_eq!((img.width, img.height), (2, 6));
+        // Both column 0 and column 1 must have non-zero alpha pixels
+        assert!(img.data[3] > 0, "col 0 (!0~) must draw");
+        assert!(img.data[7] > 0, "col 1 (!~) must draw");
+    }
 }

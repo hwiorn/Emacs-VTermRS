@@ -8564,5 +8564,28 @@ with foreground color and curly underline style preserved."
       (should called-local)
       (should-not called-remote))))
 
+;;; 372. v0.1.38 7th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0138-seventh-pass-audit-regressions ()
+  ;; 1. vtermrs--filter-interactive-sessions sorts integer epoch started-at vs RFC3339 last-attached accurately
+  (let* ((sorted (vtermrs--filter-interactive-sessions
+                  (list (list :id "new" :alive t :last-attached nil :started-at 1775037601)
+                        (list :id "old" :alive t :last-attached "2025-01-01T00:00:00+00:00"
+                              :started-at 1735689600)
+                        (list :id "newest" :alive t :last-attached "2027-01-01T00:00:00+00:00"
+                              :started-at 1735689600)))))
+    (should (equal (mapcar (lambda (s) (plist-get s :id)) sorted) '("newest" "new" "old"))))
+
+  ;; 2. vtermrs-exit-functions hook runs on server SessionExit
+  (with-temp-buffer
+    (let* ((exit-calls nil)
+           (vtermrs-exit-functions (list (lambda (buf ev) (push (cons buf ev) exit-calls)))))
+      (setq-local vtermrs--server-mode t)
+      (setq-local vtermrs--session-id "s-exit")
+      (vtermrs--server-handle-message
+       '((type . "SessionExit") (session_id . "s-exit") (exit_code . 0)))
+      (should (= (length exit-calls) 1))
+      (should (eq (caar exit-calls) (current-buffer)))
+      (should (equal (cdar exit-calls) "exited with code 0")))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
