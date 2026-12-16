@@ -838,21 +838,25 @@ mod imp {
 
         fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
             if let Some(kc) = Self::map_key(key) {
-                let prev_gen = self.output.0.lock().flush_gen;
+                let (prev_gen, prev_len) = {
+                    let s = self.output.0.lock();
+                    (s.flush_gen, s.buf.len())
+                };
                 {
                     let terminal_arc = self.terminal.clone();
-            let mut terminal = terminal_arc.lock();
+                    let mut terminal = terminal_arc.lock();
                     let _ = terminal.key_down(kc, Self::map_mods(modifiers));
                 }
-                // Wait for wezterm's ThreadedWriter to flush the encoded key.
+                // Wait for wezterm's ThreadedWriter to flush the encoded key,
+                // even when prior unread bytes (e.g. a query reply) are already queued.
                 let mut state = self.output.0.lock();
                 let deadline = std::time::Instant::now() + Duration::from_millis(50);
-                while state.flush_gen == prev_gen && state.buf.is_empty() {
+                while state.flush_gen == prev_gen && state.buf.len() <= prev_len {
                     if self.output.1.wait_until(&mut state, deadline).timed_out() {
                         break;
                     }
                 }
-                if state.buf.is_empty() {
+                if state.buf.len() <= prev_len {
                     self.pending_async_write = true;
                 }
             }

@@ -748,10 +748,7 @@ impl BatchRenderer {
                 self.sb_current -= excess;
                 self.linenum -= excess;
                 if self.sb_window_trimmed {
-                    self.sb_window_start = self
-                        .sb_window_start
-                        .saturating_add(excess as usize)
-                        .min(sb_len);
+                    self.sb_window_start = sb_len.saturating_sub(self.sb_current as usize);
                 }
             }
 
@@ -4864,6 +4861,80 @@ mod empty_cell_tests {
             assert!(term.interceptor.lock().is_in_csi());
             term.write_input(b"Jhello\r\n").unwrap();
             assert!(term.interceptor.lock().is_in_ground());
+        }
+    }
+
+    #[test]
+    fn test_v0143_twelfth_pass_audit_regressions() {
+        // 1. CSI 3 J (and leading-zero CSI 03 J) must set clear_scrollback_seen
+        {
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            let _ = osc.process(b"\x1b[3J");
+            assert!(osc.take_clear_scrollback_seen(), "CSI 3 J must set clear_scrollback_seen");
+            let _ = osc.process(b"\x1b[03J");
+            assert!(osc.take_clear_scrollback_seen(), "CSI 03 J must set clear_scrollback_seen");
+        }
+
+        // 2. ESC split across chunk boundary (`\x1b` then `[3J` + post-clear lines) must preserve post-clear scrollback
+        #[cfg(feature = "backend-alacritty")]
+        {
+            let backend = crate::backend::alacritty::AlacrittyBackend::new(3, 20).unwrap();
+            let term = crate::term::Term::with_scrollback(backend, 3, 20, 100).expect("create Term");
+            for i in 0..8 {
+                term.write_input(format!("OLD{i}\r\n").as_bytes()).unwrap();
+            }
+            let old_evs = term.drain_render_events();
+            assert!(
+                old_evs.iter().any(|e| matches!(
+                    e,
+                    crate::event::TermEvent::ScrollbackPush(_) | crate::event::TermEvent::ScrollbackPushBatch(_)
+                )),
+                "initial OLD lines must emit scrollback push events"
+            );
+            // Chunk 1 ends right after ESC
+            term.write_input(b"\x1b").unwrap();
+            assert!(term.interceptor.lock().is_in_escape());
+            // Chunk 2 completes CSI 3 J and immediately emits new scrolled lines
+            let mut chunk2 = b"[3J".to_vec();
+            for i in 0..6 {
+                chunk2.extend_from_slice(format!("NEW{i}\r\n").as_bytes());
+            }
+            term.write_input(&chunk2).unwrap();
+            assert!(term.interceptor.lock().is_in_ground());
+            let evs = term.drain_render_events();
+            let clear_pos = evs.iter().position(|e| matches!(e, crate::event::TermEvent::ScrollbackClear))
+                .expect("split ESC+[3J must emit ScrollbackClear");
+            let has_new_after_clear = evs[clear_pos + 1..].iter().any(|e| match e {
+                crate::event::TermEvent::ScrollbackPush(line) => {
+                    let s: String = line.cells.iter().map(|c| c.chars[0]).collect();
+                    s.starts_with("NEW")
+                }
+                crate::event::TermEvent::ScrollbackPushBatch(lines) => lines.iter().any(|line| {
+                    let s: String = line.cells.iter().map(|c| c.chars[0]).collect();
+                    s.starts_with("NEW")
+                }),
+                _ => false,
+            });
+            assert!(has_new_after_clear, "NEW lines must arrive AFTER ScrollbackClear");
+        }
+
+        // 3. WeztermBackend::keyboard_key must wait for newly encoded key even if output buf already has bytes
+        #[cfg(feature = "backend-wezterm")]
+        {
+            use crate::backend::{Modifiers, TermKey, VtBackend};
+            let mut backend = crate::backend::wezterm::WeztermBackend::new(4, 20).unwrap();
+            // Trigger a DSR query first so ThreadedWriter queues a reply before keyboard_key
+            backend.process_input(b"\x1b[6n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            backend.keyboard_key(TermKey::Up, Modifiers::default());
+            let mut buf = [0u8; 64];
+            let n = backend.output_read(&mut buf);
+            let out = &buf[..n];
+            assert!(
+                out.windows(3).any(|w| w == b"\x1b[A"),
+                "Up keystroke must be flushed even when output buffer already held a query reply, got {:?}",
+                out
+            );
         }
     }
 }

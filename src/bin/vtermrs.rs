@@ -1359,9 +1359,14 @@ impl Session {
         };
 
         if !data.is_empty() {
-            let (in_osc, in_osc_esc, in_csi) = {
+            let (in_osc, in_osc_esc, in_csi, in_escape) = {
                 let guard = self.interceptor.lock();
-                (guard.is_in_osc(), guard.is_in_osc_escape(), guard.is_in_csi())
+                (
+                    guard.is_in_osc(),
+                    guard.is_in_osc_escape(),
+                    guard.is_in_csi(),
+                    guard.is_in_escape(),
+                )
             };
             if in_osc {
                 let term_end = if in_osc_esc
@@ -1388,6 +1393,33 @@ impl Session {
                 {
                     let end = if data[idx] == 0x1B { idx } else { idx + 1 };
                     if end > 0 {
+                        run_chunk(&data[..end])?;
+                        data = &data[end..];
+                        if data.is_empty() {
+                            return Ok((total_filtered, total_replies));
+                        }
+                    }
+                }
+            } else if in_escape {
+                if data.starts_with(b"]") {
+                    let tail = &data[1..];
+                    let bel_pos = memchr::memchr(0x07, tail).map(|i| 1 + i + 1);
+                    let c1_st_pos = memchr::memchr(0x9c, tail).map(|i| 1 + i + 1);
+                    let st_pos = memchr::memmem::find(tail, b"\x1b\\").map(|i| 1 + i + 2);
+                    if let Some(end) = [bel_pos, c1_st_pos, st_pos].into_iter().flatten().min() {
+                        run_chunk(&data[..end])?;
+                        data = &data[end..];
+                        if data.is_empty() {
+                            return Ok((total_filtered, total_replies));
+                        }
+                    }
+                } else if data.starts_with(b"[") {
+                    let tail = &data[1..];
+                    if let Some(idx) = tail
+                        .iter()
+                        .position(|&b| (0x40..=0x7E).contains(&b) || b == 0x1B || b == 0x18 || b == 0x1A)
+                    {
+                        let end = if tail[idx] == 0x1B { 1 + idx } else { 1 + idx + 1 };
                         run_chunk(&data[..end])?;
                         data = &data[end..];
                         if data.is_empty() {

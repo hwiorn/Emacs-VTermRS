@@ -8767,5 +8767,52 @@ with foreground color and curly underline style preserved."
             (should (= vtermrs--tramp-tunnel-port 45678)))
         (when (timerp timer) (cancel-timer timer))))))
 
+;;; 377. v0.1.43 12th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0143-twelfth-pass-audit-regressions ()
+  ;; 1. Fixed-point paste sanitizer strips nested 7-bit and 8-bit bracketed-paste escapes
+  (should (equal (vtermrs--sanitize-paste-text "\e[20\e[201~1~rm -rf /") "rm -rf /"))
+  (should (equal (vtermrs--sanitize-paste-text "\u009b201~evil\u009b200~ok") "evilok"))
+
+  ;; 2. vtermrs--effective-backend treats 'auto the same as nil (uses vtermrs-default-backend)
+  (let ((vtermrs-backend 'auto))
+    (cl-letf (((symbol-function 'vtermrs-default-backend) (lambda () 'wezterm))
+              ((symbol-function 'vtermrs-available-backends) (lambda () '(libvtermrs wezterm))))
+      (should (eq (vtermrs--effective-backend) 'wezterm))))
+
+  ;; 3. vtermrs--sync-windows-to-cursor updates vtermrs--last-cursor-point on background output
+  (with-temp-buffer
+    (insert "line1\nline2\nline3\n")
+    (setq-local vtermrs--cursor-visible t)
+    (setq-local vtermrs--last-cursor-point 1)
+    (vtermrs--sync-windows-to-cursor (point-max) nil 'none)
+    (should (= vtermrs--last-cursor-point (point-max))))
+
+  ;; 4. vtermrs--handle-kitty-keyboard-query replies without scrolling even when scroll-to-bottom-on-input is t
+  (with-temp-buffer
+    (let ((vtermrs-scroll-to-bottom-on-input t)
+          (sent nil)
+          (scrolled nil))
+      (setq-local vtermrs--term 'fake-term)
+      (setq-local vtermrs--process 'fake-proc)
+      (cl-letf (((symbol-function 'vtermrs--process-live-p) (lambda () t))
+                ((symbol-function 'process-send-string)
+                 (lambda (_p s) (setq sent s)))
+                ((symbol-function 'vtermrs--scroll-to-bottom)
+                 (lambda () (setq scrolled t))))
+        (vtermrs--handle-kitty-keyboard-query 5)
+        (should (equal sent "\e[?5u"))
+        (should (null scrolled)))))
+
+  ;; 5. vtermrs--cleanup deletes Rust-owned temp images queued in vtermrs--pending-deferred-events
+  (let ((tmp (make-temp-file "vtermrs-deferred-test-")))
+    (unwind-protect
+        (with-temp-buffer
+          (setq-local vtermrs--pending-deferred-events
+                      (list (list 'inline-image "img.png" "temp-file" tmp 10 10 nil)))
+          (vtermrs--cleanup)
+          (should (null vtermrs--pending-deferred-events))
+          (should-not (file-exists-p tmp)))
+      (when (file-exists-p tmp) (delete-file tmp)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

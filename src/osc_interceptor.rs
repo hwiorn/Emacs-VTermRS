@@ -800,6 +800,11 @@ impl OscInterceptor {
         self.state == ParserState::Ground
     }
 
+    /// Returns true when the stateful parser saw `ESC` (`0x1B`) at the end of the previous chunk.
+    pub fn is_in_escape(&self) -> bool {
+        self.state == ParserState::Escape
+    }
+
     /// Returns true when the stateful parser is currently inside an incomplete CSI sequence.
     pub fn is_in_csi(&self) -> bool {
         matches!(
@@ -1243,6 +1248,7 @@ impl OscInterceptor {
             }
             // CSI 3 J - Erase saved scrollback lines (xterm / `clear` command)
             (b'J', b"") if self.csi_params.first() == Some(&3) => {
+                self.clear_scrollback_seen = true;
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ScrollbackClear);
                 }

@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.42
+;; Version: 0.1.43
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.42"
+(defcustom vtermrs-version "0.1.43"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -702,7 +702,9 @@ Possible values: linux, macos, windows, unix, unknown."
   "Return the effective backend to use.
 If `vtermrs-backend' is nil, returns the default backend for the OS.
 Otherwise validates that the requested backend is available."
-  (let ((requested (or vtermrs-backend (vtermrs-default-backend)))
+  (let ((requested (if (or (null vtermrs-backend) (eq vtermrs-backend 'auto))
+                       (vtermrs-default-backend)
+                     vtermrs-backend))
         (available (vtermrs-available-backends)))
     (if (memq requested available)
         requested
@@ -1291,7 +1293,10 @@ is provided (moving only windows that were following the bottom or when
   (let ((force-bottom vtermrs--scroll-to-bottom-pending))
     (setq vtermrs--scroll-to-bottom-pending nil)
     (when (and vtermrs--cursor-visible
-               (or force-bottom selected-was-at-bottom (null vtermrs--last-cursor-point)))
+               (or force-bottom
+                   selected-was-at-bottom
+                   (null vtermrs--last-cursor-point)
+                   (not (eq (window-buffer (selected-window)) (current-buffer)))))
       (setq vtermrs--last-cursor-point pt))
     (dolist (win (get-buffer-window-list (current-buffer) nil t))
       (if (eq win (selected-window))
@@ -1685,6 +1690,16 @@ Optional _ACCEPT-PROC-OUTPUT is accepted for `vterm.el' compatibility."
           (accept-process-output vtermrs--process 0 nil t))
         (vtermrs--schedule-render)))))
 
+(defun vtermrs--sanitize-paste-text (text)
+  "Strip embedded 7-bit and 8-bit bracketed-paste markers from TEXT to a fixed point.
+Prevents nested escape injection such as `ESC[20ESC[201~1~'."
+  (let ((cur text)
+        (next nil))
+    (while (not (equal cur (setq next (replace-regexp-in-string
+                                       "\e\\[20[01]~\\|\u009b20[01]~" "" cur))))
+      (setq cur next))
+    cur))
+
 (defun vtermrs-send-string (string &optional paste-p)
   "Send STRING to the terminal.
 When PASTE-P is non-nil (for `vterm.el' compatibility), wrap STRING in
@@ -1693,7 +1708,7 @@ bracketed paste markers and neutralize embedded paste-end escapes."
     (when vtermrs-scroll-to-bottom-on-input
       (vtermrs--scroll-to-bottom))
     (if paste-p
-        (let ((safe-text (replace-regexp-in-string "\e\\[20[01]~" "" string)))
+        (let ((safe-text (vtermrs--sanitize-paste-text string)))
           (cond
            ((bound-and-true-p vtermrs--server-mode)
             (if (bound-and-true-p vtermrs--server-bracketed-paste)
@@ -1945,7 +1960,7 @@ before sending to prevent paste-escape injection."
   (let* ((idx (if arg (1- (prefix-numeric-value arg)) 0))
          (text (condition-case nil (current-kill idx t) (error nil))))
     (when (stringp text)
-      (let ((safe-text (replace-regexp-in-string "\e\\[20[01]~" "" text)))
+      (let ((safe-text (vtermrs--sanitize-paste-text text)))
         (cond
          ((bound-and-true-p vtermrs--server-mode)
           (when vtermrs-scroll-to-bottom-on-input
@@ -3177,7 +3192,7 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                       (setq vtermrs--server-pending-chunks (list tail)
                             vtermrs--server-pending-bytes (length tail))))
                   (dolist (line complete-lines)
-                    (when (> (length line) 0)
+                    (when (and (buffer-live-p buf) (> (length line) 0))
                       (condition-case err
                           (let* ((json-object-type 'alist)
                                  (json-array-type 'list)
@@ -3189,7 +3204,7 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                          (setq need-resync t)
                          (message "vtermrs: Failed to parse server message: %s"
                                   (error-message-string err))))))
-                  (when need-resync
+                  (when (and need-resync (buffer-live-p buf))
                     (vtermrs--server-request-resync)))))))))))
 
 (defun vtermrs--server-handle-message (msg)
@@ -4156,6 +4171,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
 
 (defun vtermrs--cleanup ()
   "Clean up vtermrs resources."
+  (dolist (ev vtermrs--pending-deferred-events)
+    (vtermrs--cleanup-unhandled-image-event ev))
   (setq vtermrs--pending-deferred-events nil)
   (vtermrs--cancel-render-timer)
   (vtermrs--teardown-virtual-scrollback)
@@ -4369,7 +4386,11 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
             (ignore-errors
               (if (fboundp 'vtermrs--redraw-force)
                   (vtermrs--redraw-force vtermrs--term)
-                (vtermrs--redraw vtermrs--term))))
+                (vtermrs--redraw vtermrs--term)))
+            (when vtermrs--pending-deferred-events
+              (let ((deferred vtermrs--pending-deferred-events))
+                (setq vtermrs--pending-deferred-events nil)
+                (ignore-errors (vtermrs--handle-events deferred)))))
           ;; Per OSC 7501 spec: clear only stale `working`/`blocked' status entries
           ;; on process exit without triggering a global clear that wipes named `done`/`error' entries.
           (when vtermrs--program-status-map
@@ -4399,9 +4420,10 @@ Interactively prompts from `auto' and all compiled backends."
    (let* ((available (when (fboundp 'vtermrs--available-backends)
                        (vtermrs--available-backends)))
           (choices (cons "auto" (mapcar #'symbol-name available)))
-          (current (if (symbolp vtermrs-backend)
-                       (symbol-name vtermrs-backend)
-                     (format "%s" vtermrs-backend)))
+          (current (cond
+                    ((or (null vtermrs-backend) (eq vtermrs-backend 'auto)) "auto")
+                    ((symbolp vtermrs-backend) (symbol-name vtermrs-backend))
+                    (t (format "%s" vtermrs-backend))))
           (picked (completing-read
                    (format "Select vtermrs backend (current: %s): " current)
                    choices nil t nil nil current)))
@@ -5425,7 +5447,8 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
             ((fboundp 'vtermrs--get-kitty-keyboard-flags)
              (or (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)) 0))
             (t 0))))
-      (vtermrs-send-string (format "\e[?%du" effective-flags)))))
+      (let ((vtermrs-scroll-to-bottom-on-input nil))
+        (vtermrs-send-string (format "\e[?%du" effective-flags))))))
 
 (defun vtermrs--handle-color-query (target index)
   "Handle color query for TARGET (palette INDEX if applicable).
@@ -6180,8 +6203,18 @@ Emacs mouse window-focus, drag selection, or context menu."
                (fboundp 'context-menu-open))
           (when (memq 'down (event-modifiers event))
             (context-menu-open)))
+         ((eq btn 'mouse-2)
+          (unless (memq 'down (event-modifiers event))
+            (let ((sel (or (and (fboundp 'gui-get-primary-selection)
+                                (ignore-errors (gui-get-primary-selection)))
+                           (and (fboundp 'gui-get-selection)
+                                (ignore-errors (gui-get-selection 'PRIMARY)))
+                           (ignore-errors (current-kill 0 t)))))
+              (when (and (stringp sel) (not (string-empty-p sel)))
+                (vtermrs-send-string sel t)))))
          ((memq 'down (event-modifiers event))
-          (mouse-drag-region event))
+          (when (eq btn 'mouse-1)
+            (mouse-drag-region event)))
          (t
           (mouse-set-point event)))))))
 
