@@ -9222,5 +9222,91 @@ with foreground color and curly underline style preserved."
           (should (equal (nth 0 ordered) "\033]52;c;aGVsbG8=\033\\"))
           (should (equal (nth 1 ordered) "\033]52;c;aGVsbG8=\033\\")))))))
 
+;;; 385. v0.1.51 18th-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0151-eighteenth-pass-audit-regressions ()
+  "Ref test: OSC 52 set+query in same filter chunk, empty/'both clipboard query, TRAMP Create theme colors, and Direct color-stack mouse/special restore."
+  ;; 1. Same-chunk clipboard-set + clipboard-query runs clipboard-set before clipboard-query
+  (let ((buf (generate-new-buffer " *vtermrs-osc52-order*"))
+        (sent nil)
+        (polled nil)
+        (kill-ring '("old-clip"))
+        (vtermrs-enable-osc52-clipboard t))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--term 'fake-term)
+          (setq-local vtermrs--process 'fake-proc)
+          (cl-letf (((symbol-function 'process-buffer) (lambda (_) buf))
+                    ((symbol-function 'process-live-p) (lambda (_) t))
+                    ((symbol-function 'display-graphic-p) (lambda (&rest _) nil))
+                    ((symbol-function 'process-send-string) (lambda (_p s) (push s sent)))
+                    ((symbol-function 'vtermrs--write-input) (lambda (_t _in) 0))
+                    ((symbol-function 'vtermrs--poll-events)
+                     (lambda (_t)
+                       (unless polled
+                         (setq polled t)
+                         '((clipboard-set clipboard "fresh-clip")
+                           (clipboard-query clipboard)))))
+                    ((symbol-function 'vtermrs--encode-clipboard-response)
+                     (lambda (_t sel data) (format "\033]52;%s;%s\033\\" sel data)))
+                    ((symbol-function 'vtermrs--update)
+                     (lambda (_t _opt) (vtermrs--flush-output "\033[?1;2c")))
+                    ((symbol-function 'vtermrs--schedule-render) (lambda () nil)))
+            (vtermrs--filter 'fake-proc "\033]52;c;ZnJlc2gtY2xpcA==\033\\\033]52;c;?\033\\\033[c")
+            (let ((ordered (nreverse sent)))
+              (should (= (length ordered) 2))
+              (should (equal (nth 0 ordered) "\033]52;clipboard;fresh-clip\033\\"))
+              (should (equal (nth 1 ordered) "\033[?1;2c")))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 2. Direct-mode clipboard-query handles 'both in GUI and never hangs on empty clipboard
+  (let ((buf (generate-new-buffer " *vtermrs-osc52-empty*"))
+        (sent nil)
+        (kill-ring nil)
+        (vtermrs-enable-osc52-clipboard t))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--term 'fake-term)
+          (setq-local vtermrs--process 'fake-proc)
+          (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                    ((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'gui-get-selection)
+                     (lambda (sel _type) (when (eq sel 'PRIMARY) "gui-primary")))
+                    ((symbol-function 'process-send-string) (lambda (_p s) (push s sent)))
+                    ((symbol-function 'vtermrs--encode-clipboard-response)
+                     (lambda (_t sel data) (format "\033]52;%s;%s\033\\" sel data))))
+            (vtermrs--handle-clipboard-query 'both)
+            (cl-letf (((symbol-function 'gui-get-selection) (lambda (_s _t) nil)))
+              (vtermrs--handle-clipboard-query 'clipboard))
+            (let ((ordered (nreverse sent)))
+              (should (equal (nth 0 ordered) "\033]52;both;gui-primary\033\\"))
+              (should (equal (nth 1 ordered) "\033]52;clipboard;\033\\")))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 3. vtermrs--tramp-create-session includes theme colors in Create message
+  (let ((captured-msg nil))
+    (cl-letf (((symbol-function 'vtermrs--tramp-server-send-message)
+               (lambda (msg)
+                 (setq captured-msg msg)
+                 '((type . "Created") (session_id . "tramp-1")))))
+      (should (equal (vtermrs--tramp-create-session) "tramp-1"))
+      (should (assoc 'fg_color captured-msg))
+      (should (assoc 'bg_color captured-msg))
+      (should (assoc 'cursor_color captured-msg))))
+
+  ;; 4. Direct-mode OSC 30001 / 30101 saves & restores mouse-fg/bg and special-colors
+  (with-temp-buffer
+    (setq-local vtermrs--mouse-fg-color "#112233")
+    (setq-local vtermrs--mouse-bg-color "#445566")
+    (setq-local vtermrs--special-colors '((bold . "#ddeeff")))
+    (setq-local vtermrs--color-stack nil)
+    (vtermrs--handle-color-stack-push '((mouse-fg nil "#ff0000")
+                                        (bold nil "#00ff00")))
+    (should (equal vtermrs--mouse-fg-color "#ff0000"))
+    (should (equal (cdr (assq 'bold vtermrs--special-colors)) "#00ff00"))
+    (vtermrs--handle-color-stack-pop nil)
+    (should (equal vtermrs--mouse-fg-color "#112233"))
+    (should (equal vtermrs--mouse-bg-color "#445566"))
+    (should (equal (cdr (assq 'bold vtermrs--special-colors)) "#ddeeff"))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -435,6 +435,13 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
         cell.attrs = attrs;
         out[i] = cell;
     }
+    // Truncating a wider scrollback line onto a narrower row can split a 2-column
+    // wide character at `cols - 1` without its continuation cell; replace it with
+    // a blank width-1 cell to preserve libvterm's `col + width <= cols` invariant.
+    if cols > 0 && copy_len == cols && out[cols - 1].width > 1 {
+        out[cols - 1].chars = [0; 6];
+        out[cols - 1].width = 1;
+    }
     for cell in &mut out[copy_len..cols] {
         *cell = VTermScreenCell::default();
         cell.fg.set_default_fg();
@@ -937,5 +944,26 @@ mod tests {
         backend.keyboard_key(TermKey::Backspace, Modifiers::CTRL | Modifiers::ALT);
         let n = backend.output_read(&mut buf);
         assert_eq!(&buf[..n], b"\x1b\x08");
+    }
+
+    #[test]
+    fn scrollback_pop_narrower_cols_clears_split_wide_char() {
+        let mut cells = vec![Cell::new(' '); 6];
+        for (i, ch) in ['a', 'b', 'c', 'd'].iter().enumerate() {
+            cells[i] = Cell::new(*ch);
+        }
+        let mut wide = Cell::new('한');
+        wide.width = 2;
+        cells[4] = wide;
+        let mut cont = Cell::new(' ');
+        cont.width = 0;
+        cells[5] = cont;
+        let line = ScrollbackLine { cells, wrapped: false };
+
+        let mut out = vec![VTermScreenCell::default(); 5];
+        scrollback_line_to_libvtermrs_cells(&line, &mut out);
+        assert_eq!(out[4].width, 1, "split wide char at cols-1 must become width 1");
+        assert_eq!(out[4].chars[0], 0, "split wide char at cols-1 must be cleared");
+        assert_eq!(out[3].chars[0], 'd' as u32);
     }
 }

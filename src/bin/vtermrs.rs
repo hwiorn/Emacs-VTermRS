@@ -863,8 +863,11 @@ struct ColorSnapshot {
     fg: Option<(u8, u8, u8)>,
     bg: Option<(u8, u8, u8)>,
     cursor: Option<(u8, u8, u8)>,
+    mouse_fg: Option<(u8, u8, u8)>,
+    mouse_bg: Option<(u8, u8, u8)>,
     selection_fg: Option<(u8, u8, u8)>,
     selection_bg: Option<(u8, u8, u8)>,
+    special_colors: [Option<(u8, u8, u8)>; 5],
     palette: [Option<(u8, u8, u8)>; 256],
 }
 
@@ -1699,8 +1702,11 @@ impl Session {
                             fg: *self.fg_color.lock(),
                             bg: *self.bg_color.lock(),
                             cursor: *self.cursor_color.lock(),
+                            mouse_fg: *self.mouse_fg_color.lock(),
+                            mouse_bg: *self.mouse_bg_color.lock(),
                             selection_fg: *self.selection_fg_color.lock(),
                             selection_bg: *self.selection_bg_color.lock(),
+                            special_colors: *self.special_colors.lock(),
                             palette: *self.palette.lock(),
                         };
                         {
@@ -1736,6 +1742,27 @@ impl Session {
                                 ColorTarget::SelectionBackground => {
                                     *self.selection_bg_color.lock() = rgb;
                                 }
+                                ColorTarget::MouseForeground => {
+                                    *self.mouse_fg_color.lock() = rgb;
+                                }
+                                ColorTarget::MouseBackground => {
+                                    *self.mouse_bg_color.lock() = rgb;
+                                }
+                                ColorTarget::Bold => {
+                                    self.special_colors.lock()[0] = rgb;
+                                }
+                                ColorTarget::Underline => {
+                                    self.special_colors.lock()[1] = rgb;
+                                }
+                                ColorTarget::Blink => {
+                                    self.special_colors.lock()[2] = rgb;
+                                }
+                                ColorTarget::ReverseVideo => {
+                                    self.special_colors.lock()[3] = rgb;
+                                }
+                                ColorTarget::Italic => {
+                                    self.special_colors.lock()[4] = rgb;
+                                }
                                 ColorTarget::Palette(idx) => {
                                     self.palette.lock()[*idx as usize] = rgb;
                                     self.row_hashes.clear_all();
@@ -1743,7 +1770,6 @@ impl Session {
                                     self.json_palette_dirty.store(true, Ordering::Release);
                                     self.binary_palette_dirty.store(true, Ordering::Release);
                                 }
-                                _ => {}
                             }
                         }
                     }
@@ -1764,8 +1790,11 @@ impl Session {
                             *self.fg_color.lock() = snap.fg;
                             *self.bg_color.lock() = snap.bg;
                             *self.cursor_color.lock() = snap.cursor;
+                            *self.mouse_fg_color.lock() = snap.mouse_fg;
+                            *self.mouse_bg_color.lock() = snap.mouse_bg;
                             *self.selection_fg_color.lock() = snap.selection_fg;
                             *self.selection_bg_color.lock() = snap.selection_bg;
+                            *self.special_colors.lock() = snap.special_colors;
                             *self.palette.lock() = snap.palette;
                             self.row_hashes.clear_all();
                             self.binary_row_hashes.clear_all();
@@ -6771,14 +6800,16 @@ mod tests {
         assert!(s2.contains("\x1b]19;rgb:aaaa/bbbb/cccc\x1b\\"), "got: {:?}", s2);
         assert!(s2.contains("\x1b]5;0;rgb:dddd/eeee/ffff\x1b\\"), "got: {:?}", s2);
 
-        // 3. OSC 30001 push -> override -> OSC 30101 pop restores theme default
+        // 3. OSC 30001 push -> override (bg, mouse_fg, special bold) -> OSC 30101 pop restores all
         let (replies3, _) = session
-            .process_pty_output(b"\x1b]30001\x07\x1b]11;rgb:ff/00/00\x07\x1b]11;?\x07\x1b]30101\x07\x1b]11;?\x07")
+            .process_pty_output(b"\x1b]30001\x07\x1b]11;rgb:ff/00/00\x07\x1b]13;rgb:ff/00/00\x07\x1b]5;0;rgb:00/ff/00\x07\x1b]11;?\x07\x1b]30101\x07\x1b]11;?\x07\x1b]13;?\x07\x1b]5;0;?\x07")
             .expect("color stack");
         let s3 = String::from_utf8_lossy(&replies3);
         let p_red = s3.find("\x1b]11;rgb:ffff/0000/0000\x1b\\").expect("red override");
         let p_restored = s3.find("\x1b]11;rgb:1212/1414/1616\x1b\\").expect("restored theme bg");
         assert!(p_red < p_restored, "got: {:?}", s3);
+        assert!(s3.contains("\x1b]13;rgb:1111/2222/3333\x1b\\"), "mouse_fg must be restored, got: {:?}", s3);
+        assert!(s3.contains("\x1b]5;0;rgb:dddd/eeee/ffff\x1b\\"), "special bold must be restored, got: {:?}", s3);
 
         // 4. Kitty Graphics a=q precedes DA1 barrier
         let (replies4, _) = session

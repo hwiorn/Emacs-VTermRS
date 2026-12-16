@@ -103,6 +103,13 @@ impl ScrollbackLine {
                 out.bg = color_to_vterm(&cell.bg, true);
                 out.attrs = attrs_to_vterm(&cell.attrs, cell.underline_style);
             }
+            if cols > 0 && self.cells.len() >= cols {
+                let last = &mut *cells.add(cols - 1);
+                if last.width > 1 {
+                    last.chars = [0; 6];
+                    last.width = 1;
+                }
+            }
 
             for i in self.cells.len()..cols {
                 let out = &mut *cells.add(i);

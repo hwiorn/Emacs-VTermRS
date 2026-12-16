@@ -3859,7 +3859,11 @@ impl OscInterceptor {
         };
 
         let mut decoded_data = decoded_data;
-        let source = if !is_transmit_action {
+        let source = if image.action == KittyImageAction::Query && base64_error {
+            ImageSource::Rejected {
+                reason: "Invalid base64 in Kitty graphics payload".to_string(),
+            }
+        } else if !is_transmit_action {
             // Non-transmit actions (Query/Display/Delete/Animate/Compose) must never
             // read/unlink external files or POSIX shared memory segments.
             ImageSource::Inline(Vec::new())
@@ -4027,16 +4031,32 @@ impl OscInterceptor {
         image.source = Some(source);
 
         if let Some(ref sender) = self.event_sender {
-            if image.action == KittyImageAction::Query && quiet == 0 {
-                let reply = match (image.image_id, image.image_number) {
-                    (Some(id), Some(num)) if id > 0 && num > 0 => {
-                        format!("\x1b_Gi={},I={};OK\x1b\\", id, num)
-                    }
-                    (Some(id), _) if id > 0 => format!("\x1b_Gi={};OK\x1b\\", id),
-                    (_, Some(num)) if num > 0 => format!("\x1b_GI={};OK\x1b\\", num),
-                    _ => "\x1b_G;OK\x1b\\".to_string(),
+            if image.action == KittyImageAction::Query {
+                let id_prefix = match (image.image_id, image.image_number) {
+                    (Some(id), Some(num)) if id > 0 && num > 0 => format!("i={},I={}", id, num),
+                    (Some(id), _) if id > 0 => format!("i={}", id),
+                    (_, Some(num)) if num > 0 => format!("I={}", num),
+                    _ => String::new(),
                 };
-                sender.send(TermEvent::TerminalReply(reply));
+                match &image.source {
+                    Some(ImageSource::Rejected { reason }) => {
+                        // Per Kitty Graphics spec, q=1 suppresses OK only; q=2 suppresses errors too.
+                        if quiet < 2 {
+                            sender.send(TermEvent::TerminalReply(format!(
+                                "\x1b_G{};EINVAL:{}\x1b\\",
+                                id_prefix, reason
+                            )));
+                        }
+                    }
+                    _ => {
+                        if quiet == 0 {
+                            sender.send(TermEvent::TerminalReply(format!(
+                                "\x1b_G{};OK\x1b\\",
+                                id_prefix
+                            )));
+                        }
+                    }
+                }
             }
             sender.send(TermEvent::KittyImage(image));
             true
@@ -7042,5 +7062,38 @@ mod tests {
             })
             .collect();
         assert_eq!(decrqm, vec!["\x1b[?1;2$y", "\x1b[?1;1$y"]);
+    }
+
+    #[test]
+    fn test_v0151_kitty_query_rejected_replies_einval_and_respects_quiet() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+
+        // Invalid base64 with q=0 must reply EINVAL, never OK
+        let _ = interceptor.process(b"\x1b_Ga=q,i=31,s=1,v=1,f=24;!!!\x1b\\");
+        let ev0: Vec<_> = rx.try_iter().collect();
+        assert!(
+            ev0.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s.starts_with("\x1b_Gi=31;EINVAL:") && s.ends_with("\x1b\\"))),
+            "rejected a=q (q=0) must emit EINVAL, got: {:?}",
+            ev0
+        );
+        assert!(!ev0.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s.contains(";OK"))));
+
+        // Rejected with q=1 still emits EINVAL (q=1 suppresses OK only)
+        let _ = interceptor.process(b"\x1b_Ga=q,i=32,q=1,s=1,v=1,f=24;!!!\x1b\\");
+        let ev1: Vec<_> = rx.try_iter().collect();
+        assert!(
+            ev1.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s.starts_with("\x1b_Gi=32;EINVAL:"))),
+            "rejected a=q (q=1) must still emit EINVAL, got: {:?}",
+            ev1
+        );
+
+        // Rejected with q=2 suppresses error reply too
+        let _ = interceptor.process(b"\x1b_Ga=q,i=33,q=2,s=1,v=1,f=24;!!!\x1b\\");
+        let ev2: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !ev2.iter().any(|e| matches!(e, TermEvent::TerminalReply(_))),
+            "rejected a=q (q=2) must suppress error reply, got: {:?}",
+            ev2
+        );
     }
 }

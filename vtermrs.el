@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.50
+;; Version: 0.1.51
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.50"
+(defcustom vtermrs-version "0.1.51"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1365,7 +1365,7 @@ frame-coalesced screens are never mutated before redraw."
                                           color-stack-push color-stack-pop
                                           kitty-keyboard-query program-status-query
                                           window-size-query terminal-reply
-                                          clipboard-query))))
+                                          clipboard-set clipboard-query))))
                 (push ev new-immediate))
                (t
                 (push ev queued-pre)))))
@@ -3076,13 +3076,15 @@ the existing buffer's tunnel (R14-H03)."
          (cols (max 80 (window-body-width))))
     (condition-case err
         (let ((response (vtermrs--tramp-server-send-message
-                         `((type . "Create")
-                           (shell . ,shell)
-                           (args . [])
-                           (cwd . ,cwd)
-                           (env . ,(make-hash-table))
-                           (rows . ,rows)
-                           (cols . ,cols)))))
+                         (append
+                          `((type . "Create")
+                            (shell . ,shell)
+                            (args . [])
+                            (cwd . ,cwd)
+                            (env . ,(make-hash-table))
+                            (rows . ,rows)
+                            (cols . ,cols))
+                          (vtermrs--server-theme-color-alist)))))
           (if (equal (cdr (assoc 'type response)) "Created")
               (cdr (assoc 'session_id response))
             (error "Server returned error: %s" (cdr (assoc 'message response)))))
@@ -5122,8 +5124,11 @@ Evicts the oldest snapshot when depth reaches 16 (matching server mode)."
   (push (list :fg vtermrs--foreground-color
               :bg vtermrs--background-color
               :cursor vtermrs--cursor-color
+              :mouse-fg vtermrs--mouse-fg-color
+              :mouse-bg vtermrs--mouse-bg-color
               :selection-fg vtermrs--selection-fg-color
               :selection-bg vtermrs--selection-bg-color
+              :special-colors (copy-alist vtermrs--special-colors)
               :palette (and (vectorp vtermrs--custom-palette)
                             (copy-sequence vtermrs--custom-palette)))
         vtermrs--color-stack)
@@ -5148,8 +5153,11 @@ palette overrides. Clamps iterations to actual stack depth (R22-H03)."
       (if (and (listp popped) (keywordp (car popped)))
           (progn
             (setq vtermrs--custom-palette (plist-get popped :palette)
+                  vtermrs--mouse-fg-color (plist-get popped :mouse-fg)
+                  vtermrs--mouse-bg-color (plist-get popped :mouse-bg)
                   vtermrs--selection-fg-color (plist-get popped :selection-fg)
-                  vtermrs--selection-bg-color (plist-get popped :selection-bg))
+                  vtermrs--selection-bg-color (plist-get popped :selection-bg)
+                  vtermrs--special-colors (copy-alist (plist-get popped :special-colors)))
             (vtermrs--handle-color-changed 'foreground nil (plist-get popped :fg))
             (vtermrs--handle-color-changed 'background nil (plist-get popped :bg))
             (vtermrs--handle-color-changed 'cursor nil (plist-get popped :cursor))
@@ -5247,18 +5255,23 @@ Sends the clipboard content back to the terminal."
     (let* ((data (or (when (display-graphic-p)
                        (ignore-errors
                          (pcase selection
-                           ('clipboard (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
-                           ('primary (gui-get-selection 'PRIMARY 'UTF8_STRING)))))
+                           ('primary (gui-get-selection 'PRIMARY 'UTF8_STRING))
+                           ('both (or (gui-get-selection 'CLIPBOARD 'UTF8_STRING)
+                                      (gui-get-selection 'PRIMARY 'UTF8_STRING)))
+                           (_ (gui-get-selection 'CLIPBOARD 'UTF8_STRING)))))
                      (car kill-ring)))
             (sel-name (cond
                        ((symbolp selection) (symbol-name selection))
                        ((stringp selection) selection)
                        (t "c")))
-            (response (when data
-                        (vtermrs--encode-clipboard-response
-                         vtermrs--term
-                         sel-name
-                         (if (stringp data) data (format "%s" data))))))
+            (payload (cond
+                      ((stringp data) data)
+                      (data (format "%s" data))
+                      (t "")))
+            (response (vtermrs--encode-clipboard-response
+                       vtermrs--term
+                       sel-name
+                       payload)))
       (when response
         (process-send-string vtermrs--process response)))))
 
