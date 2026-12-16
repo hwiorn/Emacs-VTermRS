@@ -1503,6 +1503,7 @@ impl Session {
         let mut filtered = self.interceptor.lock().process(data);
 
         let mut replies = Vec::new();
+        let mut backend_replies = Vec::new();
         if !filtered.is_empty() {
             if let Some(ref backend_arc) = self.backend {
                 let mut backend = backend_arc.write();
@@ -1513,7 +1514,7 @@ impl Session {
                     if n == 0 {
                         break;
                     }
-                    replies.extend_from_slice(&reply_buf[..n]);
+                    backend_replies.extend_from_slice(&reply_buf[..n]);
                     if n < reply_buf.len() {
                         break;
                     }
@@ -1768,6 +1769,11 @@ impl Session {
                 total_bytes = total_bytes.saturating_sub(event_byte_size(&removed));
             }
         }
+
+        // Append backend replies (DA1/DA2/CPR) AFTER intercepted query replies
+        // (OSC 10/11, Kitty ?u, XTVERSION, DECRQM, OSC 7501) so shells like
+        // fish 4.x that use DA1 as a query-completion barrier never see DA1 first.
+        replies.extend_from_slice(&backend_replies);
 
         Ok((replies, filtered))
     }
@@ -6349,5 +6355,49 @@ mod tests {
             .is_empty());
         let (p2, pd2) = filter.filter(b"5ud");
         assert!(p2.is_empty() && pd2);
+    }
+
+    #[test]
+    fn test_server_osc_color_query_replies_precede_da1_barrier() {
+        #[cfg(unix)]
+        let (shell, cwd) = ("/bin/sh".to_string(), "/tmp".to_string());
+        #[cfg(windows)]
+        let (shell, cwd) = (
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "da1-order-1".to_string(),
+            None,
+            shell,
+            vec![],
+            cwd,
+            HashMap::new(),
+            24,
+            80,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+
+        let (replies, _filtered) = session
+            .process_pty_output(b"\x1b]11;?\x07\x1b]10;?\x07\x1b[c")
+            .expect("process_pty_output");
+        let reply_str = String::from_utf8_lossy(&replies);
+        let pos_osc11 = reply_str
+            .find("\x1b]11;rgb:")
+            .expect("OSC 11 reply must be present");
+        let pos_osc10 = reply_str
+            .find("\x1b]10;rgb:")
+            .expect("OSC 10 reply must be present");
+        let pos_da1 = reply_str
+            .find("\x1b[?")
+            .expect("DA1 reply must be present");
+        assert!(
+            pos_osc11 < pos_osc10 && pos_osc10 < pos_da1,
+            "OSC 10/11 replies must precede DA1 barrier, got: {:?}",
+            reply_str
+        );
     }
 }

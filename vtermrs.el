@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.48
+;; Version: 0.1.49
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.48"
+(defcustom vtermrs-version "0.1.49"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1326,6 +1326,61 @@ is provided (moving only windows that were following the bottom or when
           (unless (and (window-live-p win) (= (window-point win) pt))
             (set-window-point win pt)))))))
 
+(defcustom vtermrs-enable-frame-coalescing t
+  "When non-nil, coalesce Direct-mode screen redraws at 144fps instead of
+redrawing synchronously inside `vtermrs--filter'."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defun vtermrs--poll-and-handle-pre-events (&optional queries-only)
+  "Poll intercepted Rust events, queue post-render events, and run pre-events.
+When QUERIES-ONLY is non-nil (called from `vtermrs--filter' before
+`vtermrs--update' flushes backend DA1/CPR replies), run ONLY immediate
+query/reply and color-state events (`color-query', `color-changed',
+`color-stack-push', `color-stack-pop', `kitty-keyboard-query',
+`program-status-query', `window-size-query', `terminal-reply',
+`clipboard-query') and queue all other pre-render events (such as
+`move-screen-to-scrollback', `hyperlink-start', `shell-integration') in
+`vtermrs--pending-pre-events' so `vtermrs-copy-mode' buffers and
+frame-coalesced screens are never mutated before redraw."
+  (when vtermrs--term
+    (condition-case err
+        (let ((events (vtermrs--poll-events vtermrs--term))
+              (immediate (unless queries-only
+                           (prog1 vtermrs--pending-pre-events
+                             (setq vtermrs--pending-pre-events nil))))
+              (new-immediate nil)
+              (queued-pre nil)
+              (deferred nil))
+          (when (listp events)
+            (dolist (ev events)
+              (cond
+               ((and (listp ev)
+                     (memq (car ev) '(inline-image kitty-image sixel-image
+                                      audio-data hyperlink-end)))
+                (push ev deferred))
+               ((or (not queries-only)
+                    (and (listp ev)
+                         (memq (car ev) '(color-query color-changed
+                                          color-stack-push color-stack-pop
+                                          kitty-keyboard-query program-status-query
+                                          window-size-query terminal-reply
+                                          clipboard-query))))
+                (push ev new-immediate))
+               (t
+                (push ev queued-pre)))))
+          (when deferred
+            (setq vtermrs--pending-deferred-events
+                  (nconc vtermrs--pending-deferred-events (nreverse deferred))))
+          (when queued-pre
+            (setq vtermrs--pending-pre-events
+                  (nconc vtermrs--pending-pre-events (nreverse queued-pre))))
+          (let ((to-run (nconc immediate (nreverse new-immediate))))
+            (when to-run
+              (vtermrs--handle-events to-run))))
+      (error
+       (message "vtermrs: Event handler error: %s" (error-message-string err))))))
+
 (defun vtermrs--do-render ()
   "Execute pending render."
   (vtermrs--cancel-render-timer)
@@ -1345,27 +1400,12 @@ is provided (moving only windows that were following the bottom or when
                                         (vtermrs--window-at-bottom-p selected-win)))
            (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
                                              (get-buffer-window-list (current-buffer) nil t)))
-           (deferred-image-events nil)
            (render-result nil))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.).
       ;; Defer inline image events until AFTER redraw so text redraws never
       ;; wipe newly placed images and images anchor to the post-redraw cursor line.
       ;; Isolate hook errors so a failing user hook never aborts rendering.
-      (condition-case err
-          (let ((events (vtermrs--poll-events vtermrs--term))
-                (pre-events nil))
-            (when (listp events)
-              (dolist (ev events)
-                (if (and (listp ev)
-                         (memq (car ev) '(inline-image kitty-image sixel-image
-                                          audio-data hyperlink-end)))
-                    (push ev deferred-image-events)
-                  (push ev pre-events)))
-              (setq deferred-image-events (nreverse deferred-image-events))
-              (when pre-events
-                (vtermrs--handle-events (nreverse pre-events)))))
-        (error
-         (message "vtermrs: Event handler error: %s" (error-message-string err))))
+      (vtermrs--poll-and-handle-pre-events)
       ;; Re-check buffer/term/copy-mode liveness after pre-event hooks (a user hook
       ;; may have killed the buffer or entered `vtermrs-copy-mode').
       (when (and (buffer-live-p (current-buffer))
@@ -1379,13 +1419,10 @@ is provided (moving only windows that were following the bottom or when
                 ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
                 (_ (vtermrs--redraw vtermrs--term))))
         ;; Place deferred inline images/hyperlinks only after an actual redraw.
-        ;; While DEC 2026 synchronized output returns 'sync-pending, queue them
-        ;; so overlays/links are anchored to the synchronized post-render buffer.
-        (if (eq render-result 'sync-pending)
-            (when deferred-image-events
-              (setq vtermrs--pending-deferred-events
-                    (nconc vtermrs--pending-deferred-events deferred-image-events)))
-          (let ((to-run (nconc vtermrs--pending-deferred-events deferred-image-events)))
+        ;; While DEC 2026 synchronized output returns 'sync-pending, keep them
+        ;; queued so overlays/links anchor to the synchronized post-render buffer.
+        (unless (eq render-result 'sync-pending)
+          (let ((to-run vtermrs--pending-deferred-events))
             (setq vtermrs--pending-deferred-events nil)
             (when to-run
               (condition-case err
@@ -1501,16 +1538,21 @@ and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
                 (inhibit-modification-hooks t))
             (vtermrs--update-activity-time)
             (vtermrs--write-input vtermrs--term input)
-            (if (and (boundp 'vtermrs-enable-frame-coalescing)
-                     (not vtermrs-enable-frame-coalescing))
-                (progn
-                  (vtermrs--update vtermrs--term nil)
-                  (setq vtermrs--render-pending t)
-                  (vtermrs--do-render))
-              ;; Flush terminal query replies (CPR/DA1 for htop/vim) immediately without
-              ;; forcing a synchronous full redraw; coalesce rendering at 144fps.
-              (vtermrs--update vtermrs--term nil)
-              (vtermrs--schedule-render))))))))
+            ;; Answer intercepted queries (OSC 10/11, Kitty ?u, XTVERSION, DECRQM,
+            ;; OSC 7501, XTWINOPS) BEFORE `vtermrs--update' flushes backend DA1/CPR
+            ;; replies so shells like fish 4.x never see DA1 before query replies.
+            (vtermrs--poll-and-handle-pre-events t)
+            (when (and (buffer-live-p buf) vtermrs--term)
+              (if (and (boundp 'vtermrs-enable-frame-coalescing)
+                       (not vtermrs-enable-frame-coalescing))
+                  (progn
+                    (vtermrs--update vtermrs--term nil)
+                    (setq vtermrs--render-pending t)
+                    (vtermrs--do-render))
+                ;; Flush terminal query replies (CPR/DA1 for htop/vim) immediately without
+                ;; forcing a synchronous full redraw; coalesce rendering at 144fps.
+                (vtermrs--update vtermrs--term nil)
+                (vtermrs--schedule-render)))))))))
 
 ;;; ============================================================
 ;;; Key Handling
@@ -4206,11 +4248,15 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
 ;;; Terminal Creation
 ;;; ============================================================
 
+(defvar-local vtermrs--pending-pre-events nil
+  "Non-query pre-render events queued in `vtermrs--filter' until redraw.")
+
 (defvar-local vtermrs--pending-deferred-events nil
   "Inline image/hyperlink events queued while DEC 2026 sync output is pending.")
 
 (defun vtermrs--cleanup ()
   "Clean up vtermrs resources."
+  (setq vtermrs--pending-pre-events nil)
   (dolist (ev vtermrs--pending-deferred-events)
     (vtermrs--cleanup-unhandled-image-event ev))
   (setq vtermrs--pending-deferred-events nil)
@@ -4445,6 +4491,8 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
           (when vtermrs--term
             (setq vtermrs--render-pending nil)
             (let ((events (ignore-errors (vtermrs--poll-events vtermrs--term)))
+                  (queued-pre (prog1 vtermrs--pending-pre-events
+                                (setq vtermrs--pending-pre-events nil)))
                   (pre-events nil)
                   (deferred-events nil))
               (when (listp events)
@@ -4453,15 +4501,16 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
                            (memq (car ev) '(inline-image kitty-image sixel-image
                                             audio-data hyperlink-end)))
                       (push ev deferred-events)
-                    (push ev pre-events)))
-                (when pre-events
+                    (push ev pre-events))))
+              (let ((all-pre (nconc queued-pre (nreverse pre-events))))
+                (when all-pre
                   (condition-case err
-                      (vtermrs--handle-events (nreverse pre-events))
+                      (vtermrs--handle-events all-pre)
                     (error (message "vtermrs: Sentinel event handler error: %s"
-                                    (error-message-string err)))))
-                (when deferred-events
-                  (setq vtermrs--pending-deferred-events
-                        (nconc vtermrs--pending-deferred-events (nreverse deferred-events))))))
+                                    (error-message-string err))))))
+              (when deferred-events
+                (setq vtermrs--pending-deferred-events
+                      (nconc vtermrs--pending-deferred-events (nreverse deferred-events)))))
             (when (and (buffer-live-p buf) vtermrs--term)
               (ignore-errors
                 (if (fboundp 'vtermrs--redraw-force)
