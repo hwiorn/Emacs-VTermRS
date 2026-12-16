@@ -146,6 +146,9 @@ pub enum BinaryTermEvent {
     ApplicationCursorKeysChanged(bool),
     KittyKeyboardFlagsChanged(u32),
     CursorShapeChanged(String),
+    ClipboardQuery {
+        selection: String,
+    },
 }
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Debug, Clone)]

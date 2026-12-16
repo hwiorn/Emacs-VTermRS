@@ -225,6 +225,12 @@ enum ClientMessage {
         command: Option<String>,
         #[serde(default)]
         log_file: Option<String>,
+        #[serde(default)]
+        fg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        cursor_color: Option<[u8; 3]>,
     },
     GetLog {
         session_id: String,
@@ -237,11 +243,23 @@ enum ClientMessage {
         force: bool,
         #[serde(default)]
         raw: bool,
+        #[serde(default)]
+        fg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        cursor_color: Option<[u8; 3]>,
     },
     AttachBinary {
         session_id: String,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        fg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        cursor_color: Option<[u8; 3]>,
     },
     Detach {
         session_id: String,
@@ -564,6 +582,9 @@ enum SerializableTermEvent {
         selection: Option<String>,
         data: String,
     },
+    ClipboardQuery {
+        selection: String,
+    },
     MouseModeChanged {
         mode: u16,
         enabled: bool,
@@ -760,6 +781,15 @@ struct Session {
     fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     cursor_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    default_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    default_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    default_cursor_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    mouse_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    mouse_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    selection_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    selection_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    special_colors: parking_lot::Mutex<[Option<(u8, u8, u8)>; 5]>,
+    color_stack: parking_lot::Mutex<Vec<ColorSnapshot>>,
     current_directory: parking_lot::Mutex<Option<String>>,
     current_title: parking_lot::Mutex<Option<String>>,
     json_palette_dirty: AtomicBool,
@@ -825,6 +855,28 @@ fn xterm_256_rgb(index: u8) -> (u8, u8, u8) {
     } else {
         let gray = 8 + (index - 232) * 10;
         (gray, gray, gray)
+    }
+}
+
+#[derive(Clone)]
+struct ColorSnapshot {
+    fg: Option<(u8, u8, u8)>,
+    bg: Option<(u8, u8, u8)>,
+    cursor: Option<(u8, u8, u8)>,
+    selection_fg: Option<(u8, u8, u8)>,
+    selection_bg: Option<(u8, u8, u8)>,
+    palette: [Option<(u8, u8, u8)>; 256],
+}
+
+fn clipboard_selection_code(
+    sel: &emacs_vtermrs::osc_interceptor::ClipboardSelection,
+) -> String {
+    use emacs_vtermrs::osc_interceptor::ClipboardSelection;
+    match sel {
+        ClipboardSelection::Clipboard => "c".to_string(),
+        ClipboardSelection::Primary => "p".to_string(),
+        ClipboardSelection::Both => "cp".to_string(),
+        ClipboardSelection::Custom(s) => s.clone(),
     }
 }
 
@@ -1216,6 +1268,15 @@ impl Session {
                 fg_color: parking_lot::Mutex::new(None),
                 bg_color: parking_lot::Mutex::new(None),
                 cursor_color: parking_lot::Mutex::new(None),
+                default_fg_color: parking_lot::Mutex::new(None),
+                default_bg_color: parking_lot::Mutex::new(None),
+                default_cursor_color: parking_lot::Mutex::new(None),
+                mouse_fg_color: parking_lot::Mutex::new(None),
+                mouse_bg_color: parking_lot::Mutex::new(None),
+                selection_fg_color: parking_lot::Mutex::new(None),
+                selection_bg_color: parking_lot::Mutex::new(None),
+                special_colors: parking_lot::Mutex::new([None; 5]),
+                color_stack: parking_lot::Mutex::new(Vec::new()),
                 current_directory: parking_lot::Mutex::new(None),
                 current_title: parking_lot::Mutex::new(None),
                 json_palette_dirty: AtomicBool::new(false),
@@ -1342,19 +1403,36 @@ impl Session {
         Ok(())
     }
 
+    fn set_default_colors(
+        &self,
+        fg: Option<(u8, u8, u8)>,
+        bg: Option<(u8, u8, u8)>,
+        cursor: Option<(u8, u8, u8)>,
+    ) {
+        if let Some(c) = fg {
+            *self.default_fg_color.lock() = Some(c);
+        }
+        if let Some(c) = bg {
+            *self.default_bg_color.lock() = Some(c);
+        }
+        if let Some(c) = cursor {
+            *self.default_cursor_color.lock() = Some(c);
+        }
+    }
+
     fn process_pty_output(&self, mut data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         // Mirror Direct mode's stream-boundary splitting for `CSI 3 J` and
         // `OSC 1337;ClearScrollback` so newly scrolled lines emitted after a clear
         // in the same PTY read buffer are never wiped by a late `clear_scrollback()`.
-        let mut total_filtered = Vec::new();
         let mut total_replies = Vec::new();
+        let mut total_filtered = Vec::new();
         let mut run_chunk = |chunk: &[u8]| -> Result<()> {
             if chunk.is_empty() {
                 return Ok(());
             }
-            let (f, r) = self.process_pty_output_chunk(chunk)?;
-            total_filtered.extend_from_slice(&f);
+            let (r, f) = self.process_pty_output_chunk(chunk)?;
             total_replies.extend_from_slice(&r);
+            total_filtered.extend_from_slice(&f);
             Ok(())
         };
 
@@ -1383,7 +1461,7 @@ impl Session {
                     run_chunk(&data[..end])?;
                     data = &data[end..];
                     if data.is_empty() {
-                        return Ok((total_filtered, total_replies));
+                        return Ok((total_replies, total_filtered));
                     }
                 }
             } else if in_csi {
@@ -1396,7 +1474,7 @@ impl Session {
                         run_chunk(&data[..end])?;
                         data = &data[end..];
                         if data.is_empty() {
-                            return Ok((total_filtered, total_replies));
+                            return Ok((total_replies, total_filtered));
                         }
                     }
                 }
@@ -1410,7 +1488,7 @@ impl Session {
                         run_chunk(&data[..end])?;
                         data = &data[end..];
                         if data.is_empty() {
-                            return Ok((total_filtered, total_replies));
+                            return Ok((total_replies, total_filtered));
                         }
                     }
                 } else if data.starts_with(b"[") {
@@ -1423,7 +1501,7 @@ impl Session {
                         run_chunk(&data[..end])?;
                         data = &data[end..];
                         if data.is_empty() {
-                            return Ok((total_filtered, total_replies));
+                            return Ok((total_replies, total_filtered));
                         }
                     }
                 }
@@ -1489,12 +1567,12 @@ impl Session {
             }
             if found_split {
                 run_chunk(rest)?;
-                return Ok((total_filtered, total_replies));
+                return Ok((total_replies, total_filtered));
             }
         }
 
         run_chunk(data)?;
-        Ok((total_filtered, total_replies))
+        Ok((total_replies, total_filtered))
     }
 
     fn process_pty_output_chunk(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1586,7 +1664,113 @@ impl Session {
                             ColorTarget::Cursor => {
                                 *self.cursor_color.lock() = rgb;
                             }
-                            _ => {}
+                            ColorTarget::MouseForeground => {
+                                *self.mouse_fg_color.lock() = rgb;
+                            }
+                            ColorTarget::MouseBackground => {
+                                *self.mouse_bg_color.lock() = rgb;
+                            }
+                            ColorTarget::SelectionForeground => {
+                                *self.selection_fg_color.lock() = rgb;
+                            }
+                            ColorTarget::SelectionBackground => {
+                                *self.selection_bg_color.lock() = rgb;
+                            }
+                            ColorTarget::Bold => {
+                                self.special_colors.lock()[0] = rgb;
+                            }
+                            ColorTarget::Underline => {
+                                self.special_colors.lock()[1] = rgb;
+                            }
+                            ColorTarget::Blink => {
+                                self.special_colors.lock()[2] = rgb;
+                            }
+                            ColorTarget::ReverseVideo => {
+                                self.special_colors.lock()[3] = rgb;
+                            }
+                            ColorTarget::Italic => {
+                                self.special_colors.lock()[4] = rgb;
+                            }
+                        }
+                    }
+                    TermEvent::ColorStackPush(overrides) => {
+                        use emacs_vtermrs::osc_interceptor::ColorTarget;
+                        let snap = ColorSnapshot {
+                            fg: *self.fg_color.lock(),
+                            bg: *self.bg_color.lock(),
+                            cursor: *self.cursor_color.lock(),
+                            selection_fg: *self.selection_fg_color.lock(),
+                            selection_bg: *self.selection_bg_color.lock(),
+                            palette: *self.palette.lock(),
+                        };
+                        {
+                            let mut stack = self.color_stack.lock();
+                            if stack.len() >= 16 {
+                                stack.remove(0);
+                            }
+                            stack.push(snap);
+                        }
+                        for (target, color) in overrides {
+                            let rgb = color.as_ref().map(|c| (c.r, c.g, c.b));
+                            match target {
+                                ColorTarget::Foreground => {
+                                    *self.fg_color.lock() = rgb;
+                                    self.row_hashes.clear_all();
+                                    self.binary_row_hashes.clear_all();
+                                    self.json_palette_dirty.store(true, Ordering::Release);
+                                    self.binary_palette_dirty.store(true, Ordering::Release);
+                                }
+                                ColorTarget::Background => {
+                                    *self.bg_color.lock() = rgb;
+                                    self.row_hashes.clear_all();
+                                    self.binary_row_hashes.clear_all();
+                                    self.json_palette_dirty.store(true, Ordering::Release);
+                                    self.binary_palette_dirty.store(true, Ordering::Release);
+                                }
+                                ColorTarget::Cursor => {
+                                    *self.cursor_color.lock() = rgb;
+                                }
+                                ColorTarget::SelectionForeground => {
+                                    *self.selection_fg_color.lock() = rgb;
+                                }
+                                ColorTarget::SelectionBackground => {
+                                    *self.selection_bg_color.lock() = rgb;
+                                }
+                                ColorTarget::Palette(idx) => {
+                                    self.palette.lock()[*idx as usize] = rgb;
+                                    self.row_hashes.clear_all();
+                                    self.binary_row_hashes.clear_all();
+                                    self.json_palette_dirty.store(true, Ordering::Release);
+                                    self.binary_palette_dirty.store(true, Ordering::Release);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    TermEvent::ColorStackPop(count) => {
+                        let n = count.unwrap_or(1).max(1) as usize;
+                        let mut popped = None;
+                        {
+                            let mut stack = self.color_stack.lock();
+                            for _ in 0..n {
+                                if let Some(s) = stack.pop() {
+                                    popped = Some(s);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(snap) = popped {
+                            *self.fg_color.lock() = snap.fg;
+                            *self.bg_color.lock() = snap.bg;
+                            *self.cursor_color.lock() = snap.cursor;
+                            *self.selection_fg_color.lock() = snap.selection_fg;
+                            *self.selection_bg_color.lock() = snap.selection_bg;
+                            *self.palette.lock() = snap.palette;
+                            self.row_hashes.clear_all();
+                            self.binary_row_hashes.clear_all();
+                            self.json_palette_dirty.store(true, Ordering::Release);
+                            self.binary_palette_dirty.store(true, Ordering::Release);
                         }
                     }
                     TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
@@ -1604,18 +1788,38 @@ impl Session {
                                 code, r, r, g, g, b, b
                             )
                         };
+                        let default_fg = self.default_fg_color.lock().unwrap_or((0xff, 0xff, 0xff));
+                        let default_bg = self.default_bg_color.lock().unwrap_or((0x00, 0x00, 0x00));
+                        let default_cursor =
+                            self.default_cursor_color.lock().unwrap_or(default_fg);
                         match target {
                             ColorTarget::Foreground => {
-                                let rgb = self.fg_color.lock().unwrap_or((0xff, 0xff, 0xff));
+                                let rgb = self.fg_color.lock().unwrap_or(default_fg);
                                 replies.extend_from_slice(fmt_osc("10", rgb).as_bytes());
                             }
                             ColorTarget::Background => {
-                                let rgb = self.bg_color.lock().unwrap_or((0x00, 0x00, 0x00));
+                                let rgb = self.bg_color.lock().unwrap_or(default_bg);
                                 replies.extend_from_slice(fmt_osc("11", rgb).as_bytes());
                             }
                             ColorTarget::Cursor => {
-                                let rgb = self.cursor_color.lock().unwrap_or((0xff, 0xff, 0xff));
+                                let rgb = self.cursor_color.lock().unwrap_or(default_cursor);
                                 replies.extend_from_slice(fmt_osc("12", rgb).as_bytes());
+                            }
+                            ColorTarget::MouseForeground => {
+                                let rgb = self.mouse_fg_color.lock().unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("13", rgb).as_bytes());
+                            }
+                            ColorTarget::MouseBackground => {
+                                let rgb = self.mouse_bg_color.lock().unwrap_or(default_bg);
+                                replies.extend_from_slice(fmt_osc("14", rgb).as_bytes());
+                            }
+                            ColorTarget::SelectionBackground => {
+                                let rgb = self.selection_bg_color.lock().unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("17", rgb).as_bytes());
+                            }
+                            ColorTarget::SelectionForeground => {
+                                let rgb = self.selection_fg_color.lock().unwrap_or(default_bg);
+                                replies.extend_from_slice(fmt_osc("19", rgb).as_bytes());
                             }
                             ColorTarget::Palette(idx) => {
                                 let rgb = self.palette.lock()[*idx as usize]
@@ -1624,7 +1828,26 @@ impl Session {
                                     fmt_osc(&format!("4;{}", idx), rgb).as_bytes(),
                                 );
                             }
-                            _ => {}
+                            ColorTarget::Bold => {
+                                let rgb = self.special_colors.lock()[0].unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("5;0", rgb).as_bytes());
+                            }
+                            ColorTarget::Underline => {
+                                let rgb = self.special_colors.lock()[1].unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("5;1", rgb).as_bytes());
+                            }
+                            ColorTarget::Blink => {
+                                let rgb = self.special_colors.lock()[2].unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("5;2", rgb).as_bytes());
+                            }
+                            ColorTarget::ReverseVideo => {
+                                let rgb = self.special_colors.lock()[3].unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("5;3", rgb).as_bytes());
+                            }
+                            ColorTarget::Italic => {
+                                let rgb = self.special_colors.lock()[4].unwrap_or(default_fg);
+                                replies.extend_from_slice(fmt_osc("5;4", rgb).as_bytes());
+                            }
                         }
                     }
                     TermEvent::TerminalReply(reply) => {
@@ -1667,7 +1890,8 @@ impl Session {
                     | TermEvent::ApplicationCursorKeysChanged(_)
                     | TermEvent::KittyKeyboardPush(_)
                     | TermEvent::KittyKeyboardPop(_)
-                    | TermEvent::CursorShapeChanged(_) => 32,
+                    | TermEvent::CursorShapeChanged(_)
+                    | TermEvent::ClipboardQuery(_) => 32,
                     TermEvent::TitleChanged(s)
                     | TermEvent::WindowTitleChanged(s)
                     | TermEvent::DirectoryChanged(s)
@@ -1691,6 +1915,7 @@ impl Session {
                         | TermEvent::WindowTitleChanged(_)
                         | TermEvent::DirectoryChanged(_)
                         | TermEvent::ClipboardSet { .. }
+                        | TermEvent::ClipboardQuery(_)
                         | TermEvent::MouseModeChanged { .. }
                         | TermEvent::ProgramStatus(_)
                         | TermEvent::FocusEventsChanged(_)
@@ -1928,6 +2153,11 @@ impl Session {
                         data: data.clone(),
                     })
                 }
+                TermEvent::ClipboardQuery(selection) => {
+                    Some(SerializableTermEvent::ClipboardQuery {
+                        selection: clipboard_selection_code(selection),
+                    })
+                }
                 TermEvent::MouseModeChanged { mode, enabled } => {
                     Some(SerializableTermEvent::MouseModeChanged {
                         mode: *mode,
@@ -1987,6 +2217,11 @@ impl Session {
                     Some(BinaryTermEvent::ClipboardSet {
                         selection: format!("{:?}", selection).to_lowercase(),
                         data: data.clone(),
+                    })
+                }
+                TermEvent::ClipboardQuery(selection) => {
+                    Some(BinaryTermEvent::ClipboardQuery {
+                        selection: clipboard_selection_code(selection),
                     })
                 }
                 TermEvent::MouseModeChanged { mode, enabled } => {
@@ -2876,37 +3111,73 @@ impl Server {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if !coalesce_buf.is_empty() {
-                            let raw_payload = coalesce_buf.clone();
-                            let (had_session, frame_msg, binary_frame) = {
+                            let _publish_guard = publish_lock.lock();
+                            let (had_session, pty_replies, pty_reply_tx_opt, filtered_payload, frame_msg, binary_frame) = {
                                 let sessions_lock = sessions.read();
                                 if let Some(session) = sessions_lock.get(&session_id) {
-                                    if let Err(e) = session.process_pty_output(&coalesce_buf) {
-                                        eprintln!("[vtermrs] Error processing PTY output: {}", e);
+                                    let (replies, filtered_raw) = match session.process_pty_output(&coalesce_buf) {
+                                        Ok(pair) => pair,
+                                        Err(e) => {
+                                            eprintln!("[vtermrs] Error processing PTY output: {}", e);
+                                            (Vec::new(), Vec::new())
+                                        }
+                                    };
+                                    let reply_tx = if !replies.is_empty() {
+                                        session.pty_query_reply_tx.clone()
+                                    } else {
+                                        None
+                                    };
+                                    if !filtered_raw.is_empty() {
+                                        const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
+                                        let mut replay = session.raw_replay_buf.lock();
+                                        let slice = if filtered_raw.len() > MAX_RAW_REPLAY_BYTES {
+                                            &filtered_raw[filtered_raw.len() - MAX_RAW_REPLAY_BYTES..]
+                                        } else {
+                                            &filtered_raw
+                                        };
+                                        let overflow = replay
+                                            .len()
+                                            .saturating_add(slice.len())
+                                            .saturating_sub(MAX_RAW_REPLAY_BYTES);
+                                        if overflow > 0 {
+                                            let to_drop = overflow.min(replay.len());
+                                            replay.drain(..to_drop);
+                                        }
+                                        replay.extend(slice.iter().copied());
                                     }
-
-                                    let raw_events = session.drain_raw_events();
-                                    let f = session.get_frame(false);
-                                    let events = Session::map_serializable_events(&raw_events);
-                                    let bevents = Session::map_binary_events(&raw_events);
-                                    let bf = session.get_binary_frame_with_events(false, bevents);
-                                    (
-                                        true,
-                                        Some(ServerMessage::Frame { frame: f, events }),
-                                        Some(bf),
-                                    )
+                                    let sync_active = session.interceptor.lock().is_sync_output_active();
+                                    let (frame_msg, binary_frame) = if sync_active {
+                                        (None, None)
+                                    } else {
+                                        let raw_events = session.drain_raw_events();
+                                        let f = session.get_frame(false);
+                                        let events = Session::map_serializable_events(&raw_events);
+                                        let bevents = Session::map_binary_events(&raw_events);
+                                        let bf = session.get_binary_frame_with_events(false, bevents);
+                                        (
+                                            Some(ServerMessage::Frame { frame: f, events }),
+                                            Some(bf),
+                                        )
+                                    };
+                                    (true, replies, reply_tx, filtered_raw, frame_msg, binary_frame)
                                 } else {
-                                    (false, None, None)
+                                    (false, Vec::new(), None, Vec::new(), None, None)
                                 }
                             };
 
                             coalesce_buf.clear();
                             last_frame_time = std::time::Instant::now();
 
-                            if had_session {
+                            if let Some(reply_tx) = pty_reply_tx_opt {
+                                let _ = reply_tx.try_send(pty_replies);
+                            }
+                            if had_session && !filtered_payload.is_empty() {
                                 broadcast_to_session(
                                     &sessions,
                                     &session_id,
-                                    &ServerMessage::Output { data: raw_payload },
+                                    &ServerMessage::Output {
+                                        data: filtered_payload,
+                                    },
                                     Some(ClientMode::Raw),
                                 );
                             }
@@ -2921,6 +3192,7 @@ impl Server {
                             if let Some(bf) = binary_frame {
                                 broadcast_binary_frame(&sessions, &session_id, &bf);
                             }
+                            drop(_publish_guard);
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -3577,6 +3849,9 @@ impl Server {
                 backend,
                 command,
                 log_file,
+                fg_color,
+                bg_color,
+                cursor_color,
             } => {
                 let backend_type = backend.unwrap_or(self.default_backend);
                 // Atomically check and reserve session name before spawning PTY so
@@ -3616,6 +3891,11 @@ impl Server {
                     command,
                     log_file,
                 )?;
+                session.set_default_colors(
+                    fg_color.map(|c| (c[0], c[1], c[2])),
+                    bg_color.map(|c| (c[0], c[1], c[2])),
+                    cursor_color.map(|c| (c[0], c[1], c[2])),
+                );
 
                 let shutdown_flag = Arc::clone(&session.shutdown);
                 let log_writer = session.log_writer.clone();
@@ -3707,7 +3987,21 @@ impl Server {
                 session_id,
                 force,
                 raw,
+                fg_color,
+                bg_color,
+                cursor_color,
             } => {
+                if fg_color.is_some() || bg_color.is_some() || cursor_color.is_some() {
+                    if let Some(actual_id) = self.find_session_id(&session_id) {
+                        if let Some(session) = self.sessions.read().get(&actual_id) {
+                            session.set_default_colors(
+                                fg_color.map(|c| (c[0], c[1], c[2])),
+                                bg_color.map(|c| (c[0], c[1], c[2])),
+                                cursor_color.map(|c| (c[0], c[1], c[2])),
+                            );
+                        }
+                    }
+                }
                 let mode = if raw {
                     ClientMode::Raw
                 } else {
@@ -3722,14 +4016,33 @@ impl Server {
                     force,
                 )
             }
-            ClientMessage::AttachBinary { session_id, force } => self.handle_attach(
-                &session_id,
-                writer,
-                client_mode,
-                attached_session,
-                ClientMode::FrameBinary,
+            ClientMessage::AttachBinary {
+                session_id,
                 force,
-            ),
+                fg_color,
+                bg_color,
+                cursor_color,
+            } => {
+                if fg_color.is_some() || bg_color.is_some() || cursor_color.is_some() {
+                    if let Some(actual_id) = self.find_session_id(&session_id) {
+                        if let Some(session) = self.sessions.read().get(&actual_id) {
+                            session.set_default_colors(
+                                fg_color.map(|c| (c[0], c[1], c[2])),
+                                bg_color.map(|c| (c[0], c[1], c[2])),
+                                cursor_color.map(|c| (c[0], c[1], c[2])),
+                            );
+                        }
+                    }
+                }
+                self.handle_attach(
+                    &session_id,
+                    writer,
+                    client_mode,
+                    attached_session,
+                    ClientMode::FrameBinary,
+                    force,
+                )
+            }
             ClientMessage::Detach { session_id } => {
                 // Resolve canonical session ID (supporting name-based detach) and
                 // serialize client removal under frame_publish_lock (R15-H03).
@@ -4641,6 +4954,9 @@ fn cmd_new(
         backend: Some(backend),
         command: None,
         log_file: None,
+        fg_color: None,
+        bg_color: None,
+        cursor_color: None,
     })?;
 
     match response {
@@ -4701,6 +5017,9 @@ fn cmd_attach(
         session_id: session_id.clone(),
         force,
         raw: true,
+        fg_color: None,
+        bg_color: None,
+        cursor_color: None,
     })?;
 
     let (session_id, rows, cols) = match response {
@@ -6398,6 +6717,85 @@ mod tests {
             pos_osc11 < pos_osc10 && pos_osc10 < pos_da1,
             "OSC 10/11 replies must precede DA1 barrier, got: {:?}",
             reply_str
+        );
+    }
+
+    #[test]
+    fn test_v0150_server_protocol_parity_theme_colors_stack_kitty_and_clipboard() {
+        #[cfg(unix)]
+        let (shell, cwd) = ("/bin/sh".to_string(), "/tmp".to_string());
+        #[cfg(windows)]
+        let (shell, cwd) = (
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "parity-1".to_string(),
+            None,
+            shell,
+            vec![],
+            cwd,
+            HashMap::new(),
+            24,
+            80,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+
+        // 1. Theme defaults drive OSC 10/11/12 queries
+        session.set_default_colors(
+            Some((0xd0, 0xd0, 0xd0)),
+            Some((0x12, 0x14, 0x16)),
+            Some((0xaa, 0xbb, 0xcc)),
+        );
+        let (replies, _) = session
+            .process_pty_output(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07")
+            .expect("theme color queries");
+        let s = String::from_utf8_lossy(&replies);
+        assert!(s.contains("\x1b]10;rgb:d0d0/d0d0/d0d0\x1b\\"), "got: {:?}", s);
+        assert!(s.contains("\x1b]11;rgb:1212/1414/1616\x1b\\"), "got: {:?}", s);
+        assert!(s.contains("\x1b]12;rgb:aaaa/bbbb/cccc\x1b\\"), "got: {:?}", s);
+
+        // 2. Extended color targets: OSC 13/14 (mouse), 17/19 (selection bg/fg), 5;0 (bold)
+        let (replies2, _) = session
+            .process_pty_output(
+                b"\x1b]13;rgb:11/22/33\x07\x1b]14;rgb:44/55/66\x07\x1b]17;rgb:77/88/99\x07\x1b]19;rgb:aa/bb/cc\x07\x1b]5;0;rgb:dd/ee/ff\x07\x1b]13;?\x07\x1b]14;?\x07\x1b]17;?\x07\x1b]19;?\x07\x1b]5;0;?\x07",
+            )
+            .expect("extended color queries");
+        let s2 = String::from_utf8_lossy(&replies2);
+        assert!(s2.contains("\x1b]13;rgb:1111/2222/3333\x1b\\"), "got: {:?}", s2);
+        assert!(s2.contains("\x1b]14;rgb:4444/5555/6666\x1b\\"), "got: {:?}", s2);
+        assert!(s2.contains("\x1b]17;rgb:7777/8888/9999\x1b\\"), "got: {:?}", s2);
+        assert!(s2.contains("\x1b]19;rgb:aaaa/bbbb/cccc\x1b\\"), "got: {:?}", s2);
+        assert!(s2.contains("\x1b]5;0;rgb:dddd/eeee/ffff\x1b\\"), "got: {:?}", s2);
+
+        // 3. OSC 30001 push -> override -> OSC 30101 pop restores theme default
+        let (replies3, _) = session
+            .process_pty_output(b"\x1b]30001\x07\x1b]11;rgb:ff/00/00\x07\x1b]11;?\x07\x1b]30101\x07\x1b]11;?\x07")
+            .expect("color stack");
+        let s3 = String::from_utf8_lossy(&replies3);
+        let p_red = s3.find("\x1b]11;rgb:ffff/0000/0000\x1b\\").expect("red override");
+        let p_restored = s3.find("\x1b]11;rgb:1212/1414/1616\x1b\\").expect("restored theme bg");
+        assert!(p_red < p_restored, "got: {:?}", s3);
+
+        // 4. Kitty Graphics a=q precedes DA1 barrier
+        let (replies4, _) = session
+            .process_pty_output(b"\x1b_Ga=q,i=42,s=1,v=1,f=24;AAAA\x1b\\\x1b[c")
+            .expect("kitty query + da1");
+        let s4 = String::from_utf8_lossy(&replies4);
+        let p_kitty = s4.find("\x1b_Gi=42;OK\x1b\\").expect("kitty OK");
+        let p_da1 = s4.find("\x1b[?").expect("DA1");
+        assert!(p_kitty < p_da1, "Kitty OK must precede DA1, got: {:?}", s4);
+
+        // 5. OSC 52 clipboard query is forwarded in pending_events / serializable events
+        let _ = session.process_pty_output(b"\x1b]52;c;?\x07").expect("osc 52 query");
+        let events = Session::map_serializable_events(&session.drain_raw_events());
+        assert!(
+            events.iter().any(|e| matches!(e, SerializableTermEvent::ClipboardQuery { selection } if selection == "c")),
+            "expected ClipboardQuery in frame events, got: {:?}",
+            events
         );
     }
 }

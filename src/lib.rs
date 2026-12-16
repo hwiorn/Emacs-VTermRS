@@ -1039,6 +1039,15 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     data.as_str().into_lisp(env)?,
                 ],
             )?,
+            ArchivedBinaryTermEvent::ClipboardQuery { selection } => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("clipboard-query")?,
+                    env.intern(":selection")?,
+                    selection.as_str().into_lisp(env)?,
+                ],
+            )?,
             ArchivedBinaryTermEvent::MouseModeChanged { mode, enabled } => {
                 let mode_val: u16 = (*mode).into();
                 env.call(
@@ -2284,13 +2293,51 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
-            TermEvent::ColorStackPush(_colors) => {
-                // Elisp `vtermrs--handle-color-stack-push' snapshots the current buffer
-                // palette directly and ignores the argument; avoid allocating Lisp
-                // strings/cons cells for unused color lists (R22-H04).
+            TermEvent::ColorStackPush(colors) => {
+                use crate::osc_interceptor::ColorTarget;
+                let mut entries = Vec::with_capacity(colors.len());
+                for (target, color) in colors {
+                    let (target_sym, index_val) = match target {
+                        ColorTarget::Palette(idx) => {
+                            (env.intern("palette")?, (*idx as i64).into_lisp(env)?)
+                        }
+                        ColorTarget::Foreground => (env.intern("foreground")?, env.intern("nil")?),
+                        ColorTarget::Background => (env.intern("background")?, env.intern("nil")?),
+                        ColorTarget::Cursor => (env.intern("cursor")?, env.intern("nil")?),
+                        ColorTarget::SelectionForeground => {
+                            (env.intern("selection-fg")?, env.intern("nil")?)
+                        }
+                        ColorTarget::SelectionBackground => {
+                            (env.intern("selection-bg")?, env.intern("nil")?)
+                        }
+                        ColorTarget::MouseForeground => {
+                            (env.intern("mouse-fg")?, env.intern("nil")?)
+                        }
+                        ColorTarget::MouseBackground => {
+                            (env.intern("mouse-bg")?, env.intern("nil")?)
+                        }
+                        ColorTarget::Bold => (env.intern("bold")?, env.intern("nil")?),
+                        ColorTarget::Underline => (env.intern("underline")?, env.intern("nil")?),
+                        ColorTarget::Blink => (env.intern("blink")?, env.intern("nil")?),
+                        ColorTarget::ReverseVideo => {
+                            (env.intern("reverse-video")?, env.intern("nil")?)
+                        }
+                        ColorTarget::Italic => (env.intern("italic")?, env.intern("nil")?),
+                    };
+                    let color_val = match color {
+                        Some(c) => format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b).into_lisp(env)?,
+                        None => env.intern("nil")?,
+                    };
+                    entries.push(env.call("list", [target_sym, index_val, color_val])?);
+                }
+                let colors_list = if entries.is_empty() {
+                    env.intern("nil")?
+                } else {
+                    env.call("list", &entries)?
+                };
                 result_events.push(env.call(
                     "list",
-                    [env.intern("color-stack-push")?, env.intern("nil")?],
+                    [env.intern("color-stack-push")?, colors_list],
                 )?);
             }
             TermEvent::ColorStackPop(count) => {

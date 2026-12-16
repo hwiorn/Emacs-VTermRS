@@ -9157,5 +9157,70 @@ with foreground color and curly underline style preserved."
               (should (= (length vtermrs--pending-pre-events) 2)))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+;;; 384. v0.1.50 Direct & Server Protocol Parity (OSC 5/13/14/17/19, 30001/30101, 52)
+(ert-deftest vtermrs-ref-v0150-direct-and-server-protocol-parity ()
+  "Ref test: Direct mode extended color targets + color stack; Server mode OSC 52 query."
+  ;; 1. Direct mode: OSC 17 (selection-bg), 19 (selection-fg), 13/14 (mouse), 5;0 (bold)
+  (let ((buf (generate-new-buffer " *vtermrs-ext-colors*"))
+        (sent nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--term 'fake-term)
+          (setq-local vtermrs--process 'fake-proc)
+          (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                    ((symbol-function 'process-send-string)
+                     (lambda (_p s) (push s sent))))
+            (vtermrs--handle-color-changed 'selection-bg nil "#778899")
+            (vtermrs--handle-color-changed 'selection-fg nil "#aabbcc")
+            (vtermrs--handle-color-changed 'mouse-fg nil "#112233")
+            (vtermrs--handle-color-changed 'mouse-bg nil "#445566")
+            (vtermrs--handle-color-changed 'bold nil "#ddeeff")
+            (vtermrs--handle-color-query 'selection-bg nil)
+            (vtermrs--handle-color-query 'selection-fg nil)
+            (vtermrs--handle-color-query 'mouse-fg nil)
+            (vtermrs--handle-color-query 'mouse-bg nil)
+            (vtermrs--handle-color-query 'bold nil)
+            (let ((out (nreverse sent)))
+              (should (equal (nth 0 out) "\033]17;rgb:7777/8888/9999\033\\"))
+              (should (equal (nth 1 out) "\033]19;rgb:aaaa/bbbb/cccc\033\\"))
+              (should (equal (nth 2 out) "\033]13;rgb:1111/2222/3333\033\\"))
+              (should (equal (nth 3 out) "\033]14;rgb:4444/5555/6666\033\\"))
+              (should (equal (nth 4 out) "\033]5;0;rgb:dddd/eeee/ffff\033\\")))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 2. Direct mode: OSC 30001 (with overrides) / 30101 saves & restores fg/bg/cursor + palette
+  (with-temp-buffer
+    (setq-local vtermrs--foreground-color "#111111")
+    (setq-local vtermrs--background-color "#222222")
+    (setq-local vtermrs--cursor-color "#333333")
+    (setq-local vtermrs--color-stack nil)
+    (vtermrs--handle-color-stack-push '((foreground nil "#ffffff")
+                                        (background nil "#000000")
+                                        (cursor nil "#ff0000")))
+    (should (equal vtermrs--foreground-color "#ffffff"))
+    (should (equal vtermrs--background-color "#000000"))
+    (should (equal vtermrs--cursor-color "#ff0000"))
+    (vtermrs--handle-color-stack-pop nil)
+    (should (equal vtermrs--foreground-color "#111111"))
+    (should (equal vtermrs--background-color "#222222"))
+    (should (equal vtermrs--cursor-color "#333333")))
+
+  ;; 3. Server client: ClipboardQuery forwards kill-ring via OSC 52 reply and sanitizes selection
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--session-id "srv-clip-1")
+    (let ((vtermrs-enable-osc52-clipboard t)
+          (sent-inputs nil))
+      (cl-letf (((symbol-function 'current-kill) (lambda (_n &optional _do) "hello"))
+                ((symbol-function 'vtermrs--server-send-input)
+                 (lambda (s) (push s sent-inputs))))
+        (vtermrs--server-render-frame
+         nil
+         '(((event_type . "ClipboardQuery") (selection . "c"))
+           ((event_type . "ClipboardQuery") (selection . "bad;\033]0;pwn"))))
+        (let ((ordered (nreverse sent-inputs)))
+          (should (equal (nth 0 ordered) "\033]52;c;aGVsbG8=\033\\"))
+          (should (equal (nth 1 ordered) "\033]52;c;aGVsbG8=\033\\")))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

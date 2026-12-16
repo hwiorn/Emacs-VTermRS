@@ -1279,6 +1279,7 @@ impl OscInterceptor {
             (b'p', b"?$") => {
                 if let Some(&mode) = self.csi_params.first() {
                     let status = match mode {
+                        1 => if self.application_cursor_keys { 1 } else { 2 },
                         25 => if self.cursor_visible { 1 } else { 2 },
                         1000 => if self.mouse_mode.basic { 1 } else { 2 },
                         1002 => if self.mouse_mode.button_event { 1 } else { 2 },
@@ -1823,8 +1824,8 @@ impl OscInterceptor {
             12 => self.handle_osc_color(ColorTarget::Cursor),
             13 => self.handle_osc_color(ColorTarget::MouseForeground),
             14 => self.handle_osc_color(ColorTarget::MouseBackground),
-            17 => self.handle_osc_color(ColorTarget::SelectionForeground),
-            19 => self.handle_osc_color(ColorTarget::SelectionBackground),
+            17 => self.handle_osc_color(ColorTarget::SelectionBackground),
+            19 => self.handle_osc_color(ColorTarget::SelectionForeground),
             21 => self.handle_osc_21(),
             22 => self.handle_osc_22(),
             52 => self.handle_osc_52(),
@@ -1836,8 +1837,8 @@ impl OscInterceptor {
             112 => self.handle_osc_reset_color(ColorTarget::Cursor),
             113 => self.handle_osc_reset_color(ColorTarget::MouseForeground),
             114 => self.handle_osc_reset_color(ColorTarget::MouseBackground),
-            117 => self.handle_osc_reset_color(ColorTarget::SelectionForeground),
-            119 => self.handle_osc_reset_color(ColorTarget::SelectionBackground),
+            117 => self.handle_osc_reset_color(ColorTarget::SelectionBackground),
+            119 => self.handle_osc_reset_color(ColorTarget::SelectionForeground),
             51 => self.handle_osc_51(),
             133 => self.handle_osc_133(),
             440 => self.handle_osc_440(),
@@ -2110,6 +2111,10 @@ impl OscInterceptor {
             ],
             ColorTarget::Cursor => &[
                 ColorTarget::Cursor,
+                ColorTarget::MouseForeground,
+                ColorTarget::MouseBackground,
+            ],
+            ColorTarget::MouseForeground => &[
                 ColorTarget::MouseForeground,
                 ColorTarget::MouseBackground,
             ],
@@ -2828,6 +2833,14 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
+        if payload.is_empty() {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::ColorStackPush(Vec::new()));
+                return true;
+            }
+            return false;
+        }
+
         // Cap parsed color entries (at most 16) without collecting unbounded split slices (R22-H04).
         const MAX_COLOR_STACK_ENTRIES: usize = 16;
         let mut colors = Vec::new();
@@ -2840,8 +2853,8 @@ impl OscInterceptor {
                 "10" => ColorTarget::Foreground,
                 "11" => ColorTarget::Background,
                 "12" => ColorTarget::Cursor,
-                "17" => ColorTarget::SelectionForeground,
-                "19" => ColorTarget::SelectionBackground,
+                "17" => ColorTarget::SelectionBackground,
+                "19" => ColorTarget::SelectionForeground,
                 _ => continue,
             };
 
@@ -3657,10 +3670,12 @@ impl OscInterceptor {
             }
         }
 
+        let mut quiet: u8 = 0;
         for param in params_str.split(',') {
             if let Some((key, value)) = param.split_once('=') {
                 match key {
                     "a" => {}
+                    "q" => quiet = value.parse().unwrap_or(0),
                     "i" => image.image_id = value.parse().ok(),
                     "I" => image.image_number = value.parse().ok(),
                     "p" => image.placement_id = value.parse().ok(),
@@ -4012,6 +4027,17 @@ impl OscInterceptor {
         image.source = Some(source);
 
         if let Some(ref sender) = self.event_sender {
+            if image.action == KittyImageAction::Query && quiet == 0 {
+                let reply = match (image.image_id, image.image_number) {
+                    (Some(id), Some(num)) if id > 0 && num > 0 => {
+                        format!("\x1b_Gi={},I={};OK\x1b\\", id, num)
+                    }
+                    (Some(id), _) if id > 0 => format!("\x1b_Gi={};OK\x1b\\", id),
+                    (_, Some(num)) if num > 0 => format!("\x1b_GI={};OK\x1b\\", num),
+                    _ => "\x1b_G;OK\x1b\\".to_string(),
+                };
+                sender.send(TermEvent::TerminalReply(reply));
+            }
             sender.send(TermEvent::KittyImage(image));
             true
         } else {
@@ -5524,26 +5550,9 @@ mod tests {
     }
 
     #[test]
-    fn test_osc_117_reset_selection_fg() {
+    fn test_osc_117_reset_selection_bg() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
         let input = b"\x1b]117\x07";
-        let output = interceptor.process(input);
-
-        assert!(output.is_empty());
-        let event = rx.try_recv().unwrap();
-        match event {
-            TermEvent::ColorChanged { target, color } => {
-                assert_eq!(target, ColorTarget::SelectionForeground);
-                assert_eq!(color, None);
-            }
-            _ => panic!("Expected ColorChanged with None for selection fg"),
-        }
-    }
-
-    #[test]
-    fn test_osc_119_reset_selection_bg() {
-        let (mut interceptor, rx) = make_interceptor_with_sender();
-        let input = b"\x1b]119\x07";
         let output = interceptor.process(input);
 
         assert!(output.is_empty());
@@ -5554,6 +5563,23 @@ mod tests {
                 assert_eq!(color, None);
             }
             _ => panic!("Expected ColorChanged with None for selection bg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_119_reset_selection_fg() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]119\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::SelectionForeground);
+                assert_eq!(color, None);
+            }
+            _ => panic!("Expected ColorChanged with None for selection fg"),
         }
     }
 
@@ -5600,7 +5626,7 @@ mod tests {
     }
 
     #[test]
-    fn test_osc_17_selection_fg_color() {
+    fn test_osc_17_selection_bg_color() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
         let input = b"\x1b]17;rgb:ff/00/ff\x07";
         let output = interceptor.process(input);
@@ -5609,7 +5635,7 @@ mod tests {
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::ColorChanged { target, color } => {
-                assert_eq!(target, ColorTarget::SelectionForeground);
+                assert_eq!(target, ColorTarget::SelectionBackground);
                 assert_eq!(
                     color,
                     Some(ColorSpec {
@@ -5619,12 +5645,12 @@ mod tests {
                     })
                 );
             }
-            _ => panic!("Expected ColorChanged for selection fg"),
+            _ => panic!("Expected ColorChanged for selection bg"),
         }
     }
 
     #[test]
-    fn test_osc_19_selection_bg_color() {
+    fn test_osc_19_selection_fg_color() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
         let input = b"\x1b]19;rgb:00/ff/00\x07";
         let output = interceptor.process(input);
@@ -5633,33 +5659,17 @@ mod tests {
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::ColorChanged { target, color } => {
-                assert_eq!(target, ColorTarget::SelectionBackground);
+                assert_eq!(target, ColorTarget::SelectionForeground);
                 assert_eq!(color, Some(ColorSpec { r: 0, g: 255, b: 0 }));
             }
-            _ => panic!("Expected ColorChanged for selection bg"),
+            _ => panic!("Expected ColorChanged for selection fg"),
         }
     }
 
     #[test]
-    fn test_osc_17_selection_fg_query() {
+    fn test_osc_17_selection_bg_query() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
         let input = b"\x1b]17;?\x07";
-        let output = interceptor.process(input);
-
-        assert!(output.is_empty());
-        let event = rx.try_recv().unwrap();
-        match event {
-            TermEvent::ColorQuery(target) => {
-                assert_eq!(target, ColorTarget::SelectionForeground);
-            }
-            _ => panic!("Expected ColorQuery for selection fg"),
-        }
-    }
-
-    #[test]
-    fn test_osc_19_selection_bg_query() {
-        let (mut interceptor, rx) = make_interceptor_with_sender();
-        let input = b"\x1b]19;?\x07";
         let output = interceptor.process(input);
 
         assert!(output.is_empty());
@@ -5669,6 +5679,22 @@ mod tests {
                 assert_eq!(target, ColorTarget::SelectionBackground);
             }
             _ => panic!("Expected ColorQuery for selection bg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_19_selection_fg_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]19;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::SelectionForeground);
+            }
+            _ => panic!("Expected ColorQuery for selection fg"),
         }
     }
 
@@ -6962,5 +6988,59 @@ mod tests {
             e,
             TermEvent::ProgramStatus(ProgramStatus { state: ProgramStatusState::Done, id: Some(ref id), .. }) if id == "job/b"
         )));
+    }
+
+    #[test]
+    fn test_v0150_protocol_parity_osc_fixes() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+
+        // 1. Kitty Graphics a=q emits TerminalReply OK (suppressed when q=1)
+        let out = interceptor.process(b"\x1b_Ga=q,i=31,s=1,v=1,f=24;AAAA\x1b\\");
+        assert!(out.is_empty());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, TermEvent::TerminalReply(s) if s == "\x1b_Gi=31;OK\x1b\\")),
+            "a=q must emit Kitty OK reply, got: {:?}",
+            events
+        );
+        let out_q1 = interceptor.process(b"\x1b_Ga=q,i=32,q=1,s=1,v=1,f=24;AAAA\x1b\\");
+        assert!(out_q1.is_empty());
+        let events_q1: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !events_q1.iter().any(|e| matches!(e, TermEvent::TerminalReply(_))),
+            "a=q with q=1 must suppress OK reply"
+        );
+
+        // 2. XTerm OSC 17/117 = SelectionBackground, OSC 19/119 = SelectionForeground
+        let _ = interceptor.process(b"\x1b]17;?\x07\x1b]19;?\x07\x1b]117\x07\x1b]119\x07");
+        let sel_events: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(sel_events.first(), Some(TermEvent::ColorQuery(ColorTarget::SelectionBackground))));
+        assert!(matches!(sel_events.get(1), Some(TermEvent::ColorQuery(ColorTarget::SelectionForeground))));
+        assert!(matches!(sel_events.get(2), Some(TermEvent::ColorChanged { target: ColorTarget::SelectionBackground, color: None })));
+        assert!(matches!(sel_events.get(3), Some(TermEvent::ColorChanged { target: ColorTarget::SelectionForeground, color: None })));
+
+        // 3. OSC 13 chains MouseForeground -> MouseBackground
+        let _ = interceptor.process(b"\x1b]13;?;?\x07");
+        let mouse_events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(mouse_events.len(), 2);
+        assert!(matches!(mouse_events[0], TermEvent::ColorQuery(ColorTarget::MouseForeground)));
+        assert!(matches!(mouse_events[1], TermEvent::ColorQuery(ColorTarget::MouseBackground)));
+
+        // 4. Empty-payload OSC 30001 pushes current colors
+        let out_push = interceptor.process(b"\x1b]30001\x07");
+        assert!(out_push.is_empty());
+        let push_events: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(push_events.first(), Some(TermEvent::ColorStackPush(v)) if v.is_empty()));
+
+        // 5. DECRQM CSI ? 1 $ p tracks DECCKM (?1h / ?1l)
+        let _ = interceptor.process(b"\x1b[?1$p\x1b[?1h\x1b[?1$p");
+        let decrqm: Vec<String> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                TermEvent::TerminalReply(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(decrqm, vec!["\x1b[?1;2$y", "\x1b[?1;1$y"]);
     }
 }

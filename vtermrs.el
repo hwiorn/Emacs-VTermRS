@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.49
+;; Version: 0.1.50
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.49"
+(defcustom vtermrs-version "0.1.50"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -2700,6 +2700,33 @@ Returns t if the Unix socket exists."
      (message "vtermrs: Failed to kill session: %s" (error-message-string err))
      nil)))
 
+(defun vtermrs--theme-rgb-triple (face attr fallback)
+  "Return active Emacs theme color for FACE ATTR as a 3-element RGB vector [R G B].
+Falls back to hex string FALLBACK when Emacs is headless or face has no color."
+  (let* ((hex (or (vtermrs--color-to-hex (face-attribute face attr nil t))
+                  fallback))
+         (rgb (or (when (and (stringp hex)
+                             (string-match "^#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)$" hex))
+                    (vector (string-to-number (match-string 1 hex) 16)
+                            (string-to-number (match-string 2 hex) 16)
+                            (string-to-number (match-string 3 hex) 16)))
+                  (when-let* ((vals (and (stringp hex) (color-values hex))))
+                    (vector (ash (nth 0 vals) -8)
+                            (ash (nth 1 vals) -8)
+                            (ash (nth 2 vals) -8))))))
+    rgb))
+
+(defun vtermrs--server-theme-color-alist ()
+  "Return alist of active Emacs theme fg/bg/cursor RGB triples for server Create/Attach."
+  (let ((fg (vtermrs--theme-rgb-triple 'default :foreground "#C5C8C6"))
+        (bg (vtermrs--theme-rgb-triple 'default :background "#1D1F21"))
+        (cur (vtermrs--theme-rgb-triple 'cursor :background "#C5C8C6"))
+        (res nil))
+    (when fg (push `(fg_color . ,fg) res))
+    (when bg (push `(bg_color . ,bg) res))
+    (when cur (push `(cursor_color . ,cur) res))
+    res))
+
 (defun vtermrs--session-server-create-session (shell args cwd env rows cols)
   "Create a new session on vtermrs server.
 SHELL is the shell to run.
@@ -2709,13 +2736,15 @@ ENV is an alist of environment variables (can be nil for empty).
 ROWS and COLS are the terminal dimensions."
   (condition-case err
       (let ((response (vtermrs--session-server-send-message
-                       `((type . "Create")
-                         (shell . ,shell)
-                         (args . ,(or (vconcat args) []))
-                         (cwd . ,cwd)
-                         (env . ,(or env (make-hash-table)))
-                         (rows . ,rows)
-                         (cols . ,cols)))))
+                       (append
+                        `((type . "Create")
+                          (shell . ,shell)
+                          (args . ,(or (vconcat args) []))
+                          (cwd . ,cwd)
+                          (env . ,(or env (make-hash-table)))
+                          (rows . ,rows)
+                          (cols . ,cols))
+                        (vtermrs--server-theme-color-alist)))))
         (if (equal (cdr (assoc 'type response)) "Created")
             (cdr (assoc 'session_id response))
           (error "Server returned error: %s" (cdr (assoc 'message response)))))
@@ -2727,9 +2756,11 @@ ROWS and COLS are the terminal dimensions."
   "Attach to existing session SESSION-ID."
   (condition-case err
       (let ((response (vtermrs--session-server-send-message
-                       `((type . "Attach")
-                         (session_id . ,session-id)
-                         (force . :json-false)))))
+                       (append
+                        `((type . "Attach")
+                          (session_id . ,session-id)
+                          (force . :json-false))
+                        (vtermrs--server-theme-color-alist)))))
         (if (equal (cdr (assoc 'type response)) "Attached")
             response
           (error "Server returned error: %s" (cdr (assoc 'message response)))))
@@ -3124,9 +3155,12 @@ touching caller buffer-local tunnel state (R14-H03)."
                :sentinel #'vtermrs--tramp-sentinel)))
     (setq vtermrs--server-process proc)
     (process-send-string proc
-                         (concat (json-encode `((type . "Attach")
-                                                (session_id . ,session-id)
-                                                (force . :json-false)))
+                         (concat (json-encode
+                                  (append
+                                   `((type . "Attach")
+                                     (session_id . ,session-id)
+                                     (force . :json-false))
+                                   (vtermrs--server-theme-color-alist)))
                                  "\n"))))
 
 (defun vtermrs--tramp-sentinel (proc event)
@@ -3180,9 +3214,12 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                  #'vtermrs--server-sentinel)))
       (setq vtermrs--server-process proc)
       (process-send-string proc
-                           (concat (json-encode `((type . "Attach")
-                                                  (session_id . ,session-id)
-                                                  (force . :json-false)))
+                           (concat (json-encode
+                                    (append
+                                     `((type . "Attach")
+                                       (session_id . ,session-id)
+                                       (force . :json-false))
+                                     (vtermrs--server-theme-color-alist)))
                                    "\n")))))
 
 (defvar-local vtermrs--server-pending-output ""
@@ -3875,7 +3912,30 @@ already fired when FRAME first arrived."
                   ("CursorShapeChanged"
                    (let ((shape (cdr (assoc 'shape event))))
                      (when (stringp shape)
-                       (vtermrs--handle-cursor-shape-changed (intern shape)))))))
+                       (vtermrs--handle-cursor-shape-changed (intern shape)))))
+                  ("ClipboardQuery"
+                   (when vtermrs-enable-osc52-clipboard
+                     (let* ((sel-raw (cdr (assoc 'selection event)))
+                            (sel (cond
+                                  ((equal sel-raw "primary") "p")
+                                  ((equal sel-raw "clipboard") "c")
+                                  ((equal sel-raw "both") "cp")
+                                  ((and (stringp sel-raw)
+                                        (string-match-p "\\`[cps0-7]+\\'" sel-raw))
+                                   sel-raw)
+                                  (t "c")))
+                            (text (or (when (display-graphic-p)
+                                        (ignore-errors
+                                          (if (equal sel "p")
+                                              (gui-get-selection 'PRIMARY 'UTF8_STRING)
+                                            (gui-get-selection 'CLIPBOARD 'UTF8_STRING))))
+                                      (ignore-errors (current-kill 0 t))))
+                            (b64 (if (stringp text)
+                                     (base64-encode-string
+                                      (encode-coding-string text 'utf-8) t)
+                                   "")))
+                       (vtermrs--server-send-input
+                        (format "\e]52;%s;%s\e\\" sel b64)))))))
             (error
              (message "vtermrs: Server event handler error: %s"
                       (error-message-string err)))))))))
@@ -5053,17 +5113,29 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
         (remhash name table)))
     (run-hook-with-args 'vtermrs-termprop-hook name value)))
 
-(defun vtermrs--handle-color-stack-push (_colors)
-  "Push current buffer-local color palette snapshot onto `vtermrs--color-stack'."
-  (when (< (length vtermrs--color-stack) 16)
-    (push (and (vectorp vtermrs--custom-palette)
-               (copy-sequence vtermrs--custom-palette))
-          vtermrs--color-stack)))
+(defun vtermrs--handle-color-stack-push (colors)
+  "Push current buffer-local color snapshot onto `vtermrs--color-stack'
+and apply any override COLORS from OSC 30001.
+Evicts the oldest snapshot when depth reaches 16 (matching server mode)."
+  (when (>= (length vtermrs--color-stack) 16)
+    (setq vtermrs--color-stack (cl-subseq vtermrs--color-stack 0 15)))
+  (push (list :fg vtermrs--foreground-color
+              :bg vtermrs--background-color
+              :cursor vtermrs--cursor-color
+              :selection-fg vtermrs--selection-fg-color
+              :selection-bg vtermrs--selection-bg-color
+              :palette (and (vectorp vtermrs--custom-palette)
+                            (copy-sequence vtermrs--custom-palette)))
+        vtermrs--color-stack)
+  (when (listp colors)
+    (dolist (entry colors)
+      (when (and (listp entry) (>= (length entry) 3))
+        (vtermrs--handle-color-changed (nth 0 entry) (nth 1 entry) (nth 2 entry))))))
 
 (defun vtermrs--handle-color-stack-pop (count)
-  "Pop COUNT saved palette snapshots from `vtermrs--color-stack'.
-Restores `nil' when the saved snapshot had no custom OSC 4 overrides.
-Clamps iterations to the actual stack depth so huge COUNT cannot freeze Emacs (R22-H03)."
+  "Pop COUNT saved color snapshots from `vtermrs--color-stack'.
+Restores foreground, background, cursor, selection colors, and custom OSC 4
+palette overrides. Clamps iterations to actual stack depth (R22-H03)."
   (let ((n (min (max 1 (if (integerp count) count 1))
                 (length vtermrs--color-stack)))
         (did-pop nil)
@@ -5073,7 +5145,18 @@ Clamps iterations to the actual stack depth so huge COUNT cannot freeze Emacs (R
             did-pop t
             n (1- n)))
     (when did-pop
-      (setq vtermrs--custom-palette popped))))
+      (if (and (listp popped) (keywordp (car popped)))
+          (progn
+            (setq vtermrs--custom-palette (plist-get popped :palette)
+                  vtermrs--selection-fg-color (plist-get popped :selection-fg)
+                  vtermrs--selection-bg-color (plist-get popped :selection-bg))
+            (vtermrs--handle-color-changed 'foreground nil (plist-get popped :fg))
+            (vtermrs--handle-color-changed 'background nil (plist-get popped :bg))
+            (vtermrs--handle-color-changed 'cursor nil (plist-get popped :cursor))
+            (when (and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
+              (vtermrs--reset-render-cache vtermrs--term)
+              (vtermrs--schedule-render)))
+        (setq vtermrs--custom-palette popped)))))
 
 (defun vtermrs--place-image-overlay (image placeholder &optional file-path kitty-id)
   "Display IMAGE as a non-destructive `vtermrs-image' overlay at line end.
@@ -5438,6 +5521,21 @@ Strips control characters and avoids ugly empty-title buffer names."
 (defvar-local vtermrs--cursor-color nil
   "Terminal cursor color.")
 
+(defvar-local vtermrs--mouse-fg-color nil
+  "Terminal mouse pointer foreground color (OSC 13).")
+
+(defvar-local vtermrs--mouse-bg-color nil
+  "Terminal mouse pointer background color (OSC 14).")
+
+(defvar-local vtermrs--selection-bg-color nil
+  "Terminal highlight/selection background color (OSC 17).")
+
+(defvar-local vtermrs--selection-fg-color nil
+  "Terminal highlight/selection foreground color (OSC 19).")
+
+(defvar-local vtermrs--special-colors nil
+  "Alist mapping OSC 5 special color symbols to `#RRGGBB' strings.")
+
 (defvar-local vtermrs--saved-cursor-color nil
   "Original frame cursor color saved before OSC 12 overrides it.")
 
@@ -5488,7 +5586,16 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
              (set-cursor-color color))
          (when (stringp vtermrs--saved-cursor-color)
            (set-cursor-color vtermrs--saved-cursor-color)
-           (setq vtermrs--saved-cursor-color nil)))))))
+           (setq vtermrs--saved-cursor-color nil))))
+      ('mouse-fg (setq vtermrs--mouse-fg-color color))
+      ('mouse-bg (setq vtermrs--mouse-bg-color color))
+      ('selection-bg (setq vtermrs--selection-bg-color color))
+      ('selection-fg (setq vtermrs--selection-fg-color color))
+      ((or 'bold 'underline 'blink 'reverse-video 'italic)
+       (setq vtermrs--special-colors
+             (if color
+                 (cons (cons target color) (assq-delete-all target vtermrs--special-colors))
+               (assq-delete-all target vtermrs--special-colors)))))))
 
 (defun vtermrs--default-bg-color ()
   "Return the active terminal default background color as `#RRGGBB'."
@@ -5603,12 +5710,27 @@ active default theme colors so applications like Vim detect dark/light mode."
                    ('cursor (or (vtermrs--color-to-hex vtermrs--cursor-color)
                                 (vtermrs--color-to-hex (face-background 'cursor nil t))
                                 "#C5C8C6"))
-                   ('mouse-fg (or (vtermrs--color-to-hex vtermrs--foreground-color)
+                   ('mouse-fg (or (vtermrs--color-to-hex vtermrs--mouse-fg-color)
+                                  (vtermrs--color-to-hex vtermrs--foreground-color)
                                   (vtermrs--color-to-hex (face-foreground 'default nil t))
                                   "#C5C8C6"))
-                   ('mouse-bg (or (vtermrs--color-to-hex vtermrs--background-color)
+                   ('mouse-bg (or (vtermrs--color-to-hex vtermrs--mouse-bg-color)
+                                  (vtermrs--color-to-hex vtermrs--background-color)
                                   (vtermrs--color-to-hex (face-background 'default nil t))
-                                  "#1D1F21")))))
+                                  "#1D1F21"))
+                   ('selection-bg (or (vtermrs--color-to-hex vtermrs--selection-bg-color)
+                                      (vtermrs--color-to-hex (face-background 'region nil t))
+                                      (vtermrs--color-to-hex vtermrs--foreground-color)
+                                      "#C5C8C6"))
+                   ('selection-fg (or (vtermrs--color-to-hex vtermrs--selection-fg-color)
+                                      (vtermrs--color-to-hex (face-foreground 'region nil t))
+                                      (vtermrs--color-to-hex vtermrs--background-color)
+                                      "#1D1F21"))
+                   ((or 'bold 'underline 'blink 'reverse-video 'italic)
+                    (or (vtermrs--color-to-hex (cdr (assq target vtermrs--special-colors)))
+                        (vtermrs--color-to-hex vtermrs--foreground-color)
+                        (vtermrs--color-to-hex (face-foreground 'default nil t))
+                        "#C5C8C6")))))
       (when color
         (let ((response (vtermrs--encode-color-response target index color)))
           (when response
@@ -5634,7 +5756,14 @@ Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format, with deterministic
             ('background (format "\e]11;%s\e\\" color-str))
             ('cursor (format "\e]12;%s\e\\" color-str))
             ('mouse-fg (format "\e]13;%s\e\\" color-str))
-            ('mouse-bg (format "\e]14;%s\e\\" color-str))))))))
+            ('mouse-bg (format "\e]14;%s\e\\" color-str))
+            ('selection-bg (format "\e]17;%s\e\\" color-str))
+            ('selection-fg (format "\e]19;%s\e\\" color-str))
+            ('bold (format "\e]5;0;%s\e\\" color-str))
+            ('underline (format "\e]5;1;%s\e\\" color-str))
+            ('blink (format "\e]5;2;%s\e\\" color-str))
+            ('reverse-video (format "\e]5;3;%s\e\\" color-str))
+            ('italic (format "\e]5;4;%s\e\\" color-str))))))))
 
 (defun vtermrs--handle-cursor-shape-changed (shape)
   "Handle cursor shape change to SHAPE.
