@@ -1553,7 +1553,12 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."
   (if (and (listp params)
            (vtermrs-detached--org-babel-enabled-arg-p (cdr (assq :detached params))))
-      (let* ((dir (or (cdr (assq :dir params)) default-directory))
+      (let* ((param-dir (cdr (assq :dir params)))
+             (dir (if (and (stringp param-dir)
+                           (or (file-name-absolute-p param-dir)
+                               (file-remote-p param-dir)))
+                      param-dir
+                    default-directory))
              (s (vtermrs-detached-start-session body 'org-babel dir)))
         (format "vtermrs-detached session %s started (%s)"
                 (vtermrs-detached-session-id s)

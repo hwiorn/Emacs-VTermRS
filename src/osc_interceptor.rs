@@ -710,6 +710,7 @@ pub struct OscInterceptor {
     csi_params: Vec<u32>,
     csi_intermediate: Vec<u8>,
     csi_raw: Vec<u8>,
+    csi_overflowed: bool,
     apc_payload: Vec<u8>,
     dcs_payload: Vec<u8>,
     dcs_overflowed: bool,
@@ -767,6 +768,7 @@ impl OscInterceptor {
             csi_params: Vec::with_capacity(16),
             csi_intermediate: Vec::with_capacity(4),
             csi_raw: Vec::with_capacity(32),
+            csi_overflowed: false,
             apc_payload: Vec::with_capacity(65536),
             dcs_payload: Vec::with_capacity(65536),
             dcs_overflowed: false,
@@ -796,6 +798,14 @@ impl OscInterceptor {
     /// Returns true when the stateful escape-sequence parser is in `ParserState::Ground`.
     pub fn is_in_ground(&self) -> bool {
         self.state == ParserState::Ground
+    }
+
+    /// Returns true when the stateful parser is currently inside an incomplete CSI sequence.
+    pub fn is_in_csi(&self) -> bool {
+        matches!(
+            self.state,
+            ParserState::CsiEntry | ParserState::CsiParam | ParserState::CsiIntermediate
+        )
     }
 
     #[inline]
@@ -958,6 +968,7 @@ impl OscInterceptor {
                 self.csi_params.clear();
                 self.csi_intermediate.clear();
                 self.csi_raw.clear();
+                self.csi_overflowed = false;
             }
             b'_' => {
                 self.state = ParserState::ApcStart;
@@ -1065,12 +1076,32 @@ impl OscInterceptor {
     }
 
     fn handle_csi_param(&mut self, byte: u8) {
+        if self.csi_overflowed {
+            match byte {
+                0x40..=0x7E | 0x18 | 0x1A => {
+                    self.csi_overflowed = false;
+                    self.state = ParserState::Ground;
+                }
+                0x1B => {
+                    self.csi_overflowed = false;
+                    self.state = ParserState::Escape;
+                }
+                0x20..=0x2F => {
+                    self.state = ParserState::CsiIntermediate;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.csi_raw.len() >= MAX_CSI_RAW_LEN {
             self.csi_raw.clear();
             self.csi_raw.shrink_to(256);
             self.csi_params.clear();
             self.csi_intermediate.clear();
-            self.state = ParserState::Ground;
+            self.csi_overflowed = true;
+            // Re-dispatch the current byte in overflowed mode so 0x1B / final byte / CAN/SUB
+            // is never dropped or leaked as visible text.
+            self.handle_csi_param(byte);
             return;
         }
         match byte {
@@ -1112,6 +1143,20 @@ impl OscInterceptor {
     }
 
     fn handle_csi_intermediate(&mut self, byte: u8) {
+        if self.csi_overflowed {
+            match byte {
+                0x40..=0x7E | 0x18 | 0x1A => {
+                    self.csi_overflowed = false;
+                    self.state = ParserState::Ground;
+                }
+                0x1B => {
+                    self.csi_overflowed = false;
+                    self.state = ParserState::Escape;
+                }
+                _ => {}
+            }
+            return;
+        }
         if byte == 0x1B {
             self.passthrough.push(0x1B);
             self.passthrough.push(b'[');
@@ -1122,8 +1167,11 @@ impl OscInterceptor {
             self.state = ParserState::Escape;
         } else if (0x20..=0x2F).contains(&byte) {
             if self.csi_raw.len() >= MAX_CSI_RAW_LEN {
-                self.pass_through_csi(byte);
-                self.state = ParserState::Ground;
+                self.csi_raw.clear();
+                self.csi_raw.shrink_to(256);
+                self.csi_params.clear();
+                self.csi_intermediate.clear();
+                self.csi_overflowed = true;
             } else {
                 self.csi_raw.push(byte);
                 self.csi_intermediate.push(byte);
@@ -1145,14 +1193,9 @@ impl OscInterceptor {
     }
 
     fn try_intercept_csi(&mut self, final_byte: u8) -> bool {
-        let has_question = self.csi_intermediate.first() == Some(&b'?');
-        let has_gt = self.csi_intermediate.first() == Some(&b'>');
-        let has_lt = self.csi_intermediate.first() == Some(&b'<');
-        let has_eq = self.csi_intermediate.first() == Some(&b'=');
-
-        match (final_byte, has_question, has_gt, has_lt, has_eq) {
+        match (final_byte, self.csi_intermediate.as_slice()) {
             // DEC private modes: CSI ? Ps h/l (mouse modes, etc.)
-            (b'h', true, false, false, false) | (b'l', true, false, false, false) => {
+            (b'h' | b'l', b"?") => {
                 let enable = final_byte == b'h';
                 let modes: Vec<u32> = self.csi_params.clone();
                 for mode in modes {
@@ -1164,27 +1207,27 @@ impl OscInterceptor {
             }
             // Kitty keyboard protocol:
             // CSI ? u → Query current flags
-            (b'u', true, false, false, false) => {
+            (b'u', b"?") => {
                 self.handle_kitty_keyboard_query();
                 true
             }
             // CSI > flags ; mode u → Push keyboard mode with flags
-            (b'u', false, true, false, false) => {
+            (b'u', b">") => {
                 self.handle_kitty_keyboard_push();
                 true
             }
             // CSI = flags ; mode u → Set/update current flags without pushing
-            (b'u', false, false, false, true) => {
+            (b'u', b"=") => {
                 self.handle_kitty_keyboard_set();
                 true
             }
             // CSI < count u → Pop keyboard mode (count times)
-            (b'u', false, false, true, false) => {
+            (b'u', b"<") => {
                 self.handle_kitty_keyboard_pop();
                 true
             }
             // DECSCUSR - Set cursor style (CSI Ps SP q)
-            (b'q', false, false, false, false) if self.csi_raw.ends_with(b" ") => {
+            (b'q', b" ") => {
                 let ps = self.csi_params.first().copied().unwrap_or(0);
                 let shape = match ps {
                     0 => CursorShape::Default,
@@ -1199,19 +1242,19 @@ impl OscInterceptor {
                 false
             }
             // CSI 3 J - Erase saved scrollback lines (xterm / `clear` command)
-            (b'J', false, false, false, false) if self.csi_params.first() == Some(&3) => {
+            (b'J', b"") if self.csi_params.first() == Some(&3) => {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ScrollbackClear);
                 }
                 false
             }
             // CSI 22 J - Move screen to scrollback (kitty extension)
-            (b'J', false, false, false, false) if self.csi_params.first() == Some(&22) => {
+            (b'J', b"") if self.csi_params.first() == Some(&22) => {
                 self.handle_move_screen_to_scrollback();
                 true
             }
             // XTVERSION (CSI > q / CSI > 0 q) → reply `DCS > | emacs-vtermrs <ver> ST`
-            (b'q', false, true, false, false)
+            (b'q', b">")
                 if self.csi_params.is_empty() || self.csi_params.as_slice() == [0] =>
             {
                 if let Some(ref sender) = self.event_sender {
@@ -1223,7 +1266,7 @@ impl OscInterceptor {
                 true
             }
             // DECRQM - Request DEC Private Mode (CSI ? Pm $ p)
-            (b'p', true, false, false, false) if self.csi_intermediate.as_slice() == b"?$" => {
+            (b'p', b"?$") => {
                 if let Some(&mode) = self.csi_params.first() {
                     let status = match mode {
                         25 => if self.cursor_visible { 1 } else { 2 },
@@ -1252,32 +1295,26 @@ impl OscInterceptor {
                 false
             }
             // DECSTR - Soft Terminal Reset (CSI ! p)
-            (b'p', false, false, false, false) if self.csi_intermediate.as_slice() == b"!" => {
+            (b'p', b"!") => {
                 self.reset_terminal_modes();
                 false
             }
             // CSI 14 t - XTWINOPS Report window text area size in pixels
-            (b't', false, false, false, false) if self.csi_params.as_slice() == [14] => {
+            (b't', b"") if self.csi_params.as_slice() == [14] => {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::WindowSizeQuery);
                 }
                 true
             }
             // CSI n + T - Unscroll (restore lines from scrollback)
-            (b'T', false, false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
+            (b'T', b"+") => {
                 self.handle_unscroll();
                 true
             }
             // Clamp huge repeat/scroll/edit counts (> 4096) before forwarding to backends
             // to prevent multi-second CPU freezes (e.g., wezterm spinning 14s on CSI 999999999 b).
-            (
-                b'b' | b'S' | b'T' | b'L' | b'M' | b'I' | b'Z' | b'X' | b'@' | b'P',
-                false,
-                false,
-                false,
-                false,
-            ) if self.csi_intermediate.is_empty()
-                && self.csi_params.iter().any(|&p| p > 4096) =>
+            (b'b' | b'S' | b'T' | b'L' | b'M' | b'I' | b'Z' | b'X' | b'@' | b'P', b"")
+                if self.csi_params.iter().any(|&p| p > 4096) =>
             {
                 let mut clamped = Vec::with_capacity(16);
                 for (idx, &p) in self.csi_params.iter().enumerate() {
@@ -1616,10 +1653,10 @@ impl OscInterceptor {
     /// meaning an incoming `0x9C` byte is a UTF-8 continuation byte (e.g. Korean '한' = ED 95 9C),
     /// NOT an 8-bit C1 ST terminator.
     #[inline]
-    fn is_utf8_continuation_in(buf: &[u8]) -> bool {
+    fn remaining_utf8_cont_in(buf: &[u8]) -> u8 {
         let len = buf.len();
         if len == 0 {
-            return false;
+            return 0;
         }
         // Walk back up to 3 bytes looking for a UTF-8 lead byte
         let mut cont_count = 0usize;
@@ -1630,7 +1667,7 @@ impl OscInterceptor {
             if (b & 0xC0) == 0x80 {
                 cont_count += 1;
             } else {
-                let expected_cont = if (0xC2..=0xDF).contains(&b) {
+                let expected_cont: usize = if (0xC2..=0xDF).contains(&b) {
                     1
                 } else if (0xE0..=0xEF).contains(&b) {
                     2
@@ -1639,10 +1676,15 @@ impl OscInterceptor {
                 } else {
                     0
                 };
-                return cont_count < expected_cont;
+                return expected_cont.saturating_sub(cont_count) as u8;
             }
         }
-        false
+        0
+    }
+
+    #[inline]
+    fn is_utf8_continuation_in(buf: &[u8]) -> bool {
+        Self::remaining_utf8_cont_in(buf) > 0
     }
 
     #[inline]
@@ -1670,6 +1712,9 @@ impl OscInterceptor {
                 self.state = ParserState::Ground;
             }
             0x1B => {
+                if self.osc_overflowed {
+                    self.overflow_utf8_cont = 0;
+                }
                 self.state = ParserState::OscEscape;
             }
             0x9C if (!self.osc_overflowed && !Self::is_utf8_continuation_in(&self.osc_payload))
@@ -1690,7 +1735,7 @@ impl OscInterceptor {
                     self.update_overflow_utf8(byte);
                 } else if self.osc_payload.len() >= MAX_OSC_PAYLOAD_LEN {
                     self.osc_overflowed = true;
-                    self.overflow_utf8_cont = 0;
+                    self.overflow_utf8_cont = Self::remaining_utf8_cont_in(&self.osc_payload);
                     self.update_overflow_utf8(byte);
                     Self::clear_and_shrink_payload(&mut self.osc_payload);
                 } else {
@@ -3426,7 +3471,12 @@ impl OscInterceptor {
 
     fn handle_apc_payload(&mut self, byte: u8) {
         match byte {
-            0x1B => self.state = ParserState::ApcEscape,
+            0x1B => {
+                if self.apc_overflowed {
+                    self.overflow_utf8_cont = 0;
+                }
+                self.state = ParserState::ApcEscape;
+            }
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress APC sequence
                 self.apc_overflowed = false;
@@ -3460,9 +3510,9 @@ impl OscInterceptor {
                     return;
                 }
                 if self.apc_payload.len() >= MAX_APC_PAYLOAD_LEN {
+                    self.overflow_utf8_cont = Self::remaining_utf8_cont_in(&self.apc_payload);
                     Self::clear_and_shrink_payload(&mut self.apc_payload);
                     self.apc_overflowed = true;
-                    self.overflow_utf8_cont = 0;
                     self.update_overflow_utf8(byte);
                 } else {
                     self.apc_payload.push(byte);
@@ -4025,7 +4075,7 @@ impl OscInterceptor {
                     self.update_overflow_utf8(byte);
                 } else if self.dcs_payload.len() >= MAX_DCS_PAYLOAD_LEN {
                     self.dcs_overflowed = true;
-                    self.overflow_utf8_cont = 0;
+                    self.overflow_utf8_cont = Self::remaining_utf8_cont_in(&self.dcs_payload);
                     self.update_overflow_utf8(byte);
                     Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 } else {
@@ -4217,6 +4267,7 @@ impl OscInterceptor {
         let mut current_color: usize = 0;
         let mut x: u32 = 0;
         let mut y: u32 = 0;
+        let mut has_drawn_pixels = false;
 
         for i in 0..16 {
             let gray = (i * 255 / 15) as u8;
@@ -4231,14 +4282,16 @@ impl OscInterceptor {
                     i += 1;
                     let mut params = [0u32; 4];
                     let mut param_idx = 0;
-                    while i < data.len() && param_idx < 4 {
+                    while i < data.len() {
                         if data[i].is_ascii_digit() {
-                            params[param_idx] = params[param_idx]
-                                .saturating_mul(10)
-                                .saturating_add((data[i] - b'0') as u32);
+                            if param_idx < 4 {
+                                params[param_idx] = params[param_idx]
+                                    .saturating_mul(10)
+                                    .saturating_add((data[i] - b'0') as u32);
+                            }
                             i += 1;
                         } else if data[i] == b';' {
-                            param_idx += 1;
+                            param_idx = param_idx.saturating_add(1);
                             i += 1;
                         } else {
                             break;
@@ -4246,22 +4299,55 @@ impl OscInterceptor {
                     }
                     if param_idx >= 2 {
                         // Cap Sixel dimensions to prevent OOM bombs (max 4096x4096).
-                        // Only override scanned bounds when Ph/Pv are explicitly non-zero.
+                        // Grow monotonically and re-stride existing pixels so late `"`
+                        // raster attributes never corrupt or clip already-drawn rows.
                         const MAX_SIXEL_DIM: u32 = 4096;
-                        let mut resized = false;
-                        if params[2] > 0 {
-                            width = params[2].min(MAX_SIXEL_DIM);
-                            resized = true;
-                        }
-                        if param_idx >= 3 && params[3] > 0 {
-                            height = params[3].min(MAX_SIXEL_DIM);
-                            resized = true;
-                        }
-                        if resized {
-                            let byte_len = (width as usize)
-                                .saturating_mul(height as usize)
+                        let new_w = if params[2] > 0 {
+                            let capped = params[2].min(MAX_SIXEL_DIM);
+                            if has_drawn_pixels {
+                                width.max(capped)
+                            } else {
+                                capped
+                            }
+                        } else {
+                            width
+                        };
+                        let new_h = if param_idx >= 3 && params[3] > 0 {
+                            let capped = params[3].min(MAX_SIXEL_DIM);
+                            if has_drawn_pixels {
+                                height.max(capped)
+                            } else {
+                                capped
+                            }
+                        } else {
+                            height
+                        };
+                        if new_w != width || new_h != height {
+                            let byte_len = (new_w as usize)
+                                .saturating_mul(new_h as usize)
                                 .saturating_mul(4);
-                            pixels.resize(byte_len, 0);
+                            if !has_drawn_pixels || pixels.is_empty() {
+                                pixels = vec![0u8; byte_len];
+                            } else if new_w == width {
+                                pixels.resize(byte_len, 0);
+                            } else {
+                                let mut new_pixels = vec![0u8; byte_len];
+                                let old_stride = (width as usize).saturating_mul(4);
+                                let new_stride = (new_w as usize).saturating_mul(4);
+                                for row in 0..(height as usize) {
+                                    let src_start = row * old_stride;
+                                    let dst_start = row * new_stride;
+                                    if src_start + old_stride <= pixels.len()
+                                        && dst_start + old_stride <= new_pixels.len()
+                                    {
+                                        new_pixels[dst_start..dst_start + old_stride]
+                                            .copy_from_slice(&pixels[src_start..src_start + old_stride]);
+                                    }
+                                }
+                                pixels = new_pixels;
+                            }
+                            width = new_w;
+                            height = new_h;
                         }
                     }
                 }
@@ -4337,6 +4423,9 @@ impl OscInterceptor {
                         // Cap repeat count to remaining image width (max 4096) to prevent CPU freeze bombs.
                         // Per DEC Sixel spec, omitted/zero Pn repeats once.
                         let capped_repeat = repeat.max(1).min(width.saturating_sub(x)).min(4096);
+                        if capped_repeat > 0 {
+                            has_drawn_pixels = true;
+                        }
                         for _ in 0..capped_repeat {
                             self.draw_sixel_column(
                                 &mut pixels,
@@ -4362,6 +4451,7 @@ impl OscInterceptor {
                     i += 1;
                 }
                 0x3F..=0x7E => {
+                    has_drawn_pixels = true;
                     let sixel = b - 0x3F;
                     self.draw_sixel_column(
                         &mut pixels,
@@ -6684,12 +6774,12 @@ mod tests {
             "chunked Kitty transfer omitting i= on continuation must emit KittyImage even after interleaved a=d"
         );
 
-        // H3: Unbounded CSI intermediate bytes must be capped and return to Ground
+        // H3: Unbounded CSI intermediate bytes must be capped and discarded until CSI final byte
         let mut flood = vec![0x1B, b'['];
         flood.extend(std::iter::repeat_n(b' ', 5000));
-        flood.extend_from_slice(b"OK");
+        flood.extend_from_slice(b"mOK");
         let out = interceptor.process(&flood);
-        assert!(out.ends_with(b"OK"));
+        assert_eq!(out, b"OK");
         assert!(interceptor.csi_raw.len() <= MAX_CSI_RAW_LEN);
 
         // M1: ESC ESC \ inside OSC must terminate properly at ST

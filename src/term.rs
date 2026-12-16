@@ -77,28 +77,42 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         // in progress from the previous chunk, flush up to and including its BEL/ST
         // terminator first so clear_scrollback() executes BEFORE any subsequent text.
         if !data.is_empty() {
-            let (in_osc, in_osc_esc) = {
+            let (in_osc, in_osc_esc, in_csi) = {
                 let guard = self.interceptor.lock();
-                (guard.is_in_osc(), guard.is_in_osc_escape())
+                (guard.is_in_osc(), guard.is_in_osc_escape(), guard.is_in_csi())
             };
             if in_osc {
-                let term_end = if in_osc_esc && data.first() == Some(&b'\\') {
+                let term_end = if in_osc_esc
+                    && matches!(data.first(), Some(&b'\\' | &0x07 | &0x9c))
+                {
                     Some(1)
                 } else {
                     let bel_pos = memchr::memchr(0x07, data).map(|i| i + 1);
+                    let c1_st_pos = memchr::memchr(0x9c, data).map(|i| i + 1);
                     let st_pos = memchr::memmem::find(data, b"\x1b\\").map(|i| i + 2);
-                    match (bel_pos, st_pos) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    }
+                    [bel_pos, c1_st_pos, st_pos].into_iter().flatten().min()
                 };
                 if let Some(end) = term_end {
                     self.write_input_chunk(&data[..end])?;
                     data = &data[end..];
                     if data.is_empty() {
                         return Ok(());
+                    }
+                }
+            } else if in_csi {
+                // Flush an in-progress split CSI (e.g., `\x1b[3` + `J...`) at its final
+                // byte so any triggered clear_scrollback() runs BEFORE trailing text.
+                if let Some(idx) = data
+                    .iter()
+                    .position(|&b| (0x40..=0x7E).contains(&b) || b == 0x1B || b == 0x18 || b == 0x1A)
+                {
+                    let end = if data[idx] == 0x1B { idx } else { idx + 1 };
+                    if end > 0 {
+                        self.write_input_chunk(&data[..end])?;
+                        data = &data[end..];
+                        if data.is_empty() {
+                            return Ok(());
+                        }
                     }
                 }
             }

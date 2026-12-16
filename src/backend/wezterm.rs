@@ -77,21 +77,29 @@ mod imp {
                         continue;
                     }
                     b']' => {
-                        // OSC: only queries containing '?' before BEL/ST trigger a reply
+                        // OSC: only queries containing '?' before BEL/ST trigger a reply.
+                        // If the OSC is split across chunks without a terminator, return
+                        // true conservatively so output_read() waits for any async reply.
                         let mut j = i + 2;
+                        let mut terminated = false;
                         while j < len {
                             if data[j] == b'?' {
                                 return true;
                             }
                             if data[j] == 0x07 || data[j] == 0x9c {
                                 j += 1;
+                                terminated = true;
                                 break;
                             }
                             if data[j] == 0x1b && j + 1 < len && data[j + 1] == b'\\' {
                                 j += 2;
+                                terminated = true;
                                 break;
                             }
                             j += 1;
+                        }
+                        if !terminated {
+                            return true;
                         }
                         i = j;
                         continue;

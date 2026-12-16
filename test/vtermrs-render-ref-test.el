@@ -8737,5 +8737,35 @@ with foreground color and curly underline style preserved."
           (quit nil))
         (should (equal sent '((0 . 1))))))))
 
+;;; 376. v0.1.42 11th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0142-eleventh-pass-audit-regressions ()
+  ;; 1. Org Babel :detached with relative :dir does not double-expand against default-directory
+  (require 'vtermrs-detached)
+  (let ((captured-dir nil)
+        (default-directory "/tmp/project/sub/"))
+    (cl-letf (((symbol-function 'vtermrs-detached-start-session)
+               (lambda (_cmd _orig dir)
+                 (setq captured-dir dir)
+                 (vtermrs-detached-session--create
+                  :id "ob-1" :log-file "/tmp/ob-1.log"))))
+      (vtermrs-detached--org-babel-sh-advice
+       (lambda (&rest _) "orig") nil "echo hi" '((:detached . "t") (:dir . "sub")))
+      (should (equal captured-dir "/tmp/project/sub/"))))
+
+  ;; 2. vtermrs--cleanup-existing-server-connection cancels retry timer & preserves keep-tunnel-proc
+  (with-temp-buffer
+    (let* ((timer (run-at-time 60 nil #'ignore))
+           (tunnel-token (cons 'fake-tunnel t)))
+      (unwind-protect
+          (progn
+            (setq-local vtermrs--server-retry-timer timer)
+            (setq-local vtermrs--tramp-tunnel-process tunnel-token)
+            (setq-local vtermrs--tramp-tunnel-port 45678)
+            (vtermrs--cleanup-existing-server-connection tunnel-token)
+            (should (null vtermrs--server-retry-timer))
+            (should (eq vtermrs--tramp-tunnel-process tunnel-token))
+            (should (= vtermrs--tramp-tunnel-port 45678)))
+        (when (timerp timer) (cancel-timer timer))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

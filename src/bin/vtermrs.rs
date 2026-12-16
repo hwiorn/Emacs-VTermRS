@@ -1342,7 +1342,125 @@ impl Session {
         Ok(())
     }
 
-    fn process_pty_output(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn process_pty_output(&self, mut data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        // Mirror Direct mode's stream-boundary splitting for `CSI 3 J` and
+        // `OSC 1337;ClearScrollback` so newly scrolled lines emitted after a clear
+        // in the same PTY read buffer are never wiped by a late `clear_scrollback()`.
+        let mut total_filtered = Vec::new();
+        let mut total_replies = Vec::new();
+        let mut run_chunk = |chunk: &[u8]| -> Result<()> {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let (f, r) = self.process_pty_output_chunk(chunk)?;
+            total_filtered.extend_from_slice(&f);
+            total_replies.extend_from_slice(&r);
+            Ok(())
+        };
+
+        if !data.is_empty() {
+            let (in_osc, in_osc_esc, in_csi) = {
+                let guard = self.interceptor.lock();
+                (guard.is_in_osc(), guard.is_in_osc_escape(), guard.is_in_csi())
+            };
+            if in_osc {
+                let term_end = if in_osc_esc
+                    && matches!(data.first(), Some(&b'\\' | &0x07 | &0x9c))
+                {
+                    Some(1)
+                } else {
+                    let bel_pos = memchr::memchr(0x07, data).map(|i| i + 1);
+                    let c1_st_pos = memchr::memchr(0x9c, data).map(|i| i + 1);
+                    let st_pos = memchr::memmem::find(data, b"\x1b\\").map(|i| i + 2);
+                    [bel_pos, c1_st_pos, st_pos].into_iter().flatten().min()
+                };
+                if let Some(end) = term_end {
+                    run_chunk(&data[..end])?;
+                    data = &data[end..];
+                    if data.is_empty() {
+                        return Ok((total_filtered, total_replies));
+                    }
+                }
+            } else if in_csi {
+                if let Some(idx) = data
+                    .iter()
+                    .position(|&b| (0x40..=0x7E).contains(&b) || b == 0x1B || b == 0x18 || b == 0x1A)
+                {
+                    let end = if data[idx] == 0x1B { idx } else { idx + 1 };
+                    if end > 0 {
+                        run_chunk(&data[..end])?;
+                        data = &data[end..];
+                        if data.is_empty() {
+                            return Ok((total_filtered, total_replies));
+                        }
+                    }
+                }
+            }
+        }
+
+        const CSI_3J: &[u8] = b"\x1b[3J";
+        const OSC_1337_CLEAR: &[u8] = b"\x1b]1337;ClearScrollback";
+        if data.len() >= CSI_3J.len() {
+            let mut rest = data;
+            let mut found_split = false;
+            loop {
+                let p_csi = memchr::memmem::find(rest, CSI_3J);
+                let p_osc = memchr::memmem::find(rest, OSC_1337_CLEAR);
+                let next_hit = match (p_csi, p_osc) {
+                    (Some(a), Some(b)) => Some(if a <= b { (a, false) } else { (b, true) }),
+                    (Some(a), None) => Some((a, false)),
+                    (None, Some(b)) => Some((b, true)),
+                    (None, None) => None,
+                };
+                let Some((pos, is_osc_1337)) = next_hit else {
+                    break;
+                };
+                let mut clear_end = if is_osc_1337 {
+                    let after_prefix = pos + OSC_1337_CLEAR.len();
+                    let tail = &rest[after_prefix..];
+                    if tail.starts_with(b"\x07") || tail.starts_with(b"\x9c") {
+                        after_prefix + 1
+                    } else if tail.starts_with(b"\x1b\\") {
+                        after_prefix + 2
+                    } else {
+                        break;
+                    }
+                } else {
+                    pos + CSI_3J.len()
+                };
+                found_split = true;
+                run_chunk(&rest[..pos])?;
+                if !self.interceptor.lock().is_in_ground() {
+                    run_chunk(&rest[pos..clear_end])?;
+                    rest = &rest[clear_end..];
+                    continue;
+                }
+                loop {
+                    let tail = &rest[clear_end..];
+                    if tail.starts_with(b"\x1b[2J") {
+                        clear_end += 4;
+                    } else if tail.starts_with(b"\x1b[H") {
+                        clear_end += 3;
+                    } else if tail.starts_with(b"\x1b[1;1H") {
+                        clear_end += 6;
+                    } else {
+                        break;
+                    }
+                }
+                run_chunk(&rest[pos..clear_end])?;
+                rest = &rest[clear_end..];
+            }
+            if found_split {
+                run_chunk(rest)?;
+                return Ok((total_filtered, total_replies));
+            }
+        }
+
+        run_chunk(data)?;
+        Ok((total_filtered, total_replies))
+    }
+
+    fn process_pty_output_chunk(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         const MAX_PENDING_EVENTS: usize = 2048;
 
         let mut filtered = self.interceptor.lock().process(data);

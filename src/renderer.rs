@@ -4806,4 +4806,64 @@ mod empty_cell_tests {
             assert!(cleared_in_ground, "Ground \\x1b[3J must emit ScrollbackClear");
         }
     }
+
+    #[test]
+    fn test_v0142_eleventh_pass_audit_regressions() {
+        // 1. try_intercept_csi must NOT false-positive on extra CSI intermediate bytes
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1b[3$J\x1b[?1000$h");
+            let events = ch.drain();
+            let false_clear = events
+                .iter()
+                .any(|e| matches!(e, crate::event::TermEvent::ScrollbackClear));
+            assert!(!false_clear, "CSI 3 $ J must not trigger ScrollbackClear");
+            assert!(!osc.mouse_mode().basic, "CSI ? 1000 $ h must not enable mouse mode");
+        }
+
+        // 2. Oversized CSI (> 4096 bytes) must discard trailing params and enter Escape on 0x1B
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let mut seq = Vec::with_capacity(5100);
+            seq.extend_from_slice(b"\x1b[");
+            seq.resize(5000, b'0');
+            seq.extend_from_slice(b"\x1b]0;AfterBigCsi\x07");
+            let out = osc.process(&seq);
+            assert!(out.is_empty(), "oversized CSI must not leak trailing param bytes: {:?}", out);
+            let has_title = ch.drain().into_iter().any(|e| {
+                matches!(e, crate::event::TermEvent::WindowTitleChanged(ref t) if t == "AfterBigCsi")
+            });
+            assert!(has_title, "0x1B terminating oversized CSI must enter Escape and intercept OSC");
+        }
+
+        // 3. Sixel raster attrs `"` with smaller Ph;Pv and extra `;99` param must not clip or leak
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1bPq#1;2;100;0;0~~~\"1;1;1;1;99\x1b\\");
+            let img = ch.drain().into_iter().find_map(|e| match e {
+                crate::event::TermEvent::SixelImage(img) => Some(img),
+                _ => None,
+            }).expect("Sixel with late raster attrs must parse");
+            assert_eq!(img.width, 3, "Sixel raster attrs must not shrink below scanned pixel width");
+            assert_eq!(img.height, 6, "Sixel raster attrs must not shrink below scanned pixel height");
+        }
+
+        // 4. Split CSI 3 J across two write_input chunks must flush before trailing lines
+        #[cfg(feature = "backend-wezterm")]
+        {
+            let backend = crate::backend::wezterm::WeztermBackend::new(3, 20).unwrap();
+            let term = crate::term::Term::with_scrollback(backend, 3, 20, 100).expect("create Term");
+            let _ = term.event_channel.drain();
+            term.write_input(b"\x1b[3").unwrap();
+            assert!(term.interceptor.lock().is_in_csi());
+            term.write_input(b"Jhello\r\n").unwrap();
+            assert!(term.interceptor.lock().is_in_ground());
+        }
+    }
 }

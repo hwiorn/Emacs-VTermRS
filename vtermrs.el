@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.41
+;; Version: 0.1.42
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.41"
+(defcustom vtermrs-version "0.1.42"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -243,18 +243,20 @@ Zig 0.14.x/0.15.x so local source builds succeed out of the box."
          (when (eq (process-status p) 'exit)
            (if (= (process-exit-status p) 0)
                (progn
-                 (with-current-buffer buffer
-                   (goto-char (point-max))
-                   (insert "\n\nCompilation successful!\n")
-                   (insert "Installing module...\n"))
+                 (when (buffer-live-p buffer)
+                   (with-current-buffer buffer
+                     (goto-char (point-max))
+                     (insert "\n\nCompilation successful!\n")
+                     (insert "Installing module...\n")))
                  (vtermrs--install-compiled-module)
                  (unless vtermrs--module-loaded
                    (when (vtermrs--find-module)
                      (vtermrs--load-module)))
                  (message "vtermrs: Module compiled, installed, and loaded successfully"))
-             (with-current-buffer buffer
-               (goto-char (point-max))
-               (insert "\n\nCompilation FAILED.\n"))
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (goto-char (point-max))
+                 (insert "\n\nCompilation FAILED.\n")))
              (message "vtermrs: Compilation failed. See *vtermrs-compile* buffer"))))))))
 
 (defun vtermrs--install-compiled-module ()
@@ -2979,10 +2981,13 @@ the existing buffer's tunnel (R14-H03)."
   "Clean up any existing server socket or SSH tunnel in the current buffer
 before re-initializing `vtermrs-mode' (H-08).
 When KEEP-TUNNEL-PROC is non-nil, do not delete a tunnel process `eq' to it."
-  (when (and vtermrs--server-process
-             (process-live-p vtermrs--server-process))
-    (ignore-errors (delete-process vtermrs--server-process)))
-  (setq vtermrs--server-process nil)
+  (vtermrs--server-clear-input-queues)
+  (let ((old-proc vtermrs--server-process))
+    (setq vtermrs--server-process nil)
+    (when (and old-proc (process-live-p old-proc))
+      (ignore-errors (set-process-filter old-proc nil))
+      (ignore-errors (set-process-sentinel old-proc nil))
+      (ignore-errors (delete-process old-proc))))
   (when (and vtermrs--tramp-tunnel-process
              (not (eq vtermrs--tramp-tunnel-process keep-tunnel-proc))
              (process-live-p vtermrs--tramp-tunnel-process))
