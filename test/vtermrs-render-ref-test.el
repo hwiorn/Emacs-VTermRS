@@ -8131,11 +8131,11 @@ with foreground color and curly underline style preserved."
         (should (equal mode-line-process " [cargo:working 75%%]"))
         (should (= (length hook-events) 1))
 
-        ;; OSC 133;A auto-clears stale working state
+        ;; OSC 133;A auto-clears stale working state and restores mode-line indicator
         (vtermrs--write-input term "\e]133;A\a")
         (vtermrs--handle-events (vtermrs--poll-events term))
         (should-not vtermrs--program-status)
-        (should-not mode-line-process)
+        (should (equal mode-line-process '(:eval (vtermrs--mode-line-indicator))))
 
         ;; Server-mode ProgramStatus event
         (vtermrs--server-render-frame
@@ -8224,11 +8224,11 @@ with foreground color and curly underline style preserved."
       (should (= (length vtermrs--program-status-map) 1))
       (should (equal (plist-get vtermrs--program-status :id) "job/a"))
       (should (equal mode-line-process " [cargo:working 30%%]"))
-      ;; Global clear (id=nil) clears all entries
+      ;; Global clear (id=nil) clears all entries and restores mode-line indicator
       (vtermrs--handle-program-status "clear" nil nil nil nil nil nil)
       (should-not vtermrs--program-status-map)
       (should-not vtermrs--program-status)
-      (should-not mode-line-process)))
+      (should (equal mode-line-process '(:eval (vtermrs--mode-line-indicator))))))
   ;; T-01: VTERMRS_SOCKET and VTERMRS_SOCKET_DIR overrides
   (let ((process-environment (cons "VTERMRS_SOCKET=/tmp/custom-vtermrs.sock" process-environment)))
     (should (equal (vtermrs--session-socket-path) "/tmp/custom-vtermrs.sock"))))
@@ -8883,6 +8883,50 @@ with foreground color and curly underline style preserved."
           (quit (setq caught-quit t)))
         (should caught-quit)
         (should deleted)))))
+
+;;; 379. v0.1.45 14th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0145-fourteenth-pass-audit-regressions ()
+  ;; 1. Virtual scrollback load/trim shifts vtermrs--last-cursor-point and clamps stale sb-window-start
+  (with-temp-buffer
+    (insert "line1\nline2\nline3\nPROMPT> ")
+    (setq-local vtermrs--last-cursor-point (point-max))
+    (setq-local vtermrs--sb-window-start 10)
+    (setq-local vtermrs--sb-window-limit 3)
+    (setq-local vtermrs-enable-virtual-scrollback nil)
+    (setq-local vtermrs--term 'fake-term)
+    ;; Trim 2 lines ("line1\nline2\n" = 12 chars) -> cursor point shifts down by 12
+    (let ((before vtermrs--last-cursor-point))
+      (vtermrs--trim-old-lines 2)
+      (should (= vtermrs--last-cursor-point (- before 12))))
+    ;; Load with stale sb-window-start > sb-len clamps cleanly and shifts cursor point forward
+    (let ((before vtermrs--last-cursor-point))
+      (cl-letf (((symbol-function 'vtermrs--get-scrollback-len) (lambda (_) 2))
+                ((symbol-function 'vtermrs--get-scrollback-slice)
+                 (lambda (_ _s _n) (vector (vector "OLD0" (vector)) (vector "OLD1" (vector))))))
+        (vtermrs--load-scrollback-chunk 5)
+        (should (= vtermrs--sb-window-start 0))
+        (should (= vtermrs--last-cursor-point (+ before (length "OLD0\nOLD1\n")))))))
+
+  ;; 2. OSC 7501 clear restores mode-line-process indicator instead of leaving nil
+  (with-temp-buffer
+    (setq-local mode-line-process '(:eval (vtermrs--mode-line-indicator)))
+    (vtermrs--handle-program-status "working" nil nil "job-1" "claude" nil nil)
+    (should (stringp mode-line-process))
+    (vtermrs--handle-program-status "clear" nil nil "job-1" nil nil nil)
+    (should (equal mode-line-process '(:eval (vtermrs--mode-line-indicator)))))
+
+  ;; 3. vtermrs-detached-diff-sessions does not leak temp buffers if output fetch signals error
+  (require 'vtermrs-detached)
+  (let ((before-bufs (buffer-list))
+        (s1 (vtermrs-detached-session--create :id "diff-leak-1" :log-file "/nonexistent/1"))
+        (s2 (vtermrs-detached-session--create :id "diff-leak-2" :log-file "/nonexistent/2")))
+    (cl-letf (((symbol-function 'vtermrs-detached-session-output-with-meta)
+               (lambda (&rest _) (error "simulated IO failure"))))
+      (should-error (vtermrs-detached-diff-sessions s1 s2))
+      (should-not (cl-some (lambda (b)
+                             (and (not (memq b before-bufs))
+                                  (string-prefix-p " *vtermrs-diff-" (buffer-name b))))
+                           (buffer-list))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

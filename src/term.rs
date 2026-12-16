@@ -186,11 +186,18 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                         after_prefix + 1
                     } else if tail.starts_with(b"\x1b\\") {
                         after_prefix + 2
-                    } else {
-                        // Incomplete OSC 1337 prefix without terminator: let stateful
+                    } else if tail.is_empty() || tail == b"\x1b" {
+                        // Incomplete OSC 1337 prefix at chunk end: let stateful
                         // OscInterceptor buffer it until the terminator arrives.
                         // Break BEFORE writing `before` so `before` is not duplicated.
                         break;
+                    } else {
+                        // Non-terminated prefix (e.g. `ClearScrollback=1` or literal text):
+                        // flush through the prefix and keep scanning for later CSI 3 J / OSC clears.
+                        found_split = true;
+                        self.write_input_chunk(&rest[..after_prefix])?;
+                        rest = &rest[after_prefix..];
+                        continue;
                     }
                 } else {
                     pos + CSI_3J.len()

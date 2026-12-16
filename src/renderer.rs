@@ -535,7 +535,9 @@ impl BatchRenderer {
                 let nil = env.intern("nil")?;
                 let t_sym = env.intern("t")?;
                 let vtermrs_sym = env.intern("vtermrs")?;
+                let img_sym = env.intern("vtermrs-image")?;
                 env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+                env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
                 self.refresh_lines(env, backend, 0, height as i32, cols)?;
                 self.sb_window_start = 0;
                 self.sb_window_limit = 0;
@@ -958,7 +960,9 @@ impl BatchRenderer {
         let nil = env.intern("nil")?;
         let t_sym = env.intern("t")?;
         let vtermrs_sym = env.intern("vtermrs")?;
+        let img_sym = env.intern("vtermrs-image")?;
         env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+        env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
         if !block_text.is_empty() {
             env.call("insert", [block_text.as_str().into_lisp(env)?])?;
         }
@@ -1288,7 +1292,9 @@ impl BatchRenderer {
         let nil = env.intern("nil")?;
         let t_sym = env.intern("t")?;
         let vtermrs_sym = env.intern("vtermrs")?;
+        let img_sym = env.intern("vtermrs-image")?;
         env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+        env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
         env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
 
         // prerender_frame emits 0-based character offsets; convert directly to
@@ -1413,6 +1419,12 @@ impl BatchRenderer {
         }
 
         env.call("erase-buffer", [])?;
+        let nil = env.intern("nil")?;
+        let t_sym = env.intern("t")?;
+        let vtermrs_sym = env.intern("vtermrs")?;
+        let img_sym = env.intern("vtermrs-image")?;
+        env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
+        env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
         env.call("insert", [text.as_str().into_lisp(env)?])?;
 
         let face_sym = env.intern("face")?;
@@ -4965,6 +4977,74 @@ mod empty_cell_tests {
                 "CSI 65536 + T must saturate to Unscroll(u16::MAX), got {:?}",
                 evs
             );
+        }
+    }
+
+    #[test]
+    fn test_v0145_fourteenth_pass_audit_regressions() {
+        // 1. Kitty Graphics I=<image_number> upload must not collide with anonymous (i=None, I=None) chunked transfer
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            // Start anonymous chunked transfer (key (0, 0))
+            let _ = osc.process(b"\x1b_Ga=T,f=100,m=1;SGVs\x1b\\");
+            // Interleave I=42 single-chunk transfer (key (0, 42))
+            let _ = osc.process(b"\x1b_Ga=T,f=100,I=42,m=0;d29ybGQ=\x1b\\");
+            // Finish anonymous transfer
+            let _ = osc.process(b"\x1b_Gm=0;bG8=\x1b\\");
+            let imgs: Vec<_> = ch
+                .drain()
+                .into_iter()
+                .filter_map(|e| match e {
+                    crate::event::TermEvent::KittyImage(img) => Some(img),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(imgs.len(), 2, "both I=42 and anonymous transfer must emit distinct KittyImages");
+            assert_eq!(imgs[0].image_number, Some(42));
+            if let Some(crate::image_storage::ImageSource::Inline(ref data)) = imgs[0].source {
+                assert_eq!(data.as_slice(), b"world");
+            } else {
+                panic!("expected Inline source for I=42");
+            }
+            assert_eq!(imgs[1].image_number, None);
+            if let Some(crate::image_storage::ImageSource::Inline(ref data)) = imgs[1].source {
+                assert_eq!(data.as_slice(), b"Hello");
+            } else {
+                panic!("expected Inline source for anonymous transfer");
+            }
+        }
+
+        // 2. Non-terminated OSC_1337_CLEAR prefix (`ClearScrollback=1`) must not abort scanning for subsequent CSI 3 J
+        #[cfg(feature = "backend-alacritty")]
+        {
+            let backend = crate::backend::alacritty::AlacrittyBackend::new(3, 20).unwrap();
+            let term = crate::term::Term::with_scrollback(backend, 3, 20, 100).expect("create Term");
+            let mut chunk = b"\x1b]1337;ClearScrollback=1\x07".to_vec();
+            for i in 0..6 {
+                chunk.extend_from_slice(format!("OLD{i}\r\n").as_bytes());
+            }
+            chunk.extend_from_slice(b"\x1b[3J");
+            for i in 0..6 {
+                chunk.extend_from_slice(format!("NEW{i}\r\n").as_bytes());
+            }
+            term.write_input(&chunk).unwrap();
+            let evs = term.drain_render_events();
+            let clear_pos = evs
+                .iter()
+                .position(|e| matches!(e, crate::event::TermEvent::ScrollbackClear))
+                .expect("subsequent CSI 3 J after ClearScrollback=1 must emit ScrollbackClear");
+            let has_new_after = evs[clear_pos + 1..].iter().any(|e| match e {
+                crate::event::TermEvent::ScrollbackPush(l) => {
+                    l.cells.iter().map(|c| c.chars[0]).collect::<String>().starts_with("NEW")
+                }
+                crate::event::TermEvent::ScrollbackPushBatch(ls) => ls.iter().any(|l| {
+                    l.cells.iter().map(|c| c.chars[0]).collect::<String>().starts_with("NEW")
+                }),
+                _ => false,
+            });
+            assert!(has_new_after, "NEW lines after CSI 3 J must arrive after ScrollbackClear");
         }
     }
 }

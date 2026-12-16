@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.44
+;; Version: 0.1.45
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.44"
+(defcustom vtermrs-version "0.1.45"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1120,31 +1120,37 @@ Returns non-nil if successful."
 (defun vtermrs--load-scrollback-chunk (n)
   "Load previous N lines from Rust scrollback into buffer start."
   (let* ((sb-len (vtermrs--get-scrollback-len vtermrs--term))
+         (_ (when (> vtermrs--sb-window-start sb-len)
+              (setq vtermrs--sb-window-start sb-len)))
          (want (min n vtermrs--sb-window-start)))
     (when (> want 0)
       (let* ((start (max 0 (- vtermrs--sb-window-start want)))
              (vec (vtermrs--get-scrollback-slice vtermrs--term start want))
              (lines (append vec nil)))
         (when lines
-          (save-excursion
-            (let ((inhibit-read-only t)
-                  (inhibit-modification-hooks t))
-              (goto-char (point-min))
-              (dolist (entry lines)
-                (let* ((text (aref entry 0))
-                       (spans (aref entry 1))
-                       (start-pos (point)))
-                  (insert text)
-                  (insert "\n")
-                  (dotimes (i (length spans))
-                    (let* ((span (aref spans i))
-                           (s (aref span 0))
-                           (e (aref span 1))
-                           (face (aref span 2))
-                           (p-start (+ start-pos s))
-                           (p-end (min (point) (+ start-pos e))))
-                      (when (and face (> p-end p-start))
-                        (put-text-property p-start p-end 'face face))))))))
+          (let ((old-max (point-max)))
+            (save-excursion
+              (let ((inhibit-read-only t)
+                    (inhibit-modification-hooks t))
+                (goto-char (point-min))
+                (dolist (entry lines)
+                  (let* ((text (aref entry 0))
+                         (spans (aref entry 1))
+                         (start-pos (point)))
+                    (insert text)
+                    (insert "\n")
+                    (dotimes (i (length spans))
+                      (let* ((span (aref spans i))
+                             (s (aref span 0))
+                             (e (aref span 1))
+                             (face (aref span 2))
+                             (p-start (+ start-pos s))
+                             (p-end (min (point) (+ start-pos e))))
+                        (when (and face (> p-end p-start))
+                          (put-text-property p-start p-end 'face face))))))))
+            (when (integerp vtermrs--last-cursor-point)
+              (setq vtermrs--last-cursor-point
+                    (+ vtermrs--last-cursor-point (- (point-max) old-max)))))
           (setq vtermrs--sb-window-start start)
           (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
           (when (and vtermrs-enable-virtual-scrollback
@@ -1182,6 +1188,9 @@ Returns non-nil if successful."
           (remove-overlays del-start del-end 'vtermrs t)
           (remove-overlays del-start del-end 'vtermrs-image t)
           (delete-region del-start del-end)
+          (when (integerp vtermrs--last-cursor-point)
+            (setq vtermrs--last-cursor-point
+                  (max (point-min) (- vtermrs--last-cursor-point (- del-end del-start)))))
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
           (setq vtermrs--sb-window-limit
                 (if (> vtermrs--sb-window-limit 0)
@@ -1941,6 +1950,9 @@ These keys will not be sent to the terminal."
          (concat (json-encode `((type . "ClearScrollback")
                                 (session_id . ,vtermrs--session-id)))
                  "\n")))
+    (setq vtermrs--sb-window-start 0
+          vtermrs--sb-window-limit 0
+          vtermrs--sb-pending-op nil)
     (vtermrs-send-key "<clear_scrollback>")))
 
 (defun vtermrs-clear (&optional arg)
@@ -4408,7 +4420,9 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
                 (setq vtermrs--program-status-map filtered)
                 (let ((active (cdar vtermrs--program-status-map)))
                   (setq vtermrs--program-status active
-                        mode-line-process (vtermrs--format-program-status-badge active))
+                        mode-line-process
+                        (or (vtermrs--format-program-status-badge active)
+                            '(:eval (vtermrs--mode-line-indicator))))
                   (force-mode-line-update)
                   (run-hook-with-args 'vtermrs-program-status-hook active)))))
           (setq vtermrs--cursor-visible t)
@@ -4526,9 +4540,14 @@ Reattaches to existing active interactive session or creates new one based on `v
   "Create a new vtermrs terminal in another window.
 Passes ARG to `vtermrs'."
   (interactive "P")
-  (let ((pop-up-windows t))
-    (other-window-prefix)
-    (vtermrs arg)))
+  (if (fboundp 'other-window-prefix)
+      (let ((pop-up-windows t))
+        (other-window-prefix)
+        (vtermrs arg))
+    (let ((buf (save-window-excursion (vtermrs arg))))
+      (when (buffer-live-p buf)
+        (pop-to-buffer buf))
+      buf)))
 
 (defun vtermrs-direct (&optional arg)
   "Create a new vtermrs terminal in Direct mode (local PTY).
@@ -5212,7 +5231,9 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
           (setq vtermrs--program-status-map nil))
         (let ((active (cdar vtermrs--program-status-map)))
           (setq vtermrs--program-status active
-                mode-line-process (vtermrs--format-program-status-badge active))
+                mode-line-process
+                (or (vtermrs--format-program-status-badge active)
+                    '(:eval (vtermrs--mode-line-indicator))))
           (force-mode-line-update)
           (run-hook-with-args 'vtermrs-program-status-hook active)))
     (let* ((key (and (stringp id) (not (string-empty-p id)) id))

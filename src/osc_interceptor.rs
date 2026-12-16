@@ -720,9 +720,9 @@ pub struct OscInterceptor {
     mouse_mode: MouseMode,
     kitty_keyboard_flags: KittyKeyboardFlags,
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
-    kitty_image_chunks: HashMap<u32, ChunkedImageBuilder>,
-    kitty_image_meta: HashMap<u32, KittyImage>,
-    active_kitty_chunk_id: Option<u32>,
+    kitty_image_chunks: HashMap<(u32, u32), ChunkedImageBuilder>,
+    kitty_image_meta: HashMap<(u32, u32), KittyImage>,
+    active_kitty_chunk_id: Option<(u32, u32)>,
     image_limits: ImageLimits,
     /// DEC Mode 2026 (Synchronized Output): true between `?2026h` and `?2026l`.
     sync_output: bool,
@@ -3777,13 +3777,13 @@ impl OscInterceptor {
         }
 
         // Per Kitty Graphics Protocol, continuation chunks (m=1/m=0) omit `i=<id>`.
-        // Only transmit actions without `I=<image_number>` inherit `active_kitty_chunk_id`
+        // Only transmit actions without explicit `i=` or `I=` inherit `active_kitty_chunk_id`
         // so interleaved Delete/Query/Display commands or `I=` uploads never hijack an
-        // in-flight chunked transfer.
-        let id = if is_transmit_action && image.image_number.is_none() {
-            image.image_id.or(self.active_kitty_chunk_id).unwrap_or(0)
+        // in-flight chunked transfer or collide with anonymous `(0, 0)` transfers.
+        let id = if is_transmit_action && image.image_id.is_none() && image.image_number.is_none() {
+            self.active_kitty_chunk_id.unwrap_or((0, 0))
         } else {
-            image.image_id.unwrap_or(0)
+            (image.image_id.unwrap_or(0), image.image_number.unwrap_or(0))
         };
 
         if image.more_data && is_transmit_action {
@@ -3807,7 +3807,7 @@ impl OscInterceptor {
             let builder = self
                 .kitty_image_chunks
                 .entry(id)
-                .or_insert_with(|| ChunkedImageBuilder::new(id, self.image_limits.clone()));
+                .or_insert_with(|| ChunkedImageBuilder::new(id.0 ^ id.1, self.image_limits.clone()));
             if base64_error {
                 let _ = builder.reject("Invalid base64 in Kitty graphics chunk".to_string());
                 return true;
@@ -3878,7 +3878,7 @@ impl OscInterceptor {
                                 Ok(data) => {
                                     if data.len() > self.image_limits.inline_threshold {
                                         let mut builder =
-                                            ChunkedImageBuilder::new(id, self.image_limits.clone());
+                                            ChunkedImageBuilder::new(id.0 ^ id.1, self.image_limits.clone());
                                         let _ = builder.add_chunk(&data);
                                         builder.finalize()
                                     } else {
@@ -3948,7 +3948,7 @@ impl OscInterceptor {
                                     }
                                     if data.len() > self.image_limits.inline_threshold {
                                         let mut builder =
-                                            ChunkedImageBuilder::new(id, self.image_limits.clone());
+                                            ChunkedImageBuilder::new(id.0 ^ id.1, self.image_limits.clone());
                                         let _ = builder.add_chunk(&data);
                                         builder.finalize()
                                     } else {
@@ -3983,7 +3983,7 @@ impl OscInterceptor {
                     builder.finalize()
                 } else if let Some(data) = decoded_data {
                     if data.len() > self.image_limits.inline_threshold {
-                        let mut builder = ChunkedImageBuilder::new(id, self.image_limits.clone());
+                        let mut builder = ChunkedImageBuilder::new(id.0 ^ id.1, self.image_limits.clone());
                         let _ = builder.add_chunk(&data);
                         builder.finalize()
                     } else {
@@ -6778,8 +6778,8 @@ mod tests {
         // while an interleaved Delete (`a=d`) must NOT hijack or prematurely finalize the upload.
         interceptor.process(b"\x1b_Ga=T,f=100,i=42,m=1;SGVs\x1b\\");
         interceptor.process(b"\x1b_Ga=d\x1b\\");
-        assert_eq!(interceptor.active_kitty_chunk_id, Some(42));
-        assert!(interceptor.kitty_image_chunks.contains_key(&42));
+        assert_eq!(interceptor.active_kitty_chunk_id, Some((42, 0)));
+        assert!(interceptor.kitty_image_chunks.contains_key(&(42, 0)));
         interceptor.process(b"\x1b_Gm=0;bG8=\x1b\\");
         assert!(interceptor.kitty_image_chunks.is_empty());
         assert!(interceptor.kitty_image_meta.is_empty());

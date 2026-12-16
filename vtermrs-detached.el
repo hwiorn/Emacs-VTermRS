@@ -1351,10 +1351,10 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (interactive
    (list (vtermrs-detached--session-at-point-or-prompt "First session to diff: ")
          (vtermrs-detached--completing-read-session "Second session to diff: ")))
-  (let ((buf1 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session1))))
-        (buf2 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session2))))
-        (res1 (vtermrs-detached-session-output-with-meta session1 t))
-        (res2 (vtermrs-detached-session-output-with-meta session2 t)))
+  (let* ((res1 (vtermrs-detached-session-output-with-meta session1 t))
+         (res2 (vtermrs-detached-session-output-with-meta session2 t))
+         (buf1 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session1))))
+         (buf2 (generate-new-buffer (format " *vtermrs-diff-%s*" (vtermrs-detached-session-id session2)))))
     (unwind-protect
         (progn
           (with-current-buffer buf1

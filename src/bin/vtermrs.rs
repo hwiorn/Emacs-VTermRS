@@ -1454,8 +1454,13 @@ impl Session {
                         after_prefix + 1
                     } else if tail.starts_with(b"\x1b\\") {
                         after_prefix + 2
-                    } else {
+                    } else if tail.is_empty() || tail == b"\x1b" {
                         break;
+                    } else {
+                        found_split = true;
+                        run_chunk(&rest[..after_prefix])?;
+                        rest = &rest[after_prefix..];
+                        continue;
                     }
                 } else {
                     pos + CSI_3J.len()
