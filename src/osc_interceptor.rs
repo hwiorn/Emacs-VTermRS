@@ -1401,7 +1401,12 @@ impl OscInterceptor {
     }
 
     fn handle_unscroll(&mut self) {
-        let lines = self.csi_params.first().copied().unwrap_or(1) as u16;
+        let lines = self
+            .csi_params
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .min(u16::MAX as u32) as u16;
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::Unscroll(lines));
         }
@@ -1708,12 +1713,14 @@ impl OscInterceptor {
                     self.handle_osc_complete();
                 }
                 self.osc_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
                 self.state = ParserState::Ground;
             }
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress OSC sequence
                 self.osc_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
                 self.state = ParserState::Ground;
             }
@@ -4056,10 +4063,16 @@ impl OscInterceptor {
 
     fn handle_dcs_payload(&mut self, byte: u8) {
         match byte {
-            0x1B => self.state = ParserState::DcsEscape,
+            0x1B => {
+                if self.dcs_overflowed {
+                    self.overflow_utf8_cont = 0;
+                }
+                self.state = ParserState::DcsEscape;
+            }
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress DCS sequence
                 self.dcs_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 self.state = ParserState::Ground;
             }

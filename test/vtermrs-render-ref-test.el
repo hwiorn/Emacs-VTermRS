@@ -8814,5 +8814,75 @@ with foreground color and curly underline style preserved."
           (should-not (file-exists-p tmp)))
       (when (file-exists-p tmp) (delete-file tmp)))))
 
+;;; 378. v0.1.44 13th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0144-thirteenth-pass-audit-regressions ()
+  ;; 1. Unfocused-window mouse-2 paste targets the clicked window's buffer
+  (let ((buf-a (generate-new-buffer " *vtermrs-m2-a*"))
+        (buf-b (generate-new-buffer " *vtermrs-m2-b*"))
+        (pasted nil))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf-a)
+          (let* ((win-a (selected-window))
+                 (win-b (split-window-right)))
+            (set-window-buffer win-b buf-b)
+            (select-window win-a)
+            (let ((ev (list 'mouse-2 (list win-b 1 '(0 . 0) 0 nil 1 '(0 . 0) nil '(0 . 0) '(1 . 1)))))
+              (cl-letf (((symbol-function 'vtermrs--mouse-enabled-for-event-p) (lambda (_) nil))
+                        ((symbol-function 'gui-get-primary-selection) (lambda () "PASTE_B"))
+                        ((symbol-function 'vtermrs-send-string)
+                         (lambda (s &optional paste-p)
+                           (setq pasted (list (buffer-name (current-buffer)) s paste-p)))))
+                (vtermrs-mouse-down ev)
+                (should (equal pasted (list (buffer-name buf-b) "PASTE_B" t)))))))
+      (when (buffer-live-p buf-a) (kill-buffer buf-a))
+      (when (buffer-live-p buf-b) (kill-buffer buf-b))))
+
+  ;; 2. Unfocused-window OSC 8 hyperlink click reads text property from clicked window's buffer
+  (let ((buf-a (generate-new-buffer " *vtermrs-link-a*"))
+        (buf-b (generate-new-buffer " *vtermrs-link-b*"))
+        (opened nil))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (with-current-buffer buf-a
+            (insert (propertize "wrong" 'vtermrs-hyperlink "https://wrong.example")))
+          (with-current-buffer buf-b
+            (insert (propertize "right" 'vtermrs-hyperlink "https://right.example")))
+          (switch-to-buffer buf-a)
+          (let* ((win-a (selected-window))
+                 (win-b (split-window-right)))
+            (set-window-buffer win-b buf-b)
+            (select-window win-a)
+            (let ((vtermrs-hyperlink-handler (lambda (u) (setq opened u)))
+                  (ev (list 'mouse-1 (list win-b 1 '(0 . 0) 0 nil 1 '(0 . 0) nil '(0 . 0) '(1 . 1)))))
+              (vtermrs-open-hyperlink-at-point ev)
+              (should (equal opened "https://right.example")))))
+      (when (buffer-live-p buf-a) (kill-buffer buf-a))
+      (when (buffer-live-p buf-b) (kill-buffer buf-b))))
+
+  ;; 3. vtermrs--tramp-start-tunnel cleans up ssh process on C-g quit during readiness polling
+  (let ((deleted nil)
+        (fake-proc 'fake-ssh-proc)
+        (default-directory "/ssh:user@host:/tmp/"))
+    (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
+              ((symbol-function 'vtermrs--tramp-get-host) (lambda () "host"))
+              ((symbol-function 'vtermrs--tramp-get-user) (lambda () "user"))
+              ((symbol-function 'vtermrs--tramp-find-free-port) (lambda () 54321))
+              ((symbol-function 'vtermrs--tramp-remote-socket-path) (lambda () "/tmp/vtermrs.sock"))
+              ((symbol-function 'start-process) (lambda (&rest _) fake-proc))
+              ((symbol-function 'process-live-p) (lambda (p) (and (eq p fake-proc) (not deleted))))
+              ((symbol-function 'set-process-query-on-exit-flag) (lambda (&rest _) nil))
+              ((symbol-function 'make-network-process) (lambda (&rest _) nil))
+              ((symbol-function 'sleep-for) (lambda (&rest _) (signal 'quit nil)))
+              ((symbol-function 'delete-process) (lambda (p) (when (eq p fake-proc) (setq deleted t)))))
+      (let ((caught-quit nil))
+        (condition-case nil
+            (vtermrs--tramp-start-tunnel)
+          (quit (setq caught-quit t)))
+        (should caught-quit)
+        (should deleted)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.43
+;; Version: 0.1.44
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.43"
+(defcustom vtermrs-version "0.1.44"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -2319,33 +2319,38 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
           (when (process-live-p proc)
             (set-process-query-on-exit-flag proc nil)
             ;; Poll local forwarded port readiness instead of fixed sleep (M24).
+            ;; Clean up the ssh child process via `unwind-protect' if interrupted (C-g).
             (let ((deadline (+ (float-time) 3.0))
-                  (ready nil))
-              (while (and (not ready)
-                          (process-live-p proc)
-                          (< (float-time) deadline))
-                (let ((probe (ignore-errors
-                               (make-network-process
-                                :name "vtermrs-ssh-tunnel-probe"
-                                :buffer nil
-                                :host "127.0.0.1"
-                                :service local-port
-                                :family 'ipv4
-                                :nowait nil))))
-                  (if probe
-                      (progn
-                        (delete-process probe)
-                        (setq ready t))
-                    (sleep-for 0.05))))
-              (if (and ready (process-live-p proc))
-                  (if return-handle
-                      (cons local-port proc)
-                    (setq vtermrs--tramp-tunnel-process proc)
-                    (setq vtermrs--tramp-tunnel-port local-port)
-                    local-port)
-                (when (process-live-p proc)
-                  (delete-process proc))
-                nil))))))))
+                  (ready nil)
+                  (success nil))
+              (unwind-protect
+                  (progn
+                    (while (and (not ready)
+                                (process-live-p proc)
+                                (< (float-time) deadline))
+                      (let ((probe (ignore-errors
+                                     (make-network-process
+                                      :name "vtermrs-ssh-tunnel-probe"
+                                      :buffer nil
+                                      :host "127.0.0.1"
+                                      :service local-port
+                                      :family 'ipv4
+                                      :nowait nil))))
+                        (if probe
+                            (progn
+                              (delete-process probe)
+                              (setq ready t))
+                          (sleep-for 0.05))))
+                    (when (and ready (process-live-p proc))
+                      (setq success t)
+                      (if return-handle
+                          (cons local-port proc)
+                        (setq vtermrs--tramp-tunnel-process proc)
+                        (setq vtermrs--tramp-tunnel-port local-port)
+                        local-port)))
+                (unless success
+                  (when (process-live-p proc)
+                    (ignore-errors (delete-process proc))))))))))))
 
 (defun vtermrs--tramp-stop-tunnel ()
   "Stop the SSH tunnel for remote vtermrs server."
@@ -5056,12 +5061,14 @@ Sends the clipboard content back to the terminal."
 (defun vtermrs-open-hyperlink-at-point (&optional event)
   "Open the OSC 8 hyperlink at point or mouse EVENT via `browse-url'."
   (interactive (list last-nonmenu-event))
-  (let* ((pos (if (and (consp event) (consp (event-start event)))
-                  (posn-point (event-start event))
-                (point)))
-         (uri (and (integerp pos) (get-text-property pos 'vtermrs-hyperlink))))
-    (when (and (stringp uri) (not (string-empty-p uri)))
-      (funcall (or vtermrs-hyperlink-handler #'browse-url) uri))))
+  (let* ((start (and (consp event) (consp (event-start event)) (event-start event)))
+         (win (and start (posn-window start)))
+         (buf (if (window-live-p win) (window-buffer win) (current-buffer)))
+         (pos (if start (posn-point start) (point))))
+    (with-current-buffer buf
+      (let ((uri (and (integerp pos) (get-text-property pos 'vtermrs-hyperlink))))
+        (when (and (stringp uri) (not (string-empty-p uri)))
+          (funcall (or vtermrs-hyperlink-handler #'browse-url) uri))))))
 
 (defvar vtermrs-hyperlink-map
   (let ((map (make-sparse-keymap)))
@@ -6205,13 +6212,16 @@ Emacs mouse window-focus, drag selection, or context menu."
             (context-menu-open)))
          ((eq btn 'mouse-2)
           (unless (memq 'down (event-modifiers event))
-            (let ((sel (or (and (fboundp 'gui-get-primary-selection)
-                                (ignore-errors (gui-get-primary-selection)))
-                           (and (fboundp 'gui-get-selection)
-                                (ignore-errors (gui-get-selection 'PRIMARY)))
-                           (ignore-errors (current-kill 0 t)))))
-              (when (and (stringp sel) (not (string-empty-p sel)))
-                (vtermrs-send-string sel t)))))
+            (when (and (window-live-p win) (not (eq win (selected-window))))
+              (select-window win))
+            (with-current-buffer (if (window-live-p win) (window-buffer win) (current-buffer))
+              (let ((sel (or (and (fboundp 'gui-get-primary-selection)
+                                  (ignore-errors (gui-get-primary-selection)))
+                             (and (fboundp 'gui-get-selection)
+                                  (ignore-errors (gui-get-selection 'PRIMARY)))
+                             (ignore-errors (current-kill 0 t)))))
+                (when (and (stringp sel) (not (string-empty-p sel)))
+                  (vtermrs-send-string sel t))))))
          ((memq 'down (event-modifiers event))
           (when (eq btn 'mouse-1)
             (mouse-drag-region event)))

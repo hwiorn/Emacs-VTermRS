@@ -4937,4 +4937,34 @@ mod empty_cell_tests {
             );
         }
     }
+
+    #[test]
+    fn test_v0144_thirteenth_pass_audit_regressions() {
+        // 1. Overflowed DCS must reset overflow_utf8_cont on ESC so subsequent C1 ST (0x9C) terminates
+        {
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            let mut input = vec![0x1B, b'P', b'q'];
+            input.extend(std::iter::repeat_n(b'A', 16 * 1024 * 1024 + 64));
+            input.extend_from_slice(&[0xE0, 0x1B, 0x80, 0x9C]);
+            input.extend_from_slice(b"AFTER");
+            let out = osc.process(&input);
+            assert_eq!(out.len(), 5, "overflowed DCS must terminate at 0x9C after ESC+0x80");
+            assert_eq!(out, b"AFTER");
+            assert!(osc.is_in_ground());
+        }
+
+        // 2. handle_unscroll must saturate u32 CSI parameter to u16::MAX instead of wrapping
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1b[65536+T");
+            let evs = ch.drain();
+            assert!(
+                evs.iter().any(|e| matches!(e, crate::event::TermEvent::Unscroll(u16::MAX))),
+                "CSI 65536 + T must saturate to Unscroll(u16::MAX), got {:?}",
+                evs
+            );
+        }
+    }
 }
