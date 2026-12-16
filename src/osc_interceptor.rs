@@ -875,6 +875,7 @@ impl OscInterceptor {
         self.kitty_image_meta.clear();
         self.kitty_image_meta.shrink_to_fit();
         self.active_kitty_chunk_id = None;
+        self.kitty_chunk_discarding_id = None;
         self.osc_payload.clear();
         self.osc_payload.shrink_to_fit();
         self.apc_payload.clear();
@@ -1391,6 +1392,10 @@ impl OscInterceptor {
                 }
             }
         }
+        self.kitty_image_chunks.clear();
+        self.kitty_image_meta.clear();
+        self.active_kitty_chunk_id = None;
+        self.kitty_chunk_discarding_id = None;
         self.sync_output = false;
         if self.kitty_keyboard_flags.to_bits() != 0 || !self.kitty_keyboard_stack.is_empty() {
             self.kitty_keyboard_flags = KittyKeyboardFlags::default();
@@ -4575,6 +4580,7 @@ impl OscInterceptor {
         self.kitty_image_chunks.clear();
         self.kitty_image_meta.clear();
         self.active_kitty_chunk_id = None;
+        self.kitty_chunk_discarding_id = None;
         self.application_cursor_keys = false;
         self.clear_scrollback_seen = false;
     }

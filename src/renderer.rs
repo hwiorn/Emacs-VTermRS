@@ -5170,4 +5170,118 @@ mod empty_cell_tests {
             );
         }
     }
+
+    #[test]
+    fn test_v0148_seventeenth_pass_audit_regressions() {
+        // 1. RIS (\x1bc) must clear in-flight Kitty chunk state so subsequent anonymous images are not corrupted
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            // Start chunked transfer for i=42 and abandon it before m=0
+            let _ = osc.process(b"\x1b_Ga=t,f=100,i=42,m=1;SGVs\x1b\\");
+            // RIS resets terminal modes and in-flight Kitty chunk state
+            let _ = osc.process(b"\x1bc");
+            let _ = ch.drain();
+            // New anonymous single-chunk image must emit cleanly with only its own payload ("bG8=" -> "lo")
+            let _ = osc.process(b"\x1b_Ga=T,f=100;bG8=\x1b\\");
+            let img = ch.drain().into_iter().find_map(|e| match e {
+                crate::event::TermEvent::KittyImage(img) => Some(img),
+                _ => None,
+            }).expect("post-RIS anonymous Kitty image must be emitted");
+            assert_eq!(img.image_id, None, "post-RIS anonymous image must not inherit pre-RIS i=42");
+            if let Some(crate::image_storage::ImageSource::Inline(ref data)) = img.source {
+                assert_eq!(data, b"lo", "post-RIS image payload must not include abandoned pre-RIS chunk");
+            } else {
+                panic!("expected Inline source");
+            }
+        }
+
+        // 2. AlacrittyBackend::set_max_scrollback(0) in alt-screen must not resurrect primary history on exit
+        #[cfg(feature = "backend-alacritty")]
+        {
+            use crate::backend::VtBackend;
+            let ch = crate::event::create_event_channel();
+            let mut backend = crate::backend::alacritty::AlacrittyBackend::new(4, 20).unwrap();
+            backend.set_event_sender(ch.sender());
+            for i in 0..10 {
+                backend.process_input(format!("OLD{i}\r\n").as_bytes()).unwrap();
+            }
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049h").unwrap();
+            backend.set_max_scrollback(0);
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049l").unwrap();
+            let evs = ch.drain();
+            assert!(
+                !evs.iter().any(|e| matches!(
+                    e,
+                    crate::event::TermEvent::ScrollbackPush(_) | crate::event::TermEvent::ScrollbackPushBatch(_)
+                )),
+                "alacritty set_max_scrollback(0) in alt-screen must not resurrect old scrollback on exit"
+            );
+        }
+
+        // 3. WeztermBackend & AlacrittyBackend: deferred clear_scrollback + RIS + trailing primary lines in same chunk
+        #[cfg(feature = "backend-wezterm")]
+        {
+            use crate::backend::VtBackend;
+            let ch = crate::event::create_event_channel();
+            let mut backend = crate::backend::wezterm::WeztermBackend::new(3, 20).unwrap();
+            backend.set_event_sender(ch.sender());
+            for i in 0..6 {
+                backend.process_input(format!("PRE{i}\r\n").as_bytes()).unwrap();
+            }
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049h").unwrap();
+            backend.clear_scrollback();
+            let _ = ch.drain();
+            let mut chunk = b"\x1bc".to_vec();
+            for i in 0..8 {
+                chunk.extend_from_slice(format!("POST{i}\r\n").as_bytes());
+            }
+            backend.process_input(&chunk).unwrap();
+            let evs = ch.drain();
+            let has_post = evs.iter().any(|e| match e {
+                crate::event::TermEvent::ScrollbackPush(l) => {
+                    l.cells.iter().map(|c| c.chars[0]).collect::<String>().starts_with("POST")
+                }
+                crate::event::TermEvent::ScrollbackPushBatch(ls) => ls.iter().any(|l| {
+                    l.cells.iter().map(|c| c.chars[0]).collect::<String>().starts_with("POST")
+                }),
+                _ => false,
+            });
+            assert!(has_post, "wezterm post-RIS primary lines must not be wiped by deferred alt-screen clear");
+        }
+        #[cfg(feature = "backend-alacritty")]
+        {
+            use crate::backend::VtBackend;
+            let ch = crate::event::create_event_channel();
+            let mut backend = crate::backend::alacritty::AlacrittyBackend::new(3, 20).unwrap();
+            backend.set_event_sender(ch.sender());
+            for i in 0..6 {
+                backend.process_input(format!("PRE{i}\r\n").as_bytes()).unwrap();
+            }
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049h").unwrap();
+            backend.clear_scrollback();
+            let _ = ch.drain();
+            let mut chunk = b"\x1bc".to_vec();
+            for i in 0..8 {
+                chunk.extend_from_slice(format!("POST{i}\r\n").as_bytes());
+            }
+            backend.process_input(&chunk).unwrap();
+            let evs = ch.drain();
+            let has_post = evs.iter().any(|e| match e {
+                crate::event::TermEvent::ScrollbackPush(l) => {
+                    l.cells.iter().map(|c| c.chars[0]).collect::<String>().starts_with("POST")
+                }
+                crate::event::TermEvent::ScrollbackPushBatch(ls) => ls.iter().any(|l| {
+                    l.cells.iter().map(|c| c.chars[0]).collect::<String>().starts_with("POST")
+                }),
+                _ => false,
+            });
+            assert!(has_post, "alacritty post-RIS primary lines must not be wiped by deferred alt-screen clear");
+        }
+    }
 }

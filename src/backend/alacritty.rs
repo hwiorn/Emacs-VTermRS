@@ -129,6 +129,10 @@ mod imp {
                 1 => {
                     if b == b'[' {
                         self.state = 2;
+                    } else if b == b'c' {
+                        // RIS (`ESC c`) exits alt screen and resets terminal state.
+                        self.state = 0;
+                        return true;
                     } else if b != 0x1b {
                         self.state = 0;
                     }
@@ -417,6 +421,12 @@ mod imp {
                 }
                 return alt_changed;
             }
+            // Consume any alt-screen resize marker unconditionally on the first
+            // primary-screen capture so it cannot linger and misclassify a later
+            // RIS (`\x1bc`) clear as a resize pop.
+            let had_alt_resize = self
+                .resized_in_alt_screen
+                .swap(false, std::sync::atomic::Ordering::AcqRel);
 
             let history_size = term.grid().history_size();
             let prev_sb = self
@@ -471,10 +481,7 @@ mod imp {
                 let delta = prev_sb - history_size;
                 self.prev_scrollback_len
                     .store(history_size, std::sync::atomic::Ordering::Release);
-                let effective_from_resize = from_resize
-                    || self
-                        .resized_in_alt_screen
-                        .swap(false, std::sync::atomic::Ordering::AcqRel);
+                let effective_from_resize = from_resize || had_alt_resize;
                 if effective_from_resize {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.
@@ -560,11 +567,11 @@ mod imp {
             if self.pending_clear_scrollback_on_primary
                 && term.mode().contains(TermMode::ALT_SCREEN)
             {
-                // Advance up to each potential CSI mode-reset terminator (`l`) so
-                // primary history is cleared at the exact byte boundary of ?1049l/?1047l/?47l
+                // Advance up to each potential CSI mode-reset (`l`) or RIS (`c`) terminator so
+                // primary history is cleared at the exact byte boundary of ?1049l/?1047l/?47l/ESC c
                 // BEFORE any subsequent primary-screen output in the same chunk can scroll.
                 while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
-                    let split = memchr::memchr(b'l', rest).map_or(rest.len(), |i| i + 1);
+                    let split = memchr::memchr2(b'l', b'c', rest).map_or(rest.len(), |i| i + 1);
                     let chunk = &rest[..split];
                     let mut is_alt_exit = false;
                     for &b in chunk {
@@ -917,13 +924,13 @@ mod imp {
                 self.alt_exit_detector.reset();
             }
             self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
+            self.resized_in_alt_screen.store(false, std::sync::atomic::Ordering::Release);
         }
 
         fn set_max_scrollback(&mut self, max: usize) {
             self.max_scrollback = max;
             if max == 0 {
-                self.term.write().grid_mut().clear_history();
-                self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
+                self.clear_scrollback();
             }
         }
     }

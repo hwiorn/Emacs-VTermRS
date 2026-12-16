@@ -398,6 +398,10 @@ mod imp {
                 }
                 return;
             }
+            // Consume any alt-screen resize marker unconditionally on the first
+            // primary-screen capture so it cannot linger and misclassify a later
+            // RIS (`\x1bc`) clear as a resize pop.
+            let had_alt_resize = std::mem::take(&mut self.resized_in_alt_screen);
 
             let current_scrollback = terminal.screen().scrollback_rows();
             let visible_rows = terminal.get_size().rows;
@@ -458,8 +462,7 @@ mod imp {
                     is_full_redraw: true,
                 };
                 self.is_invalidated = true;
-                let effective_from_resize =
-                    from_resize || std::mem::take(&mut self.resized_in_alt_screen);
+                let effective_from_resize = from_resize || had_alt_resize;
                 if effective_from_resize {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.
@@ -613,7 +616,7 @@ mod imp {
                 let watching_alt_exit =
                     self.pending_clear_scrollback_on_primary && terminal.is_alt_screen_active();
                 for (idx, &byte) in slice.iter().enumerate() {
-                    if watching_alt_exit && byte == b'l' {
+                    if watching_alt_exit && (byte == b'l' || byte == b'c') {
                         end = offset + idx + 1;
                         break;
                     }
@@ -950,6 +953,7 @@ mod imp {
                 self.pending_clear_scrollback_on_primary = false;
             }
             self.prev_scrollback_len = 0;
+            self.resized_in_alt_screen = false;
         }
 
         fn set_max_scrollback(&mut self, max: usize) {

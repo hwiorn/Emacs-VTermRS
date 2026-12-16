@@ -9020,5 +9020,50 @@ with foreground color and curly underline style preserved."
             (should-not redrew)))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+;;; 382. v0.1.48 17th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0148-seventeenth-pass-audit-regressions ()
+  ;; 1. OSC 133 prompt-start sets vtermrs--osc133-seen so idle shell is not reported as running
+  (with-temp-buffer
+    (setq-local vtermrs--osc133-seen nil)
+    (setq-local vtermrs--command-start-marker nil)
+    (vtermrs--handle-shell-integration 'prompt-start)
+    (should vtermrs--osc133-seen)
+    (cl-letf (((symbol-function 'vtermrs--process-live-p) (lambda () t)))
+      (should-not (vtermrs--process-running-p))))
+
+  ;; 2. Server-mode SessionExit clears stale OSC 7501 working status and restores cursor visibility
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--session-id "srv-exit-1")
+    (setq-local vtermrs--cursor-visible nil)
+    (setq-local cursor-type nil)
+    (setq-local mode-line-process '(:eval (vtermrs--mode-line-indicator)))
+    (vtermrs--handle-program-status "working" nil nil "job-1" "cargo" nil nil)
+    (should (stringp mode-line-process))
+    (vtermrs--server-handle-message '((type . "SessionExit") (session_id . "srv-exit-1") (exit_code . 0)))
+    (should vtermrs--cursor-visible)
+    (should (eq cursor-type t))
+    (should (null vtermrs--program-status))
+    (should (equal mode-line-process '(:eval (vtermrs--mode-line-indicator)))))
+
+  ;; 3. vtermrs--sentinel survives failing hook in final events and still inserts exit message
+  (let ((buf (generate-new-buffer " *vtermrs-sentinel-err*"))
+        (exit-ran nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--term 'fake-term)
+          (let ((vtermrs-exit-functions (list (lambda (_b _e) (setq exit-ran t)))))
+            (cl-letf (((symbol-function 'process-status) (lambda (_) 'exit))
+                      ((symbol-function 'process-buffer) (lambda (_) buf))
+                      ((symbol-function 'vtermrs--poll-events)
+                       (lambda (_) '((window-title-changed "boom"))))
+                      ((symbol-function 'vtermrs--handle-window-title-changed)
+                       (lambda (_) (error "hook boom")))
+                      ((symbol-function 'vtermrs--redraw-force) (lambda (_) nil)))
+              (vtermrs--sentinel 'fake-proc "finished\n")
+              (should exit-ran)
+              (should (string-match-p "Process finished" (buffer-string))))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

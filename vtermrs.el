@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.47
+;; Version: 0.1.48
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.47"
+(defcustom vtermrs-version "0.1.48"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -3280,11 +3280,13 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
              (vtermrs--tramp-stop-tunnel))
            (when (fboundp 'vtermrs-detached-sync-server-sessions)
              (ignore-errors (vtermrs-detached-sync-server-sessions)))
-           (run-hook-with-args 'vtermrs-exit-functions
-                               (current-buffer)
-                               (if (integerp code)
-                                   (format "exited with code %d" code)
-                                 "exited")))))
+           (vtermrs--cleanup-exit-status-and-cursor)
+           (when (buffer-live-p (current-buffer))
+             (run-hook-with-args 'vtermrs-exit-functions
+                                 (current-buffer)
+                                 (if (integerp code)
+                                     (format "exited with code %d" code)
+                                   "exited"))))))
       ("InputAck"
        (let ((seq (cdr (assoc 'seq msg))))
          (when (integerp seq)
@@ -4400,6 +4402,30 @@ overlays matching `vtermrs-kitty-id' KEY."
       (setq vtermrs--kitty-image-order nil
             vtermrs--kitty-image-bytes 0))))
 
+(defun vtermrs--cleanup-exit-status-and-cursor ()
+  "Clear stale OSC 7501 `working'/`blocked' entries and restore cursor visibility on exit."
+  (when (and (buffer-live-p (current-buffer)) vtermrs--program-status-map)
+    (let ((filtered (cl-remove-if
+                     (lambda (pair)
+                       (member (plist-get (cdr pair) :state)
+                               '("working" "blocked")))
+                     vtermrs--program-status-map)))
+      (unless (= (length filtered) (length vtermrs--program-status-map))
+        (setq vtermrs--program-status-map filtered)
+        (let ((active (cdar vtermrs--program-status-map)))
+          (setq vtermrs--program-status active
+                mode-line-process
+                (or (vtermrs--format-program-status-badge active)
+                    '(:eval (vtermrs--mode-line-indicator))))
+          (force-mode-line-update)
+          (condition-case err
+              (run-hook-with-args 'vtermrs-program-status-hook active)
+            (error (message "vtermrs: Program status hook error: %s"
+                            (error-message-string err))))))))
+  (when (buffer-live-p (current-buffer))
+    (setq vtermrs--cursor-visible t)
+    (setq-local cursor-type t)))
+
 (defun vtermrs--sentinel (process event)
   "Sentinel for vtermrs shell process.
 Ignores stop/continue job-control transitions; handles exit/signal events."
@@ -4418,9 +4444,24 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
           ;; synchronized output was left active by an interrupted TUI app).
           (when vtermrs--term
             (setq vtermrs--render-pending nil)
-            (let ((events (ignore-errors (vtermrs--poll-events vtermrs--term))))
-              (when events
-                (vtermrs--handle-events events)))
+            (let ((events (ignore-errors (vtermrs--poll-events vtermrs--term)))
+                  (pre-events nil)
+                  (deferred-events nil))
+              (when (listp events)
+                (dolist (ev events)
+                  (if (and (listp ev)
+                           (memq (car ev) '(inline-image kitty-image sixel-image
+                                            audio-data hyperlink-end)))
+                      (push ev deferred-events)
+                    (push ev pre-events)))
+                (when pre-events
+                  (condition-case err
+                      (vtermrs--handle-events (nreverse pre-events))
+                    (error (message "vtermrs: Sentinel event handler error: %s"
+                                    (error-message-string err)))))
+                (when deferred-events
+                  (setq vtermrs--pending-deferred-events
+                        (nconc vtermrs--pending-deferred-events (nreverse deferred-events))))))
             (when (and (buffer-live-p buf) vtermrs--term)
               (ignore-errors
                 (if (fboundp 'vtermrs--redraw-force)
@@ -4429,27 +4470,13 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
             (when (and (buffer-live-p buf) vtermrs--pending-deferred-events)
               (let ((deferred vtermrs--pending-deferred-events))
                 (setq vtermrs--pending-deferred-events nil)
-                (ignore-errors (vtermrs--handle-events deferred)))))
-          ;; Per OSC 7501 spec: clear only stale `working`/`blocked' status entries
-          ;; on process exit without triggering a global clear that wipes named `done`/`error' entries.
-          (when (and (buffer-live-p buf) vtermrs--program-status-map)
-            (let ((filtered (cl-remove-if
-                             (lambda (pair)
-                               (member (plist-get (cdr pair) :state)
-                                       '("working" "blocked")))
-                             vtermrs--program-status-map)))
-              (unless (= (length filtered) (length vtermrs--program-status-map))
-                (setq vtermrs--program-status-map filtered)
-                (let ((active (cdar vtermrs--program-status-map)))
-                  (setq vtermrs--program-status active
-                        mode-line-process
-                        (or (vtermrs--format-program-status-badge active)
-                            '(:eval (vtermrs--mode-line-indicator))))
-                  (force-mode-line-update)
-                  (run-hook-with-args 'vtermrs-program-status-hook active)))))
+                (condition-case err
+                    (vtermrs--handle-events deferred)
+                  (error (message "vtermrs: Sentinel deferred event error: %s"
+                                  (error-message-string err)))))))
           (when (buffer-live-p buf)
-            (setq vtermrs--cursor-visible t)
-            (setq-local cursor-type t)
+            (vtermrs--cleanup-exit-status-and-cursor))
+          (when (buffer-live-p buf)
             (goto-char (point-max))
             (insert (format "\n\nProcess %s\n" (string-trim-right event)))
             (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event))))))))
@@ -4685,13 +4712,14 @@ resizes once using the selected window's dimensions (or the first window)."
                     wins))
          (seen-bufs nil))
     (dolist (win ordered)
-      (let ((buf (window-buffer win)))
-        (when (and (buffer-live-p buf)
-                   (not (memq buf seen-bufs)))
-          (push buf seen-bufs)
-          (with-current-buffer buf
-            (when (derived-mode-p 'vtermrs-mode)
-              (vtermrs--resize-to-window win))))))))
+      (when (window-live-p win)
+        (let ((buf (window-buffer win)))
+          (when (and (buffer-live-p buf)
+                     (not (memq buf seen-bufs)))
+            (push buf seen-bufs)
+            (with-current-buffer buf
+              (when (derived-mode-p 'vtermrs-mode)
+                (vtermrs--resize-to-window win)))))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 
@@ -5586,10 +5614,11 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
   "Handle shell integration MARK with optional EXIT-CODE."
   (pcase mark
     ('prompt-start
+     (setq vtermrs--osc133-seen t)
      (setq vtermrs--command-start-marker nil)
      (setq vtermrs--prompt-start-marker (point-marker)))
     ('prompt-end
-     nil)
+     (setq vtermrs--osc133-seen t))
     ('command-start
      (setq vtermrs--osc133-seen t)
      (setq vtermrs--command-start-marker (point-marker)))
