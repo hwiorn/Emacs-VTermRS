@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.35
+;; Version: 0.1.36
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.35"
+(defcustom vtermrs-version "0.1.36"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1315,7 +1315,7 @@ is provided (moving only windows that were following the bottom or when
               (dolist (ev events)
                 (if (and (listp ev)
                          (memq (car ev) '(inline-image kitty-image sixel-image
-                                          hyperlink-start hyperlink-end)))
+                                          audio-data hyperlink-end)))
                     (push ev deferred-image-events)
                   (push ev pre-events)))
               (setq deferred-image-events (nreverse deferred-image-events))
@@ -2322,7 +2322,10 @@ Returns parsed JSON response or nil on error."
               (goto-char (point-min))
               (when (> (buffer-size) 0)
                 (condition-case nil
-                    (json-read)
+                    (let ((json-object-type 'alist)
+                          (json-array-type 'list)
+                          (json-key-type 'symbol))
+                      (json-read))
                   (error nil))))
           (when (process-live-p proc)
             (delete-process proc)))))))
@@ -4940,7 +4943,7 @@ Sends the clipboard content back to the terminal."
                 (point)))
          (uri (and (integerp pos) (get-text-property pos 'vtermrs-hyperlink))))
     (when (and (stringp uri) (not (string-empty-p uri)))
-      (browse-url uri))))
+      (funcall (or vtermrs-hyperlink-handler #'browse-url) uri))))
 
 (defvar vtermrs-hyperlink-map
   (let ((map (make-sparse-keymap)))
@@ -5587,13 +5590,24 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
           (with-temp-file file-path
             (set-buffer-multibyte nil)
             (insert data))
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (insert-text-button
-             (format "[Play: %s]" (or name "audio"))
-             'action (lambda (_) (vtermrs--play-audio file-path))
-             'follow-link t)
-            (insert "\n"))
+          (let* ((inhibit-read-only t)
+                 (inhibit-modification-hooks t)
+                 (anchor (save-excursion (end-of-line) (point)))
+                 (ov (make-overlay anchor anchor nil t nil))
+                 (btn-map (let ((m (make-sparse-keymap)))
+                            (define-key m [mouse-1]
+                              (lambda () (interactive) (vtermrs--play-audio file-path)))
+                            (define-key m (kbd "RET")
+                              (lambda () (interactive) (vtermrs--play-audio file-path)))
+                            m))
+                 (label (concat "\n"
+                                (propertize (format "[Play: %s]" (or name "audio"))
+                                            'face 'link
+                                            'mouse-face 'highlight
+                                            'keymap btn-map
+                                            'help-echo (format "Play audio: %s" file-path)))))
+            (overlay-put ov 'vtermrs-image t)
+            (overlay-put ov 'after-string label))
           (message "vtermrs: Audio saved to %s" file-path))
       (error (message "vtermrs: Failed to save audio: %s" (error-message-string err))))))
 
@@ -6050,7 +6064,8 @@ Emacs mouse window-focus, drag selection, or context menu."
         (cond
          ((and (eq btn 'mouse-3) (bound-and-true-p context-menu-mode)
                (fboundp 'context-menu-open))
-          (context-menu-open))
+          (when (memq 'down (event-modifiers event))
+            (context-menu-open)))
          ((memq 'down (event-modifiers event))
           (mouse-drag-region event))
          (t

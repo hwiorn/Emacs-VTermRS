@@ -76,20 +76,30 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         // If an OSC sequence (such as a split OSC 1337 ClearScrollback) is already
         // in progress from the previous chunk, flush up to and including its BEL/ST
         // terminator first so clear_scrollback() executes BEFORE any subsequent text.
-        if !data.is_empty() && self.interceptor.lock().is_in_osc() {
-            let bel_pos = memchr::memchr(0x07, data).map(|i| i + 1);
-            let st_pos = memchr::memmem::find(data, b"\x1b\\").map(|i| i + 2);
-            let term_end = match (bel_pos, st_pos) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
+        if !data.is_empty() {
+            let (in_osc, in_osc_esc) = {
+                let guard = self.interceptor.lock();
+                (guard.is_in_osc(), guard.is_in_osc_escape())
             };
-            if let Some(end) = term_end {
-                self.write_input_chunk(&data[..end])?;
-                data = &data[end..];
-                if data.is_empty() {
-                    return Ok(());
+            if in_osc {
+                let term_end = if in_osc_esc && data.first() == Some(&b'\\') {
+                    Some(1)
+                } else {
+                    let bel_pos = memchr::memchr(0x07, data).map(|i| i + 1);
+                    let st_pos = memchr::memmem::find(data, b"\x1b\\").map(|i| i + 2);
+                    match (bel_pos, st_pos) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                };
+                if let Some(end) = term_end {
+                    self.write_input_chunk(&data[..end])?;
+                    data = &data[end..];
+                    if data.is_empty() {
+                        return Ok(());
+                    }
                 }
             }
         }

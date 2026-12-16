@@ -4461,4 +4461,56 @@ mod empty_cell_tests {
             assert_eq!(&buf[..n], b"a\x08", "Ctrl+Backspace must not jump ahead of queued 'a'");
         }
     }
+
+    #[test]
+    fn test_v0136_kitty_traversal_guard_and_split_osc_st_and_image_storage_cleanup() {
+        // 1. Kitty t=t must reject `..` path traversal and NOT delete target file
+        let tmp_dir = std::env::temp_dir();
+        let victim = tmp_dir.join(format!(
+            "vtermrs-tty-graphics-protocol-victim-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&victim, b"SAFE").unwrap();
+        let traversal = format!(
+            "{}/../{}/{}",
+            tmp_dir.display(),
+            tmp_dir.file_name().unwrap().to_string_lossy(),
+            victim.file_name().unwrap().to_string_lossy()
+        );
+        use base64_simd::STANDARD;
+        let b64 = STANDARD.encode_to_string(traversal.as_bytes());
+        let seq = format!("\x1b_Ga=T,t=t,f=100;{}\x1b\\", b64);
+        let mut osc = crate::osc_interceptor::OscInterceptor::new();
+        let _ = osc.process(seq.as_bytes());
+        assert!(
+            victim.exists(),
+            "Kitty t=t must NOT delete file referenced via .. traversal"
+        );
+        let _ = std::fs::remove_file(&victim);
+
+        // 2. OscInterceptor::is_in_osc_escape detects split ST (\x1b at chunk end)
+        let mut osc2 = crate::osc_interceptor::OscInterceptor::new();
+        let _ = osc2.process(b"\x1b]1337;ClearScrollback\x1b");
+        assert!(osc2.is_in_osc());
+        assert!(osc2.is_in_osc_escape());
+        let _ = osc2.process(b"\\");
+        assert!(!osc2.is_in_osc());
+
+        // 3. ImageStorage::store cleans up TempFile when rejected by pixel limit
+        let temp_img = tmp_dir.join(format!("vtermrs-reject-temp-{}.bin", std::process::id()));
+        std::fs::write(&temp_img, b"1234").unwrap();
+        let mut storage =
+            crate::image_storage::ImageStorage::new(crate::image_storage::ImageLimits::default());
+        let res = storage.store(
+            crate::image_storage::ImageSource::TempFile(temp_img.clone()),
+            Some(100_000),
+            Some(100_000),
+            crate::image_storage::ImageFormat::Png,
+        );
+        assert!(res.is_none());
+        assert!(
+            !temp_img.exists(),
+            "Rejected TempFile must be cleaned up by ImageStorage::store"
+        );
+    }
 }

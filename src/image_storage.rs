@@ -481,7 +481,14 @@ impl ImageStorage {
         height: Option<u32>,
         format: ImageFormat,
     ) -> Option<u64> {
+        let cleanup_temp = |src: &ImageSource| {
+            if let ImageSource::TempFile(ref path) = src {
+                let _ = fs::remove_file(path);
+            }
+        };
+
         if !source.is_valid() {
+            cleanup_temp(&source);
             return None;
         }
 
@@ -489,6 +496,7 @@ impl ImageStorage {
         if let (Some(w), Some(h)) = (width, height) {
             let pixels = w as u64 * h as u64;
             if pixels > self.limits.max_pixels {
+                cleanup_temp(&source);
                 return None;
             }
         }
@@ -499,6 +507,7 @@ impl ImageStorage {
         if size > self.limits.max_image_size as u64
             || size > self.limits.total_storage_limit as u64
         {
+            cleanup_temp(&source);
             return None;
         }
 

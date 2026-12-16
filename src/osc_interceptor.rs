@@ -970,6 +970,10 @@ impl OscInterceptor {
         )
     }
 
+    pub fn is_in_osc_escape(&self) -> bool {
+        matches!(self.state, ParserState::OscEscape)
+    }
+
     fn handle_escape_intermediate(&mut self, byte: u8) {
         if (0x20..=0x2F).contains(&byte) {
             self.passthrough.push(byte);
@@ -3638,7 +3642,7 @@ impl OscInterceptor {
                             offset: image.shm_offset.unwrap_or(0),
                             size: image.shm_size.unwrap_or(0),
                         };
-                        match shm_source.read_data() {
+                        match shm_source.read_data_with_limit(self.image_limits.max_image_size) {
                             Ok(data) => {
                                 if data.len() > self.image_limits.inline_threshold {
                                     let mut builder =
@@ -3669,16 +3673,31 @@ impl OscInterceptor {
                     if let Ok(path_str) = String::from_utf8(path_bytes) {
                         let path_buf = std::path::PathBuf::from(&path_str);
                         let file_source = ImageSource::LocalFile(path_buf.clone());
-                        match file_source.read_data() {
+                        match file_source.read_data_with_limit(self.image_limits.max_image_size) {
                             Ok(data) => {
                                 if t == KittyTransmission::TempFile {
-                                    // Kitty protocol spec for t=t: unlink temp file after reading,
-                                    // strictly restricted to regular files under a temp dir containing
-                                    // "tty-graphics-protocol".
+                                    // Kitty protocol spec for t=t: unlink temp file after reading.
+                                    // Reject any `..` traversal component, canonicalize the parent dir
+                                    // (preserving symlink safety on the leaf), and verify the canonical
+                                    // parent sits under a canonical temp root + leaf is a regular file.
+                                    let has_parent_dir = path_buf
+                                        .components()
+                                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                                    let parent_in_temp = !has_parent_dir
+                                        && path_buf
+                                            .parent()
+                                            .and_then(|p| std::fs::canonicalize(p).ok())
+                                            .map(|canon_parent| {
+                                                let roots = [
+                                                    std::fs::canonicalize(std::env::temp_dir()).ok(),
+                                                    std::fs::canonicalize("/tmp").ok(),
+                                                    std::fs::canonicalize("/dev/shm").ok(),
+                                                ];
+                                                roots.iter().flatten().any(|r| canon_parent.starts_with(r))
+                                            })
+                                            .unwrap_or(false);
                                     let is_safe_temp = path_str.contains("tty-graphics-protocol")
-                                        && (path_buf.starts_with(std::env::temp_dir())
-                                            || path_buf.starts_with("/tmp")
-                                            || path_buf.starts_with("/dev/shm"))
+                                        && parent_in_temp
                                         && std::fs::symlink_metadata(&path_buf)
                                             .map(|m| m.file_type().is_file())
                                             .unwrap_or(false);

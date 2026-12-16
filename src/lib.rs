@@ -906,7 +906,10 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
         return Ok(env.intern("nil")?);
     };
 
-    let archived = match rkyv::access::<ArchivedBinaryFrameData, rkyv::rancor::Error>(&bytes) {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(&bytes);
+
+    let archived = match rkyv::access::<ArchivedBinaryFrameData, rkyv::rancor::Error>(&aligned) {
         Ok(a) => a,
         Err(_) => return Ok(env.intern("nil")?),
     };

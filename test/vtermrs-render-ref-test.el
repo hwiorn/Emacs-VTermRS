@@ -8483,5 +8483,53 @@ with foreground color and curly underline style preserved."
   ;; 5. vtermrs--flock-release rejects unowned fd without closing it
   (should-not (vtermrs--flock-release 999999)))
 
+;;; 370. v0.1.36 5th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0136-fifth-pass-audit-regressions ()
+  ;; 1. vtermrs-open-hyperlink-at-point respects custom vtermrs-hyperlink-handler
+  (with-temp-buffer
+    (let* ((opened nil)
+           (vtermrs-hyperlink-handler (lambda (u) (setq opened u))))
+      (insert (propertize "click" 'vtermrs-hyperlink "https://example.org"))
+      (goto-char (point-min))
+      (vtermrs-open-hyperlink-at-point)
+      (should (equal opened "https://example.org"))))
+
+  ;; 2. vtermrs--do-render keeps hyperlink-start before redraw and defers hyperlink-end after redraw
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (order nil))
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 4 20 50 nil nil nil nil nil)))
+        (setq vtermrs--term term
+              vtermrs--render-pending t)
+        (cl-letf (((symbol-function 'vtermrs--poll-events)
+                   (lambda (_t)
+                     '((hyperlink-start "id1" "https://example.com")
+                       (hyperlink-end))))
+                  ((symbol-function 'vtermrs--handle-hyperlink-start)
+                   (lambda (_id _uri) (push 'hl-start order)))
+                  ((symbol-function 'vtermrs--redraw)
+                   (lambda (_t) (push 'redraw order) nil))
+                  ((symbol-function 'vtermrs--handle-hyperlink-end)
+                   (lambda () (push 'hl-end order))))
+          (let ((vtermrs-render-method 'normal))
+            (vtermrs--do-render))
+          (should (equal (nreverse order) '(hl-start redraw hl-end))))
+        (setq vtermrs--term nil))))
+
+  ;; 3. vtermrs-mouse-down with context-menu-mode opens menu ONLY on down-mouse-3 (not mouse-3 release)
+  (with-temp-buffer
+    (let ((context-menu-mode t)
+          (open-count 0))
+      (vtermrs-mode)
+      (cl-letf (((symbol-function 'context-menu-open)
+                 (lambda () (setq open-count (1+ open-count))))
+                ((symbol-function 'event-basic-type) (lambda (_e) 'mouse-3))
+                ((symbol-function 'event-modifiers)
+                 (lambda (e) (if (eq e 'down-ev) '(down) nil))))
+        (vtermrs-mouse-down 'down-ev)
+        (vtermrs-mouse-down 'up-ev)
+        (should (= open-count 1))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -1423,7 +1423,8 @@ impl Session {
                     TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
                         *self.current_title.lock() = Some(title.clone());
                     }
-                    TermEvent::DirectoryChanged(path) => {
+                    TermEvent::DirectoryChanged(path)
+                    | TermEvent::WorkingDirectoryChanged(path) => {
                         *self.current_directory.lock() = Some(path.clone());
                     }
                     TermEvent::ColorQuery(target) => {
@@ -1500,7 +1501,8 @@ impl Session {
                     | TermEvent::CursorShapeChanged(_) => 32,
                     TermEvent::TitleChanged(s)
                     | TermEvent::WindowTitleChanged(s)
-                    | TermEvent::DirectoryChanged(s) => 32 + s.len(),
+                    | TermEvent::DirectoryChanged(s)
+                    | TermEvent::WorkingDirectoryChanged(s) => 32 + s.len(),
                     TermEvent::ClipboardSet { data, .. } => 64 + data.len(),
                     TermEvent::ProgramStatus(st) => {
                         64 + st.id.as_ref().map_or(0, |s| s.len())
@@ -1804,7 +1806,7 @@ impl Session {
                 TermEvent::TitleChanged(title) | TermEvent::WindowTitleChanged(title) => {
                     Some(BinaryTermEvent::TitleChanged(title.clone()))
                 }
-                TermEvent::DirectoryChanged(path) => {
+                TermEvent::DirectoryChanged(path) | TermEvent::WorkingDirectoryChanged(path) => {
                     Some(BinaryTermEvent::DirectoryChanged(path.clone()))
                 }
                 TermEvent::ClipboardSet { selection, data } => {
@@ -2678,36 +2680,40 @@ impl Server {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if !coalesce_buf.is_empty() {
-                            let (frame_msg, binary_frame) = {
+                            let raw_payload = coalesce_buf.clone();
+                            let (had_session, frame_msg, binary_frame) = {
                                 let sessions_lock = sessions.read();
                                 if let Some(session) = sessions_lock.get(&session_id) {
                                     if let Err(e) = session.process_pty_output(&coalesce_buf) {
                                         eprintln!("[vtermrs] Error processing PTY output: {}", e);
                                     }
 
-                                    broadcast_to_session(
-                                        &sessions,
-                                        &session_id,
-                                        &ServerMessage::Output {
-                                            data: coalesce_buf.clone(),
-                                        },
-                                        Some(ClientMode::Raw),
-                                    );
-
                                     let raw_events = session.drain_raw_events();
                                     let f = session.get_frame(false);
                                     let events = Session::map_serializable_events(&raw_events);
                                     let bevents = Session::map_binary_events(&raw_events);
                                     let bf = session.get_binary_frame_with_events(false, bevents);
-                                    (Some(ServerMessage::Frame { frame: f, events }), Some(bf))
+                                    (
+                                        true,
+                                        Some(ServerMessage::Frame { frame: f, events }),
+                                        Some(bf),
+                                    )
                                 } else {
-                                    (None, None)
+                                    (false, None, None)
                                 }
                             };
 
                             coalesce_buf.clear();
                             last_frame_time = std::time::Instant::now();
 
+                            if had_session {
+                                broadcast_to_session(
+                                    &sessions,
+                                    &session_id,
+                                    &ServerMessage::Output { data: raw_payload },
+                                    Some(ClientMode::Raw),
+                                );
+                            }
                             if let Some(msg) = frame_msg {
                                 broadcast_to_session(
                                     &sessions,
@@ -3901,6 +3907,13 @@ impl Server {
             }
             let listener =
                 IpcListener::bind(&self.socket_path).context("Failed to bind Unix socket")?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &self.socket_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
             (lock_file, listener)
         };
 

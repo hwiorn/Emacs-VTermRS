@@ -225,6 +225,9 @@ unsafe extern "C" fn sb_clear_callback(user: *mut c_void) -> c_int {
     }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     ctx.state.write().scrollback.clear();
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::ScrollbackClear);
+    }
     1
 }
 
