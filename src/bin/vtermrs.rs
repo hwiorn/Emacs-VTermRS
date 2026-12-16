@@ -1527,6 +1527,8 @@ impl Session {
                         | TermEvent::ApplicationCursorKeysChanged(_)
                         | TermEvent::KittyKeyboardPush(_)
                         | TermEvent::KittyKeyboardPop(_)
+                        | TermEvent::CursorShapeChanged(_)
+                        | TermEvent::WorkingDirectoryChanged(_)
                 );
                 if !keep {
                     ev.cleanup_owned_temp_file();
@@ -1543,8 +1545,17 @@ impl Session {
                             )
                         });
                     }
-                    TermEvent::DirectoryChanged(_) => {
-                        pending.retain(|e| !matches!(e, TermEvent::DirectoryChanged(_)));
+                    TermEvent::DirectoryChanged(_) | TermEvent::WorkingDirectoryChanged(_) => {
+                        pending.retain(|e| {
+                            !matches!(
+                                e,
+                                TermEvent::DirectoryChanged(_)
+                                    | TermEvent::WorkingDirectoryChanged(_)
+                            )
+                        });
+                    }
+                    TermEvent::CursorShapeChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::CursorShapeChanged(_)));
                     }
                     TermEvent::FocusEventsChanged(_) => {
                         pending.retain(|e| !matches!(e, TermEvent::FocusEventsChanged(_)));
@@ -1732,7 +1743,7 @@ impl Session {
                         title: title.clone(),
                     })
                 }
-                TermEvent::DirectoryChanged(path) => {
+                TermEvent::DirectoryChanged(path) | TermEvent::WorkingDirectoryChanged(path) => {
                     Some(SerializableTermEvent::DirectoryChanged { path: path.clone() })
                 }
                 TermEvent::ClipboardSet { selection, data } => {

@@ -1,7 +1,7 @@
 ;;; vtermrs-compat.el --- vterm.el compatibility layer -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.1.34
+;; Version: 0.1.35
 ;; Package-Requires: ((emacs "27.1") (vtermrs "0.1.0"))
 ;; Keywords: terminals
 ;; URL: https://github.com/user/emacs-vtermrs
@@ -85,7 +85,8 @@ With prefix ARG, prompt for shell command."
       (save-excursion
         (goto-char (point-min))
         (forward-line (1- line))
-        (let* ((start (line-beginning-position))
+        (let* ((inhibit-read-only t)
+               (start (line-beginning-position))
                (rem (forward-line count))
                (end (if (> rem 0) (point-max) (line-beginning-position))))
           (delete-region start end))))))

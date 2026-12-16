@@ -4421,4 +4421,44 @@ mod empty_cell_tests {
         assert!(backend.is_invalidated());
         assert!(backend.get_damage().is_full_redraw);
     }
+
+    #[test]
+    fn test_v0135_rasterless_sixel_and_snapshot_damage_and_key_order() {
+        // 1. Sixel without "Pan;Pad;Ph;Pv raster attributes still parses and produces image
+        let ch = crate::event::create_event_channel();
+        let mut osc = crate::osc_interceptor::OscInterceptor::new();
+        osc.set_event_sender(ch.sender());
+        let _ = osc.process(b"\x1bPq#1;2;100;0;0~~~-~~~\x1b\\");
+        let events = ch.drain();
+        let has_sixel = events.iter().any(|e| {
+            matches!(
+                e,
+                crate::event::TermEvent::SixelImage(img) if img.width == 3 && img.height == 12
+            )
+        });
+        assert!(has_sixel, "rasterless Sixel image must be parsed with scanned 3x12 bounds");
+
+        // 2. VtBackend::snapshot_damage must not underflow when start_row > rows
+        #[cfg(feature = "backend-libvtermrs")]
+        {
+            use crate::backend::libvtermrs::LibvtermrsBackend;
+            let mut b = LibvtermrsBackend::new(4, 10).unwrap();
+            let snap = b.snapshot_damage(&DamageRegion {
+                start_row: 10,
+                end_row: 12,
+                is_full_redraw: false,
+            });
+            assert_eq!(snap.rows, 0);
+
+            // 3. LibvtermrsBackend key ordering: queued regular key precedes F1 / Ctrl+Backspace
+            b.keyboard_unichar('a', crate::backend::Modifiers::empty());
+            b.keyboard_key(
+                crate::backend::TermKey::Backspace,
+                crate::backend::Modifiers::CTRL,
+            );
+            let mut buf = [0u8; 32];
+            let n = b.output_read(&mut buf);
+            assert_eq!(&buf[..n], b"a\x08", "Ctrl+Backspace must not jump ahead of queued 'a'");
+        }
+    }
 }

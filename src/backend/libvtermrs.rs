@@ -671,6 +671,14 @@ impl VtBackend for LibvtermrsBackend {
             && mods.contains(Modifiers::CTRL)
             && !mods.contains(Modifiers::SHIFT)
         {
+            let mut temp = [0u8; 4096];
+            loop {
+                let n = vterm_output_read(self.vt, temp.as_mut_ptr() as *mut c_char, temp.len());
+                if n == 0 {
+                    break;
+                }
+                self.output_buffer.extend(&temp[..n]);
+            }
             if mods.contains(Modifiers::ALT) {
                 self.output_buffer.extend([0x1b, 0x08]);
             } else {
@@ -695,6 +703,15 @@ impl VtBackend for LibvtermrsBackend {
             TermKey::PageUp => VTermKey::PageUp,
             TermKey::PageDown => VTermKey::PageDown,
             TermKey::Function(n) => {
+                let mut temp = [0u8; 4096];
+                loop {
+                    let read_n =
+                        vterm_output_read(self.vt, temp.as_mut_ptr() as *mut c_char, temp.len());
+                    if read_n == 0 {
+                        break;
+                    }
+                    self.output_buffer.extend(&temp[..read_n]);
+                }
                 let bytes = encode_xterm_key(TermKey::Function(n), mods, false, false);
                 self.output_buffer.extend(bytes);
                 return;
@@ -727,6 +744,14 @@ impl VtBackend for LibvtermrsBackend {
         // Match traditional xterm/4-backend encoding for Ctrl+/ (\x1f, readline undo)
         // instead of libvterm's CSI 47;5u.
         if c == '/' && mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::SHIFT) {
+            let mut temp = [0u8; 4096];
+            loop {
+                let n = vterm_output_read(self.vt, temp.as_mut_ptr() as *mut c_char, temp.len());
+                if n == 0 {
+                    break;
+                }
+                self.output_buffer.extend(&temp[..n]);
+            }
             if mods.contains(Modifiers::ALT) {
                 self.output_buffer.extend([0x1b, 0x1f]);
             } else {

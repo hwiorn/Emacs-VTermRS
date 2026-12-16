@@ -3664,13 +3664,28 @@ impl OscInterceptor {
                     }
                 }
             }
-            KittyTransmission::File | KittyTransmission::TempFile => {
+            t @ (KittyTransmission::File | KittyTransmission::TempFile) => {
                 if let Some(path_bytes) = decoded_data {
                     if let Ok(path_str) = String::from_utf8(path_bytes) {
-                        let file_source =
-                            ImageSource::LocalFile(std::path::PathBuf::from(path_str));
+                        let path_buf = std::path::PathBuf::from(&path_str);
+                        let file_source = ImageSource::LocalFile(path_buf.clone());
                         match file_source.read_data() {
                             Ok(data) => {
+                                if t == KittyTransmission::TempFile {
+                                    // Kitty protocol spec for t=t: unlink temp file after reading,
+                                    // strictly restricted to regular files under a temp dir containing
+                                    // "tty-graphics-protocol".
+                                    let is_safe_temp = path_str.contains("tty-graphics-protocol")
+                                        && (path_buf.starts_with(std::env::temp_dir())
+                                            || path_buf.starts_with("/tmp")
+                                            || path_buf.starts_with("/dev/shm"))
+                                        && std::fs::symlink_metadata(&path_buf)
+                                            .map(|m| m.file_type().is_file())
+                                            .unwrap_or(false);
+                                    if is_safe_temp {
+                                        let _ = std::fs::remove_file(&path_buf);
+                                    }
+                                }
                                 if data.len() > self.image_limits.inline_threshold {
                                     let mut builder =
                                         ChunkedImageBuilder::new(id, self.image_limits.clone());
@@ -3909,10 +3924,75 @@ impl OscInterceptor {
         }
     }
 
+    fn scan_sixel_bounds(data: &[u8]) -> (u32, u32) {
+        const MAX_SIXEL_DIM: u32 = 4096;
+        let mut x: u32 = 0;
+        let mut y: u32 = 0;
+        let mut max_x: u32 = 0;
+        let mut max_y: u32 = 0;
+        let mut i = 0;
+        while i < data.len() {
+            match data[i] {
+                b'"' | b'#' => {
+                    i += 1;
+                    while i < data.len() && (data[i].is_ascii_digit() || data[i] == b';') {
+                        i += 1;
+                    }
+                }
+                b'!' => {
+                    i += 1;
+                    let mut count = 0u32;
+                    while i < data.len() && data[i].is_ascii_digit() {
+                        count = count
+                            .saturating_mul(10)
+                            .saturating_add((data[i] - b'0') as u32);
+                        i += 1;
+                    }
+                    if i < data.len() && data[i] >= 0x3F && data[i] <= 0x7E {
+                        let repeat = count.max(1).min(MAX_SIXEL_DIM);
+                        x = x.saturating_add(repeat).min(MAX_SIXEL_DIM);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y.saturating_add(6).min(MAX_SIXEL_DIM));
+                        i += 1;
+                    }
+                }
+                b'$' => {
+                    x = 0;
+                    i += 1;
+                }
+                b'-' => {
+                    x = 0;
+                    y = y.saturating_add(6).min(MAX_SIXEL_DIM);
+                    i += 1;
+                }
+                0x3F..=0x7E => {
+                    x = x.saturating_add(1).min(MAX_SIXEL_DIM);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y.saturating_add(6).min(MAX_SIXEL_DIM));
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        (max_x.min(MAX_SIXEL_DIM), max_y.min(MAX_SIXEL_DIM))
+    }
+
     fn parse_sixel(&self, data: &[u8]) -> Option<SixelImage> {
-        let mut width: u32 = 0;
-        let mut height: u32 = 0;
-        let mut pixels: Vec<u8> = Vec::new();
+        let (scan_w, scan_h) = Self::scan_sixel_bounds(data);
+        let mut width: u32 = scan_w;
+        let mut height: u32 = scan_h;
+        let mut pixels: Vec<u8> = if width > 0 && height > 0 {
+            vec![
+                0u8;
+                (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4)
+            ]
+        } else {
+            Vec::new()
+        };
         let mut palette: [(u8, u8, u8); 256] = [(0, 0, 0); 256];
         let mut current_color: usize = 0;
         let mut x: u32 = 0;

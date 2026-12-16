@@ -116,14 +116,14 @@ pub trait VtBackend: Send + Sync {
         let cols = self.get_cols();
         let cursor = self.get_cursor();
 
-        let start = damage.start_row;
-        let end = damage.end_row.min(rows);
+        let start = damage.start_row.min(rows);
+        let end = damage.end_row.min(rows).max(start);
 
         let cells: Vec<Vec<Cell>> = (start..end).map(|row| self.get_screen_line(row)).collect();
 
         ScreenSnapshot {
             cells,
-            rows: end - start,
+            rows: end.saturating_sub(start),
             cols,
             cursor,
         }

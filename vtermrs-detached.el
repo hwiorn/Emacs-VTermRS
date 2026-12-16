@@ -916,7 +916,8 @@ Returns the created `vtermrs-detached-session' struct."
   (when (or (not (stringp command)) (string-empty-p (string-trim command)))
     (user-error "vtermrs-detached: Command must be a non-empty string"))
   (vtermrs-detached-initialize)
-  (let* ((dir (file-name-as-directory (or working-directory default-directory)))
+  (let* ((dir (file-name-as-directory
+               (expand-file-name (or working-directory default-directory))))
          (id (vtermrs-detached--generate-id))
          (log-dir (vtermrs-detached--ensure-log-directory))
          (log-file (expand-file-name (concat id ".log") log-dir))
@@ -1158,7 +1159,9 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
   "View the captured output of SESSION in a dedicated buffer."
   (interactive (list (vtermrs-detached--session-at-point-or-prompt "View session: ")))
   (let* ((id (or (vtermrs-detached-session-id session) ""))
-         (short-id (substring id 0 (min 8 (length id))))
+         (short-id (if (> (length id) 11)
+                       (substring id (- (length id) 11))
+                     id))
          (clean-cmd (replace-regexp-in-string
                      "[\r\n\t]+" " "
                      (or (vtermrs-detached-session-command session) "")))

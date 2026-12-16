@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.34
+;; Version: 0.1.35
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.34"
+(defcustom vtermrs-version "0.1.35"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -289,7 +289,7 @@ server binary on the remote host."
    (list (when (vtermrs--tramp-remote-p)
            (read-directory-name "Install server directory on remote: "
                                 (concat (file-remote-p default-directory)
-                                        (expand-file-name ".local/bin" "~"))))))
+                                        "~/.local/bin")))))
   (vtermrs-download-module)
   (vtermrs-install-server remote-dir))
 
@@ -1275,10 +1275,11 @@ is provided (moving only windows that were following the bottom or when
               (ignore-errors
                 (with-selected-window win
                   (recenter -1)))))
-        (when (or force-bottom
-                  (not (window-live-p win))
-                  (null at-bottom-wins)
-                  (and (listp at-bottom-wins) (memq win at-bottom-wins)))
+        (when (and (or (not (windowp win)) (window-live-p win))
+                   (or force-bottom
+                       (not (windowp win))
+                       (null at-bottom-wins)
+                       (and (listp at-bottom-wins) (memq win at-bottom-wins))))
           (unless (and (window-live-p win) (= (window-point win) pt))
             (set-window-point win pt)))))))
 
@@ -1864,13 +1865,13 @@ These keys will not be sent to the terminal."
   "Clear scrollback buffer in both Direct and Server modes."
   (interactive)
   (if (bound-and-true-p vtermrs--server-mode)
-      (when (and vtermrs--server-session-id
+      (when (and vtermrs--session-id
                  vtermrs--server-process
                  (process-live-p vtermrs--server-process))
         (process-send-string
          vtermrs--server-process
          (concat (json-encode `((type . "ClearScrollback")
-                                (session_id . ,vtermrs--server-session-id)))
+                                (session_id . ,vtermrs--session-id)))
                  "\n")))
     (vtermrs-send-key "<clear_scrollback>")))
 
@@ -3496,6 +3497,8 @@ for replay on exit while still applying non-buffer-mutating metadata."
                                     w)))
                (selected-was-at-bottom (and selected-win
                                             (vtermrs--window-at-bottom-p selected-win)))
+               (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
+                                                 (get-buffer-window-list (current-buffer) nil t)))
                (inhibit-read-only t)
                (inhibit-modification-hooks t))
           (when rows
@@ -3583,11 +3586,9 @@ for replay on exit while still applying non-buffer-mutating metadata."
                           (remove-overlays line-start line-end 'vtermrs t)
                           (delete-region line-start line-end)
                           (insert rendered)))))))))))
-          ;; Restore any previously cursor-padded row when cursor moves away
-          ;; (runs even on cursor-only diff frames where `rows' is empty/nil)
-          (when (and (integerp vtermrs--server-padded-row)
-                     (or (not visible-p)
-                         (not (equal vtermrs--server-padded-row cursor-row))))
+          ;; Always restore any previously cursor-padded row before cursor positioning
+          ;; so moving left on the same row never leaves stale trailing spaces.
+          (when (integerp vtermrs--server-padded-row)
             (let ((cached (and vtermrs--server-row-cache
                                (gethash vtermrs--server-padded-row vtermrs--server-row-cache))))
               (when (stringp cached)
@@ -3611,7 +3612,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                   (move-to-column (min cursor-col max-col) t)
                   (when (> (line-end-position) old-end)
                     (setq vtermrs--server-padded-row cursor-row))))
-              (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))
+              (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none))))
            ((not visible-p)
             ;; Cursor hidden: keep stationary at saved-pt across consecutive hidden frames
             ;; (e.g. vim mid-redraw ?25l), or stay at point-min when already at point-min (htop).
@@ -3619,7 +3620,7 @@ for replay on exit while still applying non-buffer-mutating metadata."
                                (min (max saved-pt (point-min)) (point-max))
                              (point-min))))
               (goto-char park-pt)
-              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom))))))))
+              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom (or at-bottom-wins 'none)))))))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))
@@ -4162,21 +4163,30 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
 
 (defun vtermrs--kitty-delete-entry (table key &optional remove-all)
   "Remove KEY from Kitty image TABLE, updating byte accounting, FIFO order, and owned temp files (R20-H02).
-When REMOVE-ALL is non-nil (explicit Kitty a=d delete-all), remove all
-`vtermrs-image' overlays; otherwise remove only overlays matching KEY."
-  (when-let* ((val (gethash key table)))
-    (when (and (consp val) (eq (car val) 'data) (stringp (cdr val)))
-      (setq vtermrs--kitty-image-bytes
-            (max 0 (- vtermrs--kitty-image-bytes (length (cdr val))))))
-    (when (and (consp val) (eq (car val) 'file))
-      (vtermrs--delete-owned-temp-image (cdr val)))
-    (remhash key table))
-  (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order))
-  (cond
-   (remove-all
-    (remove-overlays (point-min) (point-max) 'vtermrs-image t))
-   (key
-    (remove-overlays (point-min) (point-max) 'vtermrs-kitty-id key))))
+When REMOVE-ALL is non-nil (explicit Kitty a=d delete-all), clear all entries,
+owned temp files, and `vtermrs-image' overlays; otherwise remove only KEY and
+overlays matching `vtermrs-kitty-id' KEY."
+  (if remove-all
+      (progn
+        (when (hash-table-p table)
+          (maphash (lambda (_k val)
+                     (when (and (consp val) (eq (car val) 'file))
+                       (vtermrs--delete-owned-temp-image (cdr val))))
+                   table)
+          (clrhash table))
+        (setq vtermrs--kitty-image-order nil
+              vtermrs--kitty-image-bytes 0)
+        (remove-overlays (point-min) (point-max) 'vtermrs-image t))
+    (when-let* ((val (and (hash-table-p table) (gethash key table))))
+      (when (and (consp val) (eq (car val) 'data) (stringp (cdr val)))
+        (setq vtermrs--kitty-image-bytes
+              (max 0 (- vtermrs--kitty-image-bytes (length (cdr val))))))
+      (when (and (consp val) (eq (car val) 'file))
+        (vtermrs--delete-owned-temp-image (cdr val)))
+      (remhash key table))
+    (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order))
+    (when key
+      (remove-overlays (point-min) (point-max) 'vtermrs-kitty-id key))))
 
 (defun vtermrs--kitty-store-entry (table key entry)
   "Store ENTRY under KEY in Kitty image TABLE with byte- and entry-bounded FIFO eviction (R19-H02, R20-H02)."
@@ -5469,9 +5479,10 @@ Each function receives NAME and VALUE as arguments.")
   (unless (file-directory-p dir)
     (make-directory dir t)))
 
-(defun vtermrs--parse-image-dimension (dim-str)
+(defun vtermrs--parse-image-dimension (dim-str &optional axis)
   "Parse image dimension DIM-STR (string or integer).
-Returns clamped pixel value (1..4096) or nil. Supports: N, Npx, N%, auto."
+Returns clamped pixel value (1..4096) or nil. Supports: N, Npx, N%, auto.
+When AXIS is `height', percentage values scale against `window-body-height'."
   (cond
    ((integerp dim-str)
     (when (> dim-str 0)
@@ -5482,8 +5493,11 @@ Returns clamped pixel value (1..4096) or nil. Supports: N, Npx, N%, auto."
       (let ((px (string-to-number (match-string 1 dim-str))))
         (when (> px 0) (min px 4096))))
      ((string-match "^\\([0-9]+\\)%$" dim-str)
-      (let ((pct (min 100 (max 1 (string-to-number (match-string 1 dim-str))))))
-        (min 4096 (max 1 (/ (* (window-body-width nil t) pct) 100)))))
+      (let* ((pct (min 100 (max 1 (string-to-number (match-string 1 dim-str)))))
+             (base (if (eq axis 'height)
+                       (window-body-height nil t)
+                     (window-body-width nil t))))
+        (min 4096 (max 1 (/ (* base pct) 100)))))
      ((string-match "^\\([0-9]+\\)$" dim-str)
       (let ((px (string-to-number dim-str)))
         (when (> px 0) (min px 4096))))
@@ -5505,8 +5519,8 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
           (let* ((data (pcase source-type
                          ("inline" (base64-decode-string source-data))
                          (_ nil)))
-                 (parsed-width (vtermrs--parse-image-dimension width))
-                 (parsed-height (vtermrs--parse-image-dimension height))
+                 (parsed-width (vtermrs--parse-image-dimension width 'width))
+                 (parsed-height (vtermrs--parse-image-dimension height 'height))
                  (max-w (or parsed-width (window-body-width nil t)))
                  (max-h (or parsed-height (/ (window-body-height nil t) 2)))
                  (image (cond
@@ -6036,7 +6050,7 @@ Emacs mouse window-focus, drag selection, or context menu."
         (cond
          ((and (eq btn 'mouse-3) (bound-and-true-p context-menu-mode)
                (fboundp 'context-menu-open))
-          (context-menu-open event))
+          (context-menu-open))
          ((memq 'down (event-modifiers event))
           (mouse-drag-region event))
          (t

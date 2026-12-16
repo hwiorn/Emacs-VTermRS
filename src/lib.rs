@@ -3659,6 +3659,7 @@ fn flock_acquire(path: String) -> Result<Option<i64>> {
         let fd = file.into_raw_fd();
         let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
+            UNIX_FLOCK_FDS.lock().insert(fd as i64);
             Ok(Some(fd as i64))
         } else {
             unsafe {
@@ -3712,12 +3713,17 @@ fn is_alt_screen(term_handle: Value<'_>) -> Result<bool> {
     Ok(active)
 }
 
+#[cfg(unix)]
+static UNIX_FLOCK_FDS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<i64>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
 /// Release an OS advisory lock acquired by `vtermrs--flock-acquire`.
 #[defun]
 fn flock_release(fd: i64) -> Result<bool> {
     #[cfg(unix)]
     {
-        if fd >= 0 {
+        if fd >= 0 && UNIX_FLOCK_FDS.lock().remove(&fd) {
             unsafe {
                 libc::close(fd as libc::c_int);
             }

@@ -8421,5 +8421,67 @@ with foreground color and curly underline style preserved."
         (should-not (get-text-property (point) 'face))
         (setq vtermrs--term nil)))))
 
+;;; 369. v0.1.35 4th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0135-fresh-audit-regressions ()
+  ;; 1. vtermrs-clear-scrollback uses vtermrs--session-id in server mode (no void-variable)
+  (with-temp-buffer
+    (let ((sent nil))
+      (setq-local vtermrs--server-mode t)
+      (setq-local vtermrs--session-id "sess-42")
+      (setq-local vtermrs--server-process 'fake-proc)
+      (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
+                ((symbol-function 'process-send-string)
+                 (lambda (_p s) (setq sent s))))
+        (vtermrs-clear-scrollback)
+        (should (stringp sent))
+        (should (string-match-p "\"ClearScrollback\"" sent))
+        (should (string-match-p "\"sess-42\"" sent)))))
+
+  ;; 2. Kitty delete-all (remove-all=t) clears all non-zero hash entries & byte accounting
+  (with-temp-buffer
+    (let ((inhibit-read-only t)
+          (tbl (make-hash-table :test 'eql)))
+      (setq-local vtermrs--kitty-image-bytes 6)
+      (setq-local vtermrs--kitty-image-order '(11 22))
+      (puthash 11 '(data . "abc") tbl)
+      (puthash 22 '(data . "def") tbl)
+      (vtermrs--kitty-delete-entry tbl 0 t)
+      (should (= (hash-table-count tbl) 0))
+      (should (= vtermrs--kitty-image-bytes 0))
+      (should-not vtermrs--kitty-image-order)))
+
+  ;; 3. Server-mode same-row leftward cursor move strips prior cursor-padding spaces
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (setq-local vtermrs--server-mode t)
+      (vtermrs--server-render-frame
+       '((rows . ((((c . "hi") (w . 1)))))
+         (num_rows . 1) (num_cols . 10)
+         (cursor_row . 0) (cursor_col . 6) (cursor_visible . t))
+       nil)
+      (should (= (current-column) 6))
+      ;; Move cursor left on the same row to col 1
+      (vtermrs--server-render-frame
+       '((rows . nil)
+         (num_rows . 1) (num_cols . 10)
+         (cursor_row . 0) (cursor_col . 1) (cursor_visible . t))
+       nil)
+      (save-excursion
+        (goto-char (point-min))
+        (should (equal (buffer-substring-no-properties (point) (line-end-position)) "hi")))))
+
+  ;; 4. vterm--delete-lines works in read-only vtermrs-mode buffer
+  (require 'vtermrs-compat)
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (insert "line1\nline2\nline3"))
+    (setq buffer-read-only t)
+    (vterm--delete-lines 2 1)
+    (should (equal (buffer-string) "line1\nline3")))
+
+  ;; 5. vtermrs--flock-release rejects unowned fd without closing it
+  (should-not (vtermrs--flock-release 999999)))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
