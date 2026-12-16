@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.51
+;; Version: 0.1.52
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.51"
+(defcustom vtermrs-version "0.1.52"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -3011,21 +3011,22 @@ the existing buffer's tunnel (R14-H03)."
     (unless local-port
       (error "Failed to establish SSH tunnel to remote vtermrs server"))
     (unwind-protect
-        (let* ((vtermrs--tramp-tunnel-port local-port)
-               (sessions (vtermrs--filter-interactive-sessions (vtermrs--tramp-list-sessions)))
-               (session-id (or session-name
-                               (and sessions
-                                    (eq vtermrs-auto-reattach 'last)
-                                    (plist-get (car sessions) :id))
-                               (and sessions
-                                    (eq vtermrs-auto-reattach 'ask)
-                                    (let ((choice (completing-read "Remote session (empty for new): "
-                                                                   (mapcar (lambda (s) (plist-get s :id))
-                                                                           sessions)
-                                                                   nil nil nil nil "")))
-                                      (if (string-empty-p choice) nil choice)))
-                               ;; Create new session on remote server
-                               (vtermrs--tramp-create-session))))
+        (let ((session-id
+               (let* ((vtermrs--tramp-tunnel-port local-port)
+                      (sessions (vtermrs--filter-interactive-sessions (vtermrs--tramp-list-sessions))))
+                 (or session-name
+                     (and sessions
+                          (eq vtermrs-auto-reattach 'last)
+                          (plist-get (car sessions) :id))
+                     (and sessions
+                          (eq vtermrs-auto-reattach 'ask)
+                          (let ((choice (completing-read "Remote session (empty for new): "
+                                                         (mapcar (lambda (s) (plist-get s :id))
+                                                                 sessions)
+                                                         nil nil nil nil "")))
+                            (if (string-empty-p choice) nil choice)))
+                     ;; Create new session on remote server
+                     (vtermrs--tramp-create-session)))))
           (when session-id
             (prog1 (vtermrs--tramp-mode-create session-id local-port tunnel-proc)
               (setq transferred t))))
@@ -3177,7 +3178,8 @@ PROC is the network process, EVENT describes what happened."
           (setq vtermrs--server-process nil)
           (vtermrs--server-clear-input-queues)
           ;; Clean up SSH tunnel
-          (vtermrs--tramp-stop-tunnel))))))
+          (vtermrs--tramp-stop-tunnel)
+          (vtermrs--cleanup-exit-status-and-cursor))))))
 
 
 
@@ -3952,7 +3954,8 @@ PROC is the network process, EVENT describes what happened."
           (ignore-errors (set-process-filter proc nil))
           (message "vtermrs: Server connection %s" (string-trim event))
           (setq vtermrs--server-process nil)
-          (vtermrs--server-clear-input-queues))))))
+          (vtermrs--server-clear-input-queues)
+          (vtermrs--cleanup-exit-status-and-cursor))))))
 
 (defvar-local vtermrs--server-input-seq 0
   "Monotonic sequence counter for server-mode Input messages.")
@@ -4531,8 +4534,12 @@ overlays matching `vtermrs-kitty-id' KEY."
             (error (message "vtermrs: Program status hook error: %s"
                             (error-message-string err))))))))
   (when (buffer-live-p (current-buffer))
-    (setq vtermrs--cursor-visible t)
-    (setq-local cursor-type t)))
+    (setq vtermrs--cursor-visible t
+          vtermrs--server-mouse-enabled nil
+          vtermrs--server-mouse-modes nil
+          vtermrs--mouse-mode nil)
+    (setq-local cursor-type t)
+    (setq-local track-mouse nil)))
 
 (defun vtermrs--sentinel (process event)
   "Sentinel for vtermrs shell process.
@@ -6139,6 +6146,7 @@ Only checks actual tracking modes (basic/button-event/any-event), not pure
 encoding flags like sgr/utf8 alone."
   (and (not vtermrs-copy-mode)
        (or (and vtermrs--term
+                (or (null vtermrs--process) (vtermrs--process-live-p))
                 (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
                   (or (memq 'basic mode)
                       (memq 'button-event mode)
@@ -6148,6 +6156,7 @@ encoding flags like sgr/utf8 alone."
 (defun vtermrs--mouse-motion-enabled-p ()
   "Return non-nil if button-event (1002) or any-event (1003) motion tracking is active."
   (or (and vtermrs--term
+           (or (null vtermrs--process) (vtermrs--process-live-p))
            (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
              (or (memq 'button-event mode)
                  (memq 'any-event mode))))

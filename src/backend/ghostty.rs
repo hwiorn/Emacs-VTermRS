@@ -938,6 +938,10 @@ mod imp {
         fn set_max_scrollback(&mut self, max: usize) {
             let mut inner = self.inner.lock();
             inner.max_scrollback = max;
+            if max == 0 {
+                inner.terminal.vt_write(b"\x1b[3J");
+                inner.last_sb_ref = None;
+            }
         }
 
         fn keyboard_unichar(&mut self, c: char, mods: Modifiers) {

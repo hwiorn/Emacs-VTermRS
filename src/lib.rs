@@ -1733,31 +1733,31 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 }
             }
             TermEvent::ClipboardSet { selection, data } => {
-                let sel_sym = match selection {
-                    crate::event::ClipboardSelection::Primary => "primary",
-                    crate::event::ClipboardSelection::Clipboard => "clipboard",
-                    crate::event::ClipboardSelection::Both => "both",
-                    crate::event::ClipboardSelection::Custom(_) => "custom",
+                let sel_val = match selection {
+                    crate::event::ClipboardSelection::Primary => env.intern("primary")?,
+                    crate::event::ClipboardSelection::Clipboard => env.intern("clipboard")?,
+                    crate::event::ClipboardSelection::Both => env.intern("both")?,
+                    crate::event::ClipboardSelection::Custom(s) => s.as_str().into_lisp(env)?,
                 };
                 result_events.push(env.call(
                     "list",
                     [
                         env.intern("clipboard-set")?,
-                        env.intern(sel_sym)?,
+                        sel_val,
                         data.clone().into_lisp(env)?,
                     ],
                 )?);
             }
             TermEvent::ClipboardQuery(selection) => {
-                let sel_sym = match selection {
-                    crate::event::ClipboardSelection::Primary => "primary",
-                    crate::event::ClipboardSelection::Clipboard => "clipboard",
-                    crate::event::ClipboardSelection::Both => "both",
-                    crate::event::ClipboardSelection::Custom(_) => "custom",
+                let sel_val = match selection {
+                    crate::event::ClipboardSelection::Primary => env.intern("primary")?,
+                    crate::event::ClipboardSelection::Clipboard => env.intern("clipboard")?,
+                    crate::event::ClipboardSelection::Both => env.intern("both")?,
+                    crate::event::ClipboardSelection::Custom(s) => s.as_str().into_lisp(env)?,
                 };
                 result_events.push(env.call(
                     "list",
-                    [env.intern("clipboard-query")?, env.intern(sel_sym)?],
+                    [env.intern("clipboard-query")?, sel_val],
                 )?);
             }
             TermEvent::HyperlinkStart(link) => {

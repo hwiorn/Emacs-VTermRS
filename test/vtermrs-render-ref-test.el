@@ -9308,5 +9308,64 @@ with foreground color and curly underline style preserved."
     (should (equal vtermrs--mouse-bg-color "#445566"))
     (should (equal (cdr (assq 'bold vtermrs--special-colors)) "#ddeeff"))))
 
+;;; 386. v0.1.52 19th-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0152-nineteenth-pass-audit-regressions ()
+  "Ref test: custom OSC 52 selection preserved in poll_events, TRAMP same-buffer reattach keeps new tunnel port, and unexpected server disconnect restores cursor/status/mouse."
+  ;; 1. Direct-mode poll_events preserves custom OSC 52 selection string (e.g. "s0")
+  (with-temp-buffer
+    (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+      (vtermrs--write-input term "\033]52;s0;aGVsbG8=\007\033]52;s0;?\007")
+      (let ((events (vtermrs--poll-events term)))
+        (should (member '(clipboard-set "s0" "hello") events))
+        (should (member '(clipboard-query "s0") events)))))
+
+  ;; 2. TRAMP same-buffer reattach does not clobber new vtermrs--tramp-tunnel-port on let* unwind
+  (let ((buf (generate-new-buffer " *vtermrs-tramp-reattach*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--tramp-tunnel-port 40001)
+          (cl-letf (((symbol-function 'vtermrs--tramp-start-tunnel) (lambda (&rest _) (cons 40002 nil)))
+                    ((symbol-function 'vtermrs--tramp-list-sessions) (lambda () nil))
+                    ((symbol-function 'vtermrs--tramp-mode-create)
+                     (lambda (_sid port _proc)
+                       (with-current-buffer buf
+                         (setq-local vtermrs--tramp-tunnel-port port))
+                       buf)))
+            (vtermrs--tramp-with-session "sid-1")
+            (should (equal vtermrs--tramp-tunnel-port 40002))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 3. Unexpected server disconnect cleans up cursor, OSC 7501 status, and mouse tracking;
+  ;;    dead Direct-mode process disables vtermrs-mouse-enabled-p / motion tracking.
+  (let ((buf (generate-new-buffer " *vtermrs-disconnect-cleanup*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--server-mode t)
+          (setq-local vtermrs--server-process 'fake-srv-proc)
+          (setq-local vtermrs--cursor-visible nil)
+          (setq-local cursor-type nil)
+          (setq-local track-mouse t)
+          (setq-local vtermrs--server-mouse-enabled t)
+          (setq-local vtermrs--server-mouse-modes '(1003))
+          (setq-local mode-line-process '(:eval (vtermrs--mode-line-indicator)))
+          (vtermrs--handle-program-status "working" nil nil "job-dc" "cargo" nil nil)
+          (cl-letf (((symbol-function 'process-buffer) (lambda (_) buf)))
+            (vtermrs--server-sentinel 'fake-srv-proc "connection broken by remote peer\n"))
+          (should vtermrs--cursor-visible)
+          (should (eq cursor-type t))
+          (should (null track-mouse))
+          (should (null vtermrs--server-mouse-enabled))
+          (should (null vtermrs--server-mouse-modes))
+          (should (null vtermrs--program-status))
+          ;; Direct mode with dead process must not intercept mouse events
+          (setq-local vtermrs--server-mode nil)
+          (setq-local vtermrs--term 'fake-term)
+          (setq-local vtermrs--process 'dead-proc)
+          (cl-letf (((symbol-function 'vtermrs--process-live-p) (lambda () nil))
+                    ((symbol-function 'vtermrs--get-mouse-mode) (lambda (_) '(button-event))))
+            (should-not (vtermrs-mouse-enabled-p))
+            (should-not (vtermrs--mouse-motion-enabled-p))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
