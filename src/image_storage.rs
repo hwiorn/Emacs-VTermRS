@@ -188,7 +188,19 @@ impl ImageSource {
         size: u64,
         max_bytes: usize,
     ) -> io::Result<Vec<u8>> {
-        use std::os::unix::io::FromRawFd;
+        // Guard against untrusted terminal output opening or unlinking arbitrary
+        // POSIX shared memory segments (e.g., audio/browser IPC segments).
+        let trimmed = name.strip_prefix('/').unwrap_or(name);
+        let valid_shm_name = !trimmed.is_empty()
+            && !trimmed.contains('/')
+            && !trimmed.contains("..")
+            && (trimmed.contains("tty-graphics-protocol") || trimmed.contains("kitty-"));
+        if !valid_shm_name {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to open untrusted POSIX shared memory name",
+            ));
+        }
 
         let c_name = std::ffi::CString::new(name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

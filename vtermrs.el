@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.38
+;; Version: 0.1.39
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.38"
+(defcustom vtermrs-version "0.1.39"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -154,8 +154,27 @@ Returns the path to the module or nil if not found."
             arch
             ext)))
 
+(defun vtermrs--valid-binary-file-p (file)
+  "Return non-nil if FILE begins with a valid ELF, Mach-O, or PE/MZ magic header."
+  (when (and (file-exists-p file)
+             (> (or (file-attribute-size (file-attributes file)) 0) 1024))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally file nil 0 4)
+      (when (>= (buffer-size) 2)
+        (let ((hdr (buffer-string)))
+          (or (and (>= (length hdr) 4)
+                   (member hdr (list (unibyte-string #x7f ?E ?L ?F)
+                                     (unibyte-string #xfe #xed #xfa #xce)
+                                     (unibyte-string #xce #xfa #xed #xfe)
+                                     (unibyte-string #xfe #xed #xfa #xcf)
+                                     (unibyte-string #xcf #xfa #xed #xfe)
+                                     (unibyte-string #xca #xfe #xba #xbe)
+                                     (unibyte-string #xbe #xba #xfe #xca))))
+              (string-prefix-p "MZ" hdr)))))))
+
 (defun vtermrs--download-file (url dest &optional callback)
-  "Download file from URL to DEST, verifying file size and permissions.
+  "Download file from URL to DEST, verifying file size, binary magic, and permissions.
 If CALLBACK is provided, call it with (success . message) when done."
   (make-directory (file-name-directory dest) t)
   (let* ((temp-file (make-temp-file "vtermrs-download"))
@@ -170,9 +189,8 @@ If CALLBACK is provided, call it with (success . message) when done."
     (unwind-protect
         (progn
           (url-copy-file url temp-file t)
-          (unless (and (file-exists-p temp-file)
-                       (> (file-attribute-size (file-attributes temp-file)) 1024))
-            (error "Downloaded file from %s is empty or invalid" url))
+          (unless (vtermrs--valid-binary-file-p temp-file)
+            (error "Downloaded file from %s is empty, HTML error page, or invalid binary" url))
           (rename-file temp-file dest t)
           (unless (eq system-type 'windows-nt)
             (set-file-modes dest #o755))
@@ -183,15 +201,18 @@ If CALLBACK is provided, call it with (success . message) when done."
 
 (defun vtermrs--resolve-compile-features ()
   "Return the list of Cargo features safe to compile on the current host.
-On Linux, `backend-ghostty' requires Zig 0.17.x; if unavailable, omit it
-so local source builds succeed out of the box."
+Omits `backend-ghostty' on Windows (unsupported) or on Unix hosts lacking
+Zig 0.14.x/0.15.x so local source builds succeed out of the box."
   (let ((features (copy-sequence vtermrs-compile-features)))
-    (when (and (eq system-type 'gnu/linux)
-               (member "backend-ghostty" features))
-      (let ((zig-ver (and (executable-find "zig")
-                          (string-trim (shell-command-to-string "zig version 2>/dev/null")))))
-        (unless (and zig-ver (string-prefix-p "0.17." zig-ver))
-          (setq features (delete "backend-ghostty" features)))))
+    (when (member "backend-ghostty" features)
+      (if (eq system-type 'windows-nt)
+          (setq features (delete "backend-ghostty" features))
+        (let ((zig-ver (and (executable-find "zig")
+                            (string-trim (shell-command-to-string "zig version 2>/dev/null")))))
+          (unless (and zig-ver
+                       (or (string-prefix-p "0.15." zig-ver)
+                           (string-prefix-p "0.14." zig-ver)))
+            (setq features (delete "backend-ghostty" features))))))
     features))
 
 (defun vtermrs--compile-module ()
@@ -2402,17 +2423,19 @@ Returns a list of plists with session information."
   (when (vtermrs--zellij-running-p)
     (let* ((output (shell-command-to-string "zellij list-sessions 2>/dev/null"))
            (lines (split-string output "\n" t)))
-      (mapcar
-       (lambda (line)
-         (when (string-match "^\\([^ ]+\\)" line)
-           (let ((name (match-string 1 line)))
-             (list :id name
-                   :shell "zellij"
-                   :cwd ""
-                   :title name
-                   :alive t
-                   :attached-clients 0))))
-       (cl-remove-if-not #'identity lines)))))
+      (cl-remove-if-not
+       #'identity
+       (mapcar
+        (lambda (line)
+          (when (string-match "^\\([^ ]+\\)" line)
+            (let ((name (match-string 1 line)))
+              (list :id name
+                    :shell "zellij"
+                    :cwd ""
+                    :title name
+                    :alive t
+                    :attached-clients 0))))
+        lines)))))
 
 (defun vtermrs--zellij-session-name ()
   "Generate unique Zellij session name."
@@ -2832,7 +2855,7 @@ Otherwise, fall back to Direct mode if `vtermrs-tramp-fallback-to-direct' is non
     (if vtermrs-tramp-fallback-to-direct
         (progn
           (message "Remote vtermrs server not running, using Direct mode")
-          (vtermrs))
+          (vtermrs-direct))
       (user-error "Remote vtermrs server not running on %s"
                   (vtermrs--tramp-get-host)))))
 
@@ -3002,6 +3025,7 @@ PROC is the network process, EVENT describes what happened."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when (eq proc vtermrs--server-process)
+          (ignore-errors (set-process-filter proc nil))
           (message "vtermrs: Remote server connection %s" (string-trim event))
           (setq vtermrs--server-process nil)
           (vtermrs--server-clear-input-queues)
@@ -3177,9 +3201,12 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                (message "vtermrs: Session exited (exit %d)" code)
              (message "vtermrs: Session exited"))
            (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
+             (ignore-errors (set-process-filter vtermrs--server-process nil))
              (delete-process vtermrs--server-process))
            (setq vtermrs--server-process nil)
            (vtermrs--server-clear-input-queues)
+           (when (fboundp 'vtermrs--tramp-stop-tunnel)
+             (vtermrs--tramp-stop-tunnel))
            (when (fboundp 'vtermrs-detached-sync-server-sessions)
              (ignore-errors (vtermrs-detached-sync-server-sessions)))
            (run-hook-with-args 'vtermrs-exit-functions
@@ -3732,6 +3759,7 @@ PROC is the network process, EVENT describes what happened."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when (eq proc vtermrs--server-process)
+          (ignore-errors (set-process-filter proc nil))
           (message "vtermrs: Server connection %s" (string-trim event))
           (setq vtermrs--server-process nil)
           (vtermrs--server-clear-input-queues))))))
@@ -3963,7 +3991,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
                        (setq resolved-backend 'server)
                        (vtermrs--session-server-list-sessions))
                       (t
-                       (let ((srv (vtermrs--session-server-list-sessions)))
+                       (let ((srv (let ((inhibit-message t))
+                                    (vtermrs--session-server-list-sessions))))
                          (if srv
                              (progn
                                (setq resolved-backend 'server)
@@ -4100,14 +4129,26 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
     (ignore-errors (set-cursor-color vtermrs--saved-cursor-color))
     (setq vtermrs--saved-cursor-color nil))
   
-  ;; Detach session BEFORE tearing down server socket / SSH tunnel
-  (when (and vtermrs-enable-session-management vtermrs--session-id)
-    (ignore-errors (vtermrs--detach-session vtermrs--session-id)))
+  ;; Cancel any pending server input retry timers/queues before closing connection
+  (vtermrs--server-clear-input-queues)
 
-  ;; Always close any live server socket connection to prevent FD/thread leaks
-  (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
+  ;; Detach session BEFORE tearing down server socket / SSH tunnel:
+  ;; For attached server connections, send Detach directly on the active socket
+  ;; so the server matches the attached client writer (works for local and TRAMP).
+  (cond
+   ((and vtermrs--server-process (process-live-p vtermrs--server-process))
+    (when vtermrs--session-id
+      (ignore-errors
+        (process-send-string
+         vtermrs--server-process
+         (concat (json-encode `((type . "Detach")
+                                (session_id . ,vtermrs--session-id)))
+                 "\n"))))
+    (ignore-errors (set-process-filter vtermrs--server-process nil))
     (delete-process vtermrs--server-process)
     (setq vtermrs--server-process nil))
+   ((and vtermrs-enable-session-management vtermrs--session-id (not vtermrs--server-mode))
+    (ignore-errors (vtermrs--detach-session vtermrs--session-id))))
 
   ;; Close any live TRAMP SSH tunnel process to prevent orphaned ssh processes
   (when (fboundp 'vtermrs--tramp-stop-tunnel)
@@ -5338,11 +5379,15 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
   (dolist (buf (buffer-list))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (when (and (derived-mode-p 'vtermrs-mode)
-                   vtermrs--term
-                   (fboundp 'vtermrs--reset-render-cache))
-          (vtermrs--reset-render-cache vtermrs--term)
-          (vtermrs--schedule-render))))))
+        (when (derived-mode-p 'vtermrs-mode)
+          (cond
+           ((and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
+            (vtermrs--reset-render-cache vtermrs--term)
+            (vtermrs--schedule-render))
+           ((and vtermrs--server-mode vtermrs-server-use-theme-palette)
+            (when (hash-table-p vtermrs--server-row-cache)
+              (clrhash vtermrs--server-row-cache))
+            (vtermrs--server-request-resync))))))))
 
 (when (boundp 'enable-theme-functions)
   (add-hook 'enable-theme-functions #'vtermrs--on-theme-change))

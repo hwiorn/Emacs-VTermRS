@@ -946,6 +946,11 @@ impl OscInterceptor {
                 self.passthrough.push(byte);
                 self.state = ParserState::Ground;
             }
+            0x1B => {
+                // Consecutive ESC: emit previous ESC and remain in Escape state so a
+                // following OSC/CSI/APC/DCS introducer is still intercepted.
+                self.passthrough.push(0x1B);
+            }
             0x20..=0x2F => {
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
@@ -975,7 +980,9 @@ impl OscInterceptor {
     }
 
     fn handle_escape_intermediate(&mut self, byte: u8) {
-        if (0x20..=0x2F).contains(&byte) {
+        if byte == 0x1B {
+            self.state = ParserState::Escape;
+        } else if (0x20..=0x2F).contains(&byte) {
             self.passthrough.push(byte);
         } else {
             self.passthrough.push(byte);
@@ -3100,6 +3107,10 @@ impl OscInterceptor {
             return false;
         }
 
+        if self.event_sender.is_none() {
+            return false;
+        }
+
         let (event_data, source) = if inline {
             if data.len() > self.image_limits.inline_threshold {
                 let mut builder = ChunkedImageBuilder::new(0, self.image_limits.clone());
@@ -3672,51 +3683,61 @@ impl OscInterceptor {
                 if let Some(path_bytes) = decoded_data {
                     if let Ok(path_str) = String::from_utf8(path_bytes) {
                         let path_buf = std::path::PathBuf::from(&path_str);
-                        let file_source = ImageSource::LocalFile(path_buf.clone());
-                        match file_source.read_data_with_limit(self.image_limits.max_image_size) {
-                            Ok(data) => {
-                                if t == KittyTransmission::TempFile {
-                                    // Kitty protocol spec for t=t: unlink temp file after reading.
-                                    // Reject any `..` traversal component, canonicalize the parent dir
-                                    // (preserving symlink safety on the leaf), and verify the canonical
-                                    // parent sits under a canonical temp root + leaf is a regular file.
-                                    let has_parent_dir = path_buf
-                                        .components()
-                                        .any(|c| matches!(c, std::path::Component::ParentDir));
-                                    let parent_in_temp = !has_parent_dir
-                                        && path_buf
-                                            .parent()
-                                            .and_then(|p| std::fs::canonicalize(p).ok())
-                                            .map(|canon_parent| {
-                                                let roots = [
-                                                    std::fs::canonicalize(std::env::temp_dir()).ok(),
-                                                    std::fs::canonicalize("/tmp").ok(),
-                                                    std::fs::canonicalize("/dev/shm").ok(),
-                                                ];
-                                                roots.iter().flatten().any(|r| canon_parent.starts_with(r))
-                                            })
-                                            .unwrap_or(false);
-                                    let is_safe_temp = path_str.contains("tty-graphics-protocol")
-                                        && parent_in_temp
-                                        && std::fs::symlink_metadata(&path_buf)
-                                            .map(|m| m.file_type().is_file())
-                                            .unwrap_or(false);
-                                    if is_safe_temp {
+                        // Validate temp-directory confinement BEFORE reading to prevent
+                        // untrusted terminal output from exfiltrating arbitrary local files.
+                        let has_parent_dir = path_buf
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir));
+                        let parent_in_temp = !has_parent_dir
+                            && path_buf
+                                .parent()
+                                .and_then(|p| std::fs::canonicalize(p).ok())
+                                .map(|canon_parent| {
+                                    let roots = [
+                                        std::fs::canonicalize(std::env::temp_dir()).ok(),
+                                        std::fs::canonicalize("/tmp").ok(),
+                                        std::fs::canonicalize("/dev/shm").ok(),
+                                    ];
+                                    roots.iter().flatten().any(|r| canon_parent.starts_with(r))
+                                })
+                                .unwrap_or(false);
+                        let is_regular_leaf = std::fs::symlink_metadata(&path_buf)
+                            .map(|m| m.file_type().is_file())
+                            .unwrap_or(false);
+                        let is_safe_temp = path_str.contains("tty-graphics-protocol")
+                            && parent_in_temp
+                            && is_regular_leaf;
+                        let allowed_to_read = if t == KittyTransmission::TempFile {
+                            is_safe_temp
+                        } else {
+                            parent_in_temp && is_regular_leaf
+                        };
+                        if !allowed_to_read {
+                            ImageSource::Rejected {
+                                reason: "Refusing to read Kitty graphics file outside safe temp directory"
+                                    .to_string(),
+                            }
+                        } else {
+                            let file_source = ImageSource::LocalFile(path_buf.clone());
+                            match file_source.read_data_with_limit(self.image_limits.max_image_size)
+                            {
+                                Ok(data) => {
+                                    if t == KittyTransmission::TempFile && is_safe_temp {
                                         let _ = std::fs::remove_file(&path_buf);
                                     }
+                                    if data.len() > self.image_limits.inline_threshold {
+                                        let mut builder =
+                                            ChunkedImageBuilder::new(id, self.image_limits.clone());
+                                        let _ = builder.add_chunk(&data);
+                                        builder.finalize()
+                                    } else {
+                                        ImageSource::Inline(data)
+                                    }
                                 }
-                                if data.len() > self.image_limits.inline_threshold {
-                                    let mut builder =
-                                        ChunkedImageBuilder::new(id, self.image_limits.clone());
-                                    let _ = builder.add_chunk(&data);
-                                    builder.finalize()
-                                } else {
-                                    ImageSource::Inline(data)
-                                }
+                                Err(e) => ImageSource::Rejected {
+                                    reason: format!("Failed to read file: {}", e),
+                                },
                             }
-                            Err(e) => ImageSource::Rejected {
-                                reason: format!("Failed to read file: {}", e),
-                            },
                         }
                     } else {
                         ImageSource::Rejected {
@@ -3762,6 +3783,9 @@ impl OscInterceptor {
             sender.send(TermEvent::KittyImage(image));
             true
         } else {
+            if let Some(ImageSource::TempFile(ref path)) = image.source {
+                let _ = std::fs::remove_file(path);
+            }
             false
         }
     }

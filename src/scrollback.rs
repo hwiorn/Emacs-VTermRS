@@ -651,7 +651,7 @@ impl RingScrollback {
         if start >= total || count == 0 {
             return Vec::new();
         }
-        let end = (start + count).min(total);
+        let end = start.saturating_add(count).min(total);
         let mut result = Vec::with_capacity(end - start);
 
         // 1. Read any portion residing in cold_blocks (each touched block decompressed once).

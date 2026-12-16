@@ -8587,5 +8587,52 @@ with foreground color and curly underline style preserved."
       (should (eq (caar exit-calls) (current-buffer)))
       (should (equal (cdar exit-calls) "exited with code 0")))))
 
+;;; 373. v0.1.39 8th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0139-eighth-pass-audit-regressions ()
+  ;; 1. vtermrs--valid-binary-file-p rejects >1KB HTML error page, accepts ELF/Mach-O/PE
+  (let ((html-file (make-temp-file "vtermrs-html-"))
+        (elf-file (make-temp-file "vtermrs-elf-")))
+    (unwind-protect
+        (progn
+          (with-temp-file html-file
+            (insert "<!DOCTYPE html><html><body>404 Not Found"
+                    (make-string 2048 ?x) "</body></html>"))
+          (should-not (vtermrs--valid-binary-file-p html-file))
+          (let ((coding-system-for-write 'no-conversion))
+            (with-temp-file elf-file
+              (set-buffer-multibyte nil)
+              (insert (unibyte-string #x7f ?E ?L ?F) (make-string 2048 0))))
+          (should (vtermrs--valid-binary-file-p elf-file)))
+      (when (file-exists-p html-file) (delete-file html-file))
+      (when (file-exists-p elf-file) (delete-file elf-file))))
+
+  ;; 2. SessionExit stops TRAMP SSH tunnel even after clearing vtermrs--server-process
+  (with-temp-buffer
+    (let ((tunnel-stopped nil))
+      (setq-local vtermrs--server-mode t)
+      (setq-local vtermrs--session-id "s-tramp")
+      (cl-letf (((symbol-function 'vtermrs--tramp-stop-tunnel)
+                 (lambda () (setq tunnel-stopped t))))
+        (vtermrs--server-handle-message
+         '((type . "SessionExit") (session_id . "s-tramp") (exit_code . 0)))
+        (should tunnel-stopped))))
+
+  ;; 3. vtermrs--zellij-list-sessions drops nil elements from non-matching lines
+  (cl-letf (((symbol-function 'vtermrs--zellij-running-p) (lambda () t))
+            ((symbol-function 'shell-command-to-string)
+             (lambda (_cmd) "valid-session [Created]\n   leading-space-line\n")))
+    (let ((sessions (vtermrs--zellij-list-sessions)))
+      (should (= (length sessions) 1))
+      (should (equal (plist-get (car sessions) :id) "valid-session"))))
+
+  ;; 4. vtermrs--resolve-compile-features strips backend-ghostty on Windows and accepts Zig 0.15.2
+  (let ((vtermrs-compile-features '("backend-libvtermrs" "backend-ghostty")))
+    (let ((system-type 'windows-nt))
+      (should-not (member "backend-ghostty" (vtermrs--resolve-compile-features))))
+    (let ((system-type 'gnu/linux))
+      (cl-letf (((symbol-function 'executable-find) (lambda (_cmd) "/usr/bin/zig"))
+                ((symbol-function 'shell-command-to-string) (lambda (_cmd) "0.15.2\n")))
+        (should (member "backend-ghostty" (vtermrs--resolve-compile-features)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

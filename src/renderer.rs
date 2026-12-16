@@ -4598,4 +4598,57 @@ mod empty_cell_tests {
         assert!(img.data[3] > 0, "col 0 (!0~) must draw");
         assert!(img.data[7] > 0, "col 1 (!~) must draw");
     }
+
+    #[test]
+    fn test_v0139_eighth_pass_audit_regressions() {
+        // 1. RingScrollback::get_oldest_range must saturate on start + usize::MAX
+        let mut sb = crate::scrollback::RingScrollback::new(10);
+        sb.push(crate::scrollback::ScrollbackLine::new(80));
+        sb.push(crate::scrollback::ScrollbackLine::new(80));
+        let slice = sb.get_oldest_range(1, usize::MAX);
+        assert_eq!(slice.len(), 1);
+
+        // 2. Kitty t=s SharedMemory rejects untrusted POSIX shm names before shm_open/shm_unlink
+        #[cfg(unix)]
+        {
+            let shm = crate::image_storage::ImageSource::SharedMemory {
+                name: "/pulse-shm-12345".to_string(),
+                offset: 0,
+                size: 64,
+            };
+            let err = shm.read_data_with_limit(1024).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        // 3. Kitty t=f rejects reading arbitrary files outside temp directory
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            // base64("/etc/hosts") = L2V0Yy9ob3N0cw==
+            let _ = osc.process(b"\x1b_Ga=t,t=f,f=100;L2V0Yy9ob3N0cw==\x1b\\");
+            let events = ch.drain();
+            let rejected = events.into_iter().any(|e| {
+                matches!(
+                    e,
+                    crate::event::TermEvent::KittyImage(img)
+                        if matches!(img.source, Some(crate::image_storage::ImageSource::Rejected { .. }))
+                )
+            });
+            assert!(rejected, "Kitty t=f must reject paths outside temp dir");
+        }
+
+        // 4. Consecutive ESC (0x1B 0x1B) must still intercept following OSC sequence
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1b\x1b]0;DoubleEscTitle\x07");
+            let events = ch.drain();
+            let has_title = events.into_iter().any(|e| {
+                matches!(e, crate::event::TermEvent::WindowTitleChanged(ref t) if t == "DoubleEscTitle")
+            });
+            assert!(has_title, "ESC ESC ]0;... must still intercept OSC title");
+        }
+    }
 }

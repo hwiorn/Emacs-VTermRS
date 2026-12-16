@@ -885,9 +885,14 @@ impl Session {
                         .with_context(|| format!("Failed to create log directory {:?}", parent))?;
                 }
             }
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let mut log_opts = std::fs::OpenOptions::new();
+            log_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                log_opts.mode(0o600);
+            }
+            let file = log_opts
                 .open(&path)
                 .with_context(|| format!("Failed to create new log file {:?}", path))?;
             (Some(path), Some(Arc::new(parking_lot::Mutex::new(file))))
@@ -940,12 +945,12 @@ impl Session {
                     let _ = libc::fcntl(raw_master, libc::F_SETFL, flags | libc::O_NONBLOCK);
                 }
             }
-            let dup_read_fd = unsafe { libc::dup(raw_master) };
+            let dup_read_fd = unsafe { libc::fcntl(raw_master, libc::F_DUPFD_CLOEXEC, 0) };
             if dup_read_fd < 0 {
                 return Err(std::io::Error::last_os_error()).context("Failed to dup PTY read fd");
             }
             let pty_read_file = unsafe { std::fs::File::from_raw_fd(dup_read_fd) };
-            let dup_write_fd = unsafe { libc::dup(raw_master) };
+            let dup_write_fd = unsafe { libc::fcntl(raw_master, libc::F_DUPFD_CLOEXEC, 0) };
             if dup_write_fd < 0 {
                 return Err(std::io::Error::last_os_error()).context("Failed to dup PTY write fd");
             }
@@ -954,11 +959,19 @@ impl Session {
             if unsafe { libc::pipe(rpipe.as_mut_ptr()) } != 0 {
                 return Err(std::io::Error::last_os_error()).context("Failed to create reader wake pipe");
             }
+            unsafe {
+                let _ = libc::fcntl(rpipe[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(rpipe[1], libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             let wake_rx = unsafe { std::fs::File::from_raw_fd(rpipe[0]) };
             let wake_tx = unsafe { std::fs::File::from_raw_fd(rpipe[1]) };
             let mut wpipe = [0i32; 2];
             if unsafe { libc::pipe(wpipe.as_mut_ptr()) } != 0 {
                 return Err(std::io::Error::last_os_error()).context("Failed to create writer wake pipe");
+            }
+            unsafe {
+                let _ = libc::fcntl(wpipe[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(wpipe[1], libc::F_SETFD, libc::FD_CLOEXEC);
             }
             let w_wake_rx = unsafe { std::fs::File::from_raw_fd(wpipe[0]) };
             let w_wake_tx = unsafe { std::fs::File::from_raw_fd(wpipe[1]) };
@@ -3895,14 +3908,19 @@ impl Server {
             // Acquire an exclusive non-blocking flock on `<socket_path>.lock` for the
             // entire lifetime of this server so a second server instance can never
             // unlink an active server's live Unix socket (H-01).
-            let lock_file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .with_context(|| {
-                    format!("Failed to open server lock file {}", lock_path.display())
-                })?;
+            let lock_file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&lock_path)
+                    .with_context(|| {
+                        format!("Failed to open server lock file {}", lock_path.display())
+                    })?
+            };
             let flock_rc =
                 unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if flock_rc != 0 {
@@ -3914,8 +3932,14 @@ impl Server {
             if self.socket_path.exists() {
                 std::fs::remove_file(&self.socket_path).context("Failed to remove old socket")?;
             }
-            let listener =
-                IpcListener::bind(&self.socket_path).context("Failed to bind Unix socket")?;
+            // Restrict umask around bind() to eliminate the TOCTOU window where the Unix
+            // socket is world-connectable before set_permissions(0o600) runs.
+            let prev_umask = unsafe { libc::umask(0o077) };
+            let bind_result = IpcListener::bind(&self.socket_path);
+            unsafe {
+                libc::umask(prev_umask);
+            }
+            let listener = bind_result.context("Failed to bind Unix socket")?;
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(
