@@ -1113,7 +1113,13 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
 (define-derived-mode vtermrs-detached-log-mode special-mode "VTermRS-Detached-Log"
   "Major mode for viewing output of a detached `vtermrs' session."
   (setq-local buffer-read-only t)
-  (compilation-minor-mode 1))
+  (compilation-minor-mode 1)
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map compilation-minor-mode-map)
+    (define-key map (kbd "g") #'vtermrs-detached-log-refresh)
+    (setq-local minor-mode-overriding-map-alist
+                (cons (cons 'compilation-minor-mode map)
+                      minor-mode-overriding-map-alist))))
 
 (defun vtermrs-detached--render-log-buffer (session)
   "Populate current buffer with SESSION metadata header and ANSI-rendered log."

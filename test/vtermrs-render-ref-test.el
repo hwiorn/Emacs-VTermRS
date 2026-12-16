@@ -8687,5 +8687,55 @@ with foreground color and curly underline style preserved."
             (should (equal (buffer-name fake-buf) "my-custom-vterm-v0140"))))
       (when (buffer-live-p fake-buf) (kill-buffer fake-buf)))))
 
+;;; 375. v0.1.41 10th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0141-tenth-pass-audit-regressions ()
+  ;; 1. vtermrs-detached-log-mode binds `g' to vtermrs-detached-log-refresh (not recompile)
+  (require 'vtermrs-detached)
+  (with-temp-buffer
+    (vtermrs-detached-log-mode)
+    (should (eq (key-binding (kbd "g")) #'vtermrs-detached-log-refresh)))
+
+  ;; 2. Exiting vtermrs-copy-mode after deferred overflow requests Resync (not Resize)
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--server-deferred-overflow t)
+    (let ((resync-called nil)
+          (resize-called nil))
+      (cl-letf (((symbol-function 'vtermrs--server-request-resync)
+                 (lambda () (setq resync-called t)))
+                ((symbol-function 'vtermrs--server-send-resize)
+                 (lambda (_r _c) (setq resize-called t))))
+        (vtermrs-copy-mode 1)
+        (vtermrs-copy-mode -1)
+        (should resync-called)
+        (should-not resize-called))))
+
+  ;; 3. vterm.el compatibility arities: send-string (paste-p), send-key (5 args), yank (arg)
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--server-bracketed-paste t)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'vtermrs--server-send-input)
+                 (lambda (s) (push s sent))))
+        (vtermrs-send-string "hello\e[201~world" t)
+        (should (equal (car sent) "\e[200~helloworld\e[201~"))
+        (vtermrs-send-key "a" nil nil nil t)
+        (should (equal (car sent) "a"))
+        (let ((kill-ring '("first" "second")))
+          (vtermrs-yank 2)
+          (should (equal (car sent) "\e[200~second\e[201~"))))))
+
+  ;; 4. vtermrs--track-mouse-drag sends Release on non-local quit (C-g)
+  (with-temp-buffer
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'read-event) (lambda (&rest _) (signal 'quit nil)))
+                ((symbol-function 'vtermrs--send-mouse-raw)
+                 (lambda (btn act &rest _) (push (cons btn act) sent))))
+        (condition-case nil
+            (vtermrs--track-mouse-drag (selected-window) 0 1 1 nil nil nil)
+          (quit nil))
+        (should (equal sent '((0 . 1))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

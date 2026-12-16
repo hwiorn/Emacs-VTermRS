@@ -133,7 +133,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 let mut clear_end = if is_osc_1337 {
                     let after_prefix = pos + OSC_1337_CLEAR.len();
                     let tail = &rest[after_prefix..];
-                    if tail.starts_with(b"\x07") {
+                    if tail.starts_with(b"\x07") || tail.starts_with(b"\x9c") {
                         after_prefix + 1
                     } else if tail.starts_with(b"\x1b\\") {
                         after_prefix + 2
@@ -150,6 +150,15 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 let before = &rest[..pos];
                 if !before.is_empty() {
                     self.write_input_chunk(before)?;
+                }
+                // Only clear scrollback when the interceptor is in Ground state;
+                // if `\x1b[3J` or `\x1b]1337;ClearScrollback` appeared inside an
+                // OSC/APC/DCS payload (e.g., window title), feed it as payload bytes
+                // without wiping scrollback.
+                if !self.interceptor.lock().is_in_ground() {
+                    self.write_input_chunk(&rest[pos..clear_end])?;
+                    rest = &rest[clear_end..];
+                    continue;
                 }
                 // Include any immediately following ED 2 (`\x1b[2J`) / CUP home (`\x1b[H`)
                 // in the clear sequence before clearing backend scrollback so terminals

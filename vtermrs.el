@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.40
+;; Version: 0.1.41
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.40"
+(defcustom vtermrs-version "0.1.41"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1357,12 +1357,20 @@ is provided (moving only windows that were following the bottom or when
               ('row-diff (vtermrs--redraw-diff vtermrs--term))
               ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
               (_ (vtermrs--redraw vtermrs--term))))
-      ;; Place deferred inline images after redraw
-      (when deferred-image-events
-        (condition-case err
-            (vtermrs--handle-events deferred-image-events)
-          (error
-           (message "vtermrs: Image event handler error: %s" (error-message-string err)))))
+      ;; Place deferred inline images/hyperlinks only after an actual redraw.
+      ;; While DEC 2026 synchronized output returns 'sync-pending, queue them
+      ;; so overlays/links are anchored to the synchronized post-render buffer.
+      (if (eq render-result 'sync-pending)
+          (when deferred-image-events
+            (setq vtermrs--pending-deferred-events
+                  (nconc vtermrs--pending-deferred-events deferred-image-events)))
+        (let ((to-run (nconc vtermrs--pending-deferred-events deferred-image-events)))
+          (setq vtermrs--pending-deferred-events nil)
+          (when to-run
+            (condition-case err
+                (vtermrs--handle-events to-run)
+              (error
+               (message "vtermrs: Image event handler error: %s" (error-message-string err)))))))
       ;; Sync windows to live cursor point (preserving intentionally scrolled-up
       ;; selected viewports unless keyboard input requested scrolling to bottom).
       (unless (eq render-result 'sync-pending)
@@ -1651,8 +1659,9 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
             (format "\e[%du" cp)
           (format "\e[%d;%du" cp mod))))))
 
-(defun vtermrs-send-key (key &optional shift meta ctrl)
-  "Send KEY to the terminal."
+(defun vtermrs-send-key (key &optional shift meta ctrl _accept-proc-output)
+  "Send KEY to the terminal.
+Optional _ACCEPT-PROC-OUTPUT is accepted for `vterm.el' compatibility."
   (interactive "sKey: ")
   (when vtermrs-scroll-to-bottom-on-input
     (vtermrs--scroll-to-bottom))
@@ -1674,15 +1683,30 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
           (accept-process-output vtermrs--process 0 nil t))
         (vtermrs--schedule-render)))))
 
-(defun vtermrs-send-string (string)
-  "Send STRING to the terminal."
+(defun vtermrs-send-string (string &optional paste-p)
+  "Send STRING to the terminal.
+When PASTE-P is non-nil (for `vterm.el' compatibility), wrap STRING in
+bracketed paste markers and neutralize embedded paste-end escapes."
   (when (stringp string)
     (when vtermrs-scroll-to-bottom-on-input
       (vtermrs--scroll-to-bottom))
-    (if (bound-and-true-p vtermrs--server-mode)
-        (vtermrs--server-send-input string)
-      (when (vtermrs--process-live-p)
-        (process-send-string vtermrs--process string)))))
+    (if paste-p
+        (let ((safe-text (replace-regexp-in-string "\e\\[20[01]~" "" string)))
+          (cond
+           ((bound-and-true-p vtermrs--server-mode)
+            (if (bound-and-true-p vtermrs--server-bracketed-paste)
+                (vtermrs--server-send-input (concat "\e[200~" safe-text "\e[201~"))
+              (vtermrs--server-send-input safe-text)))
+           (vtermrs--term
+            (vtermrs-send-key "<start_paste>")
+            (let ((output (vtermrs--send-string vtermrs--term safe-text)))
+              (when (and output (stringp output) (vtermrs--process-live-p))
+                (process-send-string vtermrs--process output)))
+            (vtermrs-send-key "<end_paste>"))))
+      (if (bound-and-true-p vtermrs--server-mode)
+          (vtermrs--server-send-input string)
+        (when (vtermrs--process-live-p)
+          (process-send-string vtermrs--process string))))))
 
 (defun vtermrs-send-return ()
   "Send return key."
@@ -1910,12 +1934,14 @@ With prefix ARG, also clear the scrollback buffer."
     (vtermrs-clear-scrollback))
   (vtermrs-send-key "l" nil nil t))
 
-(defun vtermrs-yank ()
+(defun vtermrs-yank (&optional arg)
   "Yank text into the terminal (supports both Direct and Server modes).
+With prefix ARG, select the ARG-th kill ring entry (matching `vterm-yank').
 Neutralizes embedded bracketed-paste escape sequences (`ESC[200~'/`ESC[201~')
 before sending to prevent paste-escape injection."
-  (interactive)
-  (let ((text (condition-case nil (current-kill 0 t) (error nil))))
+  (interactive "P")
+  (let* ((idx (if arg (1- (prefix-numeric-value arg)) 0))
+         (text (condition-case nil (current-kill idx t) (error nil))))
     (when (stringp text)
       (let ((safe-text (replace-regexp-in-string "\e\\[20[01]~" "" text)))
         (cond
@@ -1972,14 +1998,7 @@ before sending to prevent paste-escape injection."
         (setq vtermrs--server-deferred-frames nil
               vtermrs--server-deferred-overflow nil)
         (if overflow
-            (let* ((win (or (get-buffer-window (current-buffer) t) (selected-window)))
-                   (rows (or (car-safe vtermrs--last-size)
-                             (and (window-live-p win) (max (window-body-height win) 1))
-                             24))
-                   (cols (or (cdr-safe vtermrs--last-size)
-                             (and (window-live-p win) (max (window-body-width win) 2))
-                             80)))
-              (vtermrs--server-send-resize rows cols))
+            (vtermrs--server-request-resync)
           (dolist (frame pending)
             (vtermrs--server-render-frame frame nil)))))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
@@ -3176,7 +3195,9 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
        (let ((actual-id (cdr (assoc 'session_id msg))))
          (when (and (stringp actual-id) (not (string-empty-p actual-id)))
            (setq vtermrs--session-id actual-id))
-         (message "vtermrs: Attached to session %s" actual-id)))
+         (message "vtermrs: Attached to session %s" actual-id)
+         (when-let* ((win (get-buffer-window (current-buffer) t)))
+           (vtermrs--resize-to-window win))))
       ("Output"
        (let ((data (cdr (assoc 'data msg))))
          (when (and vtermrs--term data)
@@ -4125,8 +4146,12 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
 ;;; Terminal Creation
 ;;; ============================================================
 
+(defvar-local vtermrs--pending-deferred-events nil
+  "Inline image/hyperlink events queued while DEC 2026 sync output is pending.")
+
 (defun vtermrs--cleanup ()
   "Clean up vtermrs resources."
+  (setq vtermrs--pending-deferred-events nil)
   (vtermrs--cancel-render-timer)
   (vtermrs--teardown-virtual-scrollback)
   (vtermrs--cleanup-temp-images)
@@ -6045,68 +6070,71 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
         (last-px start-px)
         (last-py start-py)
         (done nil))
-    (track-mouse
-      (while (not done)
-        (let ((ev (read-event)))
-          (cond
-           ((eq (car-safe ev) 'mouse-movement)
-            (let* ((pos (event-start ev))
-                   (ev-win (posn-window pos))
-                   (area (posn-area pos))
-                   (col-row (posn-col-row pos))
-                   (col (and (consp col-row) (car col-row)))
-                   (row (and (consp col-row) (cdr col-row)))
-                   (xy (posn-x-y pos))
-                   (px (and (consp xy) (integerp (car xy)) (car xy)))
-                   (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
-              (when (and (eq ev-win win) (null area)
-                         (integerp col) (integerp row))
-                (let* ((pixel-mode (vtermrs--pixel-mouse-enabled-p))
+    (unwind-protect
+        (track-mouse
+          (while (not done)
+            (let ((ev (read-event)))
+              (cond
+               ((eq (car-safe ev) 'mouse-movement)
+                (let* ((pos (event-start ev))
+                       (ev-win (posn-window pos))
+                       (area (posn-area pos))
+                       (col-row (posn-col-row pos))
+                       (col (and (consp col-row) (car col-row)))
+                       (row (and (consp col-row) (cdr col-row)))
+                       (xy (posn-x-y pos))
+                       (px (and (consp xy) (integerp (car xy)) (car xy)))
+                       (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
+                  (when (and (eq ev-win win) (null area)
+                             (integerp col) (integerp row))
+                    (let* ((pixel-mode (vtermrs--pixel-mouse-enabled-p))
+                           (moved (if (and pixel-mode px py)
+                                      (or (not (eql px last-px)) (not (eql py last-py)))
+                                    (or (/= row last-row) (/= col last-col)))))
+                      (when moved
+                        (setq last-row row last-col col last-px px last-py py)
+                        (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))))))
+               ((mouse-event-p ev)
+                (let* ((ev-btn (event-basic-type ev))
+                       (ev-btn-num (vtermrs--mouse-button-num ev-btn))
+                       (mods (event-modifiers ev))
+                       (pos (if (and (memq 'drag mods) (consp (event-end ev)))
+                                (event-end ev)
+                              (event-start ev)))
+                       (in-win (and (consp pos)
+                                    (eq (posn-window pos) win)
+                                    (null (posn-area pos))))
+                       (col-row (and in-win (posn-col-row pos)))
+                       (col (if (and (consp col-row) (integerp (car col-row)))
+                                (car col-row) last-col))
+                       (row (if (and (consp col-row) (integerp (cdr col-row)))
+                                (cdr col-row) last-row))
+                       (xy (and in-win (posn-x-y pos)))
+                       (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
+                       (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
+                       (pixel-mode (vtermrs--pixel-mouse-enabled-p))
                        (moved (if (and pixel-mode px py)
                                   (or (not (eql px last-px)) (not (eql py last-py)))
                                 (or (/= row last-row) (/= col last-col)))))
-                  (when moved
-                    (setq last-row row last-col col last-px px last-py py)
-                    (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))))))
-           ((mouse-event-p ev)
-            (let* ((ev-btn (event-basic-type ev))
-                   (ev-btn-num (vtermrs--mouse-button-num ev-btn))
-                   (mods (event-modifiers ev))
-                   (pos (if (and (memq 'drag mods) (consp (event-end ev)))
-                            (event-end ev)
-                          (event-start ev)))
-                   (in-win (and (consp pos)
-                                (eq (posn-window pos) win)
-                                (null (posn-area pos))))
-                   (col-row (and in-win (posn-col-row pos)))
-                   (col (if (and (consp col-row) (integerp (car col-row)))
-                            (car col-row) last-col))
-                   (row (if (and (consp col-row) (integerp (cdr col-row)))
-                            (cdr col-row) last-row))
-                   (xy (and in-win (posn-x-y pos)))
-                   (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
-                   (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
-                   (pixel-mode (vtermrs--pixel-mouse-enabled-p))
-                   (moved (if (and pixel-mode px py)
-                              (or (not (eql px last-px)) (not (eql py last-py)))
-                            (or (/= row last-row) (/= col last-col)))))
-              (cond
-               ;; Wheel scroll during drag: forward wheel without aborting drag
-               ((vtermrs--mouse-wheel-p ev-btn)
-                (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl px py))
-               ;; Matching button release/click/drag ends the drag
-               ((and (eq ev-btn-num button-num) (not (memq 'down mods)))
-                (when moved
-                  (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))
-                (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)
-                (setq done t))
-               ;; Other button down/up during drag: ignore without killing active drag
-               (t nil))))
-           (t
-            ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
-            (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)
-            (push ev unread-command-events)
-            (setq done t))))))))
+                  (cond
+                   ;; Wheel scroll during drag: forward wheel without aborting drag
+                   ((vtermrs--mouse-wheel-p ev-btn)
+                    (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl px py))
+                   ;; Matching button release/click/drag ends the drag
+                   ((and (eq ev-btn-num button-num) (not (memq 'down mods)))
+                    (when moved
+                      (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))
+                    (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)
+                    (setq done t))
+                   ;; Other button down/up during drag: ignore without killing active drag
+                   (t nil))))
+               (t
+                ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
+                (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)
+                (push ev unread-command-events)
+                (setq done t))))))
+      (unless done
+        (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)))))
 
 (defun vtermrs-mouse-down (event)
   "Handle mouse down/click EVENT.

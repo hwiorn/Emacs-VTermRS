@@ -4732,4 +4732,78 @@ mod empty_cell_tests {
             assert!(has_sixel, "DCS param 0x9C must clear dcs_payload before next Sixel");
         }
     }
+
+    #[test]
+    fn test_v0141_tenth_pass_audit_regressions() {
+        // 1. handle_osc_start on 0x1B enters Escape so the next OSC is intercepted
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1b]\x1b]0;AfterOscStartEsc\x07");
+            let has_title = ch.drain().into_iter().any(|e| {
+                matches!(e, crate::event::TermEvent::WindowTitleChanged(ref t) if t == "AfterOscStartEsc")
+            });
+            assert!(has_title, "ESC ] ESC ]0;... must still intercept OSC title");
+        }
+
+        // 2. handle_apc_start on CAN (0x18) aborts APC and passes following text through
+        {
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            let out = osc.process(b"\x1b_\x18hello");
+            assert_eq!(out, b"hello");
+            assert!(osc.is_in_ground());
+        }
+
+        // 3. handle_osc_escape on BEL (0x07) terminates OSC cleanly
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let out = osc.process(b"\x1b]0;EscBel\x1b\x07AFTER");
+            assert_eq!(out, b"AFTER");
+            assert!(osc.is_in_ground());
+        }
+
+        // 4. Kitty I=<image_number> upload must NOT hijack in-flight i=7,m=1 chunked transfer
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            // Start chunked i=7 (m=1)
+            let _ = osc.process(b"\x1b_Ga=t,i=7,f=100,m=1;QUFB\x1b\\");
+            // Interleave I=42 (m=0)
+            let _ = osc.process(b"\x1b_Ga=T,I=42,f=100;QkJC\x1b\\");
+            let events = ch.drain();
+            let hijacked_7 = events.iter().any(|e| {
+                matches!(e, crate::event::TermEvent::KittyImage(img) if img.image_id == Some(7))
+            });
+            assert!(!hijacked_7, "I=42 must not prematurely finalize/hijack i=7");
+        }
+
+        // 5. Term::write_input must NOT clear scrollback when \x1b[3J is inside an OSC title
+        #[cfg(feature = "backend-wezterm")]
+        {
+            let backend = crate::backend::wezterm::WeztermBackend::new(3, 20).unwrap();
+            let term = crate::term::Term::with_scrollback(backend, 3, 20, 100).expect("create Term");
+            for i in 0..8 {
+                term.write_input(format!("line {}\r\n", i).as_bytes()).unwrap();
+            }
+            let _ = term.event_channel.drain();
+            term.write_input(b"\x1b]0;title \x1b[3J end\x07").unwrap();
+            let cleared_in_osc = term
+                .event_channel
+                .drain()
+                .into_iter()
+                .any(|e| matches!(e, crate::event::TermEvent::ScrollbackClear));
+            assert!(!cleared_in_osc, "\\x1b[3J inside OSC 0 title must not emit ScrollbackClear");
+            term.write_input(b"\x1b[3J").unwrap();
+            let cleared_in_ground = term
+                .event_channel
+                .drain()
+                .into_iter()
+                .any(|e| matches!(e, crate::event::TermEvent::ScrollbackClear));
+            assert!(cleared_in_ground, "Ground \\x1b[3J must emit ScrollbackClear");
+        }
+    }
 }

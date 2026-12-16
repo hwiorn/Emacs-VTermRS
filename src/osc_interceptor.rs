@@ -739,6 +739,12 @@ pub struct OscInterceptor {
     /// Active OSC 7501 Program Status reports in oldest-to-newest update order
     /// (matches Emacs `vtermrs--program-status-map` eviction & reattach order).
     program_statuses: Vec<(Option<String>, ProgramStatus)>,
+    /// True while discarding continuation chunks of a Kitty transfer rejected by the
+    /// MAX_INFLIGHT_KITTY_CHUNKS cap so `m=1`/`m=0` continuations without `i=` are dropped.
+    kitty_chunk_discarding: bool,
+    /// Remaining UTF-8 continuation bytes while discarding an overflowed OSC/APC/DCS payload
+    /// so UTF-8 bytes containing 0x9C (e.g. Korean '한' = ED 95 9C) never trigger C1 ST.
+    overflow_utf8_cont: u8,
 }
 
 impl Default for OscInterceptor {
@@ -782,6 +788,28 @@ impl OscInterceptor {
             application_cursor_keys: false,
             clear_scrollback_seen: false,
             program_statuses: Vec::new(),
+            kitty_chunk_discarding: false,
+            overflow_utf8_cont: 0,
+        }
+    }
+
+    /// Returns true when the stateful escape-sequence parser is in `ParserState::Ground`.
+    pub fn is_in_ground(&self) -> bool {
+        self.state == ParserState::Ground
+    }
+
+    #[inline]
+    fn update_overflow_utf8(&mut self, byte: u8) {
+        if self.overflow_utf8_cont > 0 && (0x80..=0xBF).contains(&byte) {
+            self.overflow_utf8_cont -= 1;
+        } else if (0xC2..=0xDF).contains(&byte) {
+            self.overflow_utf8_cont = 1;
+        } else if (0xE0..=0xEF).contains(&byte) {
+            self.overflow_utf8_cont = 2;
+        } else if (0xF0..=0xF4).contains(&byte) {
+            self.overflow_utf8_cont = 3;
+        } else {
+            self.overflow_utf8_cont = 0;
         }
     }
 
@@ -1537,15 +1565,23 @@ impl OscInterceptor {
         if byte.is_ascii_digit() {
             self.osc_param = (byte - b'0') as u32;
             self.osc_overflowed = false;
+            self.overflow_utf8_cont = 0;
             self.state = ParserState::OscParam;
         } else if byte == b';' {
+            self.osc_overflowed = false;
+            self.overflow_utf8_cont = 0;
             self.state = ParserState::OscPayload;
-        } else if byte == 0x07 || byte == 0x9C {
-            self.pass_through_osc_raw();
-            self.passthrough.push(byte);
+        } else if byte == 0x18 || byte == 0x1A {
+            self.osc_param = 0;
+            self.osc_payload.clear();
             self.state = ParserState::Ground;
+        } else if byte == 0x1B {
+            self.passthrough.push(0x1B);
+            self.passthrough.push(b']');
+            self.state = ParserState::Escape;
         } else {
-            self.pass_through_osc_raw();
+            self.passthrough.push(0x1B);
+            self.passthrough.push(b']');
             self.passthrough.push(byte);
             self.state = ParserState::Ground;
         }
@@ -1636,20 +1672,26 @@ impl OscInterceptor {
             0x1B => {
                 self.state = ParserState::OscEscape;
             }
-            0x9C if !Self::is_utf8_continuation_in(&self.osc_payload) => {
+            0x9C if (!self.osc_overflowed && !Self::is_utf8_continuation_in(&self.osc_payload))
+                || (self.osc_overflowed && self.overflow_utf8_cont == 0) =>
+            {
                 if !self.osc_overflowed {
                     self.handle_osc_complete();
                 }
                 self.osc_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
                 self.state = ParserState::Ground;
             }
             _ => {
                 if self.osc_overflowed {
-                    // Stay in OscPayload discarding until BEL/ST/CAN/SUB so trailing
-                    // Base64 never leaks onto the terminal screen (H10).
+                    // Stay in OscPayload discarding until BEL/ST/CAN/SUB while tracking
+                    // UTF-8 continuation bytes so 0x9C inside Korean/UTF-8 never terminates.
+                    self.update_overflow_utf8(byte);
                 } else if self.osc_payload.len() >= MAX_OSC_PAYLOAD_LEN {
                     self.osc_overflowed = true;
+                    self.overflow_utf8_cont = 0;
+                    self.update_overflow_utf8(byte);
                     Self::clear_and_shrink_payload(&mut self.osc_payload);
                 } else {
                     self.osc_payload.push(byte);
@@ -1659,11 +1701,17 @@ impl OscInterceptor {
     }
 
     fn handle_osc_escape(&mut self, byte: u8) {
-        if byte == b'\\' {
+        if byte == b'\\' || byte == 0x07 || byte == 0x9C {
             if !self.osc_overflowed {
                 self.handle_osc_complete();
             }
             self.osc_overflowed = false;
+            self.overflow_utf8_cont = 0;
+            Self::clear_and_shrink_payload(&mut self.osc_payload);
+            self.state = ParserState::Ground;
+        } else if byte == 0x18 || byte == 0x1A {
+            self.osc_overflowed = false;
+            self.overflow_utf8_cont = 0;
             Self::clear_and_shrink_payload(&mut self.osc_payload);
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
@@ -1671,14 +1719,18 @@ impl OscInterceptor {
                 // Stay in OscEscape waiting for '\\'
             } else if self.osc_payload.len() + 1 > MAX_OSC_PAYLOAD_LEN {
                 self.osc_overflowed = true;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.osc_payload);
             } else {
                 self.osc_payload.push(0x1B);
             }
         } else if self.osc_overflowed {
+            self.update_overflow_utf8(byte);
             self.state = ParserState::OscPayload;
         } else if self.osc_payload.len() + 2 > MAX_OSC_PAYLOAD_LEN {
             self.osc_overflowed = true;
+            self.overflow_utf8_cont = 0;
+            self.update_overflow_utf8(byte);
             Self::clear_and_shrink_payload(&mut self.osc_payload);
             self.state = ParserState::OscPayload;
         } else {
@@ -3356,10 +3408,17 @@ impl OscInterceptor {
     fn handle_apc_start(&mut self, byte: u8) {
         if byte == 0x1B {
             self.state = ParserState::ApcEscape;
+        } else if byte == 0x18 || byte == 0x1A {
+            self.apc_overflowed = false;
+            self.overflow_utf8_cont = 0;
+            Self::clear_and_shrink_payload(&mut self.apc_payload);
+            self.state = ParserState::Ground;
         } else if byte == 0x9C || byte == 0x07 {
             self.handle_apc_complete();
             self.state = ParserState::Ground;
         } else {
+            self.apc_overflowed = false;
+            self.overflow_utf8_cont = 0;
             self.apc_payload.push(byte);
             self.state = ParserState::ApcPayload;
         }
@@ -3371,6 +3430,7 @@ impl OscInterceptor {
             0x18 | 0x1A => {
                 // ECMA-48 CAN/SUB immediately aborts an in-progress APC sequence
                 self.apc_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.state = ParserState::Ground;
             }
@@ -3379,24 +3439,31 @@ impl OscInterceptor {
                     self.handle_apc_complete();
                 }
                 self.apc_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.state = ParserState::Ground;
             }
-            0x9C if !Self::is_utf8_continuation_in(&self.apc_payload) => {
+            0x9C if (!self.apc_overflowed && !Self::is_utf8_continuation_in(&self.apc_payload))
+                || (self.apc_overflowed && self.overflow_utf8_cont == 0) =>
+            {
                 if !self.apc_overflowed {
                     self.handle_apc_complete();
                 }
                 self.apc_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.state = ParserState::Ground;
             }
             _ => {
                 if self.apc_overflowed {
+                    self.update_overflow_utf8(byte);
                     return;
                 }
                 if self.apc_payload.len() >= MAX_APC_PAYLOAD_LEN {
                     Self::clear_and_shrink_payload(&mut self.apc_payload);
                     self.apc_overflowed = true;
+                    self.overflow_utf8_cont = 0;
+                    self.update_overflow_utf8(byte);
                 } else {
                     self.apc_payload.push(byte);
                 }
@@ -3405,11 +3472,17 @@ impl OscInterceptor {
     }
 
     fn handle_apc_escape(&mut self, byte: u8) {
-        if byte == b'\\' {
+        if byte == b'\\' || byte == 0x07 || byte == 0x9C {
             if !self.apc_overflowed {
                 self.handle_apc_complete();
             }
             self.apc_overflowed = false;
+            self.overflow_utf8_cont = 0;
+            Self::clear_and_shrink_payload(&mut self.apc_payload);
+            self.state = ParserState::Ground;
+        } else if byte == 0x18 || byte == 0x1A {
+            self.apc_overflowed = false;
+            self.overflow_utf8_cont = 0;
             Self::clear_and_shrink_payload(&mut self.apc_payload);
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
@@ -3419,14 +3492,18 @@ impl OscInterceptor {
             if self.apc_payload.len() + 1 > MAX_APC_PAYLOAD_LEN {
                 Self::clear_and_shrink_payload(&mut self.apc_payload);
                 self.apc_overflowed = true;
+                self.overflow_utf8_cont = 0;
             } else {
                 self.apc_payload.push(0x1B);
             }
         } else if self.apc_overflowed {
+            self.update_overflow_utf8(byte);
             self.state = ParserState::ApcPayload;
         } else if self.apc_payload.len() + 2 > MAX_APC_PAYLOAD_LEN {
             Self::clear_and_shrink_payload(&mut self.apc_payload);
             self.apc_overflowed = true;
+            self.overflow_utf8_cont = 0;
+            self.update_overflow_utf8(byte);
             self.state = ParserState::ApcPayload;
         } else {
             self.apc_payload.push(0x1B);
@@ -3622,11 +3699,25 @@ impl OscInterceptor {
                 | KittyImageAction::TransmitAnimation
         );
 
+        // If a previous chunked transfer was rejected by MAX_INFLIGHT_KITTY_CHUNKS,
+        // drop its anonymous continuation chunks until m=0 so they cannot corrupt
+        // an unrelated in-flight transfer.
+        if self.kitty_chunk_discarding
+            && is_transmit_action
+            && image.image_id.is_none()
+            && image.image_number.is_none()
+        {
+            if !image.more_data {
+                self.kitty_chunk_discarding = false;
+            }
+            return true;
+        }
+
         // Per Kitty Graphics Protocol, continuation chunks (m=1/m=0) omit `i=<id>`.
-        // Only transmit actions inherit `active_kitty_chunk_id` so interleaved
-        // Delete/Query/Display commands (`a=d`, `a=q`, `a=p`) never hijack an
-        // in-flight chunked upload.
-        let id = if is_transmit_action {
+        // Only transmit actions without `I=<image_number>` inherit `active_kitty_chunk_id`
+        // so interleaved Delete/Query/Display commands or `I=` uploads never hijack an
+        // in-flight chunked transfer.
+        let id = if is_transmit_action && image.image_number.is_none() {
             image.image_id.or(self.active_kitty_chunk_id).unwrap_or(0)
         } else {
             image.image_id.unwrap_or(0)
@@ -3639,8 +3730,11 @@ impl OscInterceptor {
             if !self.kitty_image_chunks.contains_key(&id)
                 && self.kitty_image_chunks.len() >= MAX_INFLIGHT_KITTY_CHUNKS
             {
+                self.active_kitty_chunk_id = None;
+                self.kitty_chunk_discarding = true;
                 return true;
             }
+            self.kitty_chunk_discarding = false;
             self.active_kitty_chunk_id = Some(id);
             // Preserve first-chunk metadata (action, format, width, height, placement)
             // because Kitty continuation chunks (m=1/m=0) omit header keys.
@@ -3681,6 +3775,12 @@ impl OscInterceptor {
             // Non-transmit actions (Query/Display/Delete/Animate/Compose) must never
             // read/unlink external files or POSIX shared memory segments.
             ImageSource::Inline(Vec::new())
+        } else if base64_error && !matches!(image.transmission, KittyTransmission::Direct) {
+            // Reject invalid base64 on non-Direct (t=s/t=f/t=t) final chunks so a
+            // truncated path/shm prefix is never opened.
+            ImageSource::Rejected {
+                reason: "Invalid base64 in Kitty graphics payload".to_string(),
+            }
         } else {
             // For chunked non-Direct transfers (t=s/t=f/t=t), reassemble the path/shm name
             // from pending_builder + final chunk instead of discarding earlier chunks.
@@ -3907,20 +4007,26 @@ impl OscInterceptor {
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 self.state = ParserState::Ground;
             }
-            0x9C if !Self::is_utf8_continuation_in(&self.dcs_payload) => {
+            0x9C if (!self.dcs_overflowed && !Self::is_utf8_continuation_in(&self.dcs_payload))
+                || (self.dcs_overflowed && self.overflow_utf8_cont == 0) =>
+            {
                 if !self.dcs_overflowed {
                     self.handle_dcs_complete();
                 }
                 self.dcs_overflowed = false;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 self.state = ParserState::Ground;
             }
             _ => {
                 if self.dcs_overflowed {
-                    // Stay in DcsPayload discarding until ST/CAN/SUB so oversized
-                    // Sixel/DCS data never leaks onto the terminal screen.
+                    // Stay in DcsPayload discarding until ST/CAN/SUB while tracking
+                    // UTF-8 continuation bytes so 0x9C inside Korean/UTF-8 never terminates.
+                    self.update_overflow_utf8(byte);
                 } else if self.dcs_payload.len() >= MAX_DCS_PAYLOAD_LEN {
                     self.dcs_overflowed = true;
+                    self.overflow_utf8_cont = 0;
+                    self.update_overflow_utf8(byte);
                     Self::clear_and_shrink_payload(&mut self.dcs_payload);
                 } else {
                     self.dcs_payload.push(byte);
@@ -3930,11 +4036,17 @@ impl OscInterceptor {
     }
 
     fn handle_dcs_escape(&mut self, byte: u8) {
-        if byte == b'\\' {
+        if byte == b'\\' || byte == 0x9C {
             if !self.dcs_overflowed {
                 self.handle_dcs_complete();
             }
             self.dcs_overflowed = false;
+            self.overflow_utf8_cont = 0;
+            Self::clear_and_shrink_payload(&mut self.dcs_payload);
+            self.state = ParserState::Ground;
+        } else if byte == 0x18 || byte == 0x1A {
+            self.dcs_overflowed = false;
+            self.overflow_utf8_cont = 0;
             Self::clear_and_shrink_payload(&mut self.dcs_payload);
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
@@ -3942,14 +4054,18 @@ impl OscInterceptor {
                 // Stay in DcsEscape waiting for '\\'
             } else if self.dcs_payload.len() + 1 > MAX_DCS_PAYLOAD_LEN {
                 self.dcs_overflowed = true;
+                self.overflow_utf8_cont = 0;
                 Self::clear_and_shrink_payload(&mut self.dcs_payload);
             } else {
                 self.dcs_payload.push(0x1B);
             }
         } else if self.dcs_overflowed {
+            self.update_overflow_utf8(byte);
             self.state = ParserState::DcsPayload;
         } else if self.dcs_payload.len() + 2 > MAX_DCS_PAYLOAD_LEN {
             self.dcs_overflowed = true;
+            self.overflow_utf8_cont = 0;
+            self.update_overflow_utf8(byte);
             Self::clear_and_shrink_payload(&mut self.dcs_payload);
             self.state = ParserState::DcsPayload;
         } else {
