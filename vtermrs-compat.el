@@ -1,7 +1,7 @@
 ;;; vtermrs-compat.el --- vterm.el compatibility layer -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.1.52
+;; Version: 0.1.53
 ;; Package-Requires: ((emacs "27.1") (vtermrs "0.1.0"))
 ;; Keywords: terminals
 ;; URL: https://github.com/user/emacs-vtermrs
@@ -122,12 +122,13 @@ If ARG is a string, use it as the buffer name."
            (count (max 0 (if (integerp raw-count) raw-count 1))))
       (save-excursion
         (goto-char (point-min))
-        (forward-line (1- line))
-        (let* ((inhibit-read-only t)
-               (start (line-beginning-position))
-               (rem (forward-line count))
-               (end (if (> rem 0) (point-max) (line-beginning-position))))
-          (delete-region start end))))))
+        (when (and (zerop (forward-line (1- line)))
+                   (not (eobp)))
+          (let* ((inhibit-read-only t)
+                 (start (line-beginning-position))
+                 (rem (forward-line count))
+                 (end (if (> rem 0) (point-max) (line-beginning-position))))
+            (delete-region start end)))))))
 
 (unless (fboundp 'vterm--insert)
   (defun vterm--insert (&rest args)

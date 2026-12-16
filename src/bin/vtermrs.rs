@@ -1406,6 +1406,38 @@ impl Session {
         Ok(())
     }
 
+    fn push_raw_replay(&self, data: &[u8]) {
+        const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
+        if data.is_empty() {
+            return;
+        }
+        let mut replay = self.raw_replay_buf.lock();
+        let truncated = data.len() > MAX_RAW_REPLAY_BYTES;
+        let slice = if truncated {
+            &data[data.len() - MAX_RAW_REPLAY_BYTES..]
+        } else {
+            data
+        };
+        let overflow = replay
+            .len()
+            .saturating_add(slice.len())
+            .saturating_sub(MAX_RAW_REPLAY_BYTES);
+        if overflow > 0 {
+            let to_drop = overflow.min(replay.len());
+            replay.drain(..to_drop);
+        }
+        replay.extend(slice.iter().copied());
+        if truncated || overflow > 0 {
+            // Advance past up to 3 leading UTF-8 continuation bytes so replayed
+            // output never starts mid-codepoint even after a >64KiB single burst.
+            let mut cont = 0;
+            while cont < 3 && replay.front().is_some_and(|&b| (b & 0xC0) == 0x80) {
+                replay.pop_front();
+                cont += 1;
+            }
+        }
+    }
+
     fn set_default_colors(
         &self,
         fg: Option<(u8, u8, u8)>,
@@ -2178,7 +2210,7 @@ impl Session {
                 }
                 TermEvent::ClipboardSet { selection, data } => {
                     Some(SerializableTermEvent::ClipboardSet {
-                        selection: Some(format!("{:?}", selection).to_lowercase()),
+                        selection: Some(clipboard_selection_code(selection)),
                         data: data.clone(),
                     })
                 }
@@ -2244,7 +2276,7 @@ impl Session {
                 }
                 TermEvent::ClipboardSet { selection, data } => {
                     Some(BinaryTermEvent::ClipboardSet {
-                        selection: format!("{:?}", selection).to_lowercase(),
+                        selection: clipboard_selection_code(selection),
                         data: data.clone(),
                     })
                 }
@@ -2924,33 +2956,7 @@ impl Server {
                                 // Update raw replay buffer inside publish_lock using filtered_raw
                                 // (server-answered terminal queries stripped so host terminals
                                 // never double-reply).
-                                {
-                                    const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
-                                    let mut replay = session.raw_replay_buf.lock();
-                                    let slice = if filtered_raw.len() > MAX_RAW_REPLAY_BYTES {
-                                        &filtered_raw[filtered_raw.len() - MAX_RAW_REPLAY_BYTES..]
-                                    } else {
-                                        &filtered_raw
-                                    };
-                                    let overflow = replay
-                                        .len()
-                                        .saturating_add(slice.len())
-                                        .saturating_sub(MAX_RAW_REPLAY_BYTES);
-                                    if overflow > 0 {
-                                        let to_drop = overflow.min(replay.len());
-                                        replay.drain(..to_drop);
-                                        // Advance past up to 3 leading UTF-8 continuation bytes
-                                        // so replayed output never starts mid-codepoint.
-                                        let mut cont = 0;
-                                        while cont < 3
-                                            && replay.front().is_some_and(|&b| (b & 0xC0) == 0x80)
-                                        {
-                                            replay.pop_front();
-                                            cont += 1;
-                                        }
-                                    }
-                                    replay.extend(slice.iter().copied());
-                                }
+                                session.push_raw_replay(&filtered_raw);
 
                                 let raw = ServerMessage::Output { data: filtered_raw };
 
@@ -3156,24 +3162,7 @@ impl Server {
                                     } else {
                                         None
                                     };
-                                    if !filtered_raw.is_empty() {
-                                        const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
-                                        let mut replay = session.raw_replay_buf.lock();
-                                        let slice = if filtered_raw.len() > MAX_RAW_REPLAY_BYTES {
-                                            &filtered_raw[filtered_raw.len() - MAX_RAW_REPLAY_BYTES..]
-                                        } else {
-                                            &filtered_raw
-                                        };
-                                        let overflow = replay
-                                            .len()
-                                            .saturating_add(slice.len())
-                                            .saturating_sub(MAX_RAW_REPLAY_BYTES);
-                                        if overflow > 0 {
-                                            let to_drop = overflow.min(replay.len());
-                                            replay.drain(..to_drop);
-                                        }
-                                        replay.extend(slice.iter().copied());
-                                    }
+                                    session.push_raw_replay(&filtered_raw);
                                     let sync_active = session.interceptor.lock().is_sync_output_active();
                                     let (frame_msg, binary_frame) = if sync_active {
                                         (None, None)
@@ -4388,13 +4377,7 @@ impl Server {
                         session.scrollback.lock().clear();
                         // Preserve current visible screen replay & row hashes; append CSI 3 J
                         // to raw replay buffer so raw reattach clears scrollback without wiping screen.
-                        let mut replay = session.raw_replay_buf.lock();
-                        for &b in b"\x1b[3J" {
-                            if replay.len() >= 64 * 1024 {
-                                replay.pop_front();
-                            }
-                            replay.push_back(b);
-                        }
+                        session.push_raw_replay(b"\x1b[3J");
                         true
                     } else {
                         false
@@ -6820,13 +6803,34 @@ mod tests {
         let p_da1 = s4.find("\x1b[?").expect("DA1");
         assert!(p_kitty < p_da1, "Kitty OK must precede DA1, got: {:?}", s4);
 
-        // 5. OSC 52 clipboard query is forwarded in pending_events / serializable events
-        let _ = session.process_pty_output(b"\x1b]52;c;?\x07").expect("osc 52 query");
+        // 5. OSC 52 clipboard query & custom ClipboardSet preserve raw selection code
+        let _ = session
+            .process_pty_output(b"\x1b]52;c;?\x07\x1b]52;s0;aGVsbG8=\x07")
+            .expect("osc 52 query and set");
         let events = Session::map_serializable_events(&session.drain_raw_events());
         assert!(
             events.iter().any(|e| matches!(e, SerializableTermEvent::ClipboardQuery { selection } if selection == "c")),
             "expected ClipboardQuery in frame events, got: {:?}",
             events
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, SerializableTermEvent::ClipboardSet { selection: Some(ref s), ref data } if s == "s0" && data == "hello")),
+            "expected ClipboardSet with raw selection \"s0\", got: {:?}",
+            events
+        );
+
+        // 6. >64KiB single UTF-8 burst into raw_replay_buf never starts with UTF-8 continuation bytes
+        let mut big_utf8 = vec![b'a'];
+        while big_utf8.len() < 70 * 1024 {
+            big_utf8.extend_from_slice("한".as_bytes());
+        }
+        session.push_raw_replay(&big_utf8);
+        let replay_bytes: Vec<u8> = session.raw_replay_buf.lock().iter().copied().collect();
+        assert!(!replay_bytes.is_empty());
+        assert_ne!(
+            replay_bytes[0] & 0xC0,
+            0x80,
+            "raw_replay_buf must not start with orphaned UTF-8 continuation byte"
         );
     }
 }

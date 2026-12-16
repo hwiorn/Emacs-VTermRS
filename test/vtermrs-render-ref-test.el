@@ -9367,5 +9367,66 @@ with foreground color and curly underline style preserved."
             (should-not (vtermrs--mouse-motion-enabled-p))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+;;; 387. v0.1.53 20th-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0153-twentieth-pass-audit-regressions ()
+  "Ref test: SessionExit & vtermrs--cleanup clear sentinels before delete-process; vterm--delete-lines is a no-op for out-of-range lines."
+  ;; 1. SessionExit clears server sentinel before delete-process so exit cleanup doesn't double-run
+  (let ((buf (generate-new-buffer " *vtermrs-session-exit-no-sentinel*"))
+        (sentinel-cleared nil)
+        (filter-cleared nil)
+        (deleted-proc nil)
+        (server-proc-during-delete 'unset))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--server-mode t)
+          (setq-local vtermrs--session-id "sid-exit-clean")
+          (setq-local vtermrs--server-process 'fake-net-proc)
+          (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                    ((symbol-function 'set-process-filter)
+                     (lambda (_p fn) (when (null fn) (setq filter-cleared t))))
+                    ((symbol-function 'set-process-sentinel)
+                     (lambda (_p fn) (when (null fn) (setq sentinel-cleared t))))
+                    ((symbol-function 'delete-process)
+                     (lambda (p)
+                       (setq deleted-proc p
+                             server-proc-during-delete vtermrs--server-process))))
+            (vtermrs--server-handle-message
+             '((type . "SessionExit") (session_id . "sid-exit-clean") (exit_code . 0)))
+            (should filter-cleared)
+            (should sentinel-cleared)
+            (should (eq deleted-proc 'fake-net-proc))
+            (should (null server-proc-during-delete))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 2. vtermrs--cleanup clears Direct-mode sentinel before delete-process so kill-buffer doesn't run vtermrs--sentinel
+  (let ((buf (generate-new-buffer " *vtermrs-cleanup-no-sentinel*"))
+        (sentinel-cleared nil)
+        (filter-cleared nil)
+        (proc-during-delete 'unset))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--process 'fake-pty-proc)
+          (setq-local vtermrs--session-id nil)
+          (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                    ((symbol-function 'set-process-filter)
+                     (lambda (_p fn) (when (null fn) (setq filter-cleared t))))
+                    ((symbol-function 'set-process-sentinel)
+                     (lambda (_p fn) (when (null fn) (setq sentinel-cleared t))))
+                    ((symbol-function 'delete-process)
+                     (lambda (_p) (setq proc-during-delete vtermrs--process))))
+            (vtermrs--cleanup)
+            (should filter-cleared)
+            (should sentinel-cleared)
+            (should (null proc-during-delete))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 3. vterm--delete-lines with out-of-range line number must not delete the last line
+  (with-temp-buffer
+    (insert "line1\nline2\nline3\n")
+    (vterm--delete-lines 10 1 t)
+    (should (equal (buffer-string) "line1\nline2\nline3\n"))
+    (vterm--delete-lines 2 1 t)
+    (should (equal (buffer-string) "line1\nline3\n"))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

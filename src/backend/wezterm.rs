@@ -28,95 +28,165 @@ mod imp {
     /// Split large bursts so at most this many newlines are fed before draining scrollback.
     const MAX_NEWLINES_PER_CHUNK: usize = 256;
 
-    /// Returns true only when `data` may contain a terminal query sequence (DSR/CPR,
-    /// DA1/DA2/DA3, DECRQM, XTWINOPS, Kitty keyboard query, OSC color query, DCS query,
-    /// DECID, or ENQ) that causes WezTerm to asynchronously write a response to `output`.
-    /// Normal SGR color, cursor movement, erase, and title sequences return `false` so
-    /// `output_read()` never stalls for 50ms on the Emacs main thread.
-    fn may_trigger_terminal_query(data: &[u8]) -> bool {
-        let mut i = 0;
-        let len = data.len();
-        while i < len {
-            let b = data[i];
-            if b == 0x05 {
-                // ENQ
-                return true;
-            }
-            if b == 0x1b {
-                if i + 1 >= len {
-                    // Trailing ESC could be start of a split query sequence
-                    return true;
+    /// Stateful scanner that detects when a byte stream completes a terminal query
+    /// sequence (DSR/CPR, DA1/DA2/DA3, DECRQM, XTWINOPS, Kitty keyboard query,
+    /// OSC color/clipboard query, DCS query, DECID, or ENQ) that causes WezTerm to
+    /// asynchronously write a response to `output`.
+    /// Tracking state across `process_input` chunks ensures split queries (e.g.
+    /// `b"\x1b["` followed by `b"6n"`) neither stall 50ms on chunk 1 nor drop the
+    /// async reply on chunk 2.
+    #[derive(Debug, Default)]
+    pub(super) struct WeztermQueryScanner {
+        state: QueryScanState,
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    enum QueryScanState {
+        #[default]
+        Ground,
+        Esc,
+        Csi { first_param: Option<u8>, prev_byte: u8 },
+        Osc { saw_q: bool, saw_esc: bool },
+        Dcs { saw_esc: bool },
+    }
+
+    impl WeztermQueryScanner {
+        #[inline]
+        fn handle_esc_byte(&mut self, b: u8) -> bool {
+            match b {
+                b'[' => {
+                    self.state = QueryScanState::Csi {
+                        first_param: None,
+                        prev_byte: 0,
+                    };
+                    false
                 }
-                match data[i + 1] {
-                    b'[' => {
-                        // CSI: scan parameter/intermediate bytes until final byte 0x40..=0x7E
-                        let first_param = data.get(i + 2).copied();
-                        let mut j = i + 2;
-                        while j < len && !(0x40..=0x7e).contains(&data[j]) {
-                            j += 1;
-                        }
-                        if j >= len {
-                            // Incomplete CSI at chunk boundary: be conservative
-                            return true;
-                        }
-                        let final_byte = data[j];
-                        let is_query = match final_byte {
-                            b'n' | b'c' | b't' | b'x' | b'y' => true,
-                            // DECRQM (`CSI ... $ p`) has '$' intermediate
-                            b'p' => j > i + 2 && data[j - 1] == b'$',
-                            // Kitty keyboard query (`CSI ? u`)
-                            b'u' => first_param == Some(b'?'),
-                            // XTVERSION (`CSI > q`) — do NOT match DECSCUSR (`CSI N SP q`)
-                            b'q' => first_param == Some(b'>'),
-                            _ => false,
-                        };
-                        if is_query {
-                            return true;
-                        }
-                        i = j + 1;
-                        continue;
-                    }
-                    b']' => {
-                        // OSC: only queries containing '?' before BEL/ST trigger a reply.
-                        // If the OSC is split across chunks without a terminator, return
-                        // true conservatively so output_read() waits for any async reply.
-                        let mut j = i + 2;
-                        let mut terminated = false;
-                        while j < len {
-                            if data[j] == b'?' {
-                                return true;
-                            }
-                            if data[j] == 0x07 || data[j] == 0x9c {
-                                j += 1;
-                                terminated = true;
-                                break;
-                            }
-                            if data[j] == 0x1b && j + 1 < len && data[j + 1] == b'\\' {
-                                j += 2;
-                                terminated = true;
-                                break;
-                            }
-                            j += 1;
-                        }
-                        if !terminated {
-                            return true;
-                        }
-                        i = j;
-                        continue;
-                    }
-                    b'P' | b'Z' => {
-                        // DCS (XTGETTCAP/DECRQSS) or DECID
-                        return true;
-                    }
-                    _ => {
-                        i += 2;
-                        continue;
-                    }
+                b']' => {
+                    self.state = QueryScanState::Osc {
+                        saw_q: false,
+                        saw_esc: false,
+                    };
+                    false
+                }
+                b'P' => {
+                    self.state = QueryScanState::Dcs { saw_esc: false };
+                    false
+                }
+                b'Z' => {
+                    self.state = QueryScanState::Ground;
+                    true
+                }
+                0x1b => {
+                    self.state = QueryScanState::Esc;
+                    false
+                }
+                _ => {
+                    self.state = QueryScanState::Ground;
+                    false
                 }
             }
-            i += 1;
         }
-        false
+
+        pub(super) fn feed(&mut self, data: &[u8]) -> bool {
+            let mut triggered = false;
+            for &b in data {
+                match self.state {
+                    QueryScanState::Ground => {
+                        if b == 0x05 {
+                            triggered = true;
+                        } else if b == 0x1b {
+                            self.state = QueryScanState::Esc;
+                        }
+                    }
+                    QueryScanState::Esc => {
+                        if self.handle_esc_byte(b) {
+                            triggered = true;
+                        }
+                    }
+                    QueryScanState::Csi {
+                        first_param,
+                        prev_byte,
+                    } => {
+                        if (0x40..=0x7e).contains(&b) {
+                            let is_query = match b {
+                                b'n' | b'c' | b't' | b'x' | b'y' => true,
+                                b'p' => prev_byte == b'$',
+                                b'u' => first_param == Some(b'?'),
+                                b'q' => first_param == Some(b'>'),
+                                _ => false,
+                            };
+                            if is_query {
+                                triggered = true;
+                            }
+                            self.state = QueryScanState::Ground;
+                        } else if b == 0x1b {
+                            self.state = QueryScanState::Esc;
+                        } else if b == 0x18 || b == 0x1a {
+                            self.state = QueryScanState::Ground;
+                        } else {
+                            self.state = QueryScanState::Csi {
+                                first_param: first_param.or(Some(b)),
+                                prev_byte: b,
+                            };
+                        }
+                    }
+                    QueryScanState::Osc { saw_q, saw_esc } => {
+                        if saw_esc {
+                            if b == b'\\' {
+                                if saw_q {
+                                    triggered = true;
+                                }
+                                self.state = QueryScanState::Ground;
+                            } else if b == 0x1b {
+                                self.state = QueryScanState::Osc {
+                                    saw_q,
+                                    saw_esc: true,
+                                };
+                            } else if self.handle_esc_byte(b) {
+                                triggered = true;
+                            }
+                        } else if b == 0x07 || b == 0x9c {
+                            if saw_q {
+                                triggered = true;
+                            }
+                            self.state = QueryScanState::Ground;
+                        } else if b == 0x1b {
+                            self.state = QueryScanState::Osc {
+                                saw_q,
+                                saw_esc: true,
+                            };
+                        } else if b == 0x18 || b == 0x1a {
+                            self.state = QueryScanState::Ground;
+                        } else if b == b'?' {
+                            self.state = QueryScanState::Osc {
+                                saw_q: true,
+                                saw_esc: false,
+                            };
+                        }
+                    }
+                    QueryScanState::Dcs { saw_esc } => {
+                        if saw_esc {
+                            if b == b'\\' {
+                                triggered = true;
+                                self.state = QueryScanState::Ground;
+                            } else if b == 0x1b {
+                                self.state = QueryScanState::Dcs { saw_esc: true };
+                            } else if self.handle_esc_byte(b) {
+                                triggered = true;
+                            }
+                        } else if b == 0x9c {
+                            triggered = true;
+                            self.state = QueryScanState::Ground;
+                        } else if b == 0x1b {
+                            self.state = QueryScanState::Dcs { saw_esc: true };
+                        } else if b == 0x18 || b == 0x1a {
+                            self.state = QueryScanState::Ground;
+                        }
+                    }
+                }
+            }
+            triggered
+        }
     }
 
     struct SharedWriterState {
@@ -181,6 +251,7 @@ mod imp {
         cols: u16,
         output: Arc<(Mutex<SharedWriterState>, Condvar)>,
         pending_async_write: bool,
+        query_scanner: WeztermQueryScanner,
         damage: DamageRegion,
         last_render_seqno: usize,
         is_invalidated: bool,
@@ -572,6 +643,7 @@ mod imp {
                 cols: safe_cols,
                 output,
                 pending_async_write: false,
+                query_scanner: WeztermQueryScanner::default(),
                 damage: DamageRegion {
                     start_row: 0,
                     end_row: safe_rows,
@@ -589,7 +661,7 @@ mod imp {
         }
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
-            if may_trigger_terminal_query(data) {
+            if self.query_scanner.feed(data) {
                 self.pending_async_write = true;
             }
             let term_arc = self.terminal.clone();
@@ -1126,5 +1198,31 @@ mod tests {
             "expected >=1150 scrollback lines emitted without saturation, got {}",
             pushed
         );
+    }
+
+    #[test]
+    fn wezterm_split_query_receives_async_reply() {
+        let mut backend = WeztermBackend::new(24, 80).expect("backend");
+        let mut buf = [0u8; 64];
+
+        // Chunk 1: incomplete CSI prefix must not stall or consume the query flag prematurely
+        backend.process_input(b"\x1b[").expect("chunk 1");
+        assert_eq!(backend.output_read(&mut buf), 0);
+
+        // Chunk 2: completes DSR CPR (`6n`) -> stateful scanner sets pending_async_write and gets reply
+        backend.process_input(b"6n").expect("chunk 2");
+        let n = backend.output_read(&mut buf);
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            reply.starts_with("\x1b[") && reply.ends_with('R'),
+            "expected CPR reply after split CSI 6n, got: {:?}",
+            reply
+        );
+
+        // Interrupted OSC followed immediately by CSI 6n must re-dispatch '[' from Esc
+        let mut scanner = imp::WeztermQueryScanner::default();
+        assert!(!scanner.feed(b"\x1b]0;unterminated\x1b["));
+        assert!(scanner.feed(b"6n"));
+        assert!(!scanner.feed(b"\x1b]0;unterminated\x1baZ"));
     }
 }

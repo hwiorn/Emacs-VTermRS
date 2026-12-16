@@ -44,6 +44,8 @@ mod imp {
         cached_rows: Vec<Vec<Cell>>,
         cache_valid: bool,
         last_sb_ref: Option<TrackedGridRef>,
+        prev_sb_len: usize,
+        resized_in_alt_screen: bool,
         max_scrollback: usize,
         was_alt_screen: bool,
         title: Option<String>,
@@ -312,8 +314,11 @@ mod imp {
             }
 
             let sb_len = self.terminal.scrollback_rows().unwrap_or(0);
+            let was_resized_in_alt = self.resized_in_alt_screen;
+            self.resized_in_alt_screen = false;
             if sb_len == 0 {
                 let had_ref = self.last_sb_ref.take().is_some();
+                self.prev_sb_len = 0;
                 if had_ref {
                     if let Some(ref tx) = self.event_tx {
                         let _ = tx.send(TermEvent::ScrollbackClear);
@@ -323,6 +328,29 @@ mod imp {
             }
 
             if self.max_scrollback == 0 {
+                self.prev_sb_len = sb_len;
+                self.last_sb_ref = self
+                    .terminal
+                    .track_grid_ref(Point::History(PointCoordinate {
+                        x: 0,
+                        y: (sb_len - 1) as u32,
+                    }))
+                    .ok();
+                return;
+            }
+
+            let pinned_moved_to_active = self
+                .last_sb_ref
+                .as_ref()
+                .is_some_and(|tracked| matches!(tracked.point(PointSpace::Active), Ok(Some(_))));
+            if (was_resized_in_alt || pinned_moved_to_active) && sb_len < self.prev_sb_len {
+                let popped = self.prev_sb_len - sb_len;
+                if let Some(ref tx) = self.event_tx {
+                    for _ in 0..popped {
+                        let _ = tx.send(TermEvent::ScrollbackPop);
+                    }
+                }
+                self.prev_sb_len = sb_len;
                 self.last_sb_ref = self
                     .terminal
                     .track_grid_ref(Point::History(PointCoordinate {
@@ -363,6 +391,7 @@ mod imp {
             }
 
             // Pin to the newest scrollback row so future captures remain exact even after eviction.
+            self.prev_sb_len = sb_len;
             self.last_sb_ref = self
                 .terminal
                 .track_grid_ref(Point::History(PointCoordinate { x: 0, y: end_y - 1 }))
@@ -483,6 +512,8 @@ mod imp {
                     cached_rows: Vec::new(),
                     cache_valid: false,
                     last_sb_ref: None,
+                    prev_sb_len: 0,
+                    resized_in_alt_screen: false,
                     max_scrollback: 1000,
                     was_alt_screen: false,
                     title: None,
@@ -792,7 +823,9 @@ mod imp {
             // - If growing pulled history back onto the visible screen, emit ScrollbackPop
             //   for the restored lines and re-pin last_sb_ref so remaining history isn't duplicated.
             // - Otherwise capture any lines pushed into scrollback by shrinking/reflow.
-            if !is_alt {
+            if is_alt {
+                inner.resized_in_alt_screen = true;
+            } else {
                 let sb_after = inner.terminal.scrollback_rows().unwrap_or(0);
                 if sb_before > sb_after {
                     if let Some(ref tx) = inner.event_tx {
@@ -804,6 +837,7 @@ mod imp {
                     inner.capture_scrollback();
                 }
                 let sb_len = inner.terminal.scrollback_rows().unwrap_or(0);
+                inner.prev_sb_len = sb_len;
                 inner.last_sb_ref = if sb_len > 0 {
                     inner
                         .terminal
@@ -933,6 +967,8 @@ mod imp {
             let mut inner = self.inner.lock();
             inner.terminal.vt_write(b"\x1b[3J");
             inner.last_sb_ref = None;
+            inner.prev_sb_len = 0;
+            inner.resized_in_alt_screen = false;
         }
 
         fn set_max_scrollback(&mut self, max: usize) {
@@ -941,6 +977,8 @@ mod imp {
             if max == 0 {
                 inner.terminal.vt_write(b"\x1b[3J");
                 inner.last_sb_ref = None;
+                inner.prev_sb_len = 0;
+                inner.resized_in_alt_screen = false;
             }
         }
 

@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.52
+;; Version: 0.1.53
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.52"
+(defcustom vtermrs-version "0.1.53"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -3354,10 +3354,12 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
            (if (integerp code)
                (message "vtermrs: Session exited (exit %d)" code)
              (message "vtermrs: Session exited"))
-           (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
-             (ignore-errors (set-process-filter vtermrs--server-process nil))
-             (delete-process vtermrs--server-process))
-           (setq vtermrs--server-process nil)
+           (when-let* ((proc vtermrs--server-process))
+             (setq vtermrs--server-process nil)
+             (ignore-errors (set-process-filter proc nil))
+             (ignore-errors (set-process-sentinel proc nil))
+             (when (process-live-p proc)
+               (ignore-errors (delete-process proc))))
            (vtermrs--server-clear-input-queues)
            (when (fboundp 'vtermrs--tramp-stop-tunnel)
              (vtermrs--tramp-stop-tunnel))
@@ -4339,17 +4341,20 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   ;; For attached server connections, send Detach directly on the active socket
   ;; so the server matches the attached client writer (works for local and TRAMP).
   (cond
-   ((and vtermrs--server-process (process-live-p vtermrs--server-process))
-    (when vtermrs--session-id
-      (ignore-errors
-        (process-send-string
-         vtermrs--server-process
-         (concat (json-encode `((type . "Detach")
-                                (session_id . ,vtermrs--session-id)))
-                 "\n"))))
-    (ignore-errors (set-process-filter vtermrs--server-process nil))
-    (delete-process vtermrs--server-process)
-    (setq vtermrs--server-process nil))
+   (vtermrs--server-process
+    (let ((proc vtermrs--server-process))
+      (when (and vtermrs--session-id (process-live-p proc))
+        (ignore-errors
+          (process-send-string
+           proc
+           (concat (json-encode `((type . "Detach")
+                                  (session_id . ,vtermrs--session-id)))
+                   "\n"))))
+      (setq vtermrs--server-process nil)
+      (ignore-errors (set-process-filter proc nil))
+      (ignore-errors (set-process-sentinel proc nil))
+      (when (process-live-p proc)
+        (ignore-errors (delete-process proc)))))
    ((and vtermrs-enable-session-management vtermrs--session-id (not vtermrs--server-mode))
     (ignore-errors (vtermrs--detach-session vtermrs--session-id))))
 
@@ -4361,8 +4366,12 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
     (delete-process vtermrs--pipe-process))
 
   (unless (and vtermrs-enable-session-management vtermrs--session-id)
-    (when (and vtermrs--process (process-live-p vtermrs--process))
-      (delete-process vtermrs--process))))
+    (when-let* ((proc vtermrs--process))
+      (setq vtermrs--process nil)
+      (ignore-errors (set-process-filter proc nil))
+      (ignore-errors (set-process-sentinel proc nil))
+      (when (process-live-p proc)
+        (ignore-errors (delete-process proc))))))
 
 (defcustom vtermrs-max-image-cache-bytes (* 128 1024 1024)
   "Maximum total bytes of cached images (owned temp files + Kitty inline store)
