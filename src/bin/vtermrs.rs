@@ -4037,6 +4037,7 @@ impl Server {
                         if let Some(ref backend) = session.backend {
                             backend.write().clear_scrollback();
                         }
+                        session.scrollback.lock().clear();
                         // Preserve current visible screen replay & row hashes; append CSI 3 J
                         // to raw replay buffer so raw reattach clears scrollback without wiping screen.
                         let mut replay = session.raw_replay_buf.lock();

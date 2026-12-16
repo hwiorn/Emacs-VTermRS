@@ -1405,6 +1405,7 @@ impl OscInterceptor {
             .csi_params
             .first()
             .copied()
+            .filter(|&n| n > 0)
             .unwrap_or(1)
             .min(u16::MAX as u32) as u16;
         if let Some(ref sender) = self.event_sender {

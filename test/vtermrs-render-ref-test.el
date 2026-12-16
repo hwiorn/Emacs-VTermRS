@@ -8928,5 +8928,37 @@ with foreground color and curly underline style preserved."
                                   (string-prefix-p " *vtermrs-diff-" (buffer-name b))))
                            (buffer-list))))))
 
+;;; 380. v0.1.46 15th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0146-fifteenth-pass-audit-regressions ()
+  ;; 1. Kitty "Transmit" with invalid/empty payload must NOT delete existing image's temp file
+  (let ((tmp (make-temp-file "vtermrs-kitty-keep-")))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((vtermrs-enable-inline-images t))
+            (vtermrs--register-owned-temp-image tmp)
+            (puthash 7 (cons 'file tmp) (vtermrs--ensure-kitty-images))
+            ;; Invalid base64 inline payload for same id=7 must keep tmp intact
+            (vtermrs--handle-kitty-image "Transmit" "png" "inline" "!!!" nil nil 7)
+            (should (file-exists-p tmp))
+            (should (equal (gethash 7 (vtermrs--ensure-kitty-images)) (cons 'file tmp)))))
+      (when (file-exists-p tmp) (delete-file tmp))))
+
+  ;; 2. vtermrs--track-mouse-drag does not send release to wrong/dead buffer if orig-buf is killed during read-event
+  (let ((buf (generate-new-buffer " *vtermrs-drag-kill*"))
+        (sent nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (cl-letf (((symbol-function 'read-event)
+                     (lambda (&rest _)
+                       (kill-buffer buf)
+                       (signal 'quit nil)))
+                    ((symbol-function 'vtermrs--send-mouse-raw)
+                     (lambda (&rest args) (push args sent))))
+            (condition-case nil
+                (vtermrs--track-mouse-drag (selected-window) 0 1 1 nil nil nil)
+              (quit nil))
+            (should (null sent))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

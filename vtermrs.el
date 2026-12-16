@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.45
+;; Version: 0.1.46
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.45"
+(defcustom vtermrs-version "0.1.46"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -5807,19 +5807,20 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                (table (vtermrs--ensure-kitty-images)))
           (pcase action
             ("Transmit"
-             (let* ((key (or id 0))
-                    (old (gethash key table))
-                    (old-path (when (and (consp old) (eq (car old) 'file)) (cdr old))))
-               (when (and (stringp old-path)
-                          (not (equal old-path file-path)))
-                 (vtermrs--delete-owned-temp-image old-path)))
-             (cond
-              (data (vtermrs--kitty-store-entry table (or id 0) (cons 'data data)))
-              (file-path
-               (when is-temp
-                 (vtermrs--register-owned-temp-image file-path)
-                 (setq retained t))
-               (vtermrs--kitty-store-entry table (or id 0) (cons 'file file-path)))))
+             (when (or data file-path)
+               (let* ((key (or id 0))
+                      (old (gethash key table))
+                      (old-path (when (and (consp old) (eq (car old) 'file)) (cdr old))))
+                 (when (and (stringp old-path)
+                            (not (equal old-path file-path)))
+                   (vtermrs--delete-owned-temp-image old-path)))
+               (cond
+                (data (vtermrs--kitty-store-entry table (or id 0) (cons 'data data)))
+                (file-path
+                 (when is-temp
+                   (vtermrs--register-owned-temp-image file-path)
+                   (setq retained t))
+                 (vtermrs--kitty-store-entry table (or id 0) (cons 'file file-path))))))
             ("TransmitAndDisplay"
              (when (and (or data file-path)
                         (if is-temp
@@ -6121,76 +6122,89 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
 
 (defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl &optional start-px start-py)
   "Stream live Drag (1002/1003) events via `track-mouse' until button release."
-  (let ((last-row start-row)
-        (last-col start-col)
-        (last-px start-px)
-        (last-py start-py)
-        (done nil))
+  (let* ((orig-buf (current-buffer))
+         (win-owned (and (window-live-p win) (eq (window-buffer win) orig-buf)))
+         (last-row start-row)
+         (last-col start-col)
+         (last-px start-px)
+         (last-py start-py)
+         (done nil))
     (unwind-protect
         (track-mouse
-          (while (not done)
+          (while (and (not done)
+                      (buffer-live-p orig-buf)
+                      (or (not win-owned)
+                          (and (window-live-p win) (eq (window-buffer win) orig-buf))))
             (let ((ev (read-event)))
-              (cond
-               ((eq (car-safe ev) 'mouse-movement)
-                (let* ((pos (event-start ev))
-                       (ev-win (posn-window pos))
-                       (area (posn-area pos))
-                       (col-row (posn-col-row pos))
-                       (col (and (consp col-row) (car col-row)))
-                       (row (and (consp col-row) (cdr col-row)))
-                       (xy (posn-x-y pos))
-                       (px (and (consp xy) (integerp (car xy)) (car xy)))
-                       (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
-                  (when (and (eq ev-win win) (null area)
-                             (integerp col) (integerp row))
-                    (let* ((pixel-mode (vtermrs--pixel-mouse-enabled-p))
+              (if (or (not (buffer-live-p orig-buf))
+                      (and win-owned
+                           (not (and (window-live-p win) (eq (window-buffer win) orig-buf)))))
+                  (progn
+                    (push ev unread-command-events)
+                    (setq done t))
+                (with-current-buffer orig-buf
+                  (cond
+                   ((eq (car-safe ev) 'mouse-movement)
+                    (let* ((pos (event-start ev))
+                           (ev-win (posn-window pos))
+                           (area (posn-area pos))
+                           (col-row (posn-col-row pos))
+                           (col (and (consp col-row) (car col-row)))
+                           (row (and (consp col-row) (cdr col-row)))
+                           (xy (posn-x-y pos))
+                           (px (and (consp xy) (integerp (car xy)) (car xy)))
+                           (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
+                      (when (and (eq ev-win win) (null area)
+                                 (integerp col) (integerp row))
+                        (let* ((pixel-mode (vtermrs--pixel-mouse-enabled-p))
+                               (moved (if (and pixel-mode px py)
+                                          (or (not (eql px last-px)) (not (eql py last-py)))
+                                        (or (/= row last-row) (/= col last-col)))))
+                          (when moved
+                            (setq last-row row last-col col last-px px last-py py)
+                            (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))))))
+                   ((mouse-event-p ev)
+                    (let* ((ev-btn (event-basic-type ev))
+                           (ev-btn-num (vtermrs--mouse-button-num ev-btn))
+                           (mods (event-modifiers ev))
+                           (pos (if (and (memq 'drag mods) (consp (event-end ev)))
+                                    (event-end ev)
+                                  (event-start ev)))
+                           (in-win (and (consp pos)
+                                        (eq (posn-window pos) win)
+                                        (null (posn-area pos))))
+                           (col-row (and in-win (posn-col-row pos)))
+                           (col (if (and (consp col-row) (integerp (car col-row)))
+                                    (car col-row) last-col))
+                           (row (if (and (consp col-row) (integerp (cdr col-row)))
+                                    (cdr col-row) last-row))
+                           (xy (and in-win (posn-x-y pos)))
+                           (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
+                           (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
+                           (pixel-mode (vtermrs--pixel-mouse-enabled-p))
                            (moved (if (and pixel-mode px py)
                                       (or (not (eql px last-px)) (not (eql py last-py)))
                                     (or (/= row last-row) (/= col last-col)))))
-                      (when moved
-                        (setq last-row row last-col col last-px px last-py py)
-                        (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))))))
-               ((mouse-event-p ev)
-                (let* ((ev-btn (event-basic-type ev))
-                       (ev-btn-num (vtermrs--mouse-button-num ev-btn))
-                       (mods (event-modifiers ev))
-                       (pos (if (and (memq 'drag mods) (consp (event-end ev)))
-                                (event-end ev)
-                              (event-start ev)))
-                       (in-win (and (consp pos)
-                                    (eq (posn-window pos) win)
-                                    (null (posn-area pos))))
-                       (col-row (and in-win (posn-col-row pos)))
-                       (col (if (and (consp col-row) (integerp (car col-row)))
-                                (car col-row) last-col))
-                       (row (if (and (consp col-row) (integerp (cdr col-row)))
-                                (cdr col-row) last-row))
-                       (xy (and in-win (posn-x-y pos)))
-                       (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
-                       (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
-                       (pixel-mode (vtermrs--pixel-mouse-enabled-p))
-                       (moved (if (and pixel-mode px py)
-                                  (or (not (eql px last-px)) (not (eql py last-py)))
-                                (or (/= row last-row) (/= col last-col)))))
-                  (cond
-                   ;; Wheel scroll during drag: forward wheel without aborting drag
-                   ((vtermrs--mouse-wheel-p ev-btn)
-                    (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl px py))
-                   ;; Matching button release/click/drag ends the drag
-                   ((and (eq ev-btn-num button-num) (not (memq 'down mods)))
-                    (when moved
-                      (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))
-                    (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)
-                    (setq done t))
-                   ;; Other button down/up during drag: ignore without killing active drag
-                   (t nil))))
-               (t
-                ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
-                (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)
-                (push ev unread-command-events)
-                (setq done t))))))
-      (unless done
-        (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)))))
+                      (cond
+                       ;; Wheel scroll during drag: forward wheel without aborting drag
+                       ((vtermrs--mouse-wheel-p ev-btn)
+                        (vtermrs--send-mouse-raw ev-btn-num 0 row col shift meta ctrl px py))
+                       ;; Matching button release/click/drag ends the drag
+                       ((and (eq ev-btn-num button-num) (not (memq 'down mods)))
+                        (when moved
+                          (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))
+                        (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)
+                        (setq done t))
+                       ;; Other button down/up during drag: ignore without killing active drag
+                       (t nil))))
+                   (t
+                    ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
+                    (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)
+                    (push ev unread-command-events)
+                    (setq done t))))))))
+      (when (and (not done) (buffer-live-p orig-buf))
+        (with-current-buffer orig-buf
+          (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py))))))
 
 (defun vtermrs-mouse-down (event)
   "Handle mouse down/click EVENT.

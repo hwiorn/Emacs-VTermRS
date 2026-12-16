@@ -5047,4 +5047,19 @@ mod empty_cell_tests {
             assert!(has_new_after, "NEW lines after CSI 3 J must arrive after ScrollbackClear");
         }
     }
+
+    #[test]
+    fn test_v0146_fifteenth_pass_audit_regressions() {
+        // CSI 0 + T must normalize 0 -> 1 (emitting Unscroll(1) instead of no-op Unscroll(0))
+        let ch = crate::event::create_event_channel();
+        let mut osc = crate::osc_interceptor::OscInterceptor::new();
+        osc.set_event_sender(ch.sender());
+        let _ = osc.process(b"\x1b[0+T");
+        let evs = ch.drain();
+        assert!(
+            evs.iter().any(|e| matches!(e, crate::event::TermEvent::Unscroll(1))),
+            "CSI 0 + T must normalize to Unscroll(1), got {:?}",
+            evs
+        );
+    }
 }
