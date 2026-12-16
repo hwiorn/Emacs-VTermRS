@@ -8960,5 +8960,65 @@ with foreground color and curly underline style preserved."
             (should (null sent))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+;;; 381. v0.1.47 16th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0147-sixteenth-pass-audit-regressions ()
+  ;; 1. vtermrs--handle-move-screen-to-scrollback removes vtermrs-image overlays & resets sb window state
+  (with-temp-buffer
+    (insert "line1\nline2\n")
+    (let ((ov (make-overlay (point-min) (point-min) nil t nil)))
+      (overlay-put ov 'vtermrs-image t)
+      (overlay-put ov 'after-string "[IMG]")
+      (setq-local vtermrs--term 'fake-term)
+      (setq-local vtermrs--sb-window-start 120)
+      (setq-local vtermrs--sb-window-limit 50)
+      (setq-local vtermrs--sb-pending-op t)
+      (cl-letf (((symbol-function 'vtermrs--invalidate) (lambda (&rest _) nil)))
+        (vtermrs--handle-move-screen-to-scrollback)
+        (should (null (overlays-in (point-min) (point-max))))
+        (should (= vtermrs--sb-window-start 0))
+        (should (= vtermrs--sb-window-limit 0))
+        (should (null vtermrs--sb-pending-op)))))
+
+  ;; 2. vtermrs--server-render-frame isolates handler errors and skips title/dir re-firing on replay=t
+  (with-temp-buffer
+    (let ((title-calls 0))
+      (setq-local vtermrs--server-mode t)
+      (setq-local vtermrs--server-bracketed-paste nil)
+      (cl-letf (((symbol-function 'vtermrs--handle-window-title-changed)
+                 (lambda (_title)
+                   (setq title-calls (1+ title-calls))
+                   (error "boom"))))
+        ;; Initial frame with failing title handler must STILL process subsequent events
+        (vtermrs--server-render-frame
+         '((t . "Hello"))
+         [((event_type . "BracketedPasteChanged") (enabled . t))])
+        (should (= title-calls 1))
+        (should vtermrs--server-bracketed-paste)
+        ;; Replay with replay=t must NOT re-fire title handler
+        (vtermrs--server-render-frame '((t . "Hello")) nil t)
+        (should (= title-calls 1)))))
+
+  ;; 3. vtermrs--do-render does not crash if pre-event handler kills buffer
+  (let ((buf (generate-new-buffer " *vtermrs-pre-kill*"))
+        (redrew nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--render-pending t)
+          (setq-local vtermrs--term 'fake-term)
+          (cl-letf (((symbol-function 'vtermrs--poll-events)
+                     (lambda (_) '((window-title-changed "bye"))))
+                    ((symbol-function 'vtermrs--handle-window-title-changed)
+                     (lambda (_t) (kill-buffer buf)))
+                    ((symbol-function 'vtermrs--redraw)
+                     (lambda (_) (setq redrew t)))
+                    ((symbol-function 'vtermrs--redraw-diff)
+                     (lambda (_) (setq redrew t)))
+                    ((symbol-function 'vtermrs--redraw-char-diff)
+                     (lambda (_) (setq redrew t))))
+            (vtermrs--do-render)
+            (should-not (buffer-live-p buf))
+            (should-not redrew)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

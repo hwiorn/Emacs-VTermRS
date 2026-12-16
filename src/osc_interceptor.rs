@@ -742,7 +742,7 @@ pub struct OscInterceptor {
     program_statuses: Vec<(Option<String>, ProgramStatus)>,
     /// True while discarding continuation chunks of a Kitty transfer rejected by the
     /// MAX_INFLIGHT_KITTY_CHUNKS cap so `m=1`/`m=0` continuations without `i=` are dropped.
-    kitty_chunk_discarding: bool,
+    kitty_chunk_discarding_id: Option<(u32, u32)>,
     /// Remaining UTF-8 continuation bytes while discarding an overflowed OSC/APC/DCS payload
     /// so UTF-8 bytes containing 0x9C (e.g. Korean '한' = ED 95 9C) never trigger C1 ST.
     overflow_utf8_cont: u8,
@@ -790,7 +790,7 @@ impl OscInterceptor {
             application_cursor_keys: false,
             clear_scrollback_seen: false,
             program_statuses: Vec::new(),
-            kitty_chunk_discarding: false,
+            kitty_chunk_discarding_id: None,
             overflow_utf8_cont: 0,
         }
     }
@@ -1120,6 +1120,9 @@ impl OscInterceptor {
             }
             b';' | b':' => {
                 self.csi_raw.push(byte);
+                if self.csi_params.is_empty() {
+                    self.csi_params.push(0);
+                }
                 self.csi_params.push(0);
             }
             0x20..=0x2F => {
@@ -3764,17 +3767,18 @@ impl OscInterceptor {
         );
 
         // If a previous chunked transfer was rejected by MAX_INFLIGHT_KITTY_CHUNKS,
-        // drop its anonymous continuation chunks until m=0 so they cannot corrupt
-        // an unrelated in-flight transfer.
-        if self.kitty_chunk_discarding
-            && is_transmit_action
-            && image.image_id.is_none()
-            && image.image_number.is_none()
-        {
-            if !image.more_data {
-                self.kitty_chunk_discarding = false;
+        // drop its continuation chunks (both anonymous and explicit-ID matching the
+        // rejected ID) until m=0 so they cannot leak a partial image or drop the next
+        // unrelated anonymous image.
+        if let Some(discard_id) = self.kitty_chunk_discarding_id {
+            let explicit_id = (image.image_id.unwrap_or(0), image.image_number.unwrap_or(0));
+            let is_anonymous = image.image_id.is_none() && image.image_number.is_none();
+            if is_transmit_action && (is_anonymous || explicit_id == discard_id) {
+                if !image.more_data {
+                    self.kitty_chunk_discarding_id = None;
+                }
+                return true;
             }
-            return true;
         }
 
         // Per Kitty Graphics Protocol, continuation chunks (m=1/m=0) omit `i=<id>`.
@@ -3795,10 +3799,10 @@ impl OscInterceptor {
                 && self.kitty_image_chunks.len() >= MAX_INFLIGHT_KITTY_CHUNKS
             {
                 self.active_kitty_chunk_id = None;
-                self.kitty_chunk_discarding = true;
+                self.kitty_chunk_discarding_id = Some(id);
                 return true;
             }
-            self.kitty_chunk_discarding = false;
+            self.kitty_chunk_discarding_id = None;
             self.active_kitty_chunk_id = Some(id);
             // Preserve first-chunk metadata (action, format, width, height, placement)
             // because Kitty continuation chunks (m=1/m=0) omit header keys.

@@ -352,7 +352,7 @@ Never unlinks LOCK-FILE, eliminating stale-lock deletion races."
               (while (and (not ready)
                           (process-live-p proc)
                           (< (float-time) deadline))
-                (accept-process-output proc 0.02)))
+                (accept-process-output proc 0.02 nil 1)))
             (if ready
                 (funcall fn)
               (message "vtermrs-detached: Timed out waiting for OS flock on %s; skipping save"

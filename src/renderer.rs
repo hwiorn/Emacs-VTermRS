@@ -5062,4 +5062,112 @@ mod empty_cell_tests {
             evs
         );
     }
+
+    #[test]
+    fn test_v0147_sixteenth_pass_audit_regressions() {
+        // 1. Private-prefix CSI with omitted first param (`CSI = ; 2 u`) must parse as [0, 2], not [2]
+        {
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            let _ = osc.process(b"\x1b[=;2u");
+            assert_eq!(
+                osc.kitty_keyboard_flags().to_bits(),
+                0,
+                "CSI =;2u (OR with 0) must keep flags=0, not SET flags=2"
+            );
+        }
+
+        // 2. Kitty chunk cap rejection followed by explicit-ID m=0 must discard cleanly and not drop next anonymous image
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            for id in 1..=64u32 {
+                let _ = osc.process(format!("\x1b_Ga=t,f=100,i={id},m=1;SGVs\x1b\\").as_bytes());
+            }
+            // 65th transfer hits cap
+            let _ = osc.process(b"\x1b_Ga=T,f=100,i=65,m=1;SGVs\x1b\\");
+            // Explicit-ID final chunk must be discarded and clear discarding state
+            let _ = osc.process(b"\x1b_Gi=65,m=0;bG8=\x1b\\");
+            let evs_after_65 = ch.drain();
+            assert!(
+                !evs_after_65.iter().any(|e| matches!(e, crate::event::TermEvent::KittyImage(_))),
+                "capped explicit-ID m=0 must not leak partial KittyImage"
+            );
+            // Next unrelated anonymous single-chunk image must succeed
+            let _ = osc.process(b"\x1b_Ga=T,f=100;SGVsbG8=\x1b\\");
+            let evs_anon = ch.drain();
+            assert!(
+                evs_anon.iter().any(|e| matches!(e, crate::event::TermEvent::KittyImage(_))),
+                "unrelated anonymous Kitty image after capped explicit-ID m=0 must not be dropped"
+            );
+        }
+
+        // 3. WeztermBackend: clear_scrollback during alt-screen must not resurrect lines on alt-screen exit
+        #[cfg(feature = "backend-wezterm")]
+        {
+            use crate::backend::VtBackend;
+            let ch = crate::event::create_event_channel();
+            let mut backend = crate::backend::wezterm::WeztermBackend::new(4, 20).unwrap();
+            backend.set_event_sender(ch.sender());
+            for i in 0..10 {
+                backend.process_input(format!("LINE{i}\r\n").as_bytes()).unwrap();
+            }
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049h").unwrap();
+            backend.clear_scrollback();
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049l").unwrap();
+            let evs = ch.drain();
+            assert!(
+                !evs.iter().any(|e| matches!(
+                    e,
+                    crate::event::TermEvent::ScrollbackPush(_) | crate::event::TermEvent::ScrollbackPushBatch(_)
+                )),
+                "cleared primary scrollback must not resurrect on alt-screen exit: {:?}",
+                evs
+            );
+        }
+
+        // 4. WeztermBackend & AlacrittyBackend: growing height during alt-screen must NOT emit ScrollbackClear on exit
+        #[cfg(feature = "backend-wezterm")]
+        {
+            use crate::backend::VtBackend;
+            let ch = crate::event::create_event_channel();
+            let mut backend = crate::backend::wezterm::WeztermBackend::new(4, 20).unwrap();
+            backend.set_event_sender(ch.sender());
+            for i in 0..10 {
+                backend.process_input(format!("L{i}\r\n").as_bytes()).unwrap();
+            }
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049h").unwrap();
+            backend.resize(20, 20).unwrap();
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049l").unwrap();
+            let evs = ch.drain();
+            assert!(
+                !evs.iter().any(|e| matches!(e, crate::event::TermEvent::ScrollbackClear)),
+                "growing height in alt-screen must not emit spurious ScrollbackClear on wezterm exit"
+            );
+        }
+        #[cfg(feature = "backend-alacritty")]
+        {
+            use crate::backend::VtBackend;
+            let ch = crate::event::create_event_channel();
+            let mut backend = crate::backend::alacritty::AlacrittyBackend::new(4, 20).unwrap();
+            backend.set_event_sender(ch.sender());
+            for i in 0..10 {
+                backend.process_input(format!("L{i}\r\n").as_bytes()).unwrap();
+            }
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049h").unwrap();
+            backend.resize(20, 20).unwrap();
+            let _ = ch.drain();
+            backend.process_input(b"\x1b[?1049l").unwrap();
+            let evs = ch.drain();
+            assert!(
+                !evs.iter().any(|e| matches!(e, crate::event::TermEvent::ScrollbackClear)),
+                "growing height in alt-screen must not emit spurious ScrollbackClear on alacritty exit"
+            );
+        }
+    }
 }

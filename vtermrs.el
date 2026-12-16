@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.46
+;; Version: 0.1.47
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.46"
+(defcustom vtermrs-version "0.1.47"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1366,44 +1366,51 @@ is provided (moving only windows that were following the bottom or when
                 (vtermrs--handle-events (nreverse pre-events)))))
         (error
          (message "vtermrs: Event handler error: %s" (error-message-string err))))
-      ;; Render the terminal
-      (setq render-result
-            (pcase vtermrs-render-method
-              ('normal (vtermrs--redraw vtermrs--term))
-              ('row-diff (vtermrs--redraw-diff vtermrs--term))
-              ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
-              (_ (vtermrs--redraw vtermrs--term))))
-      ;; Place deferred inline images/hyperlinks only after an actual redraw.
-      ;; While DEC 2026 synchronized output returns 'sync-pending, queue them
-      ;; so overlays/links are anchored to the synchronized post-render buffer.
-      (if (eq render-result 'sync-pending)
-          (when deferred-image-events
-            (setq vtermrs--pending-deferred-events
-                  (nconc vtermrs--pending-deferred-events deferred-image-events)))
-        (let ((to-run (nconc vtermrs--pending-deferred-events deferred-image-events)))
-          (setq vtermrs--pending-deferred-events nil)
-          (when to-run
-            (condition-case err
-                (vtermrs--handle-events to-run)
-              (error
-               (message "vtermrs: Image event handler error: %s" (error-message-string err)))))))
-      ;; Sync windows to live cursor point (preserving intentionally scrolled-up
-      ;; selected viewports unless keyboard input requested scrolling to bottom).
-      (unless (eq render-result 'sync-pending)
-        (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none)))
-      ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
-      ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
-      (when (eq render-result 'sync-pending)
-        (setq vtermrs--render-pending t)
-        (unless vtermrs--render-timer
-          (let ((buf (current-buffer)))
-            (setq vtermrs--render-timer
-                  (run-at-time 0.05 nil
-                               (lambda ()
-                                 (when (buffer-live-p buf)
-                                   (with-current-buffer buf
-                                     (vtermrs--do-render))))))))))
-    (when vtermrs-enable-virtual-scrollback
+      ;; Re-check buffer/term/copy-mode liveness after pre-event hooks (a user hook
+      ;; may have killed the buffer or entered `vtermrs-copy-mode').
+      (when (and (buffer-live-p (current-buffer))
+                 vtermrs--term
+                 (not (bound-and-true-p vtermrs-copy-mode)))
+        ;; Render the terminal
+        (setq render-result
+              (pcase vtermrs-render-method
+                ('normal (vtermrs--redraw vtermrs--term))
+                ('row-diff (vtermrs--redraw-diff vtermrs--term))
+                ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
+                (_ (vtermrs--redraw vtermrs--term))))
+        ;; Place deferred inline images/hyperlinks only after an actual redraw.
+        ;; While DEC 2026 synchronized output returns 'sync-pending, queue them
+        ;; so overlays/links are anchored to the synchronized post-render buffer.
+        (if (eq render-result 'sync-pending)
+            (when deferred-image-events
+              (setq vtermrs--pending-deferred-events
+                    (nconc vtermrs--pending-deferred-events deferred-image-events)))
+          (let ((to-run (nconc vtermrs--pending-deferred-events deferred-image-events)))
+            (setq vtermrs--pending-deferred-events nil)
+            (when to-run
+              (condition-case err
+                  (vtermrs--handle-events to-run)
+                (error
+                 (message "vtermrs: Image event handler error: %s" (error-message-string err)))))))
+        ;; Sync windows to live cursor point (preserving intentionally scrolled-up
+        ;; selected viewports unless keyboard input requested scrolling to bottom).
+        (when (buffer-live-p (current-buffer))
+          (unless (eq render-result 'sync-pending)
+            (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none)))
+          ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
+          ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
+          (when (eq render-result 'sync-pending)
+            (setq vtermrs--render-pending t)
+            (unless vtermrs--render-timer
+              (let ((buf (current-buffer)))
+                (setq vtermrs--render-timer
+                      (run-at-time 0.05 nil
+                                   (lambda ()
+                                     (when (buffer-live-p buf)
+                                       (with-current-buffer buf
+                                         (vtermrs--do-render))))))))))))
+    (when (and vtermrs-enable-virtual-scrollback
+               (buffer-live-p (current-buffer)))
       (vtermrs--maybe-trigger-virtual-scroll))))
 
 (defun vtermrs--schedule-render ()
@@ -2029,7 +2036,8 @@ before sending to prevent paste-escape injection."
         (if overflow
             (vtermrs--server-request-resync)
           (dolist (frame pending)
-            (vtermrs--server-render-frame frame nil)))))
+            (when (buffer-live-p (current-buffer))
+              (vtermrs--server-render-frame frame nil t))))))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
       (vtermrs--do-render)))))
@@ -2400,7 +2408,7 @@ Returns parsed JSON response or nil on error."
                           (save-excursion
                             (goto-char (point-min))
                             (not (search-forward "\n" nil t))))
-                (accept-process-output proc 0.1))
+                (accept-process-output proc 0.1 nil 1))
               (goto-char (point-min))
               (when (> (buffer-size) 0)
                 (condition-case nil
@@ -3574,11 +3582,13 @@ Each function is called with one argument: the status plist, or nil on clear."
                       (and (listp first-row)
                            (not (assoc 'i first-row)))))))))
 
-(defun vtermrs--server-render-frame (frame events)
+(defun vtermrs--server-render-frame (frame events &optional replay)
   "Render FRAME data and process EVENTS from server.
 Supports diff-based updates: only changed rows are sent.
 When `vtermrs-copy-mode' is active, freezes the buffer and queues FRAME
-for replay on exit while still applying non-buffer-mutating metadata."
+for replay on exit while still applying non-buffer-mutating metadata.
+When REPLAY is non-nil, skips re-invoking title/directory hooks that
+already fired when FRAME first arrived."
   (when frame
     (let* ((rows (or (cdr (assoc 'r frame)) (cdr (assoc 'rows frame))))
            (cursor-row (or (cdr (assoc 'cr frame)) (cdr (assoc 'cursor_row frame))))
@@ -3594,13 +3604,20 @@ for replay on exit while still applying non-buffer-mutating metadata."
                           (and cursor-visible (not (eq cursor-visible :json-false)))
                         vtermrs--cursor-visible))
            (saved-pt (point)))
-      (when title
-        (vtermrs--handle-window-title-changed title))
-      (when (and directory (stringp directory) (> (length directory) 0))
-        (vtermrs--handle-directory-changed directory t))
-      (when has-cv
-        (vtermrs--handle-cursor-visibility visible-p))
-      (if vtermrs-copy-mode
+      (unless replay
+        (when title
+          (condition-case err
+              (vtermrs--handle-window-title-changed title)
+            (error (message "vtermrs: Title hook error: %s" (error-message-string err)))))
+        (when (and (buffer-live-p (current-buffer))
+                   directory (stringp directory) (> (length directory) 0))
+          (condition-case err
+              (vtermrs--handle-directory-changed directory t)
+            (error (message "vtermrs: Directory hook error: %s" (error-message-string err))))))
+      (when (buffer-live-p (current-buffer))
+        (when has-cv
+          (vtermrs--handle-cursor-visibility visible-p))
+        (if vtermrs-copy-mode
           (progn
             (when (vtermrs--server-rows-full-p is-full-frame rows)
               (setq vtermrs--server-deferred-frames nil
@@ -3739,81 +3756,85 @@ for replay on exit while still applying non-buffer-mutating metadata."
                                (min (max saved-pt (point-min)) (point-max))
                              (point-min))))
               (goto-char park-pt)
-              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom (or at-bottom-wins 'none)))))))))
-  (when events
+              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom (or at-bottom-wins 'none))))))))))
+  (when (and events (buffer-live-p (current-buffer)))
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))
-        (when (listp event)
-          (let ((event-type (cdr (assoc 'event_type event))))
-            (pcase event-type
-              ("Bell"
-               (unless rang-bell
-                 (setq rang-bell t)
-                 (when vtermrs-enable-bell
-                   (ding))))
-              ("TitleChanged"
-               (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
-              ("DirectoryChanged"
-               (vtermrs--handle-directory-changed (cdr (assoc 'path event)) t))
-              ("ClipboardSet"
-               (let* ((sel-raw (cdr (assoc 'selection event)))
-                      (sel (cond
-                            ((member sel-raw '("p" "primary")) 'primary)
-                            ((member sel-raw '("cp" "pc" "both")) 'both)
-                            ((member sel-raw '("c" "clipboard")) 'clipboard)
-                            (t (or (bound-and-true-p vtermrs-osc52-clipboard-selection)
-                                   'clipboard)))))
-                 (vtermrs--handle-clipboard-set sel (cdr (assoc 'data event)))))
-              ("MouseModeChanged"
-               (let* ((mode (cdr (assoc 'mode event)))
-                      (enabled (cdr (assoc 'enabled event)))
-                      (active (and enabled (not (eq enabled :json-false)))))
-                 (cond
-                  ((memq mode '(1000 1002 1003))
-                   (if active
-                       (cl-pushnew mode vtermrs--server-mouse-modes)
-                     (setq vtermrs--server-mouse-modes
-                           (delq mode vtermrs--server-mouse-modes)))
-                   (setq vtermrs--server-mouse-enabled
-                         (not (null vtermrs--server-mouse-modes)))
-                   (vtermrs--sync-any-event-tracking))
-                  ((eq mode 1005)
-                   (setq vtermrs--server-mouse-utf8 active))
-                  ((eq mode 1006)
-                   (setq vtermrs--server-mouse-sgr active))
-                  ((eq mode 1015)
-                   (setq vtermrs--server-mouse-urxvt active))
-                  ((eq mode 1016)
-                   (setq vtermrs--server-mouse-pixel active)))))
-              ("ProgramStatus"
-               (vtermrs--handle-program-status
-                (cdr (assoc 'state event))
-                (cdr (assoc 'kind event))
-                (cdr (assoc 'progress event))
-                (cdr (assoc 'id event))
-                (cdr (assoc 'app event))
-                (cdr (assoc 'title event))
-                (cdr (assoc 'msg event))))
-              ("FocusEventsChanged"
-               (let ((en (cdr (assoc 'enabled event))))
-                 (setq vtermrs--focus-events-enabled
-                       (and en (not (eq en :json-false))))))
-              ("BracketedPasteChanged"
-               (let ((en (cdr (assoc 'enabled event))))
-                 (setq vtermrs--server-bracketed-paste
-                       (and en (not (eq en :json-false))))))
-              ("ApplicationCursorKeysChanged"
-               (let ((en (cdr (assoc 'enabled event))))
-                 (setq vtermrs--server-app-cursor
-                       (and en (not (eq en :json-false))))))
-              ("KittyKeyboardFlagsChanged"
-               (let ((fl (cdr (assoc 'flags event))))
-                 (setq vtermrs--server-kitty-keyboard-flags
-                       (if (integerp fl) fl 0))))
-              ("CursorShapeChanged"
-               (let ((shape (cdr (assoc 'shape event))))
-                 (when (stringp shape)
-                   (vtermrs--handle-cursor-shape-changed (intern shape))))))))))))
+        (when (and (listp event) (buffer-live-p (current-buffer)))
+          (condition-case err
+              (let ((event-type (cdr (assoc 'event_type event))))
+                (pcase event-type
+                  ("Bell"
+                   (unless rang-bell
+                     (setq rang-bell t)
+                     (when vtermrs-enable-bell
+                       (ding))))
+                  ("TitleChanged"
+                   (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
+                  ("DirectoryChanged"
+                   (vtermrs--handle-directory-changed (cdr (assoc 'path event)) t))
+                  ("ClipboardSet"
+                   (let* ((sel-raw (cdr (assoc 'selection event)))
+                          (sel (cond
+                                ((member sel-raw '("p" "primary")) 'primary)
+                                ((member sel-raw '("cp" "pc" "both")) 'both)
+                                ((member sel-raw '("c" "clipboard")) 'clipboard)
+                                (t (or (bound-and-true-p vtermrs-osc52-clipboard-selection)
+                                       'clipboard)))))
+                     (vtermrs--handle-clipboard-set sel (cdr (assoc 'data event)))))
+                  ("MouseModeChanged"
+                   (let* ((mode (cdr (assoc 'mode event)))
+                          (enabled (cdr (assoc 'enabled event)))
+                          (active (and enabled (not (eq enabled :json-false)))))
+                     (cond
+                      ((memq mode '(1000 1002 1003))
+                       (if active
+                           (cl-pushnew mode vtermrs--server-mouse-modes)
+                         (setq vtermrs--server-mouse-modes
+                               (delq mode vtermrs--server-mouse-modes)))
+                       (setq vtermrs--server-mouse-enabled
+                             (not (null vtermrs--server-mouse-modes)))
+                       (vtermrs--sync-any-event-tracking))
+                      ((eq mode 1005)
+                       (setq vtermrs--server-mouse-utf8 active))
+                      ((eq mode 1006)
+                       (setq vtermrs--server-mouse-sgr active))
+                      ((eq mode 1015)
+                       (setq vtermrs--server-mouse-urxvt active))
+                      ((eq mode 1016)
+                       (setq vtermrs--server-mouse-pixel active)))))
+                  ("ProgramStatus"
+                   (vtermrs--handle-program-status
+                    (cdr (assoc 'state event))
+                    (cdr (assoc 'kind event))
+                    (cdr (assoc 'progress event))
+                    (cdr (assoc 'id event))
+                    (cdr (assoc 'app event))
+                    (cdr (assoc 'title event))
+                    (cdr (assoc 'msg event))))
+                  ("FocusEventsChanged"
+                   (let ((en (cdr (assoc 'enabled event))))
+                     (setq vtermrs--focus-events-enabled
+                           (and en (not (eq en :json-false))))))
+                  ("BracketedPasteChanged"
+                   (let ((en (cdr (assoc 'enabled event))))
+                     (setq vtermrs--server-bracketed-paste
+                           (and en (not (eq en :json-false))))))
+                  ("ApplicationCursorKeysChanged"
+                   (let ((en (cdr (assoc 'enabled event))))
+                     (setq vtermrs--server-app-cursor
+                           (and en (not (eq en :json-false))))))
+                  ("KittyKeyboardFlagsChanged"
+                   (let ((fl (cdr (assoc 'flags event))))
+                     (setq vtermrs--server-kitty-keyboard-flags
+                           (if (integerp fl) fl 0))))
+                  ("CursorShapeChanged"
+                   (let ((shape (cdr (assoc 'shape event))))
+                     (when (stringp shape)
+                       (vtermrs--handle-cursor-shape-changed (intern shape)))))))
+            (error
+             (message "vtermrs: Server event handler error: %s"
+                      (error-message-string err)))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
@@ -4400,17 +4421,18 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
             (let ((events (ignore-errors (vtermrs--poll-events vtermrs--term))))
               (when events
                 (vtermrs--handle-events events)))
-            (ignore-errors
-              (if (fboundp 'vtermrs--redraw-force)
-                  (vtermrs--redraw-force vtermrs--term)
-                (vtermrs--redraw vtermrs--term)))
-            (when vtermrs--pending-deferred-events
+            (when (and (buffer-live-p buf) vtermrs--term)
+              (ignore-errors
+                (if (fboundp 'vtermrs--redraw-force)
+                    (vtermrs--redraw-force vtermrs--term)
+                  (vtermrs--redraw vtermrs--term))))
+            (when (and (buffer-live-p buf) vtermrs--pending-deferred-events)
               (let ((deferred vtermrs--pending-deferred-events))
                 (setq vtermrs--pending-deferred-events nil)
                 (ignore-errors (vtermrs--handle-events deferred)))))
           ;; Per OSC 7501 spec: clear only stale `working`/`blocked' status entries
           ;; on process exit without triggering a global clear that wipes named `done`/`error' entries.
-          (when vtermrs--program-status-map
+          (when (and (buffer-live-p buf) vtermrs--program-status-map)
             (let ((filtered (cl-remove-if
                              (lambda (pair)
                                (member (plist-get (cdr pair) :state)
@@ -4425,11 +4447,12 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
                             '(:eval (vtermrs--mode-line-indicator))))
                   (force-mode-line-update)
                   (run-hook-with-args 'vtermrs-program-status-hook active)))))
-          (setq vtermrs--cursor-visible t)
-          (setq-local cursor-type t)
-          (goto-char (point-max))
-          (insert (format "\n\nProcess %s\n" (string-trim-right event)))
-          (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event)))))))
+          (when (buffer-live-p buf)
+            (setq vtermrs--cursor-visible t)
+            (setq-local cursor-type t)
+            (goto-char (point-max))
+            (insert (format "\n\nProcess %s\n" (string-trim-right event)))
+            (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event))))))))
 
 ;;;###autoload
 (defun vtermrs-switch-backend (backend)
@@ -4749,7 +4772,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
     (let ((rang-bell nil)
           (remaining events))
       (unwind-protect
-          (while remaining
+          (while (and remaining (buffer-live-p (current-buffer)))
             (let ((event (pop remaining))
                   (event-done nil))
               (when (listp event)
@@ -5018,6 +5041,11 @@ This clears the screen and moves its content to scrollback history."
   (when vtermrs--term
     (let ((inhibit-read-only t)
           (inhibit-modification-hooks t))
+      (remove-overlays (point-min) (point-max) 'vtermrs t)
+      (remove-overlays (point-min) (point-max) 'vtermrs-image t)
+      (setq vtermrs--sb-window-start 0
+            vtermrs--sb-window-limit 0
+            vtermrs--sb-pending-op nil)
       (erase-buffer)
       (vtermrs--invalidate))))
 

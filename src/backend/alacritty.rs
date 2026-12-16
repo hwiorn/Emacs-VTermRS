@@ -208,6 +208,7 @@ mod imp {
         prev_scrollback_len: std::sync::atomic::AtomicUsize,
         max_scrollback: usize,
         was_alt_screen: std::sync::atomic::AtomicBool,
+        resized_in_alt_screen: std::sync::atomic::AtomicBool,
         pending_clear_scrollback_on_primary: bool,
         alt_exit_detector: AltExitCsiDetector,
     }
@@ -410,6 +411,10 @@ mod imp {
                 }
             }
             if is_alt {
+                if from_resize {
+                    self.resized_in_alt_screen
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 return alt_changed;
             }
 
@@ -466,7 +471,11 @@ mod imp {
                 let delta = prev_sb - history_size;
                 self.prev_scrollback_len
                     .store(history_size, std::sync::atomic::Ordering::Release);
-                if from_resize {
+                let effective_from_resize = from_resize
+                    || self
+                        .resized_in_alt_screen
+                        .swap(false, std::sync::atomic::Ordering::AcqRel);
+                if effective_from_resize {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.
                     if let Some(ref tx) = *self.event_tx.read() {
@@ -537,6 +546,7 @@ mod imp {
                 prev_scrollback_len: std::sync::atomic::AtomicUsize::new(0),
                 max_scrollback: 1000,
                 was_alt_screen: std::sync::atomic::AtomicBool::new(false),
+                resized_in_alt_screen: std::sync::atomic::AtomicBool::new(false),
                 pending_clear_scrollback_on_primary: false,
                 alt_exit_detector: AltExitCsiDetector::default(),
             })
@@ -752,6 +762,9 @@ mod imp {
             if !term.mode().contains(TermMode::ALT_SCREEN) {
                 // Capture any lines pushed into history by shrinking or popped by expanding (H8).
                 self.capture_scrollback_locked(&mut term, true);
+            } else {
+                self.resized_in_alt_screen
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             self.damage = DamageRegion {
                 start_row: 0,

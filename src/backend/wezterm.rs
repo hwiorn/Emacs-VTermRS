@@ -187,6 +187,8 @@ mod imp {
         event_tx: Option<EventSender>,
         prev_scrollback_len: usize,
         prev_alt_screen: bool,
+        pending_clear_scrollback_on_primary: bool,
+        resized_in_alt_screen: bool,
         initial_title: String,
     }
 
@@ -391,6 +393,9 @@ mod imp {
                 }
             }
             if is_alt {
+                if from_resize {
+                    self.resized_in_alt_screen = true;
+                }
                 return;
             }
 
@@ -453,7 +458,9 @@ mod imp {
                     is_full_redraw: true,
                 };
                 self.is_invalidated = true;
-                if from_resize {
+                let effective_from_resize =
+                    from_resize || std::mem::take(&mut self.resized_in_alt_screen);
+                if effective_from_resize {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.
                     if let Some(ref tx) = self.event_tx {
@@ -572,6 +579,8 @@ mod imp {
                 event_tx: None,
                 prev_scrollback_len: 0,
                 prev_alt_screen: false,
+                pending_clear_scrollback_on_primary: false,
+                resized_in_alt_screen: false,
                 initial_title,
             })
         }
@@ -588,6 +597,12 @@ mod imp {
             // bursts never saturate WezTerm's internal 4096-line staging buffer.
             let max_chunk_bytes = INPUT_CHUNK_BYTES
                 .min((self.cols as usize).saturating_mul(MAX_NEWLINES_PER_CHUNK).max(256));
+            if self.pending_clear_scrollback_on_primary && !terminal.is_alt_screen_active() {
+                terminal.erase_scrollback();
+                self.pending_clear_scrollback_on_primary = false;
+                self.prev_scrollback_len = 0;
+            }
+
             let cursor_before = terminal.cursor_pos();
             let mut offset = 0;
             while offset < data.len() {
@@ -595,7 +610,13 @@ mod imp {
                 let slice = &data[offset..max_end];
                 let mut nl_count = 0usize;
                 let mut end = max_end;
+                let watching_alt_exit =
+                    self.pending_clear_scrollback_on_primary && terminal.is_alt_screen_active();
                 for (idx, &byte) in slice.iter().enumerate() {
+                    if watching_alt_exit && byte == b'l' {
+                        end = offset + idx + 1;
+                        break;
+                    }
                     if byte == b'\n' {
                         nl_count += 1;
                         if nl_count >= MAX_NEWLINES_PER_CHUNK {
@@ -605,6 +626,11 @@ mod imp {
                     }
                 }
                 terminal.advance_bytes(&data[offset..end]);
+                if self.pending_clear_scrollback_on_primary && !terminal.is_alt_screen_active() {
+                    terminal.erase_scrollback();
+                    self.pending_clear_scrollback_on_primary = false;
+                    self.prev_scrollback_len = 0;
+                }
                 self.capture_scrollback_locked(&mut terminal, false);
                 offset = end;
             }
@@ -752,6 +778,8 @@ mod imp {
             if !terminal.is_alt_screen_active() {
                 // Capture lines pushed into scrollback by shrinking or popped by expanding (H8).
                 self.capture_scrollback_locked(&mut terminal, true);
+            } else {
+                self.resized_in_alt_screen = true;
             }
             self.last_render_seqno = terminal.current_seqno();
             self.damage = DamageRegion {
@@ -913,7 +941,14 @@ mod imp {
         fn clear_scrollback(&mut self) {
             let terminal_arc = self.terminal.clone();
             let mut terminal = terminal_arc.lock();
-            terminal.erase_scrollback();
+            if terminal.is_alt_screen_active() {
+                // WezTerm's erase_scrollback() targets the active (alt) screen, leaving
+                // primary history intact. Defer clearing until alt-screen exits.
+                self.pending_clear_scrollback_on_primary = true;
+            } else {
+                terminal.erase_scrollback();
+                self.pending_clear_scrollback_on_primary = false;
+            }
             self.prev_scrollback_len = 0;
         }
 
@@ -929,8 +964,13 @@ mod imp {
             self.config.0.write().scrollback_size = internal_cap;
             if internal_cap == 0 {
                 let terminal_arc = self.terminal.clone();
-            let mut terminal = terminal_arc.lock();
-                terminal.erase_scrollback();
+                let mut terminal = terminal_arc.lock();
+                if terminal.is_alt_screen_active() {
+                    self.pending_clear_scrollback_on_primary = true;
+                } else {
+                    terminal.erase_scrollback();
+                    self.pending_clear_scrollback_on_primary = false;
+                }
                 self.prev_scrollback_len = 0;
             }
         }
