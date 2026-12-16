@@ -4044,14 +4044,24 @@ impl OscInterceptor {
                         }
                     }
                     if param_idx >= 2 {
-                        // Cap Sixel dimensions to prevent OOM bombs (max 4096x4096)
+                        // Cap Sixel dimensions to prevent OOM bombs (max 4096x4096).
+                        // Only override scanned bounds when Ph/Pv are explicitly non-zero.
                         const MAX_SIXEL_DIM: u32 = 4096;
-                        width = params[2].min(MAX_SIXEL_DIM);
-                        height = params[3].min(MAX_SIXEL_DIM);
-                        let byte_len = (width as usize)
-                            .saturating_mul(height as usize)
-                            .saturating_mul(4);
-                        pixels.resize(byte_len, 0);
+                        let mut resized = false;
+                        if params[2] > 0 {
+                            width = params[2].min(MAX_SIXEL_DIM);
+                            resized = true;
+                        }
+                        if param_idx >= 3 && params[3] > 0 {
+                            height = params[3].min(MAX_SIXEL_DIM);
+                            resized = true;
+                        }
+                        if resized {
+                            let byte_len = (width as usize)
+                                .saturating_mul(height as usize)
+                                .saturating_mul(4);
+                            pixels.resize(byte_len, 0);
+                        }
                     }
                 }
                 b'#' => {

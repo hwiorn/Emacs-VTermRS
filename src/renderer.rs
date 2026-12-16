@@ -4513,4 +4513,61 @@ mod empty_cell_tests {
             "Rejected TempFile must be cleaned up by ImageStorage::store"
         );
     }
+
+    #[test]
+    fn test_v0137_csi_combining_mark_nfc_and_sixel_zero_raster_and_binary_cursor_shape() {
+        // 1. Sixel with "1;1;0;0 raster attributes preserves scanned dimensions instead of wiping to 0x0
+        let ch = crate::event::create_event_channel();
+        let mut osc = crate::osc_interceptor::OscInterceptor::new();
+        osc.set_event_sender(ch.sender());
+        let _ = osc.process(b"\x1bPq\"1;1;0;0#1;2;100;0;0~~~-~~~\x1b\\");
+        let events = ch.drain();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::event::TermEvent::SixelImage(img) if img.width == 3 && img.height == 12
+            )),
+            "Sixel with 0;0 raster attributes must keep scanned 3x12 bounds"
+        );
+
+        // 2. CSI final byte followed by UTF-8 combining mark (e.g. \x1b[0m + U+0301) must NOT be NFC-composed into ḿ
+        #[cfg(feature = "backend-libvtermrs")]
+        {
+            let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap();
+            let term = crate::term::Term::new(backend, 4, 20).unwrap();
+            term.write_input("\x1b[31mA \x1b[0m\u{0301}B".as_bytes())
+                .unwrap();
+            let row0 = term.backend.read().get_screen_line(0);
+            assert_eq!(row0[0].chars[0], 'A');
+            assert_eq!(row0[0].fg, Color::Indexed(1));
+            // After \x1b[0m, fg must be reset to Default (not corrupted into \x1b[0ḿ)
+            assert!(
+                row0.iter().any(|c| c.chars[0] == 'B' && c.fg == Color::Default),
+                "SGR reset before combining mark must not be corrupted by NFC"
+            );
+        }
+
+        // 3. BinaryTermEvent::CursorShapeChanged round-trips through rkyv
+        let frame = crate::frame_protocol::BinaryFrameData {
+            rows: vec![],
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            title: None,
+            directory: None,
+            num_rows: 1,
+            num_cols: 1,
+            is_full_frame: false,
+            events: vec![crate::frame_protocol::BinaryTermEvent::CursorShapeChanged(
+                "bar".to_string(),
+            )],
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&frame).unwrap();
+        let archived =
+            rkyv::access::<crate::frame_protocol::ArchivedBinaryFrameData, rkyv::rancor::Error>(
+                &bytes,
+            )
+            .unwrap();
+        assert_eq!(archived.events.len(), 1);
+    }
 }

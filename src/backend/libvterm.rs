@@ -426,13 +426,21 @@ impl VtBackend for LibvtermBackend {
                 &mut cell,
             );
 
+            let width = cell.width.max(0) as u8;
             let mut chars = ['\0'; 6];
-            let mut char_count = 0;
-            while char_count < 6 && cell.chars[char_count] != 0 {
-                if let Some(c) = std::char::from_u32(cell.chars[char_count]) {
-                    chars[char_count] = c;
+            let mut char_count = 0usize;
+            if width > 0 {
+                for &cp in &cell.chars {
+                    if cp == 0 {
+                        break;
+                    }
+                    if let Some(c) = std::char::from_u32(cp) {
+                        if char_count < 6 {
+                            chars[char_count] = c;
+                            char_count += 1;
+                        }
+                    }
                 }
-                char_count += 1;
             }
 
             let fg = self.convert_color_with_palette(&cell.fg);
@@ -699,13 +707,21 @@ impl VtBackend for LibvtermBackend {
                                 &mut cell,
                             );
 
+                            let width = cell.width.max(0) as u8;
                             let mut chars = ['\0'; 6];
-                            let mut char_count = 0;
-                            while char_count < 6 && cell.chars[char_count] != 0 {
-                                if let Some(c) = std::char::from_u32(cell.chars[char_count]) {
-                                    chars[char_count] = c;
+                            let mut char_count = 0usize;
+                            if width > 0 {
+                                for &cp in &cell.chars {
+                                    if cp == 0 {
+                                        break;
+                                    }
+                                    if let Some(c) = std::char::from_u32(cp) {
+                                        if char_count < 6 {
+                                            chars[char_count] = c;
+                                            char_count += 1;
+                                        }
+                                    }
                                 }
-                                char_count += 1;
                             }
 
                             let fg = self.convert_color_with_palette(&cell.fg);
@@ -717,7 +733,7 @@ impl VtBackend for LibvtermBackend {
                             Cell {
                                 chars,
                                 char_count: char_count as u8,
-                                width: if cell.width == 0 { 1 } else { cell.width as u8 },
+                                width,
                                 fg,
                                 bg,
                                 attrs,

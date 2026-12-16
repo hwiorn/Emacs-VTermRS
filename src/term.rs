@@ -213,6 +213,43 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         let mut i = 0;
         while i < filtered.len() {
             let b = filtered[i];
+            if b == 0x1b {
+                // Copy ESC / CSI escape sequence verbatim so `.nfc()` never composes
+                // a CSI final byte (e.g., `m`, `A`, `K`) with a following combining mark.
+                normalized.push(b);
+                i += 1;
+                if i < filtered.len() {
+                    let next = filtered[i];
+                    if next == b'[' {
+                        // CSI: parameter/intermediate bytes 0x20..=0x3F + final byte 0x40..=0x7E
+                        normalized.push(next);
+                        i += 1;
+                        while i < filtered.len() && (0x20..=0x3f).contains(&filtered[i]) {
+                            normalized.push(filtered[i]);
+                            i += 1;
+                        }
+                        if i < filtered.len() && (0x40..=0x7e).contains(&filtered[i]) {
+                            normalized.push(filtered[i]);
+                            i += 1;
+                        }
+                    } else if (0x20..=0x2f).contains(&next) {
+                        // nF ESC sequence: intermediates 0x20..=0x2F + final 0x30..=0x7E
+                        while i < filtered.len() && (0x20..=0x2f).contains(&filtered[i]) {
+                            normalized.push(filtered[i]);
+                            i += 1;
+                        }
+                        if i < filtered.len() && (0x30..=0x7e).contains(&filtered[i]) {
+                            normalized.push(filtered[i]);
+                            i += 1;
+                        }
+                    } else if (0x30..=0x7e).contains(&next) {
+                        // 2-byte ESC sequence (Fp/Fe/Fs)
+                        normalized.push(next);
+                        i += 1;
+                    }
+                }
+                continue;
+            }
             if b < 0x20 || b == 0x7f {
                 normalized.push(b);
                 i += 1;

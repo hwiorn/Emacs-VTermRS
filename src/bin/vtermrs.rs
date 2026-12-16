@@ -1844,6 +1844,15 @@ impl Session {
                         flags.to_bits() as u32,
                     ))
                 }
+                TermEvent::CursorShapeChanged(shape) => {
+                    let shape_str = match shape {
+                        emacs_vtermrs::event::CursorShape::Default => "default",
+                        emacs_vtermrs::event::CursorShape::Block => "block",
+                        emacs_vtermrs::event::CursorShape::Underline => "underline",
+                        emacs_vtermrs::event::CursorShape::Bar => "bar",
+                    };
+                    Some(BinaryTermEvent::CursorShapeChanged(shape_str.to_string()))
+                }
                 _ => None,
             })
             .collect()

@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.36
+;; Version: 0.1.37
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.36"
+(defcustom vtermrs-version "0.1.37"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -409,7 +409,9 @@ Otherwise, install locally."
            (read-directory-name "Install directory on remote: "
                                 (concat (file-remote-p default-directory)
                                         "~/.local/bin")))))
-  (let* ((remote (or remote-dir (vtermrs--tramp-remote-p)))
+  (let* ((remote (if remote-dir
+                     (file-remote-p remote-dir)
+                   (vtermrs--tramp-remote-p)))
          (install-dir (cond
                        (remote-dir remote-dir)
                        (remote (concat (file-remote-p default-directory) "~/.local/bin"))
@@ -1857,9 +1859,9 @@ These keys will not be sent to the terminal."
   (vtermrs-send-key "<backspace>" nil nil t))
 
 (defun vtermrs-send-space ()
-  "Send space to the terminal."
+  "Send space to the terminal (preserving Shift under Kitty keyboard protocol)."
   (interactive)
-  (vtermrs-send-key " "))
+  (vtermrs-send-key " " (and (memq 'shift (event-modifiers last-input-event)) t)))
 
 (defun vtermrs-clear-scrollback ()
   "Clear scrollback buffer in both Direct and Server modes."
@@ -1919,6 +1921,7 @@ before sending to prevent paste-escape injection."
   "Toggle `vtermrs-copy-mode' to freeze terminal output for navigation and copying."
   :lighter " VTermRS-Copy"
   :keymap vtermrs-copy-mode-map
+  (vtermrs--sync-any-event-tracking)
   (if vtermrs-copy-mode
       (progn
         (setq-local cursor-type (or vtermrs--cursor-shape 'box))
@@ -2679,8 +2682,14 @@ Uses the configured session backend."
   (let ((backend (vtermrs--get-session-backend)))
     (pcase backend
       ('server (vtermrs--server-mode-create session-id))
-      ('tmux (vtermrs--tmux-attach-session session-id))
-      ('zellij (vtermrs--zellij-attach-session session-id))
+      ((or 'tmux 'zellij)
+       (unless (and (derived-mode-p 'vtermrs-mode)
+                    vtermrs--process
+                    (process-live-p vtermrs--process))
+         (vtermrs-direct))
+       (if (eq backend 'tmux)
+           (vtermrs--tmux-attach-session session-id)
+         (vtermrs--zellij-attach-session session-id)))
       (_ (error "No session backend available")))))
 
 (defun vtermrs-kill-session (session-id)
@@ -5805,6 +5814,7 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
       (when (and encoded (> (length encoded) 0))
         (process-send-string vtermrs--process encoded))))
    ((and vtermrs--server-mode vtermrs--server-process
+         (not vtermrs-copy-mode)
          (process-live-p vtermrs--server-process)
          vtermrs--server-mouse-enabled
          (fboundp 'vtermrs--server-send-input))
@@ -5869,10 +5879,11 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
 
 (defun vtermrs--any-event-mouse-enabled-p ()
   "Return non-nil if DEC 1003 (any-event / buttonless motion) tracking is active."
-  (or (and vtermrs--term
-           (memq 'any-event (vtermrs--get-mouse-mode vtermrs--term)))
-      (and vtermrs--server-mode
-           (memq 1003 vtermrs--server-mouse-modes))))
+  (and (not vtermrs-copy-mode)
+       (or (and vtermrs--term
+                (memq 'any-event (vtermrs--get-mouse-mode vtermrs--term)))
+           (and vtermrs--server-mode
+                (memq 1003 vtermrs--server-mouse-modes)))))
 
 (defun vtermrs--sync-any-event-tracking ()
   "Enable buffer-local `track-mouse' while DEC 1003 (any-event) mode is active."

@@ -38,19 +38,27 @@ impl ScrollbackLine {
         let converted: Vec<Cell> = cells
             .iter()
             .map(|c| {
+                let width = c.width.max(0) as u8;
                 let mut chars = ['\0'; 6];
-                let mut char_count = 0;
-                while char_count < 6 && c.chars[char_count] != 0 {
-                    if let Some(ch) = char::from_u32(c.chars[char_count]) {
-                        chars[char_count] = ch;
+                let mut char_count = 0usize;
+                if width > 0 {
+                    for &cp in &c.chars {
+                        if cp == 0 {
+                            break;
+                        }
+                        if let Some(ch) = char::from_u32(cp) {
+                            if char_count < 6 {
+                                chars[char_count] = ch;
+                                char_count += 1;
+                            }
+                        }
                     }
-                    char_count += 1;
                 }
 
                 let fg = convert_vterm_color_with_state(&c.fg, vterm_state);
                 let bg = convert_vterm_color_with_state(&c.bg, vterm_state);
 
-                let underline_style = match (c.attrs._bitfield_1.get(1usize, 2u8)) as u8 {
+                let underline_style = match c.attrs.underline() {
                     1 => super::backend::UnderlineStyle::Single,
                     2 => super::backend::UnderlineStyle::Double,
                     3 => super::backend::UnderlineStyle::Curly,
@@ -59,7 +67,7 @@ impl ScrollbackLine {
                 Cell {
                     chars,
                     char_count: char_count as u8,
-                    width: c.width.max(1) as u8,
+                    width,
                     fg,
                     bg,
                     attrs: convert_vterm_attrs(&c.attrs),

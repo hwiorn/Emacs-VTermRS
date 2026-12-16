@@ -8531,5 +8531,38 @@ with foreground color and curly underline style preserved."
         (vtermrs-mouse-down 'up-ev)
         (should (= open-count 1))))))
 
+;;; 371. v0.1.37 6th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0137-sixth-pass-audit-regressions ()
+  ;; 1. vtermrs--any-event-mouse-enabled-p returns nil in vtermrs-copy-mode
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--server-mouse-modes '(1003))
+    (setq-local vtermrs-copy-mode nil)
+    (should (vtermrs--any-event-mouse-enabled-p))
+    (setq-local vtermrs-copy-mode t)
+    (should-not (vtermrs--any-event-mouse-enabled-p)))
+
+  ;; 2. vtermrs-send-space forwards Shift modifier when last-input-event has shift
+  (let ((captured nil)
+        (last-input-event (aref (kbd "S-SPC") 0)))
+    (cl-letf (((symbol-function 'vtermrs-send-key)
+               (lambda (k &optional shift _meta _ctrl)
+                 (setq captured (list k shift)))))
+      (vtermrs-send-space)
+      (should (equal captured '(" " t)))))
+
+  ;; 3. vtermrs-install-server treats local dir argument as local (not remote)
+  (let ((called-local nil)
+        (called-remote nil))
+    (cl-letf (((symbol-function 'vtermrs--download-file)
+               (lambda (_u _d) (setq called-local t)))
+              ((symbol-function 'set-file-modes)
+               (lambda (_f _m) nil))
+              ((symbol-function 'vtermrs--install-server-remote)
+               (lambda (_u _d) (setq called-remote t))))
+      (vtermrs-install-server "/tmp/vtermrs-local-bin-test")
+      (should called-local)
+      (should-not called-remote))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

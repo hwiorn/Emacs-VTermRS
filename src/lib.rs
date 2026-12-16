@@ -1132,6 +1132,15 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                     (flags.to_native() as i64).into_lisp(env)?,
                 ],
             )?,
+            ArchivedBinaryTermEvent::CursorShapeChanged(shape) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("cursor-shape-changed")?,
+                    env.intern(":shape")?,
+                    shape.as_str().into_lisp(env)?,
+                ],
+            )?,
         };
         events_list.push(event_plist);
     }

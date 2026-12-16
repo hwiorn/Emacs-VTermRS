@@ -67,9 +67,17 @@ impl ImageLimits {
     }
 
     fn get_temp_dir(&self) -> PathBuf {
-        self.temp_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("vtermrs-images"))
+        self.temp_dir.clone().unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("vtermrs-images-{}", uid))
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir().join("vtermrs-images")
+            }
+        })
     }
 }
 
@@ -360,17 +368,52 @@ impl ChunkedImageBuilder {
     fn switch_to_temp_file(&mut self) -> io::Result<()> {
         let temp_dir = self.limits.get_temp_dir();
         fs::create_dir_all(&temp_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
+        }
 
         static NEXT_TEMP_SEQ: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
-        let seq = NEXT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = temp_dir.join(format!(
-            "img-{}-{}-{}.tmp",
-            self.id,
-            std::process::id(),
-            seq
-        ));
-        let mut file = File::create(&path)?;
+        let (path, mut file) = {
+            let mut created = None;
+            for _ in 0..32 {
+                let seq = NEXT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let candidate = temp_dir.join(format!(
+                    "img-{}-{}-{}-{:x}.tmp",
+                    self.id,
+                    std::process::id(),
+                    seq,
+                    nanos
+                ));
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((candidate, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            created.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Failed to create unique temp image file",
+                )
+            })?
+        };
 
         // Write existing buffer to file; remove partial file on write error (M02).
         if let Err(e) = file.write_all(&self.buffer) {
