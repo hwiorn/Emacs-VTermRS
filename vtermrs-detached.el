@@ -1227,6 +1227,8 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
                    (vtermrs-detached-session-owner-pid session)))
      (let ((proc (vtermrs-detached-session-process session)))
        (when (and (processp proc) (process-live-p proc))
+         (ignore-errors (set-process-filter proc nil))
+         (ignore-errors (set-process-sentinel proc nil))
          (delete-process proc)))))
   (vtermrs-detached--finalize-session session -1)
   (message "vtermrs-detached: Killed session %s" (vtermrs-detached-session-id session)))

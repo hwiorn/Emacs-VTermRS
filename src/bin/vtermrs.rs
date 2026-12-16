@@ -2089,9 +2089,22 @@ fn read_session_log_file(path: &std::path::Path, max_bytes: Option<usize>) -> Re
         }
         (true, buf)
     } else {
-        let mut buf = Vec::with_capacity(total_len_u64 as usize);
-        file.read_to_end(&mut buf)?;
-        (false, buf)
+        let mut buf = Vec::with_capacity((total_len_u64 as usize).min(limit));
+        std::io::Read::take(&file, limit_u64.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() > limit {
+            let drain_len = buf.len() - limit;
+            buf.drain(..drain_len);
+            let mut skip = 0usize;
+            while skip < buf.len() && skip < 3 && (buf[skip] & 0xC0) == 0x80 {
+                skip += 1;
+            }
+            if skip > 0 {
+                buf.drain(..skip);
+            }
+            (true, buf)
+        } else {
+            (false, buf)
+        }
     };
 
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))

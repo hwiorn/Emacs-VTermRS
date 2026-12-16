@@ -140,7 +140,7 @@ impl ImageSource {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_NONBLOCK);
+                    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
                 }
                 let file = opts.open(path)?;
                 let meta = file.metadata()?;

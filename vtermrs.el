@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.39
+;; Version: 0.1.40
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.39"
+(defcustom vtermrs-version "0.1.40"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1183,7 +1183,11 @@ Returns non-nil if successful."
                 (if (> vtermrs--sb-window-limit 0)
                     (max 0 (- vtermrs--sb-window-limit n))
                   (max 0 (- (count-lines (point-min) (point-max))
-                            (window-body-height)))))
+                            (or (car-safe vtermrs--last-size)
+                                (let ((w (get-buffer-window (current-buffer) t)))
+                                  (if (window-live-p w)
+                                      (window-body-height w)
+                                    24)))))))
           (when (and vtermrs-enable-virtual-scrollback
                      vtermrs--term
                      (fboundp 'vtermrs--sync-scrollback-window))
@@ -1514,7 +1518,7 @@ Returns a string suitable for sending to the terminal."
                     (meta "\e\177")
                     (ctrl "\x08")
                     (t "\177"))))
-     ((string= key "SPC")
+     ((member key '("SPC" "<space>"))
       (setq result (cond
                     ((and meta ctrl) "\e\0")
                     (ctrl "\0")
@@ -2078,9 +2082,12 @@ Returns t to proceed, nil to abort exit."
                    (vtermrs--process-running-p))))
           (buffer-list))))
     
-    (if (null running-buffers)
-        t  ; No running processes
-      
+    (cond
+     ((null running-buffers)
+      t) ; No running processes
+     ((not vtermrs-confirm-kill-processes)
+      t) ; Confirmation disabled by user
+     (t
       (let ((direct-count
              (cl-count-if
               (lambda (buf)
@@ -2093,11 +2100,9 @@ Returns t to proceed, nil to abort exit."
              (format "%d vtermrs session(s) running. Detach and exit? "
                      (length running-buffers)))
           ;; At least one Direct-mode buffer will be terminated on exit
-          (if vtermrs-confirm-kill-processes
-              (yes-or-no-p
-               (format "%d vtermrs process(es) running (%d local will be killed). Kill and exit? "
-                       (length running-buffers) direct-count))
-            t))))))  ; No confirmation needed
+          (yes-or-no-p
+           (format "%d vtermrs process(es) running (%d local will be killed). Kill and exit? "
+                   (length running-buffers) direct-count))))))))
 
 (defun vtermrs--mode-line-indicator ()
   "Return mode-line indicator for session status."
@@ -4304,19 +4309,8 @@ overlays matching `vtermrs-kitty-id' KEY."
             vtermrs--owned-temp-image-bytes 0))
     (when (and (hash-table-p vtermrs--kitty-images)
                (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
-      (maphash
-       (lambda (_id stored)
-         (let* ((path (cond
-                       ((and (consp stored) (eq (car stored) 'file)) (cdr stored))
-                       ((stringp stored) stored)
-                       (t nil)))
-                (expanded (when (and (stringp path) (not (string-match-p "\0" path)))
-                            (expand-file-name path))))
-           (when (and expanded
-                      (file-exists-p expanded)
-                      (string-prefix-p tmp-root expanded))
-             (ignore-errors (delete-file expanded)))))
-       vtermrs--kitty-images)
+      ;; Only Rust-owned temp files (already unlinked via `vtermrs--owned-temp-images'
+      ;; above) may be deleted; never unlink user-owned Kitty `t=f' files.
       (clrhash vtermrs--kitty-images)
       (setq vtermrs--kitty-image-order nil
             vtermrs--kitty-image-bytes 0))))
@@ -5996,10 +5990,16 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
   (when (consp event)
     (let* ((modifiers (event-modifiers event))
          (is-drag (memq 'drag modifiers))
-         (pos (if (and is-drag (consp (event-end event)))
-                  (event-end event)
-                (event-start event)))
-         (window (posn-window pos))
+         (start-pos (event-start event))
+         (end-pos (and is-drag (consp (event-end event)) (event-end event)))
+         (start-win (and (consp start-pos) (posn-window start-pos)))
+         ;; For drag events, always route Release to the originating window/buffer
+         ;; and only use end-pos coordinates when still inside the same text area.
+         (use-end (and end-pos
+                       (eq (posn-window end-pos) start-win)
+                       (null (posn-area end-pos))))
+         (pos (if use-end end-pos start-pos))
+         (window (if is-drag start-win (posn-window pos)))
          (area (posn-area pos))
          (col-row (posn-col-row pos))
          (col (and (consp col-row) (car col-row)))
@@ -6075,12 +6075,15 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                    (pos (if (and (memq 'drag mods) (consp (event-end ev)))
                             (event-end ev)
                           (event-start ev)))
-                   (col-row (and (consp pos) (posn-col-row pos)))
+                   (in-win (and (consp pos)
+                                (eq (posn-window pos) win)
+                                (null (posn-area pos))))
+                   (col-row (and in-win (posn-col-row pos)))
                    (col (if (and (consp col-row) (integerp (car col-row)))
                             (car col-row) last-col))
                    (row (if (and (consp col-row) (integerp (cdr col-row)))
                             (cdr col-row) last-row))
-                   (xy (and (consp pos) (posn-x-y pos)))
+                   (xy (and in-win (posn-x-y pos)))
                    (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
                    (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
                    (pixel-mode (vtermrs--pixel-mouse-enabled-p))

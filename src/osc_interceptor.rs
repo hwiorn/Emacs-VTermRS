@@ -1019,6 +1019,16 @@ impl OscInterceptor {
                 self.handle_csi_complete(byte);
                 self.state = ParserState::Ground;
             }
+            0x1B => {
+                // Aborted CSI followed immediately by ESC: flush partial CSI and enter Escape.
+                self.passthrough.push(0x1B);
+                self.passthrough.push(b'[');
+                self.passthrough.extend_from_slice(&self.csi_raw);
+                self.csi_raw.clear();
+                self.csi_params.clear();
+                self.csi_intermediate.clear();
+                self.state = ParserState::Escape;
+            }
             _ => {
                 self.pass_through_csi(byte);
                 self.state = ParserState::Ground;
@@ -1057,6 +1067,15 @@ impl OscInterceptor {
                 self.handle_csi_complete(byte);
                 self.state = ParserState::Ground;
             }
+            0x1B => {
+                self.passthrough.push(0x1B);
+                self.passthrough.push(b'[');
+                self.passthrough.extend_from_slice(&self.csi_raw);
+                self.csi_raw.clear();
+                self.csi_params.clear();
+                self.csi_intermediate.clear();
+                self.state = ParserState::Escape;
+            }
             _ => {
                 self.pass_through_csi(byte);
                 self.state = ParserState::Ground;
@@ -1065,7 +1084,15 @@ impl OscInterceptor {
     }
 
     fn handle_csi_intermediate(&mut self, byte: u8) {
-        if (0x20..=0x2F).contains(&byte) {
+        if byte == 0x1B {
+            self.passthrough.push(0x1B);
+            self.passthrough.push(b'[');
+            self.passthrough.extend_from_slice(&self.csi_raw);
+            self.csi_raw.clear();
+            self.csi_params.clear();
+            self.csi_intermediate.clear();
+            self.state = ParserState::Escape;
+        } else if (0x20..=0x2F).contains(&byte) {
             if self.csi_raw.len() >= MAX_CSI_RAW_LEN {
                 self.pass_through_csi(byte);
                 self.state = ParserState::Ground;
@@ -1532,8 +1559,13 @@ impl OscInterceptor {
                 .saturating_add((byte - b'0') as u32);
         } else if byte == b';' {
             self.state = ParserState::OscPayload;
-        } else if byte == 0x07 {
+        } else if byte == 0x07 || byte == 0x9C {
             self.handle_osc_complete();
+            self.state = ParserState::Ground;
+        } else if byte == 0x18 || byte == 0x1A {
+            // ECMA-48 CAN/SUB immediately aborts an in-progress OSC sequence
+            self.osc_param = 0;
+            self.osc_payload.clear();
             self.state = ParserState::Ground;
         } else if byte == 0x1B {
             self.state = ParserState::OscEscape;
@@ -3629,7 +3661,7 @@ impl OscInterceptor {
             return true;
         }
 
-        let pending_builder = if is_transmit_action {
+        let mut pending_builder = if is_transmit_action {
             if self.active_kitty_chunk_id == Some(id) {
                 self.active_kitty_chunk_id = None;
             }
@@ -3644,43 +3676,69 @@ impl OscInterceptor {
             None
         };
 
-        let source = match image.transmission {
-            KittyTransmission::SharedMemory => {
-                if let Some(name_bytes) = decoded_data {
-                    if let Ok(name) = String::from_utf8(name_bytes) {
-                        let shm_source = ImageSource::SharedMemory {
-                            name,
-                            offset: image.shm_offset.unwrap_or(0),
-                            size: image.shm_size.unwrap_or(0),
-                        };
-                        match shm_source.read_data_with_limit(self.image_limits.max_image_size) {
-                            Ok(data) => {
-                                if data.len() > self.image_limits.inline_threshold {
-                                    let mut builder =
-                                        ChunkedImageBuilder::new(id, self.image_limits.clone());
-                                    let _ = builder.add_chunk(&data);
-                                    builder.finalize()
-                                } else {
-                                    ImageSource::Inline(data)
+        let mut decoded_data = decoded_data;
+        let source = if !is_transmit_action {
+            // Non-transmit actions (Query/Display/Delete/Animate/Compose) must never
+            // read/unlink external files or POSIX shared memory segments.
+            ImageSource::Inline(Vec::new())
+        } else {
+            // For chunked non-Direct transfers (t=s/t=f/t=t), reassemble the path/shm name
+            // from pending_builder + final chunk instead of discarding earlier chunks.
+            let combined_non_direct = if !matches!(image.transmission, KittyTransmission::Direct) {
+                if let Some(mut builder) = pending_builder.take() {
+                    if let Some(chunk) = decoded_data.take() {
+                        let _ = builder.add_chunk(&chunk);
+                    }
+                    let finalized = builder.finalize();
+                    let read_res = finalized.read_data_with_limit(4096).ok();
+                    if let ImageSource::TempFile(ref p) = finalized {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    read_res
+                } else {
+                    decoded_data.take()
+                }
+            } else {
+                None
+            };
+            match image.transmission {
+                KittyTransmission::SharedMemory => {
+                    if let Some(name_bytes) = combined_non_direct {
+                        if let Ok(name) = String::from_utf8(name_bytes) {
+                            let shm_source = ImageSource::SharedMemory {
+                                name,
+                                offset: image.shm_offset.unwrap_or(0),
+                                size: image.shm_size.unwrap_or(0),
+                            };
+                            match shm_source.read_data_with_limit(self.image_limits.max_image_size)
+                            {
+                                Ok(data) => {
+                                    if data.len() > self.image_limits.inline_threshold {
+                                        let mut builder =
+                                            ChunkedImageBuilder::new(id, self.image_limits.clone());
+                                        let _ = builder.add_chunk(&data);
+                                        builder.finalize()
+                                    } else {
+                                        ImageSource::Inline(data)
+                                    }
                                 }
+                                Err(e) => ImageSource::Rejected {
+                                    reason: format!("Failed to read shared memory: {}", e),
+                                },
                             }
-                            Err(e) => ImageSource::Rejected {
-                                reason: format!("Failed to read shared memory: {}", e),
-                            },
+                        } else {
+                            ImageSource::Rejected {
+                                reason: "Invalid shared memory name encoding".to_string(),
+                            }
                         }
                     } else {
                         ImageSource::Rejected {
-                            reason: "Invalid shared memory name encoding".to_string(),
+                            reason: "Missing shared memory name".to_string(),
                         }
                     }
-                } else {
-                    ImageSource::Rejected {
-                        reason: "Missing shared memory name".to_string(),
-                    }
                 }
-            }
-            t @ (KittyTransmission::File | KittyTransmission::TempFile) => {
-                if let Some(path_bytes) = decoded_data {
+                t @ (KittyTransmission::File | KittyTransmission::TempFile) => {
+                    if let Some(path_bytes) = combined_non_direct {
                     if let Ok(path_str) = String::from_utf8(path_bytes) {
                         let path_buf = std::path::PathBuf::from(&path_str);
                         // Validate temp-directory confinement BEFORE reading to prevent
@@ -3772,6 +3830,7 @@ impl OscInterceptor {
                     ImageSource::Inline(Vec::new())
                 }
             }
+        }
         };
 
         if let ImageSource::Inline(ref data) = source {
@@ -3806,8 +3865,9 @@ impl OscInterceptor {
                 self.dcs_payload.clear();
                 self.state = ParserState::Ground;
             }
-            0x9C => {
+            0x9C if !Self::is_utf8_continuation_in(&self.dcs_payload) => {
                 self.handle_dcs_complete();
+                self.dcs_payload.clear();
                 self.state = ParserState::Ground;
             }
             _ => {
@@ -3826,8 +3886,9 @@ impl OscInterceptor {
                 self.dcs_payload.clear();
                 self.state = ParserState::Ground;
             }
-            0x9C => {
+            0x9C if !Self::is_utf8_continuation_in(&self.dcs_payload) => {
                 self.handle_dcs_complete();
+                self.dcs_payload.clear();
                 self.state = ParserState::Ground;
             }
             _ => {

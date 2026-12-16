@@ -4651,4 +4651,85 @@ mod empty_cell_tests {
             assert!(has_title, "ESC ESC ]0;... must still intercept OSC title");
         }
     }
+
+    #[test]
+    fn test_v0140_ninth_pass_audit_regressions() {
+        // 1. ImageSource::LocalFile rejects symlinks via O_NOFOLLOW on Unix
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir();
+            let target = tmp.join(format!("vtermrs-v0140-target-{}.bin", std::process::id()));
+            let link = tmp.join(format!("vtermrs-v0140-link-{}.bin", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::fs::write(&target, b"secret-bytes").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let src = crate::image_storage::ImageSource::LocalFile(link.clone());
+            assert!(src.read_data_with_limit(1024).is_err(), "symlink must be rejected by O_NOFOLLOW");
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_file(&target);
+        }
+
+        // 2. Kitty a=q,t=t (Query) must NOT delete temp file
+        {
+            let tmp_path = std::env::temp_dir().join(format!(
+                "tty-graphics-protocol-v0140-q-{}.bin",
+                std::process::id()
+            ));
+            std::fs::write(&tmp_path, b"PNGDATA").unwrap();
+            let b64 = base64_simd::STANDARD
+                .encode_to_string(tmp_path.to_string_lossy().as_bytes());
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let seq = format!("\x1b_Ga=q,i=1,t=t,s=1,v=1;{}\x1b\\", b64);
+            let _ = osc.process(seq.as_bytes());
+            assert!(tmp_path.exists(), "Kitty a=q must not unlink temp file");
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+
+        // 3. Aborted CSI followed by ESC must still intercept OSC title
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1b[1\x1b]0;AfterAbortedCsi\x07");
+            let events = ch.drain();
+            let has_title = events.into_iter().any(|e| {
+                matches!(e, crate::event::TermEvent::WindowTitleChanged(ref t) if t == "AfterAbortedCsi")
+            });
+            assert!(has_title, "Aborted CSI + ESC must enter Escape and intercept OSC");
+        }
+
+        // 4. handle_osc_param with 8-bit ST (0x9C) terminates empty-payload OSC 110
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1b]110\x9c");
+            let events = ch.drain();
+            let has_reset = events.into_iter().any(|e| {
+                matches!(
+                    e,
+                    crate::event::TermEvent::ColorChanged {
+                        target: crate::event::ColorTarget::Foreground,
+                        color: None,
+                    }
+                )
+            });
+            assert!(has_reset, "OSC 110 + 0x9C must emit ColorReset(Foreground)");
+        }
+
+        // 5. handle_dcs_param with 8-bit ST (0x9C) clears dcs_payload so next Sixel parses
+        {
+            let ch = crate::event::create_event_channel();
+            let mut osc = crate::osc_interceptor::OscInterceptor::new();
+            osc.set_event_sender(ch.sender());
+            let _ = osc.process(b"\x1bPq\x9c\x1bPq#1;2;100;0;0~\x1b\\");
+            let events = ch.drain();
+            let has_sixel = events
+                .into_iter()
+                .any(|e| matches!(e, crate::event::TermEvent::SixelImage(img) if img.width == 1));
+            assert!(has_sixel, "DCS param 0x9C must clear dcs_payload before next Sixel");
+        }
+    }
 }

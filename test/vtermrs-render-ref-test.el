@@ -8634,5 +8634,58 @@ with foreground color and curly underline style preserved."
                 ((symbol-function 'shell-command-to-string) (lambda (_cmd) "0.15.2\n")))
         (should (member "backend-ghostty" (vtermrs--resolve-compile-features)))))))
 
+;;; 374. v0.1.40 9th-Pass Fresh Audit Regression Suite
+(ert-deftest vtermrs-ref-v0140-ninth-pass-audit-regressions ()
+  ;; 1. vtermrs--cleanup-temp-images must NOT delete user-owned Kitty t=f files in /tmp
+  (let ((user-file (make-temp-file "vtermrs-user-kitty-")))
+    (unwind-protect
+        (with-temp-buffer
+          (setq-local vtermrs--owned-temp-images (make-hash-table :test 'equal))
+          (setq-local vtermrs--kitty-images (make-hash-table :test 'eql))
+          (puthash 99 (cons 'file user-file) vtermrs--kitty-images)
+          (vtermrs--cleanup-temp-images)
+          (should (file-exists-p user-file))
+          (should (= (hash-table-count vtermrs--kitty-images) 0)))
+      (when (file-exists-p user-file) (delete-file user-file))))
+
+  ;; 2. vtermrs--key-to-bytes maps "<space>" to " " instead of literal "<space>"
+  (should (equal (vtermrs--key-to-bytes "<space>" nil nil nil) " "))
+  (should (equal (vtermrs--key-to-bytes "<space>" nil t nil) "\e "))
+
+  ;; 3. vtermrs--query-kill-emacs honors vtermrs-confirm-kill-processes nil for server buffers
+  (let ((buf (generate-new-buffer " *vtermrs-kill-test*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (vtermrs-mode)
+            (setq-local vtermrs--server-mode t))
+          (let ((vtermrs-confirm-kill-processes nil)
+                (vtermrs-enable-session-management t)
+                (prompted nil))
+            (cl-letf (((symbol-function 'vtermrs--has-running-process-p) (lambda () t))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (&rest _) (setq prompted t) nil)))
+              (should (eq (vtermrs--query-kill-emacs) t))
+              (should-not prompted))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 4. vtermrs-compat: (vterm "name") renames buffer without shell prompt + var aliases exist
+  (require 'vtermrs-compat)
+  (should (boundp 'vterm-mode-hook))
+  (should (boundp 'vterm-exit-functions))
+  (should (boundp 'vterm-mode-map))
+  (let* ((fake-buf (generate-new-buffer " *vtermrs-compat-test*"))
+         (prompted nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vtermrs)
+                   (lambda (&optional arg)
+                     (when arg (setq prompted t))
+                     fake-buf)))
+          (let ((res (vterm "my-custom-vterm-v0140")))
+            (should (eq res fake-buf))
+            (should-not prompted)
+            (should (equal (buffer-name fake-buf) "my-custom-vterm-v0140"))))
+      (when (buffer-live-p fake-buf) (kill-buffer fake-buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -1,7 +1,7 @@
 ;;; vtermrs-compat.el --- vterm.el compatibility layer -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.1.39
+;; Version: 0.1.40
 ;; Package-Requires: ((emacs "27.1") (vtermrs "0.1.0"))
 ;; Keywords: terminals
 ;; URL: https://github.com/user/emacs-vtermrs
@@ -23,18 +23,56 @@
 ;;;###autoload
 (defun vterm (&optional arg)
   "Create a new terminal using vtermrs backend.
-With prefix ARG, prompt for shell command."
+If ARG is a string, switch to or create a vtermrs buffer with that name
+(matching `emacs-libvterm' semantics).  With prefix ARG, prompt for shell."
   (interactive "P")
-  (vtermrs arg))
+  (if (stringp arg)
+      (let ((existing (get-buffer arg)))
+        (if (and existing (with-current-buffer existing (derived-mode-p 'vtermrs-mode)))
+            (progn (switch-to-buffer existing) existing)
+          (let ((buf (vtermrs)))
+            (when (buffer-live-p buf)
+              (with-current-buffer buf
+                (rename-buffer arg t)))
+            buf)))
+    (vtermrs arg)))
 
 ;;;###autoload
-(defalias 'vterm-other-window 'vtermrs-other-window)
+(defun vterm-other-window (&optional arg)
+  "Create or switch to a vtermrs terminal in another window.
+If ARG is a string, use it as the buffer name."
+  (interactive "P")
+  (if (stringp arg)
+      (let ((existing (get-buffer arg)))
+        (if (and existing (with-current-buffer existing (derived-mode-p 'vtermrs-mode)))
+            (progn (switch-to-buffer-other-window existing) existing)
+          (let ((buf (vtermrs-other-window)))
+            (when (buffer-live-p buf)
+              (with-current-buffer buf
+                (rename-buffer arg t)))
+            buf)))
+    (vtermrs-other-window arg)))
+
 (defalias 'vterm-mode 'vtermrs-mode)
 (defalias 'vterm-send-key 'vtermrs-send-key)
 (defalias 'vterm-send-string 'vtermrs-send-string)
 (defalias 'vterm-send-return 'vtermrs-send-return)
 (defalias 'vterm-copy-mode 'vtermrs-copy-mode)
 (defalias 'vterm-copy-mode-done 'vtermrs-copy-mode-done)
+
+;; Variable compatibility aliases for `vterm.el' users and third-party packages
+(unless (boundp 'vterm-mode-map)
+  (defvaralias 'vterm-mode-map 'vtermrs-mode-map))
+(unless (boundp 'vterm-copy-mode-map)
+  (defvaralias 'vterm-copy-mode-map 'vtermrs-copy-mode-map))
+(unless (boundp 'vterm-mode-hook)
+  (defvaralias 'vterm-mode-hook 'vtermrs-mode-hook))
+(unless (boundp 'vterm-exit-functions)
+  (defvaralias 'vterm-exit-functions 'vtermrs-exit-functions))
+(unless (boundp 'vterm-shell)
+  (defvaralias 'vterm-shell 'vtermrs-shell))
+(unless (boundp 'vterm-max-scrollback)
+  (defvaralias 'vterm-max-scrollback 'vtermrs-max-scrollback))
 
 ;; Compatibility bindings for vterm--* helpers (used in benchmarks/tests)
 (unless (fboundp 'vterm--new)
