@@ -842,9 +842,11 @@ mod imp {
             } else {
                 let sb_after = inner.terminal.scrollback_rows().unwrap_or(0);
                 if sb_before > sb_after {
-                    if let Some(ref tx) = inner.event_tx {
-                        for _ in 0..(sb_before - sb_after) {
-                            let _ = tx.send(TermEvent::ScrollbackPop);
+                    if inner.max_scrollback > 0 {
+                        if let Some(ref tx) = inner.event_tx {
+                            for _ in 0..(sb_before - sb_after) {
+                                let _ = tx.send(TermEvent::ScrollbackPop);
+                            }
                         }
                     }
                 } else {
@@ -1210,6 +1212,27 @@ mod tests {
             !events2.iter().any(|e| matches!(e, TermEvent::ScrollbackClear)),
             "max_scrollback == 0 must not emit spurious ScrollbackClear, got: {:?}",
             events2
+        );
+    }
+
+    #[test]
+    fn test_v0161_ghostty_zero_max_scrollback_resize_emits_no_pop() {
+        let mut backend = GhosttyBackend::new(5, 20).expect("ghostty backend");
+        let ch = EventChannel::new();
+        backend.set_event_sender(ch.sender());
+        backend.set_max_scrollback(0);
+        for i in 0..15 {
+            backend
+                .process_input(format!("line-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        let _ = ch.drain();
+        backend.resize(10, 20).unwrap();
+        let events = ch.drain();
+        assert!(
+            !events.iter().any(|e| matches!(e, TermEvent::ScrollbackPop)),
+            "max_scrollback == 0 resize must not emit spurious ScrollbackPop, got: {:?}",
+            events
         );
     }
 }

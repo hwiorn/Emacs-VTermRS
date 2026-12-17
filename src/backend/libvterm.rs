@@ -178,11 +178,14 @@ unsafe extern "C" fn sb_pushline_callback(
     cells: *const vterm::VTermScreenCell,
     user: *mut c_void,
 ) -> c_int {
-    if user.is_null() {
+    if user.is_null() || cells.is_null() || cols <= 0 {
         return 0;
     }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let mut guard = ctx.state.write();
+    if guard.scrollback.max_lines() == 0 {
+        return 1;
+    }
 
     let cells_slice = unsafe { std::slice::from_raw_parts(cells, cols as usize) };
     let line = ScrollbackLine::from_vterm_cells_with_state(cells_slice, ctx.vterm_state);
@@ -201,7 +204,7 @@ unsafe extern "C" fn sb_popline_callback(
     cells: *mut vterm::VTermScreenCell,
     user: *mut c_void,
 ) -> c_int {
-    if user.is_null() {
+    if user.is_null() || cells.is_null() || cols <= 0 {
         return 0;
     }
     let ctx = unsafe { &*(user as *const CallbackContext) };
