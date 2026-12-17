@@ -9610,5 +9610,44 @@ with foreground color and curly underline style preserved."
           (should (= (line-number-at-pos (point)) 5)))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+;;; 391. v0.1.57 24th-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0157-direct-forward-line-and-delete-lines ()
+  "Ref test: vtermrs--delete-lines deletes non-empty final line without trailing newline and ignores out-of-range lines; Direct-mode diff/char-diff detects 1-line-short non-empty final line desync and rebuilds cleanly."
+  ;; 1. vtermrs--vtermrs--delete-lines on non-empty final line without trailing newline
+  (with-temp-buffer
+    (insert "a\nb\nc")
+    (vtermrs--vtermrs--delete-lines 3 1)
+    (should (equal (buffer-string) "a\nb\n")))
+  (with-temp-buffer
+    (insert "a\nb\nc")
+    (vtermrs--vtermrs--delete-lines 2 2)
+    (should (equal (buffer-string) "a\n")))
+  (with-temp-buffer
+    (insert "a\nb\nc")
+    (vtermrs--vtermrs--delete-lines 10 1)
+    (should (equal (buffer-string) "a\nb\nc")))
+
+  ;; 2. Direct-mode BatchRenderer recovers when buffer is 1 line short with non-empty final line
+  (dolist (redraw-fn (list #'vtermrs--redraw-diff #'vtermrs--redraw-char-diff))
+    (let ((buf (generate-new-buffer " *vtermrs-v0157-desync*"))
+          (term (vtermrs--new 4 20 100 nil nil nil nil nil)))
+      (unwind-protect
+          (with-current-buffer buf
+            (vtermrs--write-input term "r0\r\nr1\r\nr2\r\nr3")
+            (funcall redraw-fn term)
+            ;; Simulate buffer 1 line short with non-empty final line (no trailing newline)
+            (let ((inhibit-read-only t))
+              (erase-buffer)
+              (insert "r0\nr1\nr2"))
+            ;; Update row 3 via diff/char-diff -> must detect desync and rebuild 4 separate lines
+            (vtermrs--write-input term "\x1b[4;1Hrow3")
+            (funcall redraw-fn term)
+            (let ((lines (split-string (buffer-substring-no-properties (point-min) (point-max)) "\n")))
+              (should (= (length lines) 4))
+              (should (string-prefix-p "r2" (nth 2 lines)))
+              (should (not (string-match-p "row3" (nth 2 lines))))
+              (should (string-prefix-p "row3" (nth 3 lines)))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

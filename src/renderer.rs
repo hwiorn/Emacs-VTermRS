@@ -365,7 +365,8 @@ impl BatchRenderer {
         let rem: i64 = env
             .call("forward-line", [(total_expected - 1).into_lisp(env)?])?
             .into_rust()?;
-        let desynced = if rem != 0 {
+        let at_bol = env.call("bolp", [])?.is_not_nil();
+        let desynced = if rem != 0 || !at_bol {
             true
         } else {
             let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
@@ -1724,9 +1725,16 @@ impl BatchRenderer {
             let rem: i64 = env
                 .call("forward-line", [(linenr - 1).into_lisp(env)?])?
                 .into_rust()?;
-            if rem > 0 {
+            let missing = if !env.call("bolp", [])?.is_not_nil()
+                && env.call("eobp", [])?.is_not_nil()
+            {
+                rem + 1
+            } else {
+                rem
+            };
+            if missing > 0 {
                 env.call("goto-char", [env.call("point-max", [])?])?;
-                let newlines = "\n".repeat(rem as usize);
+                let newlines = "\n".repeat(missing as usize);
                 env.call("insert", [newlines.as_str().into_lisp(env)?])?;
             }
         }
@@ -1748,9 +1756,17 @@ impl BatchRenderer {
                 let rem: i64 = env
                     .call("forward-line", [delta.into_lisp(env)?])?
                     .into_rust()?;
-                if rem > 0 {
+                let missing = if delta > 0
+                    && !env.call("bolp", [])?.is_not_nil()
+                    && env.call("eobp", [])?.is_not_nil()
+                {
+                    rem + 1
+                } else {
+                    rem
+                };
+                if missing > 0 {
                     env.call("goto-char", [env.call("point-max", [])?])?;
-                    let newlines = "\n".repeat(rem as usize);
+                    let newlines = "\n".repeat(missing as usize);
                     env.call("insert", [newlines.as_str().into_lisp(env)?])?;
                 }
             }

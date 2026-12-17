@@ -874,10 +874,19 @@ fn goto_line(env: &Env, line: i64) -> Result<Value<'_>> {
 fn delete_lines(env: &Env, line: i64, count: i64) -> Result<Value<'_>> {
     let l = if line < 1 { 1 } else { line };
     let c = if count < 0 { 0 } else { count };
-    env.call("goto-line", [l.into_lisp(env)?])?;
-    let start = env.call("line-beginning-position", [])?;
+    if c == 0 {
+        return Ok(env.intern("nil")?);
+    }
+    env.call("goto-char", [env.call("point-min", [])?])?;
+    let rem: i64 = env
+        .call("forward-line", [(l - 1).into_lisp(env)?])?
+        .into_rust()?;
+    if rem != 0 || !env.call("bolp", [])?.is_not_nil() {
+        return Ok(env.intern("nil")?);
+    }
+    let start = env.call("point", [])?;
     env.call("forward-line", [c.into_lisp(env)?])?;
-    let end = env.call("line-beginning-position", [])?;
+    let end = env.call("point", [])?;
     env.call("delete-region", [start, end])?;
     Ok(env.intern("nil")?)
 }
