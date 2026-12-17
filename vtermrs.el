@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.54
+;; Version: 0.1.55
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.54"
+(defcustom vtermrs-version "0.1.55"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -2452,7 +2452,8 @@ Returns parsed JSON response or nil on error."
                    :host "127.0.0.1"
                    :service port
                    :family 'ipv4
-                   :coding 'utf-8-unix)))
+                   :coding 'utf-8-unix
+                   :sentinel #'ignore)))
         (unwind-protect
             (let ((deadline (+ (float-time) 5.0)))
               (process-send-string proc (concat (json-encode message) "\n"))
@@ -3782,22 +3783,21 @@ already fired when FRAME first arrived."
                 (when (< i (1- total-rows))
                   (insert "\n")))))
             ;; Trim ghost rows & stale cache keys when terminal height shrinks
-            (when (> (hash-table-count vtermrs--server-row-cache) total-rows)
-              (let ((stale-keys nil))
-                (maphash (lambda (k _v)
-                           (when (and (integerp k) (>= k total-rows))
-                             (push k stale-keys)))
-                         vtermrs--server-row-cache)
-                (dolist (k stale-keys)
-                  (remhash k vtermrs--server-row-cache)))
-              (save-excursion
-                (goto-char (point-min))
-                (when (and (> total-rows 0) (= (forward-line (1- total-rows)) 0))
-                  (let ((trim-start (line-end-position)))
-                    (when (< trim-start (point-max))
-                      (remove-overlays trim-start (point-max) 'vtermrs t)
-                      (remove-overlays trim-start (point-max) 'vtermrs-image t)
-                      (delete-region trim-start (point-max)))))))
+            (let ((stale-keys nil))
+              (maphash (lambda (k _v)
+                         (when (and (integerp k) (>= k total-rows))
+                           (push k stale-keys)))
+                       vtermrs--server-row-cache)
+              (dolist (k stale-keys)
+                (remhash k vtermrs--server-row-cache)))
+            (save-excursion
+              (goto-char (point-min))
+              (when (and (> total-rows 0) (= (forward-line (1- total-rows)) 0))
+                (let ((trim-start (line-end-position)))
+                  (when (< trim-start (point-max))
+                    (remove-overlays trim-start (point-max) 'vtermrs t)
+                    (remove-overlays trim-start (point-max) 'vtermrs-image t)
+                    (delete-region trim-start (point-max))))))
             ;; Ensure buffer has at least total-rows lines when terminal height grows
             (when (> total-rows 0)
               (save-excursion

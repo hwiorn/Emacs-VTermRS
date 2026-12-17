@@ -97,6 +97,13 @@ mod imp {
         saw_1049: bool,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AltExitKind {
+        None,
+        Csi,
+        Ris,
+    }
+
     impl AltExitCsiDetector {
         const VTE_MAX_PARAMS: u8 = 32;
 
@@ -108,14 +115,14 @@ mod imp {
             self.saw_1049 = false;
         }
 
-        fn feed(&mut self, b: u8) -> bool {
+        fn feed(&mut self, b: u8) -> AltExitKind {
             // VTE executes C0 controls (0x00..=0x17, 0x19, 0x1c..=0x1f) in-place
             // without disturbing ESC/CSI parser state; CAN (0x18) / SUB (0x1a) cancel.
             match b {
-                0x00..=0x17 | 0x19 | 0x1c..=0x1f => return false,
+                0x00..=0x17 | 0x19 | 0x1c..=0x1f => return AltExitKind::None,
                 0x18 | 0x1a => {
                     self.reset();
-                    return false;
+                    return AltExitKind::None;
                 }
                 _ => {}
             }
@@ -124,7 +131,7 @@ mod imp {
                     if b == 0x1b {
                         self.state = 1;
                     }
-                    false
+                    AltExitKind::None
                 }
                 1 => {
                     if b == b'[' {
@@ -132,11 +139,11 @@ mod imp {
                     } else if b == b'c' {
                         // RIS (`ESC c`) exits alt screen and resets terminal state.
                         self.state = 0;
-                        return true;
+                        return AltExitKind::Ris;
                     } else if b != 0x1b {
                         self.state = 0;
                     }
-                    false
+                    AltExitKind::None
                 }
                 2 => {
                     if b == b'?' {
@@ -150,7 +157,7 @@ mod imp {
                     } else {
                         self.state = 0;
                     }
-                    false
+                    AltExitKind::None
                 }
                 _ => match b {
                     b'0'..=b'9' => {
@@ -161,7 +168,7 @@ mod imp {
                                 .saturating_add((b - b'0') as u32);
                             self.has_digit = true;
                         }
-                        false
+                        AltExitKind::None
                     }
                     b';' => {
                         if self.param_idx < Self::VTE_MAX_PARAMS {
@@ -174,7 +181,7 @@ mod imp {
                         }
                         self.cur_param = 0;
                         self.has_digit = false;
-                        false
+                        AltExitKind::None
                     }
                     b'l' => {
                         let matched = self.saw_1049
@@ -182,16 +189,20 @@ mod imp {
                                 && self.has_digit
                                 && matches!(self.cur_param, 1049 | 1047 | 47));
                         self.reset();
-                        matched
+                        if matched {
+                            AltExitKind::Csi
+                        } else {
+                            AltExitKind::None
+                        }
                     }
                     0x1b => {
                         self.reset();
                         self.state = 1;
-                        false
+                        AltExitKind::None
                     }
                     _ => {
                         self.reset();
-                        false
+                        AltExitKind::None
                     }
                 },
             }
@@ -588,19 +599,21 @@ mod imp {
                 {
                     let split = memchr::memchr2(b'l', b'c', rest).map_or(rest.len(), |i| i + 1);
                     let chunk = &rest[..split];
-                    let mut is_alt_exit = false;
+                    let mut exit_kind = AltExitKind::None;
                     for &b in chunk {
-                        if self.alt_exit_detector.feed(b) {
-                            is_alt_exit = true;
+                        let k = self.alt_exit_detector.feed(b);
+                        if k != AltExitKind::None {
+                            exit_kind = k;
                         }
                     }
                     self.parser.lock().advance(&mut *term, chunk);
                     rest = &rest[split..];
-                    // If CSI ?...1049...l arrived inside an active DEC 2026 synchronized
+                    // If CSI ?...1049...l or RIS arrived inside an active DEC 2026 synchronized
                     // update block, alacritty_terminal buffers it until ?2026l. Only resume
-                    // ?2026h if flushing ?2026l actually exited ALT_SCREEN.
+                    // ?2026h if flushing ?2026l exited ALT_SCREEN via CSI (never after RIS,
+                    // which performs a full terminal reset and clears DEC 2026).
                     let mut exited_via_sync_flush = false;
-                    if is_alt_exit && term.mode().contains(TermMode::ALT_SCREEN) {
+                    if exit_kind != AltExitKind::None && term.mode().contains(TermMode::ALT_SCREEN) {
                         self.parser.lock().advance(&mut *term, b"\x1b[?2026l");
                         exited_via_sync_flush = !term.mode().contains(TermMode::ALT_SCREEN);
                     }
@@ -612,7 +625,7 @@ mod imp {
                         self.alt_exit_detector.reset();
                         self.capture_scrollback_locked(&mut term, false);
                     }
-                    if exited_via_sync_flush {
+                    if exited_via_sync_flush && exit_kind != AltExitKind::Ris {
                         self.parser.lock().advance(&mut *term, b"\x1b[?2026h");
                     }
                 }
@@ -1084,6 +1097,34 @@ mod tests {
             resurrected.is_empty(),
             "cleared primary scrollback must not be resurrected on sync-timeout flush, got {} lines",
             resurrected.len()
+        );
+    }
+
+    #[test]
+    fn test_v0155_ris_inside_sync_block_does_not_reenable_dec_2026() {
+        let mut backend = AlacrittyBackend::new(4, 20).expect("backend");
+
+        // 1. Accumulate primary scrollback, enter alt screen, defer clear_scrollback
+        for i in 0..8 {
+            backend
+                .process_input(format!("old-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        backend.process_input(b"\x1b[?1049h").unwrap();
+        assert!(backend.is_alt_screen());
+        backend.clear_scrollback();
+
+        // 2. Start DEC 2026 sync block, then RIS (\x1bc) followed immediately by primary output
+        backend.process_input(b"\x1b[?2026h\x1bcAFTER_RIS").unwrap();
+        assert!(!backend.is_alt_screen());
+
+        // 3. Row 0 must immediately show "AFTER_RIS" (not stuck in a re-enabled DEC 2026 sync buffer)
+        let rows = backend.get_screen_rows_batch(0, 1);
+        let row0: String = rows[0].iter().map(|c| c.chars[0]).collect();
+        assert!(
+            row0.starts_with("AFTER_RIS"),
+            "output after RIS must render immediately without re-enabling DEC 2026, got: {:?}",
+            row0
         );
     }
 }

@@ -9524,5 +9524,59 @@ with foreground color and curly underline style preserved."
                                    (base64-encode-string "primary-text" t))))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+;;; 389. v0.1.55 22nd-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0155-twenty-second-pass-audit-regressions ()
+  "Ref test: server diff-frame shrink trims ghost rows & stale cache keys even with sparse cache; tramp-server-send-message installs #'ignore sentinel."
+  ;; 1. Sparse diff-frame grow then shrink trims ghost rows and evicts stale keys >= total-rows
+  (let ((buf (generate-new-buffer " *vtermrs-srv-sparse-shrink*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--server-mode t)
+          (setq-local vtermrs--server-row-cache (make-hash-table :test 'eql))
+          ;; 12-row full frame (cache count = 12)
+          (vtermrs--server-render-frame
+           `((rows . ,(cl-loop for i from 0 below 12
+                               collect `((i . ,i) (c . (((ch . "a")))))))
+             (num_rows . 12) (num_cols . 10)
+             (cursor_row . 0) (cursor_col . 0) (cursor_visible . t)
+             (full . t))
+           nil)
+          (should (= (count-lines (point-min) (point-max)) 12))
+          ;; Sparse 24-row diff frame touching only row 20 (cache count = 13, buffer = 24 lines)
+          (vtermrs--server-render-frame
+           '((rows . (((i . 20) (c . (((ch . "z")))))))
+             (num_rows . 24) (num_cols . 10)
+             (cursor_row . 20) (cursor_col . 1) (cursor_visible . t)
+             (full . :json-false))
+           nil)
+          (should (> (line-number-at-pos (point-max)) 16))
+          (should (gethash 20 vtermrs--server-row-cache))
+          ;; Shrink to 16-row diff frame (13 < 16, so old hash-table-count gate would skip!)
+          (vtermrs--server-render-frame
+           '((rows . (((i . 0) (c . (((ch . "b")))))))
+             (num_rows . 16) (num_cols . 10)
+             (cursor_row . 0) (cursor_col . 1) (cursor_visible . t)
+             (full . :json-false))
+           nil)
+          (should (= (line-number-at-pos (point-max)) 16))
+          (should (null (gethash 20 vtermrs--server-row-cache))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 2. vtermrs--tramp-server-send-message passes :sentinel #'ignore to make-network-process
+  (let ((captured-sentinel 'unset))
+    (let ((vtermrs--tramp-tunnel-port 45678))
+      (cl-letf (((symbol-function 'make-network-process)
+                 (lambda (&rest args)
+                   (setq captured-sentinel (plist-get args :sentinel))
+                   (with-current-buffer (plist-get args :buffer)
+                     (insert "{\"type\":\"Pong\"}\n"))
+                   'fake-tramp-proc))
+                ((symbol-function 'process-send-string) (lambda (&rest _) nil))
+                ((symbol-function 'process-live-p) (lambda (_) nil))
+                ((symbol-function 'delete-process) (lambda (_) nil)))
+        (let ((resp (vtermrs--tramp-server-send-message '((type . "Ping")))))
+          (should (eq captured-sentinel #'ignore))
+          (should (equal (cdr (assoc 'type resp)) "Pong")))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -523,6 +523,11 @@ impl EventSender {
                 | TermEvent::FocusEventsChanged(_)
                 | TermEvent::BracketedPasteChanged(_)
                 | TermEvent::ApplicationCursorKeysChanged(_)
+                | TermEvent::CursorVisibilityChanged(_)
+                | TermEvent::CursorShapeChanged(_)
+                | TermEvent::KittyKeyboardPush(_)
+                | TermEvent::KittyKeyboardPop(_)
+                | TermEvent::ProgramStatus(_)
                 | TermEvent::TitleChanged(_)
                 | TermEvent::DirectoryChanged(_)
         );
@@ -711,5 +716,19 @@ mod tests {
         assert!(ch.take_resync_needed());
         // Consumed once.
         assert!(!ch.take_resync_needed());
+
+        // Stateful protocol events tracked by snapshot_full_protocol_events must also trigger resync.
+        let extra_critical = [
+            TermEvent::CursorVisibilityChanged(false),
+            TermEvent::CursorShapeChanged(CursorShape::Bar),
+            TermEvent::KittyKeyboardPush(KittyKeyboardFlags::default()),
+            TermEvent::KittyKeyboardPop(KittyKeyboardFlags::default()),
+            TermEvent::ProgramStatus(ProgramStatus::clear()),
+        ];
+        for ev in extra_critical {
+            tx.send(ev);
+            assert!(ch.take_resync_needed());
+            assert!(!ch.take_resync_needed());
+        }
     }
 }
