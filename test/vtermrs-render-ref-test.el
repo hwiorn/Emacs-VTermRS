@@ -9693,5 +9693,34 @@ with foreground color and curly underline style preserved."
     (vterm--delete-lines 2 0)
     (should (equal (buffer-string) "line1\nline2"))))
 
+;;; 393. v0.1.60 27th-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0160-server-and-tramp-connect-clear-query-on-exit-flag ()
+  "Ref test: vtermrs--server-connect and vtermrs--tramp-connect clear process-query-on-exit-flag so kill-buffer/save-buffers-kill-emacs never double-prompt or ignore vtermrs-confirm-kill-processes nil."
+  (let ((server-flag 'unset)
+        (tramp-flag 'unset))
+    ;; 1. Local server connect
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'vtermrs--session-socket-path) (lambda () "/tmp/fake-vtermrs.sock"))
+                ((symbol-function 'file-exists-p) (lambda (_) t))
+                ((symbol-function 'vtermrs--make-local-server-process) (lambda (&rest _) 'fake-srv-proc))
+                ((symbol-function 'set-process-query-on-exit-flag)
+                 (lambda (p flag)
+                   (when (eq p 'fake-srv-proc)
+                     (setq server-flag flag))))
+                ((symbol-function 'process-send-string) (lambda (&rest _) nil)))
+        (vtermrs--server-connect "sess-1")
+        (should (null server-flag))))
+    ;; 2. TRAMP connect
+    (with-temp-buffer
+      (setq-local vtermrs--tramp-tunnel-port 45679)
+      (cl-letf (((symbol-function 'make-network-process) (lambda (&rest _) 'fake-tramp-proc))
+                ((symbol-function 'set-process-query-on-exit-flag)
+                 (lambda (p flag)
+                   (when (eq p 'fake-tramp-proc)
+                     (setq tramp-flag flag))))
+                ((symbol-function 'process-send-string) (lambda (&rest _) nil)))
+        (vtermrs--tramp-connect "sess-2")
+        (should (null tramp-flag))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

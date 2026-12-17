@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.59
+;; Version: 0.1.60
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.59"
+(defcustom vtermrs-version "0.1.60"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -3173,6 +3173,7 @@ touching caller buffer-local tunnel state (R14-H03)."
                :coding 'utf-8-unix
                :filter #'vtermrs--server-filter
                :sentinel #'vtermrs--tramp-sentinel)))
+    (set-process-query-on-exit-flag proc nil)
     (setq vtermrs--server-process proc)
     (process-send-string proc
                          (concat (json-encode
@@ -3233,6 +3234,7 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                  socket-path
                  #'vtermrs--server-filter
                  #'vtermrs--server-sentinel)))
+      (set-process-query-on-exit-flag proc nil)
       (setq vtermrs--server-process proc)
       (process-send-string proc
                            (concat (json-encode

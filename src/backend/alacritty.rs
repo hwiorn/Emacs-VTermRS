@@ -453,6 +453,12 @@ mod imp {
                 .prev_scrollback_len
                 .load(std::sync::atomic::Ordering::Acquire);
             if history_size > prev_sb {
+                if self.max_scrollback == 0 {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len
+                        .store(0, std::sync::atomic::Ordering::Release);
+                    return alt_changed;
+                }
                 let delta = history_size - prev_sb;
                 let tx_guard = self.event_tx.read();
                 if let Some(ref tx) = *tx_guard {
@@ -482,12 +488,6 @@ mod imp {
                 }
                 drop(tx_guard);
 
-                if self.max_scrollback == 0 {
-                    term.grid_mut().clear_history();
-                    self.prev_scrollback_len
-                        .store(0, std::sync::atomic::Ordering::Release);
-                    return alt_changed;
-                }
                 self.prev_scrollback_len
                     .store(history_size, std::sync::atomic::Ordering::Release);
 
@@ -1125,6 +1125,29 @@ mod tests {
             row0.starts_with("AFTER_RIS"),
             "output after RIS must render immediately without re-enabling DEC 2026, got: {:?}",
             row0
+        );
+    }
+
+    #[test]
+    fn test_v0160_alacritty_zero_max_scrollback_emits_no_scrollback_push() {
+        let mut backend = AlacrittyBackend::new(4, 20).expect("backend");
+        let ch = EventChannel::new();
+        backend.set_event_sender(ch.sender());
+        backend.set_max_scrollback(0);
+
+        for i in 0..8 {
+            backend
+                .process_input(format!("line-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        let events = ch.drain();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                TermEvent::ScrollbackPush(_) | TermEvent::ScrollbackPushBatch(_)
+            )),
+            "max_scrollback == 0 must not emit ScrollbackPush/Batch, got: {:?}",
+            events
         );
     }
 }

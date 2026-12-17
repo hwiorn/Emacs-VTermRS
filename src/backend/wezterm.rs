@@ -479,6 +479,18 @@ mod imp {
             let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
 
             if actual_scrollback > self.prev_scrollback_len {
+                if self.config.0.read().scrollback_size == 0 {
+                    self.damage = DamageRegion {
+                        start_row: 0,
+                        end_row: self.rows,
+                        is_full_redraw: true,
+                    };
+                    self.is_invalidated = true;
+                    terminal.erase_scrollback();
+                    self.prev_scrollback_len = 0;
+                    return;
+                }
+
                 if let Some(ref tx) = self.event_tx {
                     let delta = actual_scrollback - self.prev_scrollback_len;
                     let cols = self.cols as usize;
@@ -511,12 +523,6 @@ mod imp {
                     is_full_redraw: true,
                 };
                 self.is_invalidated = true;
-
-                if self.config.0.read().scrollback_size == 0 {
-                    terminal.erase_scrollback();
-                    self.prev_scrollback_len = 0;
-                    return;
-                }
 
                 self.prev_scrollback_len = actual_scrollback;
 
@@ -1224,5 +1230,28 @@ mod tests {
         assert!(!scanner.feed(b"\x1b]0;unterminated\x1b["));
         assert!(scanner.feed(b"6n"));
         assert!(!scanner.feed(b"\x1b]0;unterminated\x1baZ"));
+    }
+
+    #[test]
+    fn test_v0160_wezterm_zero_max_scrollback_emits_no_scrollback_push() {
+        let mut backend = WeztermBackend::new(4, 20).expect("backend");
+        let ch = EventChannel::new();
+        backend.set_event_sender(ch.sender());
+        backend.set_max_scrollback(0);
+
+        for i in 0..8 {
+            backend
+                .process_input(format!("line-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        let events = ch.drain();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                TermEvent::ScrollbackPush(_) | TermEvent::ScrollbackPushBatch(_)
+            )),
+            "max_scrollback == 0 must not emit ScrollbackPush/Batch, got: {:?}",
+            events
+        );
     }
 }
