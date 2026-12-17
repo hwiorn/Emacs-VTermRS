@@ -9649,5 +9649,49 @@ with foreground color and curly underline style preserved."
               (should (string-prefix-p "row3" (nth 3 lines)))))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+;;; 392. v0.1.59 26th-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0159-csi22j-scrollback-window-and-compat-delete-lines ()
+  "Ref test: CSI 22 J resets Rust virtual scrollback window to (0 0 0) so earlier scrollback remains reachable; vterm--delete-lines deletes non-empty final line without trailing newline."
+  ;; 1. CSI 22 J syncs Rust scrollback window back to (0 0 0)
+  (let ((buf (generate-new-buffer " *vtermrs-v0159-csi22j*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t)
+                (vtermrs-render-method 'row-diff))
+            (setq-local vtermrs--term (vtermrs--new 6 40 1000 nil nil nil nil nil))
+            (dotimes (i 30)
+              (vtermrs--write-input vtermrs--term (format "HIST-%02d\r\n" i)))
+            (setq-local vtermrs--render-pending t)
+            (vtermrs--do-render)
+            ;; Simulate virtual scrollback trim state in both Elisp and Rust
+            (setq-local vtermrs--sb-window-start 10)
+            (setq-local vtermrs--sb-window-limit 14)
+            (vtermrs--sync-scrollback-window vtermrs--term 14 10 14)
+            ;; Send CSI 22 J (move-screen-to-scrollback)
+            (vtermrs--write-input vtermrs--term "\e[22J")
+            (setq-local vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (should (= vtermrs--sb-window-start 0))
+            (should (= vtermrs--sb-window-limit 0))
+            (goto-char (point-min))
+            (should (string-prefix-p "HIST-00"
+                                     (buffer-substring-no-properties
+                                      (point-min) (line-end-position))))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; 2. vterm--delete-lines deletes non-empty final line without trailing newline
+  (with-temp-buffer
+    (insert "line1\nline2")
+    (vterm--delete-lines 2 1)
+    (should (equal (buffer-string) "line1\n")))
+  (with-temp-buffer
+    (insert "line1\nline2")
+    (vterm--delete-lines 1 2)
+    (should (equal (buffer-string) "")))
+  (with-temp-buffer
+    (insert "line1\nline2")
+    (vterm--delete-lines 2 0)
+    (should (equal (buffer-string) "line1\nline2"))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

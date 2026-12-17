@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.58
+;; Version: 0.1.59
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.58"
+(defcustom vtermrs-version "0.1.59"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -5257,6 +5257,9 @@ This clears the screen and moves its content to scrollback history."
             vtermrs--sb-window-limit 0
             vtermrs--sb-pending-op nil)
       (erase-buffer)
+      (when (and (user-ptrp vtermrs--term)
+                 (fboundp 'vtermrs--sync-scrollback-window))
+        (vtermrs--sync-scrollback-window vtermrs--term 0 0 0))
       (vtermrs--invalidate))))
 
 (defun vtermrs--handle-unscroll (lines)
