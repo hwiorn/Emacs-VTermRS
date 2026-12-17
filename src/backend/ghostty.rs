@@ -317,9 +317,23 @@ mod imp {
             let was_resized_in_alt = self.resized_in_alt_screen;
             self.resized_in_alt_screen = false;
             if sb_len == 0 {
+                let pinned_moved_to_active = self
+                    .last_sb_ref
+                    .as_ref()
+                    .is_some_and(|tracked| matches!(tracked.point(PointSpace::Active), Ok(Some(_))));
                 let had_ref = self.last_sb_ref.take().is_some();
+                let prev = self.prev_sb_len;
                 self.prev_sb_len = 0;
-                if had_ref {
+                if self.max_scrollback == 0 {
+                    return;
+                }
+                if (was_resized_in_alt || pinned_moved_to_active) && prev > 0 {
+                    if let Some(ref tx) = self.event_tx {
+                        for _ in 0..prev {
+                            let _ = tx.send(TermEvent::ScrollbackPop);
+                        }
+                    }
+                } else if had_ref {
                     if let Some(ref tx) = self.event_tx {
                         let _ = tx.send(TermEvent::ScrollbackClear);
                     }
@@ -1140,5 +1154,62 @@ impl VtBackend for GhosttyBackend {
     }
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+}
+
+#[cfg(all(test, feature = "backend-ghostty"))]
+mod tests {
+    use super::*;
+    use crate::event::{EventChannel, TermEvent};
+
+    #[test]
+    fn test_v0158_ghostty_alt_grow_empties_scrollback_emits_pop_and_zero_max_no_clear() {
+        // 1. Alt-screen grow-resize that pulls all scrollback into active emits ScrollbackPop, not ScrollbackClear
+        let mut backend = GhosttyBackend::new(4, 40).expect("ghostty backend");
+        let ch = EventChannel::new();
+        backend.set_event_sender(ch.sender());
+        for i in 0..6 {
+            backend
+                .process_input(format!("line-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        let _ = ch.drain();
+        backend.process_input(b"\x1b[?1049h").unwrap();
+        backend.resize(12, 40).unwrap();
+        backend.process_input(b"\x1b[?1049l").unwrap();
+        let events = ch.drain();
+        let pop_count = events
+            .iter()
+            .filter(|e| matches!(e, TermEvent::ScrollbackPop))
+            .count();
+        let clear_count = events
+            .iter()
+            .filter(|e| matches!(e, TermEvent::ScrollbackClear))
+            .count();
+        assert!(
+            pop_count > 0 && clear_count == 0,
+            "alt-screen grow emptying scrollback must emit ScrollbackPop (not ScrollbackClear), got pops={}, clears={}",
+            pop_count,
+            clear_count
+        );
+
+        // 2. max_scrollback == 0 must not emit spurious ScrollbackClear
+        let mut backend2 = GhosttyBackend::new(4, 40).expect("ghostty backend");
+        let ch2 = EventChannel::new();
+        backend2.set_event_sender(ch2.sender());
+        backend2.set_max_scrollback(0);
+        for i in 0..6 {
+            backend2
+                .process_input(format!("line-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        let _ = ch2.drain();
+        backend2.process_input(b"\x1b[3J").unwrap();
+        let events2 = ch2.drain();
+        assert!(
+            !events2.iter().any(|e| matches!(e, TermEvent::ScrollbackClear)),
+            "max_scrollback == 0 must not emit spurious ScrollbackClear, got: {:?}",
+            events2
+        );
     }
 }

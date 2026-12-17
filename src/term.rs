@@ -152,34 +152,35 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 }
             }
         }
-        // Split around CSI 3 J (`\x1b[3J`) and OSC 1337 ClearScrollback
+        // Split around CSI 3 J (`\x1b[3J`, `\x1b[03J`, ...) and OSC 1337 ClearScrollback
         // (`\x1b]1337;ClearScrollback\x07` / `\x1b\\`) so lines emitted BEFORE
         // the clear are processed first, backend + shared scrollback are cleared
         // at the exact stream boundary, and lines emitted AFTER are preserved.
-        const CSI_3J: &[u8] = b"\x1b[3J";
         const OSC_1337_CLEAR: &[u8] = b"\x1b]1337;ClearScrollback";
-        if data.len() >= CSI_3J.len() {
+        if data.len() >= 4 {
             let mut rest = data;
             let mut found_split = false;
             loop {
-                let p_csi = memchr::memmem::find(rest, CSI_3J);
+                let p_csi = crate::osc_interceptor::find_csi_3j(rest);
                 let p_osc = memchr::memmem::find(rest, OSC_1337_CLEAR);
                 let next_hit = match (p_csi, p_osc) {
-                    (Some(a), Some(b)) => {
+                    (Some((a, a_end)), Some(b)) => {
                         if a <= b {
-                            Some((a, false))
+                            Some((a, Some(a_end)))
                         } else {
-                            Some((b, true))
+                            Some((b, None))
                         }
                     }
-                    (Some(a), None) => Some((a, false)),
-                    (None, Some(b)) => Some((b, true)),
+                    (Some((a, a_end)), None) => Some((a, Some(a_end))),
+                    (None, Some(b)) => Some((b, None)),
                     (None, None) => None,
                 };
-                let Some((pos, is_osc_1337)) = next_hit else {
+                let Some((pos, csi_end)) = next_hit else {
                     break;
                 };
-                let mut clear_end = if is_osc_1337 {
+                let mut clear_end = if let Some(end) = csi_end {
+                    end
+                } else {
                     let after_prefix = pos + OSC_1337_CLEAR.len();
                     let tail = &rest[after_prefix..];
                     if tail.starts_with(b"\x07") || tail.starts_with(b"\x9c") {
@@ -199,8 +200,6 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                         rest = &rest[after_prefix..];
                         continue;
                     }
-                } else {
-                    pos + CSI_3J.len()
                 };
                 found_split = true;
                 let before = &rest[..pos];
@@ -888,5 +887,50 @@ mod tests {
 
         assert!(result.len() < input.len(), "NFC should be shorter than NFD");
         assert!(result_str.contains("한글파일.txt"));
+    }
+
+    #[cfg(feature = "backend-wezterm")]
+    #[test]
+    fn test_v0158_csi_03j_splits_stream_boundary_and_preserves_new_lines() {
+        use crate::backend::wezterm::WeztermBackend;
+        let backend = WeztermBackend::new(4, 40).expect("backend");
+        let term = Term::with_scrollback(backend, 4, 40, 100).expect("term");
+        let payload = b"old1\r\nold2\r\nold3\r\nold4\r\nold5\r\n\x1b[03Jnew1\r\nnew2\r\nnew3\r\nnew4\r\nnew5\r\n";
+        term.write_input(payload).expect("write_input");
+        let events = term.drain_events();
+        let clear_idx = events
+            .iter()
+            .rposition(|e| matches!(e, crate::event::TermEvent::ScrollbackClear))
+            .expect("expected ScrollbackClear event");
+        let mut after_clear_text = String::new();
+        for ev in &events[clear_idx + 1..] {
+            match ev {
+                crate::event::TermEvent::ScrollbackPush(line) => {
+                    for c in &line.cells {
+                        after_clear_text.push(c.chars[0]);
+                    }
+                    after_clear_text.push('\n');
+                }
+                crate::event::TermEvent::ScrollbackPushBatch(lines) => {
+                    for line in lines {
+                        for c in &line.cells {
+                            after_clear_text.push(c.chars[0]);
+                        }
+                        after_clear_text.push('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !after_clear_text.contains("old1"),
+            "old lines before CSI 03 J must not appear after ScrollbackClear: {:?}",
+            after_clear_text
+        );
+        assert!(
+            after_clear_text.contains("new1"),
+            "new lines after CSI 03 J must be preserved after ScrollbackClear: {:?}",
+            after_clear_text
+        );
     }
 }

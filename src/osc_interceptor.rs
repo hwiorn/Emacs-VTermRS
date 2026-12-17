@@ -4814,6 +4814,24 @@ fn osc_3008_unescape(input: &str) -> String {
     input.replace("\\x3b", ";").replace("\\x5c", "\\")
 }
 
+/// Locate the first 7-bit `CSI 3 J` (including ECMA-48 leading-zero forms such as
+/// `\x1b[03J`) in `bytes`, returning `(start, end)` byte offsets.
+pub fn find_csi_3j(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    while let Some(rel) = memchr::memmem::find(&bytes[offset..], b"\x1b[") {
+        let start = offset + rel;
+        let mut i = start + 2;
+        while i < bytes.len() && bytes[i] == b'0' {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'3' && bytes[i + 1] == b'J' {
+            return Some((start, i + 2));
+        }
+        offset = start + 2;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7184,5 +7202,16 @@ mod tests {
             "DECSTR must emit CursorShapeChanged(Default): {:?}",
             decstr_events
         );
+    }
+
+    #[test]
+    fn test_v0158_find_csi_3j_leading_zeros() {
+        assert_eq!(find_csi_3j(b"abc\x1b[3Jdef"), Some((3, 7)));
+        assert_eq!(find_csi_3j(b"abc\x1b[03Jdef"), Some((3, 8)));
+        assert_eq!(find_csi_3j(b"abc\x1b[0003Jdef"), Some((3, 10)));
+        assert_eq!(find_csi_3j(b"\x1b[2J\x1b[03J"), Some((4, 9)));
+        assert_eq!(find_csi_3j(b"\x1b[13J\x1b[30J\x1b[3;2J"), None);
+        // UTF-8 bytes containing 0x9b followed by "3J" must not false-match
+        assert_eq!(find_csi_3j(b"\xe2\x80\x9b3J"), None);
     }
 }

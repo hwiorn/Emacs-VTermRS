@@ -1543,24 +1543,27 @@ impl Session {
             }
         }
 
-        const CSI_3J: &[u8] = b"\x1b[3J";
         const OSC_1337_CLEAR: &[u8] = b"\x1b]1337;ClearScrollback";
-        if data.len() >= CSI_3J.len() {
+        if data.len() >= 4 {
             let mut rest = data;
             let mut found_split = false;
             loop {
-                let p_csi = memchr::memmem::find(rest, CSI_3J);
+                let p_csi = emacs_vtermrs::osc_interceptor::find_csi_3j(rest);
                 let p_osc = memchr::memmem::find(rest, OSC_1337_CLEAR);
                 let next_hit = match (p_csi, p_osc) {
-                    (Some(a), Some(b)) => Some(if a <= b { (a, false) } else { (b, true) }),
-                    (Some(a), None) => Some((a, false)),
-                    (None, Some(b)) => Some((b, true)),
+                    (Some((a, a_end)), Some(b)) => {
+                        Some(if a <= b { (a, Some(a_end)) } else { (b, None) })
+                    }
+                    (Some((a, a_end)), None) => Some((a, Some(a_end))),
+                    (None, Some(b)) => Some((b, None)),
                     (None, None) => None,
                 };
-                let Some((pos, is_osc_1337)) = next_hit else {
+                let Some((pos, csi_end)) = next_hit else {
                     break;
                 };
-                let mut clear_end = if is_osc_1337 {
+                let mut clear_end = if let Some(end) = csi_end {
+                    end
+                } else {
                     let after_prefix = pos + OSC_1337_CLEAR.len();
                     let tail = &rest[after_prefix..];
                     if tail.starts_with(b"\x07") || tail.starts_with(b"\x9c") {
@@ -1575,8 +1578,6 @@ impl Session {
                         rest = &rest[after_prefix..];
                         continue;
                     }
-                } else {
-                    pos + CSI_3J.len()
                 };
                 found_split = true;
                 run_chunk(&rest[..pos])?;
