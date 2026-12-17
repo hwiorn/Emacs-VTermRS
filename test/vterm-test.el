@@ -166,8 +166,10 @@ When a key is sent, the terminal should be invalidated (return 1)."
 (ert-deftest vtermrs-virtual-scrollback-lazy-load-and-trim ()
   "Ensure virtual scrollback loads older lines and trims when returning to bottom."
   (with-temp-buffer
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          (vtermrs-enable-virtual-scrollback t))
       (vtermrs-mode)
+      (setq vtermrs--term 'mock-term)
       ;; seed buffer with 100 visible lines
       (dotimes (i 100)
         (insert (format "L%03d\n" i)))
@@ -184,7 +186,8 @@ When a key is sent, the terminal should be invalidated (return 1)."
                               (spans (vector)))
                          (push (vector txt spans) vec)))
                      (vconcat (nreverse vec)))))
-                ((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+                ((symbol-function 'get-buffer-window) (lambda (&rest _) nil))
+                ((symbol-function 'vtermrs--sync-scrollback-window) (lambda (&rest _) nil)))
         ;; trigger load when near top
         (goto-char (point-min))
         (setq vtermrs--sb-pending-op nil)
@@ -204,8 +207,13 @@ When a key is sent, the terminal should be invalidated (return 1)."
 (ert-deftest vtermrs-virtual-scrollback-window-state ()
   "Validate window start/limit bookkeeping after load/trim."
   (with-temp-buffer
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          (vtermrs-enable-virtual-scrollback t))
       (vtermrs-mode)
+      (setq vtermrs--term 'mock-term)
+      (dotimes (i 20)
+        (insert (format "L%03d\n" i)))
+      (setq vtermrs--sb-max-buffer-lines 15)
       (setq vtermrs--sb-window-start 20
             vtermrs--sb-window-limit 80)
       (cl-letf (((symbol-function 'vtermrs--get-scrollback-len) (lambda (_term) 200))
@@ -218,7 +226,8 @@ When a key is sent, the terminal should be invalidated (return 1)."
                               (spans (vector)))
                          (push (vector txt spans) vec)))
                      (vconcat (nreverse vec)))))
-                ((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+                ((symbol-function 'get-buffer-window) (lambda (&rest _) nil))
+                ((symbol-function 'vtermrs--sync-scrollback-window) (lambda (&rest _) nil)))
         (setq vtermrs--sb-pending-op `(:action load :arg 10))
         (vtermrs--run-virtual-scroll-op)
         (should (= vtermrs--sb-window-start 10))

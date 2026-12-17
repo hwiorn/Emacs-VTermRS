@@ -213,7 +213,7 @@ mod imp {
         max_scrollback: usize,
         was_alt_screen: std::sync::atomic::AtomicBool,
         resized_in_alt_screen: std::sync::atomic::AtomicBool,
-        pending_clear_scrollback_on_primary: bool,
+        pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool,
         alt_exit_detector: AltExitCsiDetector,
     }
 
@@ -232,6 +232,15 @@ mod imp {
             {
                 let mut term = self.term.write();
                 parser.stop_sync(&mut *term);
+                if !term.mode().contains(TermMode::ALT_SCREEN)
+                    && self
+                        .pending_clear_scrollback_on_primary
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
                 self.capture_scrollback_shared(&mut term, false);
                 self.sync_flushed_pending
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -554,7 +563,7 @@ mod imp {
                 max_scrollback: 1000,
                 was_alt_screen: std::sync::atomic::AtomicBool::new(false),
                 resized_in_alt_screen: std::sync::atomic::AtomicBool::new(false),
-                pending_clear_scrollback_on_primary: false,
+                pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool::new(false),
                 alt_exit_detector: AltExitCsiDetector::default(),
             })
         }
@@ -564,13 +573,19 @@ mod imp {
             let mut term = term_arc.write();
 
             let mut rest = data;
-            if self.pending_clear_scrollback_on_primary
+            if self
+                .pending_clear_scrollback_on_primary
+                .load(std::sync::atomic::Ordering::Acquire)
                 && term.mode().contains(TermMode::ALT_SCREEN)
             {
                 // Advance up to each potential CSI mode-reset (`l`) or RIS (`c`) terminator so
                 // primary history is cleared at the exact byte boundary of ?1049l/?1047l/?47l/ESC c
                 // BEFORE any subsequent primary-screen output in the same chunk can scroll.
-                while !rest.is_empty() && self.pending_clear_scrollback_on_primary {
+                while !rest.is_empty()
+                    && self
+                        .pending_clear_scrollback_on_primary
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
                     let split = memchr::memchr2(b'l', b'c', rest).map_or(rest.len(), |i| i + 1);
                     let chunk = &rest[..split];
                     let mut is_alt_exit = false;
@@ -592,7 +607,8 @@ mod imp {
                     if !term.mode().contains(TermMode::ALT_SCREEN) {
                         term.grid_mut().clear_history();
                         self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
-                        self.pending_clear_scrollback_on_primary = false;
+                        self.pending_clear_scrollback_on_primary
+                            .store(false, std::sync::atomic::Ordering::Release);
                         self.alt_exit_detector.reset();
                         self.capture_scrollback_locked(&mut term, false);
                     }
@@ -611,23 +627,25 @@ mod imp {
                 }
                 if rest.len() <= INPUT_CHUNK_BYTES {
                     self.parser.lock().advance(&mut *term, rest);
-                    if self.pending_clear_scrollback_on_primary
-                        && !term.mode().contains(TermMode::ALT_SCREEN)
+                    if !term.mode().contains(TermMode::ALT_SCREEN)
+                        && self
+                            .pending_clear_scrollback_on_primary
+                            .swap(false, std::sync::atomic::Ordering::AcqRel)
                     {
                         term.grid_mut().clear_history();
                         self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
-                        self.pending_clear_scrollback_on_primary = false;
                     }
                     self.capture_scrollback_locked(&mut term, false);
                 } else {
                     for chunk in rest.chunks(INPUT_CHUNK_BYTES) {
                         self.parser.lock().advance(&mut *term, chunk);
-                        if self.pending_clear_scrollback_on_primary
-                            && !term.mode().contains(TermMode::ALT_SCREEN)
+                        if !term.mode().contains(TermMode::ALT_SCREEN)
+                            && self
+                                .pending_clear_scrollback_on_primary
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
                         {
                             term.grid_mut().clear_history();
                             self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
-                            self.pending_clear_scrollback_on_primary = false;
                         }
                         self.capture_scrollback_locked(&mut term, false);
                     }
@@ -650,6 +668,14 @@ mod imp {
                 }
             };
             if expired {
+                if !term.mode().contains(TermMode::ALT_SCREEN)
+                    && self
+                        .pending_clear_scrollback_on_primary
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
+                }
                 self.capture_scrollback_locked(&mut term, false);
             }
 
@@ -917,10 +943,12 @@ mod imp {
                 // exiting ALT_SCREEN so the active alternate screen is never wiped.
                 // Preserve alt_exit_detector state in case clear_scrollback() arrived
                 // mid-CSI sequence.
-                self.pending_clear_scrollback_on_primary = true;
+                self.pending_clear_scrollback_on_primary
+                    .store(true, std::sync::atomic::Ordering::Release);
             } else {
                 term.grid_mut().clear_history();
-                self.pending_clear_scrollback_on_primary = false;
+                self.pending_clear_scrollback_on_primary
+                    .store(false, std::sync::atomic::Ordering::Release);
                 self.alt_exit_detector.reset();
             }
             self.prev_scrollback_len.store(0, std::sync::atomic::Ordering::Release);
@@ -1006,5 +1034,56 @@ impl VtBackend for AlacrittyBackend {
     }
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+}
+
+#[cfg(all(test, feature = "backend-alacritty"))]
+mod tests {
+    use super::*;
+    use crate::event::{EventChannel, TermEvent};
+
+    #[test]
+    fn test_v0154_deferred_clear_scrollback_honored_on_sync_timeout_flush() {
+        let mut backend = AlacrittyBackend::new(4, 20).expect("backend");
+        let ch = EventChannel::new();
+        backend.set_event_sender(ch.sender());
+
+        // 1. Accumulate primary scrollback lines
+        for i in 0..10 {
+            backend
+                .process_input(format!("primary-line-{}\r\n", i).as_bytes())
+                .unwrap();
+        }
+        // Drain initial scrollback events
+        let _ = ch.drain();
+
+        // 2. Enter alt screen, start DEC 2026 sync output, buffer alt-screen exit (?1049l)
+        //    without ?2026l so ALT_SCREEN remains active while ?1049l sits in sync buffer.
+        backend
+            .process_input(b"\x1b[?1049h\x1b[?2026h\x1b[?1049l")
+            .unwrap();
+        assert!(backend.is_alt_screen());
+
+        // 3. Call clear_scrollback() while in alt screen (defers clear)
+        backend.clear_scrollback();
+        let _ = ch.drain();
+
+        // 4. Wait past alacritty_terminal's 150ms DEC 2026 sync timeout and poll is_invalidated()
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = backend.is_invalidated();
+        assert!(!backend.is_alt_screen(), "sync timeout flush should have exited alt screen");
+
+        // 5. Verify no cleared primary scrollback lines were resurrected
+        let mut resurrected = Vec::new();
+        for ev in ch.drain() {
+            if let TermEvent::ScrollbackPushBatch(lines) = ev {
+                resurrected.extend(lines);
+            }
+        }
+        assert!(
+            resurrected.is_empty(),
+            "cleared primary scrollback must not be resurrected on sync-timeout flush, got {} lines",
+            resurrected.len()
+        );
     }
 }

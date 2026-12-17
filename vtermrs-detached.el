@@ -316,7 +316,10 @@ Never unlinks LOCK-FILE, eliminating stale-lock deletion races."
           (message "vtermrs-detached: No OS flock provider available; skipping DB save")
           nil)
       (unwind-protect
-          (progn
+          (let ((default-directory
+                 (or (let ((d (file-name-directory lock-file)))
+                       (and d (file-directory-p d) d))
+                     temporary-file-directory)))
             (setq proc
                   (make-process
                    :name "vtermrs-detached-flock"

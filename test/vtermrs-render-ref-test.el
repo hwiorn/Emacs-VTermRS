@@ -9428,5 +9428,101 @@ with foreground color and curly underline style preserved."
     (vterm--delete-lines 2 1 t)
     (should (equal (buffer-string) "line1\nline3\n"))))
 
+;;; 388. v0.1.54 21st-Pass Fresh Audit Regressions
+(ert-deftest vtermrs-ref-v0154-twenty-first-pass-audit-regressions ()
+  "Ref test: virtual scrollback alt-screen/excess/deleted-count guards, session-server-send-message JUST-THIS-ONE + sentinel + json-read guard, python flock deleted default-directory, and server ClipboardQuery both->PRIMARY fallback."
+  ;; 1. Virtual scrollback debounced op skips in alt-screen and recomputes excess on shrink
+  (with-temp-buffer
+    (setq-local vtermrs-enable-virtual-scrollback t)
+    (setq-local vtermrs--term 'fake-term)
+    (setq-local vtermrs--sb-window-start 0)
+    (setq-local vtermrs--sb-window-limit 0)
+    (setq-local vtermrs--sb-max-buffer-lines 5)
+    (insert "l1\nl2\nl3\n")
+    ;; 1a. In alt-screen, trim must be skipped completely
+    (setq-local vtermrs--sb-pending-op '(:action trim :arg 10))
+    (cl-letf (((symbol-function 'vtermrs--is-alt-screen) (lambda (_) t)))
+      (vtermrs--run-virtual-scroll-op)
+      (should (equal (buffer-string) "l1\nl2\nl3\n"))
+      (should (= vtermrs--sb-window-start 0)))
+    ;; 1b. In primary screen with lines <= max-buffer-lines, stale trim must NOT delete live lines
+    (setq-local vtermrs--sb-pending-op '(:action trim :arg 10))
+    (cl-letf (((symbol-function 'vtermrs--is-alt-screen) (lambda (_) nil)))
+      (vtermrs--run-virtual-scroll-op)
+      (should (equal (buffer-string) "l1\nl2\nl3\n"))
+      (should (= vtermrs--sb-window-start 0)))
+    ;; 1c. Direct vtermrs--trim-old-lines increments window-start by actual deleted lines, not requested N
+    (cl-letf (((symbol-function 'vtermrs--sync-scrollback-window) (lambda (&rest _) nil)))
+      (vtermrs--trim-old-lines 100)
+      (should (= vtermrs--sb-window-start 3))))
+
+  ;; 2. vtermrs--session-server-send-message uses #'ignore sentinel, JUST-THIS-ONE=1, and handles invalid JSON
+  (let ((captured-sentinel nil)
+        (captured-just-this-one nil))
+    (cl-letf (((symbol-function 'vtermrs--session-socket-path) (lambda () "/tmp/fake-vtermrs.sock"))
+              ((symbol-function 'file-exists-p) (lambda (_) t))
+              ((symbol-function 'vtermrs--make-local-server-process)
+               (lambda (_name buf _sock &optional _filter sentinel)
+                 (setq captured-sentinel sentinel)
+                 (with-current-buffer buf
+                   (insert "not valid json\n"))
+                 'fake-proc))
+              ((symbol-function 'process-send-string) (lambda (&rest _) nil))
+              ((symbol-function 'process-live-p) (lambda (_) nil))
+              ((symbol-function 'delete-process) (lambda (_) nil)))
+      (should (null (vtermrs--session-server-send-message '((type . "Ping")))))
+      (should (eq captured-sentinel #'ignore)))
+    ;; Verify accept-process-output receives JUST-THIS-ONE = 1
+    (let ((calls 0))
+      (cl-letf (((symbol-function 'vtermrs--session-socket-path) (lambda () "/tmp/fake-vtermrs.sock"))
+                ((symbol-function 'file-exists-p) (lambda (_) t))
+                ((symbol-function 'vtermrs--make-local-server-process)
+                 (lambda (_name _buf _sock &optional _filter _sentinel) 'fake-proc))
+                ((symbol-function 'process-send-string) (lambda (&rest _) nil))
+                ((symbol-function 'process-live-p) (lambda (_) (= calls 0)))
+                ((symbol-function 'accept-process-output)
+                 (lambda (_proc _secs &optional _millisec just-this-one)
+                   (setq calls (1+ calls)
+                         captured-just-this-one just-this-one)
+                   nil))
+                ((symbol-function 'delete-process) (lambda (_) nil)))
+        (should (null (vtermrs--session-server-send-message '((type . "Ping")))))
+        (should (eql captured-just-this-one 1)))))
+
+  ;; 3. vtermrs-detached--with-python-flock survives deleted default-directory
+  (when (require 'vtermrs-detached nil t)
+    (let* ((tmp-dir (make-temp-file "vtermrs-flock-gone-" t))
+           (lock-file (make-temp-file "vtermrs-flock-lock-"))
+           (ran nil))
+      (delete-directory tmp-dir t)
+      (unwind-protect
+          (let ((default-directory (file-name-as-directory tmp-dir)))
+            (vtermrs-detached--with-python-flock
+             lock-file
+             (lambda () (setq ran t)))
+            (should ran))
+        (when (file-exists-p lock-file)
+          (delete-file lock-file)))))
+
+  ;; 4. Server ClipboardQuery with selection="both" ("cp") falls back to PRIMARY when CLIPBOARD is nil
+  (let ((buf (generate-new-buffer " *vtermrs-srv-clip-both*"))
+        (sent nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs-enable-osc52-clipboard t)
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'gui-get-selection)
+                     (lambda (type _data-type)
+                       (when (eq type 'PRIMARY) "primary-text")))
+                    ((symbol-function 'vtermrs--server-send-input)
+                     (lambda (s) (setq sent s))))
+            (vtermrs--server-render-frame
+             nil
+             '(((event_type . "ClipboardQuery") (selection . "both"))))
+            (should (equal sent
+                           (format "\e]52;cp;%s\e\\"
+                                   (base64-encode-string "primary-text" t))))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

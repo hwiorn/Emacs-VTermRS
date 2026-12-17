@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.53
+;; Version: 0.1.54
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.53"
+(defcustom vtermrs-version "0.1.54"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1103,10 +1103,18 @@ Returns non-nil if successful."
   "Execute pending virtual scrollback op (load/trim)."
   (let ((op vtermrs--sb-pending-op))
     (setq vtermrs--sb-pending-op nil)
-    (pcase op
-      (`(:action load :arg ,n) (vtermrs--load-scrollback-chunk n))
-      (`(:action trim :arg ,n) (vtermrs--trim-old-lines n))
-      (_ nil))))
+    (when (and vtermrs-enable-virtual-scrollback
+               vtermrs--term
+               (not (and (fboundp 'vtermrs--is-alt-screen)
+                         (ignore-errors (vtermrs--is-alt-screen vtermrs--term)))))
+      (pcase op
+        (`(:action load :arg ,n) (vtermrs--load-scrollback-chunk n))
+        (`(:action trim :arg ,n)
+         (let ((excess (- (count-lines (point-min) (point-max))
+                          vtermrs--sb-max-buffer-lines)))
+           (when (> excess 0)
+             (vtermrs--trim-old-lines (min n excess)))))
+        (_ nil)))))
 
 (defun vtermrs--sb-total-lines ()
   (count-lines (point-min) (point-max)))
@@ -1119,57 +1127,58 @@ Returns non-nil if successful."
 
 (defun vtermrs--load-scrollback-chunk (n)
   "Load previous N lines from Rust scrollback into buffer start."
-  (let* ((sb-len (vtermrs--get-scrollback-len vtermrs--term))
-         (_ (when (> vtermrs--sb-window-start sb-len)
-              (setq vtermrs--sb-window-start sb-len)))
-         (want (min n vtermrs--sb-window-start)))
-    (when (> want 0)
-      (let* ((start (max 0 (- vtermrs--sb-window-start want)))
-             (vec (vtermrs--get-scrollback-slice vtermrs--term start want))
-             (lines (append vec nil)))
-        (when lines
-          (let ((old-max (point-max)))
-            (save-excursion
-              (let ((inhibit-read-only t)
-                    (inhibit-modification-hooks t))
-                (goto-char (point-min))
-                (dolist (entry lines)
-                  (let* ((text (aref entry 0))
-                         (spans (aref entry 1))
-                         (start-pos (point)))
-                    (insert text)
-                    (insert "\n")
-                    (dotimes (i (length spans))
-                      (let* ((span (aref spans i))
-                             (s (aref span 0))
-                             (e (aref span 1))
-                             (face (aref span 2))
-                             (p-start (+ start-pos s))
-                             (p-end (min (point) (+ start-pos e))))
-                        (when (and face (> p-end p-start))
-                          (put-text-property p-start p-end 'face face))))))))
-            (when (integerp vtermrs--last-cursor-point)
-              (setq vtermrs--last-cursor-point
-                    (+ vtermrs--last-cursor-point (- (point-max) old-max)))))
-          (setq vtermrs--sb-window-start start)
-          (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
-          (when (and vtermrs-enable-virtual-scrollback
-                     vtermrs--term
-                     (> vtermrs--sb-window-limit 0)
-                     (fboundp 'vtermrs--sync-scrollback-window))
-            (vtermrs--sync-scrollback-window
-             vtermrs--term
-             vtermrs--sb-window-limit
-             vtermrs--sb-window-start
-             vtermrs--sb-window-limit))
-          ;; Keep viewport anchored at newly prepended lines only when user
-          ;; is actually browsing the top of scrollback (never jump on input).
-          (let ((win (get-buffer-window (current-buffer))))
-            (when (and win
-                       (not vtermrs--scroll-to-bottom-pending)
-                       (<= (line-number-at-pos (window-start win)) vtermrs--sb-scroll-guard))
-              (set-window-start win (point-min))
-              (set-window-point win (point-min)))))))))
+  (when vtermrs--term
+    (let* ((sb-len (vtermrs--get-scrollback-len vtermrs--term))
+           (_ (when (> vtermrs--sb-window-start sb-len)
+                (setq vtermrs--sb-window-start sb-len)))
+           (want (min n vtermrs--sb-window-start)))
+      (when (> want 0)
+        (let* ((start (max 0 (- vtermrs--sb-window-start want)))
+               (vec (vtermrs--get-scrollback-slice vtermrs--term start want))
+               (lines (append vec nil)))
+          (when lines
+            (let ((old-max (point-max)))
+              (save-excursion
+                (let ((inhibit-read-only t)
+                      (inhibit-modification-hooks t))
+                  (goto-char (point-min))
+                  (dolist (entry lines)
+                    (let* ((text (aref entry 0))
+                           (spans (aref entry 1))
+                           (start-pos (point)))
+                      (insert text)
+                      (insert "\n")
+                      (dotimes (i (length spans))
+                        (let* ((span (aref spans i))
+                               (s (aref span 0))
+                               (e (aref span 1))
+                               (face (aref span 2))
+                               (p-start (+ start-pos s))
+                               (p-end (min (point) (+ start-pos e))))
+                          (when (and face (> p-end p-start))
+                            (put-text-property p-start p-end 'face face))))))))
+              (when (integerp vtermrs--last-cursor-point)
+                (setq vtermrs--last-cursor-point
+                      (+ vtermrs--last-cursor-point (- (point-max) old-max)))))
+            (setq vtermrs--sb-window-start start)
+            (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
+            (when (and vtermrs-enable-virtual-scrollback
+                       vtermrs--term
+                       (> vtermrs--sb-window-limit 0)
+                       (fboundp 'vtermrs--sync-scrollback-window))
+              (vtermrs--sync-scrollback-window
+               vtermrs--term
+               vtermrs--sb-window-limit
+               vtermrs--sb-window-start
+               vtermrs--sb-window-limit))
+            ;; Keep viewport anchored at newly prepended lines only when user
+            ;; is actually browsing the top of scrollback (never jump on input).
+            (let ((win (get-buffer-window (current-buffer))))
+              (when (and win
+                         (not vtermrs--scroll-to-bottom-pending)
+                         (<= (line-number-at-pos (window-start win)) vtermrs--sb-scroll-guard))
+                (set-window-start win (point-min))
+                (set-window-point win (point-min))))))))))
 
 
 
@@ -1181,34 +1190,36 @@ Returns non-nil if successful."
             (inhibit-modification-hooks t))
         (goto-char (point-min))
         (forward-line n)
-        (let ((del-start (point-min))
-              (del-end (point)))
-          ;; Remove overlays BEFORE delete-region; calling remove-overlays after
-          ;; delete-region shifts del-end into surviving lines and wipes their colors!
-          (remove-overlays del-start del-end 'vtermrs t)
-          (remove-overlays del-start del-end 'vtermrs-image t)
-          (delete-region del-start del-end)
-          (when (integerp vtermrs--last-cursor-point)
-            (setq vtermrs--last-cursor-point
-                  (max (point-min) (- vtermrs--last-cursor-point (- del-end del-start)))))
-          (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
-          (setq vtermrs--sb-window-limit
-                (if (> vtermrs--sb-window-limit 0)
-                    (max 0 (- vtermrs--sb-window-limit n))
-                  (max 0 (- (count-lines (point-min) (point-max))
-                            (or (car-safe vtermrs--last-size)
-                                (let ((w (get-buffer-window (current-buffer) t)))
-                                  (if (window-live-p w)
-                                      (window-body-height w)
-                                    24)))))))
-          (when (and vtermrs-enable-virtual-scrollback
-                     vtermrs--term
-                     (fboundp 'vtermrs--sync-scrollback-window))
-            (vtermrs--sync-scrollback-window
-             vtermrs--term
-             vtermrs--sb-window-limit
-             vtermrs--sb-window-start
-             vtermrs--sb-window-limit)))))))
+        (let* ((del-start (point-min))
+               (del-end (point))
+               (deleted (count-lines del-start del-end)))
+          (when (> deleted 0)
+            ;; Remove overlays BEFORE delete-region; calling remove-overlays after
+            ;; delete-region shifts del-end into surviving lines and wipes their colors!
+            (remove-overlays del-start del-end 'vtermrs t)
+            (remove-overlays del-start del-end 'vtermrs-image t)
+            (delete-region del-start del-end)
+            (when (integerp vtermrs--last-cursor-point)
+              (setq vtermrs--last-cursor-point
+                    (max (point-min) (- vtermrs--last-cursor-point (- del-end del-start)))))
+            (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start deleted))
+            (setq vtermrs--sb-window-limit
+                  (if (> vtermrs--sb-window-limit 0)
+                      (max 0 (- vtermrs--sb-window-limit deleted))
+                    (max 0 (- (count-lines (point-min) (point-max))
+                              (or (car-safe vtermrs--last-size)
+                                  (let ((w (get-buffer-window (current-buffer) t)))
+                                    (if (window-live-p w)
+                                        (window-body-height w)
+                                      24)))))))
+            (when (and vtermrs-enable-virtual-scrollback
+                       vtermrs--term
+                       (fboundp 'vtermrs--sync-scrollback-window))
+              (vtermrs--sync-scrollback-window
+               vtermrs--term
+               vtermrs--sb-window-limit
+               vtermrs--sb-window-start
+               vtermrs--sb-window-limit))))))))
 
 (defun vtermrs--setup-virtual-scrollback ()
   "Initialize virtual scrollback window tracking."
@@ -2630,7 +2641,9 @@ Returns parsed JSON response or nil on error."
       (let ((proc (vtermrs--make-local-server-process
                    "vtermrs-session-client"
                    (current-buffer)
-                   socket-path)))
+                   socket-path
+                   nil
+                   #'ignore)))
         (unwind-protect
             (progn
               (process-send-string proc (concat (json-encode message) "\n"))
@@ -2642,15 +2655,18 @@ Returns parsed JSON response or nil on error."
                   (if (search-forward "\n" nil t)
                       (setq done t)
                     (if (process-live-p proc)
-                        (accept-process-output proc 0.1)
+                        (accept-process-output proc 0.1 nil 1)
                       (setq done t)))))
               (goto-char (point-min))
               (when (> (buffer-size) 0)
-                (let ((json-object-type 'alist)
-                      (json-array-type 'list)
-                      (json-key-type 'symbol))
-                  (json-read))))
-          (delete-process proc))))))
+                (condition-case nil
+                    (let ((json-object-type 'alist)
+                          (json-array-type 'list)
+                          (json-key-type 'symbol))
+                      (json-read))
+                  (error nil))))
+          (when (process-live-p proc)
+            (delete-process proc)))))))
 
 (defalias 'vtermrs--session-send 'vtermrs--session-server-send-message)
 
@@ -3932,9 +3948,14 @@ already fired when FRAME first arrived."
                                   (t "c")))
                             (text (or (when (display-graphic-p)
                                         (ignore-errors
-                                          (if (equal sel "p")
-                                              (gui-get-selection 'PRIMARY 'UTF8_STRING)
-                                            (gui-get-selection 'CLIPBOARD 'UTF8_STRING))))
+                                          (cond
+                                           ((equal sel "p")
+                                            (gui-get-selection 'PRIMARY 'UTF8_STRING))
+                                           ((equal sel "cp")
+                                            (or (gui-get-selection 'CLIPBOARD 'UTF8_STRING)
+                                                (gui-get-selection 'PRIMARY 'UTF8_STRING)))
+                                           (t
+                                            (gui-get-selection 'CLIPBOARD 'UTF8_STRING)))))
                                       (ignore-errors (current-kill 0 t))))
                             (b64 (if (stringp text)
                                      (base64-encode-string

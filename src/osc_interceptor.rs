@@ -729,6 +729,8 @@ pub struct OscInterceptor {
     sync_output_since: Option<std::time::Instant>,
     /// DEC Mode 25 (DECTCEM): cursor visibility (default true).
     cursor_visible: bool,
+    /// Cursor shape set via DECSCUSR (`CSI Ps SP q`) or OSC 22.
+    cursor_shape: CursorShape,
     /// DEC Mode 1004: focus reporting (`\e[I` / `\e[O`).
     focus_events: bool,
     /// DEC Mode 2004: bracketed paste (`\e[200~` / `\e[201~`).
@@ -785,6 +787,7 @@ impl OscInterceptor {
             sync_output: false,
             sync_output_since: None,
             cursor_visible: true,
+            cursor_shape: CursorShape::Default,
             focus_events: false,
             bracketed_paste: false,
             application_cursor_keys: false,
@@ -1245,6 +1248,7 @@ impl OscInterceptor {
                     5 | 6 => CursorShape::Bar,
                     _ => CursorShape::Default,
                 };
+                self.cursor_shape = shape;
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::CursorShapeChanged(shape));
                 }
@@ -1353,6 +1357,12 @@ impl OscInterceptor {
             self.cursor_visible = true;
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::CursorVisibilityChanged(true));
+            }
+        }
+        if self.cursor_shape != CursorShape::Default {
+            self.cursor_shape = CursorShape::Default;
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::CursorShapeChanged(CursorShape::Default));
             }
         }
         if self.focus_events {
@@ -2152,6 +2162,7 @@ impl OscInterceptor {
         };
 
         if let Some(shape) = CursorShape::from_str(payload) {
+            self.cursor_shape = shape;
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::CursorShapeChanged(shape));
                 return true;
@@ -2530,6 +2541,8 @@ impl OscInterceptor {
             TermEvent::BracketedPasteChanged(self.bracketed_paste),
             TermEvent::ApplicationCursorKeysChanged(self.application_cursor_keys),
             TermEvent::KittyKeyboardPush(self.kitty_keyboard_flags.clone()),
+            TermEvent::CursorVisibilityChanged(self.cursor_visible),
+            TermEvent::CursorShapeChanged(self.cursor_shape),
         ];
         for (_, st) in &self.program_statuses {
             events.push(TermEvent::ProgramStatus(st.clone()));
@@ -2853,6 +2866,8 @@ impl OscInterceptor {
                 "10" => ColorTarget::Foreground,
                 "11" => ColorTarget::Background,
                 "12" => ColorTarget::Cursor,
+                "13" => ColorTarget::MouseForeground,
+                "14" => ColorTarget::MouseBackground,
                 "17" => ColorTarget::SelectionBackground,
                 "19" => ColorTarget::SelectionForeground,
                 _ => continue,
@@ -7094,6 +7109,80 @@ mod tests {
             !ev2.iter().any(|e| matches!(e, TermEvent::TerminalReply(_))),
             "rejected a=q (q=2) must suppress error reply, got: {:?}",
             ev2
+        );
+    }
+
+    #[test]
+    fn test_v0154_osc30001_mouse_fg_bg_and_cursor_shape_visibility_snapshot_reset() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+
+        // 1. OSC 30001 supports 13 (MouseForeground) and 14 (MouseBackground)
+        let out = interceptor.process(b"\x1b]30001;13;rgb:ff/00/00;14;rgb:00/ff/00\x07");
+        assert!(out.is_empty(), "OSC 30001 with 13/14 must be consumed, got: {:?}", out);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TermEvent::ColorStackPush(v)
+                    if v.len() == 2
+                        && v[0].0 == ColorTarget::MouseForeground
+                        && v[1].0 == ColorTarget::MouseBackground
+            )),
+            "expected ColorStackPush with MouseForeground & MouseBackground, got: {:?}",
+            events
+        );
+
+        // 2. DECSCUSR + DECTCEM hide are tracked and included in snapshot_full_protocol_events
+        let _ = interceptor.process(b"\x1b[6 q\x1b[?25l");
+        let _ = rx.try_iter().count();
+        let snap1 = interceptor.snapshot_full_protocol_events();
+        assert!(
+            snap1.iter().any(|e| matches!(e, TermEvent::CursorShapeChanged(CursorShape::Bar))),
+            "snapshot must include CursorShapeChanged(Bar): {:?}",
+            snap1
+        );
+        assert!(
+            snap1.iter().any(|e| matches!(e, TermEvent::CursorVisibilityChanged(false))),
+            "snapshot must include CursorVisibilityChanged(false): {:?}",
+            snap1
+        );
+
+        // 3. OSC 22 updates tracked cursor_shape
+        let _ = interceptor.process(b"\x1b]22;underline\x07");
+        let _ = rx.try_iter().count();
+        let snap2 = interceptor.snapshot_full_protocol_events();
+        assert!(
+            snap2.iter().any(|e| matches!(e, TermEvent::CursorShapeChanged(CursorShape::Underline))),
+            "snapshot must reflect OSC 22 Underline: {:?}",
+            snap2
+        );
+
+        // 4. RIS (\x1bc) resets cursor_shape to Default and cursor_visible to true
+        let _ = interceptor.process(b"\x1bc");
+        let ris_events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            ris_events.iter().any(|e| matches!(e, TermEvent::CursorShapeChanged(CursorShape::Default))),
+            "RIS must emit CursorShapeChanged(Default): {:?}",
+            ris_events
+        );
+        assert!(
+            ris_events.iter().any(|e| matches!(e, TermEvent::CursorVisibilityChanged(true))),
+            "RIS must emit CursorVisibilityChanged(true): {:?}",
+            ris_events
+        );
+        let snap3 = interceptor.snapshot_full_protocol_events();
+        assert!(snap3.iter().any(|e| matches!(e, TermEvent::CursorShapeChanged(CursorShape::Default))));
+        assert!(snap3.iter().any(|e| matches!(e, TermEvent::CursorVisibilityChanged(true))));
+
+        // 5. DECSTR (\x1b[!p) also resets non-default cursor_shape
+        let _ = interceptor.process(b"\x1b[5 q");
+        let _ = rx.try_iter().count();
+        let _ = interceptor.process(b"\x1b[!p");
+        let decstr_events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            decstr_events.iter().any(|e| matches!(e, TermEvent::CursorShapeChanged(CursorShape::Default))),
+            "DECSTR must emit CursorShapeChanged(Default): {:?}",
+            decstr_events
         );
     }
 }
