@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.55
+;; Version: 0.1.56
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.55"
+(defcustom vtermrs-version "0.1.56"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -3792,7 +3792,9 @@ already fired when FRAME first arrived."
                 (remhash k vtermrs--server-row-cache)))
             (save-excursion
               (goto-char (point-min))
-              (when (and (> total-rows 0) (= (forward-line (1- total-rows)) 0))
+              (when (and (> total-rows 0)
+                         (= (forward-line (1- total-rows)) 0)
+                         (bolp))
                 (let ((trim-start (line-end-position)))
                   (when (< trim-start (point-max))
                     (remove-overlays trim-start (point-max) 'vtermrs t)
@@ -3802,10 +3804,11 @@ already fired when FRAME first arrived."
             (when (> total-rows 0)
               (save-excursion
                 (goto-char (point-min))
-                (let ((rem (forward-line (1- total-rows))))
-                  (when (> rem 0)
+                (let* ((rem (forward-line (1- total-rows)))
+                       (missing (if (and (eobp) (not (bolp))) (1+ rem) rem)))
+                  (when (> missing 0)
                     (goto-char (point-max))
-                    (insert (make-string rem ?\n))))))
+                    (insert (make-string missing ?\n))))))
             (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
               (dolist (row-data rows-list)
                 (when (listp row-data)
@@ -3816,10 +3819,11 @@ already fired when FRAME first arrived."
                       (puthash row-idx rendered vtermrs--server-row-cache)
                       (save-excursion
                         (goto-char (point-min))
-                        (let ((rem (forward-line row-idx)))
-                          (when (> rem 0)
+                        (let* ((rem (forward-line row-idx))
+                               (missing (if (and (eobp) (not (bolp))) (1+ rem) rem)))
+                          (when (> missing 0)
                             (goto-char (point-max))
-                            (insert (make-string rem ?\n))))
+                            (insert (make-string missing ?\n))))
                         (let ((line-start (point))
                               (line-end (line-end-position)))
                           (remove-overlays line-start line-end 'vtermrs t)
@@ -3833,7 +3837,8 @@ already fired when FRAME first arrived."
               (when (stringp cached)
                 (save-excursion
                   (goto-char (point-min))
-                  (when (= (forward-line vtermrs--server-padded-row) 0)
+                  (when (and (= (forward-line vtermrs--server-padded-row) 0)
+                             (bolp))
                     (let ((ls (point))
                           (le (line-end-position)))
                       (remove-overlays ls le 'vtermrs t)
@@ -3846,7 +3851,7 @@ already fired when FRAME first arrived."
                  (>= cursor-row 0) (>= cursor-col 0))
             (let ((max-col (max 0 (min 1000 (if (integerp num-cols) num-cols 1000)))))
               (goto-char (point-min))
-              (when (= (forward-line cursor-row) 0)
+              (when (and (= (forward-line cursor-row) 0) (bolp))
                 (let ((old-end (line-end-position)))
                   (move-to-column (min cursor-col max-col) t)
                   (when (> (line-end-position) old-end)

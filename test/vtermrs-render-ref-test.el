@@ -9578,5 +9578,37 @@ with foreground color and curly underline style preserved."
           (should (eq captured-sentinel #'ignore))
           (should (equal (cdr (assoc 'type resp)) "Pong")))))))
 
+;;; 390. v0.1.56 23rd-Pass Fresh Audit Regression
+(ert-deftest vtermrs-ref-v0156-server-diff-grow-nonempty-last-line ()
+  "Ref test: vtermrs--server-render-frame diff-frame height growth on a non-empty final line without trailing newline inserts exact newlines and places new rows on separate lines."
+  (let ((buf (generate-new-buffer " *vtermrs-srv-grow-nonempty*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local vtermrs--server-mode t)
+          (setq-local vtermrs--server-row-cache (make-hash-table :test 'eql))
+          ;; Full 2-row frame -> "a\nb" (non-empty final line, no trailing newline)
+          (vtermrs--server-render-frame
+           '((full . t) (nr . 2) (nc . 4) (cr . 0) (cc . 0) (cv . t)
+             (r . ((((c . "a"))) (((c . "b"))))))
+           nil)
+          (should (equal (buffer-substring-no-properties (point-min) (point-max)) "a\nb"))
+          ;; Diff frame growing 2 -> 3 with row 2 = "c"
+          (vtermrs--server-render-frame
+           '((full . :json-false) (nr . 3) (nc . 4) (cr . 2) (cc . 1) (cv . t)
+             (r . (((i . 2) (c . (((c . "c"))))))))
+           nil)
+          (should (equal (buffer-substring-no-properties (point-min) (point-max)) "a\nb\nc"))
+          (should (= (line-number-at-pos (point)) 3))
+          (should (= (current-column) 1))
+          ;; Diff frame growing 3 -> 5 with rows 3 = "d", 4 = "e"
+          (vtermrs--server-render-frame
+           '((full . :json-false) (nr . 5) (nc . 4) (cr . 4) (cc . 1) (cv . t)
+             (r . (((i . 3) (c . (((c . "d")))))
+                   ((i . 4) (c . (((c . "e"))))))))
+           nil)
+          (should (equal (buffer-substring-no-properties (point-min) (point-max)) "a\nb\nc\nd\ne"))
+          (should (= (line-number-at-pos (point)) 5)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
