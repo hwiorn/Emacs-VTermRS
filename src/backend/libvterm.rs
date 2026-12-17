@@ -258,7 +258,7 @@ unsafe extern "C" fn settermprop_callback(
                         guard.title = Some(String::new());
                     }
                     if let Some(ref mut title) = guard.title {
-                        title.push_str(s);
+                        super::push_bounded_title(title, s);
                     }
                     if frag.is_final() {
                         if let Some(ref tx) = *ctx.event_tx.read() {

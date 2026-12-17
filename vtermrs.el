@@ -1,7 +1,7 @@
 ;;; vtermrs.el --- Rust-based terminal emulator for Emacs -*- lexical-binding: t; -*-
 
 ;; Author: emacs-vtermrs contributors
-;; Version: 0.1.61
+;; Version: 0.1.62
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
 ;; URL: https://github.com/hwiorn/Emacs-VTermRS
@@ -42,7 +42,7 @@
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-version "0.1.61"
+(defcustom vtermrs-version "0.1.62"
   "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
   :type 'string
   :group 'vtermrs)
@@ -1197,7 +1197,7 @@ Returns non-nil if successful."
             ;; Remove overlays BEFORE delete-region; calling remove-overlays after
             ;; delete-region shifts del-end into surviving lines and wipes their colors!
             (remove-overlays del-start del-end 'vtermrs t)
-            (remove-overlays del-start del-end 'vtermrs-image t)
+            (vtermrs--flush-and-remove-image-overlays del-start del-end 'vtermrs-image t)
             (delete-region del-start del-end)
             (when (integerp vtermrs--last-cursor-point)
               (setq vtermrs--last-cursor-point
@@ -1343,6 +1343,12 @@ redrawing synchronously inside `vtermrs--filter'."
   :type 'boolean
   :group 'vtermrs)
 
+(defconst vtermrs--max-pending-pre-events 512
+  "Maximum queued pre-render events retained while redraw is paused.")
+
+(defconst vtermrs--max-pending-deferred-events 256
+  "Maximum queued post-render deferred events retained while redraw is paused.")
+
 (defun vtermrs--poll-and-handle-pre-events (&optional queries-only)
   "Poll intercepted Rust events, queue post-render events, and run pre-events.
 When QUERIES-ONLY is non-nil (called from `vtermrs--filter' before
@@ -1382,10 +1388,21 @@ frame-coalesced screens are never mutated before redraw."
                 (push ev queued-pre)))))
           (when deferred
             (setq vtermrs--pending-deferred-events
-                  (nconc vtermrs--pending-deferred-events (nreverse deferred))))
+                  (nconc vtermrs--pending-deferred-events (nreverse deferred)))
+            (let ((excess (- (length vtermrs--pending-deferred-events)
+                             vtermrs--max-pending-deferred-events)))
+              (while (> excess 0)
+                (let ((dropped (pop vtermrs--pending-deferred-events)))
+                  (vtermrs--cleanup-unhandled-image-event dropped))
+                (setq excess (1- excess)))))
           (when queued-pre
             (setq vtermrs--pending-pre-events
-                  (nconc vtermrs--pending-pre-events (nreverse queued-pre))))
+                  (nconc vtermrs--pending-pre-events (nreverse queued-pre)))
+            (let ((excess (- (length vtermrs--pending-pre-events)
+                             vtermrs--max-pending-pre-events)))
+              (when (> excess 0)
+                (setq vtermrs--pending-pre-events
+                      (nthcdr excess vtermrs--pending-pre-events)))))
           (let ((to-run (nconc immediate (nreverse new-immediate))))
             (when to-run
               (vtermrs--handle-events to-run))))
@@ -2138,7 +2155,8 @@ With prefix ARG, keep the region without copying."
   (vtermrs--setup-virtual-scrollback)
   ;; Cleanup hooks
   (add-hook 'kill-buffer-query-functions #'vtermrs--query-kill-buffer nil t)
-  (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t))
+  (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t)
+  (add-hook 'change-major-mode-hook #'vtermrs--cleanup nil t))
 
 ;;; ============================================================
 ;;; Session Management Functions
@@ -3393,6 +3411,7 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                                    "exited"))))))
       ("InputAck"
        (let ((seq (cdr (assoc 'seq msg))))
+         (setq vtermrs--server-retry-attempts 0)
          (when (integerp seq)
            (setq vtermrs--server-in-flight-inputs
                  (assq-delete-all seq vtermrs--server-in-flight-inputs)))
@@ -3413,6 +3432,7 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                (setq vtermrs--server-retry-inputs
                      (sort (cons entry vtermrs--server-retry-inputs)
                            (lambda (a b) (< (car a) (car b)))))
+               (vtermrs--server-cap-retry-inputs)
                (vtermrs--server-schedule-input-retry))
            (message "vtermrs: Server input rejected [%s]: %s" code message-str))))
       ("Error"
@@ -3751,7 +3771,7 @@ already fired when FRAME first arrived."
               (clrhash vtermrs--server-row-cache)
               (setq vtermrs--server-padded-row nil)
               (remove-overlays (point-min) (point-max) 'vtermrs t)
-              (remove-overlays (point-min) (point-max) 'vtermrs-image t)
+              (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t)
               (erase-buffer)
               (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
@@ -3770,7 +3790,7 @@ already fired when FRAME first arrived."
              ((= (hash-table-count vtermrs--server-row-cache) 0)
               (setq vtermrs--server-padded-row nil)
               (remove-overlays (point-min) (point-max) 'vtermrs t)
-              (remove-overlays (point-min) (point-max) 'vtermrs-image t)
+              (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t)
               (erase-buffer)
               (dotimes (i total-rows)
                 (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
@@ -3800,7 +3820,7 @@ already fired when FRAME first arrived."
                 (let ((trim-start (line-end-position)))
                   (when (< trim-start (point-max))
                     (remove-overlays trim-start (point-max) 'vtermrs t)
-                    (remove-overlays trim-start (point-max) 'vtermrs-image t)
+                    (vtermrs--flush-and-remove-image-overlays trim-start (point-max) 'vtermrs-image t)
                     (delete-region trim-start (point-max))))))
             ;; Ensure buffer has at least total-rows lines when terminal height grows
             (when (> total-rows 0)
@@ -3993,11 +4013,28 @@ PROC is the network process, EVENT describes what happened."
 (defvar-local vtermrs--server-in-flight-inputs nil
   "Alist of (SEQ . BYTES-VEC) for unacknowledged server-mode Input messages.")
 
+(defconst vtermrs--server-max-retry-inputs 256
+  "Maximum queued server-mode input packets retained for PTY_BUSY retry.")
+
+(defconst vtermrs--server-max-retry-attempts 400
+  "Maximum consecutive 25ms retry ticks without progress (~10s) before dropping stuck inputs.")
+
 (defvar-local vtermrs--server-retry-inputs nil
   "Ascending-SEQ alist of (SEQ . BYTES-VEC) waiting for retry after PTY_BUSY.")
 
 (defvar-local vtermrs--server-retry-timer nil
   "Timer scheduled to retry server-mode inputs after PTY_BUSY.")
+
+(defvar-local vtermrs--server-retry-attempts 0
+  "Consecutive retry ticks without progress for `vtermrs--server-retry-inputs'.")
+
+(defun vtermrs--server-cap-retry-inputs ()
+  "Bound `vtermrs--server-retry-inputs' to `vtermrs--server-max-retry-inputs'."
+  (let ((excess (- (length vtermrs--server-retry-inputs)
+                   vtermrs--server-max-retry-inputs)))
+    (when (> excess 0)
+      (setq vtermrs--server-retry-inputs
+            (nthcdr excess vtermrs--server-retry-inputs)))))
 
 (defun vtermrs--server-clear-input-queues ()
   "Cancel pending server-mode input retry timer and clear in-flight queues."
@@ -4005,7 +4042,8 @@ PROC is the network process, EVENT describes what happened."
     (cancel-timer vtermrs--server-retry-timer))
   (setq vtermrs--server-retry-timer nil
         vtermrs--server-in-flight-inputs nil
-        vtermrs--server-retry-inputs nil))
+        vtermrs--server-retry-inputs nil
+        vtermrs--server-retry-attempts 0))
 
 (defun vtermrs--server-send-input-packet (seq bytes-vec)
   "Transmit a single Input packet with SEQ and BYTES-VEC to the server."
@@ -4027,16 +4065,32 @@ PROC is the network process, EVENT describes what happened."
   (when (timerp vtermrs--server-retry-timer)
     (cancel-timer vtermrs--server-retry-timer)
     (setq vtermrs--server-retry-timer nil))
-  (while (and vtermrs--server-retry-inputs
-              (< (length vtermrs--server-in-flight-inputs) 64)
-              vtermrs--server-process
-              (or (not (processp vtermrs--server-process))
-                  (process-live-p vtermrs--server-process))
-              vtermrs--session-id)
-    (let ((next (pop vtermrs--server-retry-inputs)))
-      (vtermrs--server-send-input-packet (car next) (cdr next))))
-  (when vtermrs--server-retry-inputs
-    (vtermrs--server-schedule-input-retry)))
+  (let ((connected (and vtermrs--server-process
+                        (or (not (processp vtermrs--server-process))
+                            (process-live-p vtermrs--server-process))
+                        vtermrs--session-id))
+        (sent nil))
+    (if (not connected)
+        (vtermrs--server-clear-input-queues)
+      (while (and vtermrs--server-retry-inputs
+                  (< (length vtermrs--server-in-flight-inputs) 64))
+        (let ((next (pop vtermrs--server-retry-inputs)))
+          (vtermrs--server-send-input-packet (car next) (cdr next))
+          (setq sent t)))
+      (cond
+       ((null vtermrs--server-retry-inputs)
+        (setq vtermrs--server-retry-attempts 0))
+       (sent
+        (setq vtermrs--server-retry-attempts 0)
+        (vtermrs--server-schedule-input-retry))
+       (t
+        (setq vtermrs--server-retry-attempts (1+ vtermrs--server-retry-attempts))
+        (if (>= vtermrs--server-retry-attempts vtermrs--server-max-retry-attempts)
+            (progn
+              (message "vtermrs: Dropping %d stalled server input packet(s) after retry timeout"
+                       (length vtermrs--server-retry-inputs))
+              (vtermrs--server-clear-input-queues))
+          (vtermrs--server-schedule-input-retry)))))))
 
 (defun vtermrs--server-schedule-input-retry ()
   "Schedule a short timer to retry queued server-mode inputs."
@@ -4081,6 +4135,7 @@ DATA can be a string or a list of bytes."
               (progn
                 (setq vtermrs--server-retry-inputs
                       (append vtermrs--server-retry-inputs (list (cons seq chunk))))
+                (vtermrs--server-cap-retry-inputs)
                 (vtermrs--server-schedule-input-retry))
             (vtermrs--server-send-input-packet seq chunk)))))))
 
@@ -4358,6 +4413,12 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   (vtermrs--cancel-render-timer)
   (vtermrs--teardown-virtual-scrollback)
   (vtermrs--cleanup-temp-images)
+  (when (markerp vtermrs--prompt-start-marker)
+    (set-marker vtermrs--prompt-start-marker nil)
+    (setq vtermrs--prompt-start-marker nil))
+  (when (markerp vtermrs--command-start-marker)
+    (set-marker vtermrs--command-start-marker nil)
+    (setq vtermrs--command-start-marker nil))
   (when (stringp vtermrs--saved-cursor-color)
     (ignore-errors (set-cursor-color vtermrs--saved-cursor-color))
     (setq vtermrs--saved-cursor-color nil))
@@ -4422,8 +4483,54 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
 (defvar-local vtermrs--kitty-image-bytes 0
   "Total in-memory bytes of inline Kitty images stored in `vtermrs--kitty-images' (R19-H02).")
 
+(defcustom vtermrs-max-owned-temp-images 512
+  "Maximum number of tracked Rust-owned temp image entries per buffer before FIFO eviction."
+  :type 'integer
+  :group 'vtermrs)
+
+(defcustom vtermrs-max-owned-audio-files 64
+  "Maximum number of buffer-owned audio files retained in `vtermrs-audio-directory'."
+  :type 'integer
+  :group 'vtermrs)
+
+(defvar-local vtermrs--owned-audio-files nil
+  "FIFO list of expanded audio file paths written by this buffer in `vtermrs-audio-directory'.")
+
+(defun vtermrs--flush-and-remove-image-overlays (beg end &optional prop val)
+  "Flush Emacs C image-cache entries for matching overlays in BEG..END, then remove them."
+  (let ((prop (or prop 'vtermrs-image))
+        (val (if prop val t)))
+    (when (fboundp 'image-flush)
+      (dolist (ov (overlays-in beg end))
+        (when (equal (overlay-get ov prop) val)
+          (let ((spec (or (overlay-get ov 'vtermrs-image-spec)
+                          (let ((after (overlay-get ov 'after-string)))
+                            (and (stringp after)
+                                 (> (length after) 1)
+                                 (get-text-property 1 'display after))))))
+            (when (and (consp spec) (eq (car spec) 'image))
+              (ignore-errors (image-flush spec)))))))
+    (remove-overlays beg end prop val)))
+
+(defun vtermrs--register-owned-audio-file (path)
+  "Track audio file PATH for FIFO eviction and buffer cleanup."
+  (when (and (stringp path) (not (string-empty-p path)) (not (string-match-p "\0" path)))
+    (let* ((expanded (expand-file-name path))
+           (audio-root (file-name-as-directory
+                        (expand-file-name vtermrs-audio-directory))))
+      (when (string-prefix-p audio-root expanded)
+        (setq vtermrs--owned-audio-files
+              (nconc (delete expanded vtermrs--owned-audio-files) (list expanded)))
+        (while (and (> (length vtermrs--owned-audio-files) vtermrs-max-owned-audio-files)
+                    (cdr vtermrs--owned-audio-files))
+          (let ((oldest (pop vtermrs--owned-audio-files)))
+            (when (and (stringp oldest)
+                       (file-exists-p oldest)
+                       (string-prefix-p audio-root oldest))
+              (ignore-errors (delete-file oldest)))))))))
+
 (defun vtermrs--register-owned-temp-image (path)
-  "Register Rust-owned temporary image PATH with FIFO byte-bounded eviction (R17-H01, R19-H02)."
+  "Register Rust-owned temporary image PATH with FIFO byte- and entry-bounded eviction (R17-H01, R19-H02)."
   (when (and (stringp path) (not (string-empty-p path)) (not (string-match-p "\0" path)))
     (unless (and (hash-table-p vtermrs--owned-temp-images)
                  (not (eq vtermrs--owned-temp-images
@@ -4444,8 +4551,10 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
       (setq vtermrs--owned-temp-image-order
             (nconc vtermrs--owned-temp-image-order (list expanded)))
       (setq vtermrs--owned-temp-image-bytes (+ vtermrs--owned-temp-image-bytes size))
-      ;; Evict oldest temp files when total exceeds vtermrs-max-image-cache-bytes
-      (while (and (> vtermrs--owned-temp-image-bytes vtermrs-max-image-cache-bytes)
+      ;; Evict oldest temp files when total bytes or entry count exceeds cap
+      (while (and (or (> vtermrs--owned-temp-image-bytes vtermrs-max-image-cache-bytes)
+                      (> (hash-table-count vtermrs--owned-temp-images)
+                         vtermrs-max-owned-temp-images))
                   (cdr vtermrs--owned-temp-image-order))
         (let ((oldest (pop vtermrs--owned-temp-image-order)))
           (vtermrs--delete-owned-temp-image oldest))))))
@@ -4490,7 +4599,7 @@ overlays matching `vtermrs-kitty-id' KEY."
           (clrhash table))
         (setq vtermrs--kitty-image-order nil
               vtermrs--kitty-image-bytes 0)
-        (remove-overlays (point-min) (point-max) 'vtermrs-image t))
+        (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t))
     (when-let* ((val (and (hash-table-p table) (gethash key table))))
       (when (and (consp val) (eq (car val) 'data) (stringp (cdr val)))
         (setq vtermrs--kitty-image-bytes
@@ -4500,11 +4609,15 @@ overlays matching `vtermrs-kitty-id' KEY."
       (remhash key table))
     (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order))
     (when key
-      (remove-overlays (point-min) (point-max) 'vtermrs-kitty-id key))))
+      (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-kitty-id key))))
 
 (defun vtermrs--kitty-store-entry (table key entry)
   "Store ENTRY under KEY in Kitty image TABLE with byte- and entry-bounded FIFO eviction (R19-H02, R20-H02)."
   (let* ((old (gethash key table))
+         (old-path (when (and (consp old) (eq (car old) 'file) (stringp (cdr old)))
+                     (cdr old)))
+         (new-path (when (and (consp entry) (eq (car entry) 'file) (stringp (cdr entry)))
+                     (cdr entry)))
          (old-bytes (if (and (consp old) (eq (car old) 'data) (stringp (cdr old)))
                         (length (cdr old))
                       0))
@@ -4512,10 +4625,12 @@ overlays matching `vtermrs-kitty-id' KEY."
                         (length (cdr entry))
                       0)))
     (when old
+      (when (and old-path (not (equal old-path new-path)))
+        (vtermrs--delete-owned-temp-image old-path))
       (setq vtermrs--kitty-image-bytes (max 0 (- vtermrs--kitty-image-bytes old-bytes)))
       (setq vtermrs--kitty-image-order (delete key vtermrs--kitty-image-order))
       (when key
-        (remove-overlays (point-min) (point-max) 'vtermrs-kitty-id key)))
+        (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-kitty-id key)))
     (puthash key entry table)
     (setq vtermrs--kitty-image-order (nconc vtermrs--kitty-image-order (list key)))
     (setq vtermrs--kitty-image-bytes (+ vtermrs--kitty-image-bytes new-bytes))
@@ -4526,9 +4641,12 @@ overlays matching `vtermrs-kitty-id' KEY."
         (vtermrs--kitty-delete-entry table evict-key)))))
 
 (defun vtermrs--cleanup-temp-images ()
-  "Clean up Rust-owned temporary image files for this buffer (R17-H01)."
+  "Clean up Rust-owned temporary image/audio files and flush image overlays for this buffer (R17-H01)."
+  (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t)
   (let ((tmp-root (file-name-as-directory
-                   (expand-file-name (temporary-file-directory)))))
+                   (expand-file-name (temporary-file-directory))))
+        (audio-root (file-name-as-directory
+                     (expand-file-name vtermrs-audio-directory))))
     (when (and (hash-table-p vtermrs--owned-temp-images)
                (not (eq vtermrs--owned-temp-images
                         (default-value 'vtermrs--owned-temp-images))))
@@ -4542,6 +4660,13 @@ overlays matching `vtermrs-kitty-id' KEY."
       (clrhash vtermrs--owned-temp-images)
       (setq vtermrs--owned-temp-image-order nil
             vtermrs--owned-temp-image-bytes 0))
+    (when vtermrs--owned-audio-files
+      (dolist (expanded vtermrs--owned-audio-files)
+        (when (and (stringp expanded)
+                   (file-exists-p expanded)
+                   (string-prefix-p audio-root expanded))
+          (ignore-errors (delete-file expanded))))
+      (setq vtermrs--owned-audio-files nil))
     (when (and (hash-table-p vtermrs--kitty-images)
                (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
       ;; Only Rust-owned temp files (already unlinked via `vtermrs--owned-temp-images'
@@ -4929,9 +5054,6 @@ The function receives the URL as its argument.")
 (defvar-local vtermrs--current-hyperlink nil
   "Current hyperlink being rendered (id . uri).")
 
-(defvar-local vtermrs--hyperlink-overlays nil
-  "List of hyperlink overlays in the buffer.")
-
 (defun vtermrs--cleanup-unhandled-image-event (event)
   "Delete any Rust-owned temporary image file carried by an unhandled EVENT
 if ownership has not already been registered in `vtermrs--owned-temp-images' (R24-H03, R25-M01)."
@@ -5221,6 +5343,7 @@ do not wipe the image."
          (ov (make-overlay anchor anchor nil t nil))
          (str (concat "\n" (propertize (or placeholder "[image]") 'display image))))
     (overlay-put ov 'vtermrs-image t)
+    (overlay-put ov 'vtermrs-image-spec image)
     (overlay-put ov 'after-string str)
     (when file-path
       (overlay-put ov 'vtermrs-image-file file-path))
@@ -5254,7 +5377,7 @@ This clears the screen and moves its content to scrollback history."
     (let ((inhibit-read-only t)
           (inhibit-modification-hooks t))
       (remove-overlays (point-min) (point-max) 'vtermrs t)
-      (remove-overlays (point-min) (point-max) 'vtermrs-image t)
+      (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t)
       (setq vtermrs--sb-window-start 0
             vtermrs--sb-window-limit 0
             vtermrs--sb-pending-op nil)
@@ -5853,15 +5976,23 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
   (pcase mark
     ('prompt-start
      (setq vtermrs--osc133-seen t)
+     (when (markerp vtermrs--command-start-marker)
+       (set-marker vtermrs--command-start-marker nil))
      (setq vtermrs--command-start-marker nil)
+     (when (markerp vtermrs--prompt-start-marker)
+       (set-marker vtermrs--prompt-start-marker nil))
      (setq vtermrs--prompt-start-marker (point-marker)))
     ('prompt-end
      (setq vtermrs--osc133-seen t))
     ('command-start
      (setq vtermrs--osc133-seen t)
+     (when (markerp vtermrs--command-start-marker)
+       (set-marker vtermrs--command-start-marker nil))
      (setq vtermrs--command-start-marker (point-marker)))
     ('command-finished
      (setq vtermrs--osc133-seen t)
+     (when (markerp vtermrs--command-start-marker)
+       (set-marker vtermrs--command-start-marker nil))
      (setq vtermrs--command-start-marker nil)  ; Clear marker when command finishes
      (setq vtermrs--last-command-exit-code (and (integerp exit-code) exit-code))
      (when (and (integerp exit-code) (not (zerop exit-code)))
@@ -6010,6 +6141,7 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
           (with-temp-file file-path
             (set-buffer-multibyte nil)
             (insert data))
+          (vtermrs--register-owned-audio-file file-path)
           (if inline
               (vtermrs--handle-inline-image name "file" file-path nil nil nil)
             (message "vtermrs: File saved to %s" file-path)))
@@ -6036,6 +6168,7 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
           (with-temp-file file-path
             (set-buffer-multibyte nil)
             (insert data))
+          (vtermrs--register-owned-audio-file file-path)
           (let* ((inhibit-read-only t)
                  (inhibit-modification-hooks t)
                  (anchor (save-excursion (end-of-line) (point)))
@@ -6060,7 +6193,10 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
 (defun vtermrs--play-audio (file-path)
   "Play audio FILE-PATH using external player."
   (if vtermrs-audio-player
-      (start-process "vtermrs-audio" nil vtermrs-audio-player file-path)
+      (let ((proc (start-process "vtermrs-audio" nil vtermrs-audio-player file-path)))
+        (when (processp proc)
+          (set-process-query-on-exit-flag proc nil))
+        proc)
     (message "vtermrs: No audio player found")))
 
 (defun vtermrs--ensure-kitty-images ()
@@ -6165,9 +6301,13 @@ Returns non-nil if the image was displayed successfully."
                  (data (vtermrs--kitty-store-entry table key (cons 'data data)))
                  (file-path (vtermrs--kitty-store-entry table key (cons 'file file-path))))))
             (let ((inhibit-read-only t)
-                  (inhibit-modification-hooks t))
+                  (inhibit-modification-hooks t)
+                  (kitty-key (or id 0)))
+              (unless store-p
+                (vtermrs--flush-and-remove-image-overlays
+                 (point-min) (point-max) 'vtermrs-kitty-id kitty-key))
               (vtermrs--place-image-overlay
-               image (format "[kitty:%d]" (or id 0)) file-path (or id 0)))
+               image (format "[kitty:%d]" kitty-key) file-path kitty-key))
             t))
       (error
        (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))

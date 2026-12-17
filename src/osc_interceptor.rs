@@ -722,6 +722,7 @@ pub struct OscInterceptor {
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
     kitty_image_chunks: HashMap<(u32, u32), ChunkedImageBuilder>,
     kitty_image_meta: HashMap<(u32, u32), KittyImage>,
+    kitty_image_chunk_times: HashMap<(u32, u32), std::time::Instant>,
     active_kitty_chunk_id: Option<(u32, u32)>,
     image_limits: ImageLimits,
     /// DEC Mode 2026 (Synchronized Output): true between `?2026h` and `?2026l`.
@@ -782,6 +783,7 @@ impl OscInterceptor {
             kitty_keyboard_stack: Vec::new(),
             kitty_image_chunks: HashMap::new(),
             kitty_image_meta: HashMap::new(),
+            kitty_image_chunk_times: HashMap::new(),
             active_kitty_chunk_id: None,
             image_limits: limits,
             sync_output: false,
@@ -877,6 +879,8 @@ impl OscInterceptor {
         self.kitty_image_chunks.shrink_to_fit();
         self.kitty_image_meta.clear();
         self.kitty_image_meta.shrink_to_fit();
+        self.kitty_image_chunk_times.clear();
+        self.kitty_image_chunk_times.shrink_to_fit();
         self.active_kitty_chunk_id = None;
         self.kitty_chunk_discarding_id = None;
         self.osc_payload.clear();
@@ -1405,6 +1409,7 @@ impl OscInterceptor {
         }
         self.kitty_image_chunks.clear();
         self.kitty_image_meta.clear();
+        self.kitty_image_chunk_times.clear();
         self.active_kitty_chunk_id = None;
         self.kitty_chunk_discarding_id = None;
         self.sync_output = false;
@@ -3827,9 +3832,28 @@ impl OscInterceptor {
         };
 
         if image.more_data && is_transmit_action {
-            // Cap concurrent in-flight chunked transfers to prevent OOM if a
-            // stream sends unbounded incomplete m=1 chunks with distinct IDs.
+            // Cap concurrent in-flight chunked transfers and evict stale
+            // incomplete m=1 transfers (>30s idle) so abandoned TempFiles are
+            // deleted and slots are never permanently exhausted.
             const MAX_INFLIGHT_KITTY_CHUNKS: usize = 64;
+            const KITTY_CHUNK_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+            let now = std::time::Instant::now();
+            if !self.kitty_image_chunks.is_empty() {
+                let expired_ids: Vec<(u32, u32)> = self
+                    .kitty_image_chunk_times
+                    .iter()
+                    .filter(|(k, ts)| **k != id && now.duration_since(**ts) >= KITTY_CHUNK_TTL)
+                    .map(|(&k, _)| k)
+                    .collect();
+                for stale_id in expired_ids {
+                    self.kitty_image_chunks.remove(&stale_id);
+                    self.kitty_image_meta.remove(&stale_id);
+                    self.kitty_image_chunk_times.remove(&stale_id);
+                    if self.active_kitty_chunk_id == Some(stale_id) {
+                        self.active_kitty_chunk_id = None;
+                    }
+                }
+            }
             if !self.kitty_image_chunks.contains_key(&id)
                 && self.kitty_image_chunks.len() >= MAX_INFLIGHT_KITTY_CHUNKS
             {
@@ -3839,6 +3863,7 @@ impl OscInterceptor {
             }
             self.kitty_chunk_discarding_id = None;
             self.active_kitty_chunk_id = Some(id);
+            self.kitty_image_chunk_times.insert(id, now);
             // Preserve first-chunk metadata (action, format, width, height, placement)
             // because Kitty continuation chunks (m=1/m=0) omit header keys.
             self.kitty_image_meta
@@ -3867,6 +3892,7 @@ impl OscInterceptor {
                 saved_meta.more_data = false;
                 image = saved_meta;
             }
+            self.kitty_image_chunk_times.remove(&id);
             // Always remove any in-flight chunk builder on m=0 (even for SharedMemory/File/TempFile).
             self.kitty_image_chunks.remove(&id)
         } else {
@@ -4640,6 +4666,7 @@ impl OscInterceptor {
         self.passthrough.clear();
         self.kitty_image_chunks.clear();
         self.kitty_image_meta.clear();
+        self.kitty_image_chunk_times.clear();
         self.active_kitty_chunk_id = None;
         self.kitty_chunk_discarding_id = None;
         self.application_cursor_keys = false;
@@ -7213,5 +7240,23 @@ mod tests {
         assert_eq!(find_csi_3j(b"\x1b[13J\x1b[30J\x1b[3;2J"), None);
         // UTF-8 bytes containing 0x9b followed by "3J" must not false-match
         assert_eq!(find_csi_3j(b"\xe2\x80\x9b3J"), None);
+    }
+
+    #[test]
+    fn test_v0162_stale_kitty_chunks_evicted_after_ttl() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        // Send an incomplete m=1 Kitty graphics chunk (id=77)
+        let _ = interceptor.process(b"\x1b_Ga=t,i=77,f=24,s=1,v=1,m=1;AAAA\x1b\\");
+        assert!(interceptor.kitty_image_chunks.contains_key(&(77, 0)));
+        // Backdate its timestamp past 30s TTL
+        interceptor.kitty_image_chunk_times.insert(
+            (77, 0),
+            std::time::Instant::now() - std::time::Duration::from_secs(31),
+        );
+        // Any subsequent m=1 chunk triggers TTL eviction of stale id=77
+        let _ = interceptor.process(b"\x1b_Ga=t,i=78,f=24,s=1,v=1,m=1;BBBB\x1b\\");
+        assert!(!interceptor.kitty_image_chunks.contains_key(&(77, 0)));
+        assert!(!interceptor.kitty_image_meta.contains_key(&(77, 0)));
+        assert!(interceptor.kitty_image_chunks.contains_key(&(78, 0)));
     }
 }

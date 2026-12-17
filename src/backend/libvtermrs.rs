@@ -291,7 +291,7 @@ unsafe extern "C" fn settermprop_callback(
             }
             if !frag.str_.is_null() && frag.len > 0 {
                 let bytes = std::slice::from_raw_parts(frag.str_ as *const u8, frag.len);
-                guard.title_buf.push_str(&String::from_utf8_lossy(bytes));
+                super::push_bounded_title(&mut guard.title_buf, &String::from_utf8_lossy(bytes));
             }
             if frag.final_ {
                 let title = std::mem::take(&mut guard.title_buf);
@@ -791,8 +791,7 @@ impl VtBackend for LibvtermrsBackend {
             if vterm_len == 0 {
                 break;
             }
-            self.output_buffer
-                .extend(&stack_buf[..vterm_len]);
+            super::push_bounded_output_deque(&mut self.output_buffer, &stack_buf[..vterm_len]);
         }
 
         let len = self.output_buffer.len().min(buf.len());
@@ -804,6 +803,7 @@ impl VtBackend for LibvtermrsBackend {
                 buf[first..len].copy_from_slice(&back[..(len - first)]);
             }
             self.output_buffer.drain(..len);
+            super::maybe_shrink_output_deque(&mut self.output_buffer);
         }
         len
     }

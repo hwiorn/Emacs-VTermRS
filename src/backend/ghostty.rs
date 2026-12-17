@@ -546,7 +546,7 @@ mod imp {
                 for ev in events {
                     match ev {
                         GhosttyEvent::PtyWrite(bytes) => {
-                            inner.output_buffer.extend_from_slice(&bytes);
+                            crate::backend::push_bounded_output_vec(&mut inner.output_buffer, &bytes);
                         }
                         GhosttyEvent::TitleChanged(t) => {
                             inner.title = if t.is_empty() { None } else { Some(t.clone()) };
@@ -1015,19 +1015,20 @@ mod imp {
                 };
                 if let Some(b) = ctrl_byte {
                     if mods.contains(Modifiers::ALT) {
-                        inner.output_buffer.push(0x1b);
+                        crate::backend::push_bounded_output_vec(&mut inner.output_buffer, &[0x1b, b]);
+                    } else {
+                        crate::backend::push_bounded_output_vec(&mut inner.output_buffer, &[b]);
                     }
-                    inner.output_buffer.push(b);
                     return;
                 }
             }
 
             if mods.contains(Modifiers::ALT) {
-                inner.output_buffer.push(0x1b);
+                crate::backend::push_bounded_output_vec(&mut inner.output_buffer, &[0x1b]);
             }
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            inner.output_buffer.extend_from_slice(s.as_bytes());
+            crate::backend::push_bounded_output_vec(&mut inner.output_buffer, s.as_bytes());
         }
 
         fn keyboard_key(&mut self, key: TermKey, mods: Modifiers) {
@@ -1048,21 +1049,23 @@ mod imp {
                     .set_action(KeyAction::Press)
                     .set_key(gkey)
                     .set_mods(map_mods(mods));
-                let _ = key_encoder.encode_to_vec(&event, output_buffer);
+                let mut encoded = Vec::with_capacity(16);
+                let _ = key_encoder.encode_to_vec(&event, &mut encoded);
+                crate::backend::push_bounded_output_vec(output_buffer, &encoded);
             }
         }
 
         fn keyboard_start_paste(&mut self) {
             let mut inner = self.inner.lock();
             if inner.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false) {
-                inner.output_buffer.extend_from_slice(b"\x1b[200~");
+                crate::backend::push_bounded_output_vec(&mut inner.output_buffer, b"\x1b[200~");
             }
         }
 
         fn keyboard_end_paste(&mut self) {
             let mut inner = self.inner.lock();
             if inner.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false) {
-                inner.output_buffer.extend_from_slice(b"\x1b[201~");
+                crate::backend::push_bounded_output_vec(&mut inner.output_buffer, b"\x1b[201~");
             }
         }
 
@@ -1072,6 +1075,7 @@ mod imp {
             if len > 0 {
                 buf[..len].copy_from_slice(&inner.output_buffer[..len]);
                 inner.output_buffer.drain(..len);
+                crate::backend::maybe_shrink_output_vec(&mut inner.output_buffer);
             }
             len
         }

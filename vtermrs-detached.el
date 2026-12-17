@@ -391,12 +391,63 @@ reclaim races cannot occur."
               (ignore-errors (vtermrs--flock-release fd)))))
       (vtermrs-detached--with-python-flock lock-file fn))))
 
+(defcustom vtermrs-detached-max-inactive-sessions 200
+  "Maximum number of inactive detached sessions retained in the DB before auto-pruning oldest entries.
+Set to nil to disable automatic pruning."
+  :type '(choice (const :tag "Unlimited" nil)
+                 (integer :tag "Max inactive sessions"))
+  :group 'vtermrs-detached)
+
+(defun vtermrs-detached--prune-merged-inactive (merged)
+  "Prune oldest inactive entries from MERGED hash table beyond `vtermrs-detached-max-inactive-sessions'."
+  (when (and (integerp vtermrs-detached-max-inactive-sessions)
+             (> vtermrs-detached-max-inactive-sessions 0))
+    (let ((inactive nil)
+          (log-root (and (stringp vtermrs-detached-log-directory)
+                         (not (string-empty-p vtermrs-detached-log-directory))
+                         (file-name-as-directory
+                          (expand-file-name vtermrs-detached-log-directory)))))
+      (maphash (lambda (id plist)
+                 (unless (eq (plist-get plist :state) 'active)
+                   (push (cons id plist) inactive)))
+               merged)
+      (let ((excess (- (length inactive) vtermrs-detached-max-inactive-sessions)))
+        (when (> excess 0)
+          (setq inactive
+                (sort inactive
+                      (lambda (a b)
+                        (< (or (plist-get (cdr a) :ended-at)
+                               (plist-get (cdr a) :started-at)
+                               0.0)
+                           (or (plist-get (cdr b) :ended-at)
+                               (plist-get (cdr b) :started-at)
+                               0.0)))))
+          (dotimes (_ excess)
+            (when-let* ((victim (pop inactive))
+                        (vid (car victim))
+                        (vplist (cdr victim)))
+              (remhash vid merged)
+              (remhash vid vtermrs-detached--sessions)
+              (when-let* ((log-file (plist-get vplist :log-file))
+                          ((stringp log-file))
+                          ((not (string-empty-p log-file)))
+                          (expanded (expand-file-name log-file)))
+                (when (and log-root
+                           (string-prefix-p log-root expanded)
+                           (file-exists-p expanded))
+                  (ignore-errors (delete-file expanded)))))))))))
+
 (defun vtermrs-detached--save-db ()
   "Persist detached sessions atomically to `vtermrs-detached-db-file' under
 an exclusive cross-process lock, applying only locally mutated or deleted IDs
 so concurrent Emacs instances never revert each other's updates (H-06, R11-H05)."
-  (when (and (stringp vtermrs-detached-db-file)
-             (not (string-empty-p vtermrs-detached-db-file)))
+  (if (not (and (stringp vtermrs-detached-db-file)
+                (not (string-empty-p vtermrs-detached-db-file))))
+      (progn
+        (clrhash vtermrs-detached--dirty-ids)
+        (clrhash vtermrs-detached--annotation-dirty-ids)
+        (clrhash vtermrs-detached--deleted-ids)
+        nil)
     (let ((dir (file-name-directory vtermrs-detached-db-file)))
       (when (and dir (not (file-directory-p dir)))
         (make-directory dir t)))
@@ -465,6 +516,7 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
                                               (vtermrs-detached-session-annotation session))
                                    merged))))
                     vtermrs-detached--annotation-dirty-ids)
+           (vtermrs-detached--prune-merged-inactive merged)
            (maphash (lambda (_id plist) (push plist records)) merged)
            (with-temp-file tmp-file
              (let ((print-length nil)
@@ -476,6 +528,7 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
            (clrhash vtermrs-detached--dirty-ids)
            (clrhash vtermrs-detached--annotation-dirty-ids)
            (clrhash vtermrs-detached--deleted-ids)
+           (clrhash vtermrs-detached--loaded-ids)
            (maphash (lambda (id _plist)
                       (puthash id t vtermrs-detached--loaded-ids))
                     merged)
@@ -712,8 +765,29 @@ Returns a cons cell (DATA . TRUNCATED), or nil on error."
                     (eq (cdr (assoc 'truncated response)) t))))))
     (error nil)))
 
+(defcustom vtermrs-detached-max-unreachable-polls 30
+  "Maximum consecutive unreachable polls for a server socket before finalizing its stale sessions."
+  :type 'integer
+  :group 'vtermrs-detached)
+
+(defvar vtermrs-detached--socket-fail-counts (make-hash-table :test 'equal)
+  "Map of server socket path -> consecutive unreachable poll count.")
+
 (defvar vtermrs-detached--in-sync nil
   "Non-nil while `vtermrs-detached-sync-server-sessions' is running (prevents re-entrancy).")
+
+(defun vtermrs-detached--record-socket-unreachable (sock sessions-for-sock)
+  "Track consecutive unreachable polls for SOCK.
+Returns non-nil if polling should continue, or nil after finalizing stale SESSIONS-FOR-SOCK."
+  (let ((fails (1+ (gethash sock vtermrs-detached--socket-fail-counts 0))))
+    (if (< fails (max 1 vtermrs-detached-max-unreachable-polls))
+        (progn
+          (puthash sock fails vtermrs-detached--socket-fail-counts)
+          t)
+      (remhash sock vtermrs-detached--socket-fail-counts)
+      (dolist (session sessions-for-sock)
+        (vtermrs-detached--finalize-session session nil))
+      nil)))
 
 (defun vtermrs-detached-sync-server-sessions ()
   "Synchronize active server-backed detached sessions across all known `vtermrs'
@@ -731,20 +805,26 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
                        (puthash sock (cons s (gethash sock by-socket)) by-socket))))
                  vtermrs-detached--sessions)
         (if (= (hash-table-count by-socket) 0)
-            (vtermrs-detached--stop-poll-timer)
+            (progn
+              (clrhash vtermrs-detached--socket-fail-counts)
+              (vtermrs-detached--stop-poll-timer))
           (maphash
            (lambda (sock sessions-for-sock)
              (let ((effective-sock (unless (string-empty-p sock) sock)))
                (vtermrs-detached--with-server-socket effective-sock
                  (if (not (and (fboundp 'vtermrs--session-server-running-p)
                                (vtermrs--session-server-running-p)))
-                     ;; Keep poll timer alive if another server socket is temporarily unreachable
-                     (setq still-active t)
+                     ;; Keep poll timer alive briefly if a server socket is temporarily unreachable,
+                     ;; then finalize stale sessions once `vtermrs-detached-max-unreachable-polls' is reached.
+                     (when (vtermrs-detached--record-socket-unreachable sock sessions-for-sock)
+                       (setq still-active t))
                    (condition-case nil
                        (let ((response (vtermrs--session-server-send-message '((type . "List")))))
                          (if (not (and (listp response)
                                        (equal (cdr (assoc 'type response)) "Sessions")))
-                             (setq still-active t)
+                             (when (vtermrs-detached--record-socket-unreachable sock sessions-for-sock)
+                               (setq still-active t))
+                           (remhash sock vtermrs-detached--socket-fail-counts)
                            (let ((by-id (make-hash-table :test 'equal)))
                              (dolist (entry (cdr (assoc 'sessions response)))
                                (when-let* ((sid (cdr (assoc 'id entry))))
@@ -769,7 +849,9 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
                                         exit-code)
                                       (let ((ended (cdr (assoc 'ended_at info))))
                                         (and (numberp ended) (float ended))))))))))))
-                     (error (setq still-active t)))))))
+                     (error
+                      (when (vtermrs-detached--record-socket-unreachable sock sessions-for-sock)
+                        (setq still-active t))))))))
            by-socket)
           ;; Re-check whether exit hooks started any new active server session
           ;; during this poll before stopping the poll timer.

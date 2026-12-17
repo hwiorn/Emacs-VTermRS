@@ -2622,7 +2622,7 @@ impl Server {
                 let Some(raw_fd) = master.as_raw_fd() else {
                     return;
                 };
-                let dup_fd = unsafe { libc::dup(raw_fd) };
+                let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
                 if dup_fd < 0 {
                     return;
                 }
@@ -2630,6 +2630,10 @@ impl Server {
                 if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
                     unsafe { libc::close(dup_fd) };
                     return;
+                }
+                unsafe {
+                    libc::fcntl(pipe_fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::fcntl(pipe_fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
                 }
                 let pty_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
                 let wake_rx = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
@@ -3472,8 +3476,12 @@ impl Server {
             HashMap::new();
 
         const MAX_CLIENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
+        const CLIENT_LINE_SHRINK_THRESHOLD: usize = 64 * 1024;
         loop {
             line.clear();
+            if line.capacity() > CLIENT_LINE_SHRINK_THRESHOLD {
+                line.shrink_to(4096);
+            }
             match (&mut reader).take(MAX_CLIENT_LINE_BYTES).read_line(&mut line) {
                 Ok(0) => {
                     eprintln!("[vtermrs] Client disconnected: {}", peer_id);
@@ -4105,6 +4113,7 @@ impl Server {
                 if attached_session.as_deref() == Some(target_id.as_str()) {
                     *attached_session = None;
                 }
+                blocked_input_seqs.remove(&target_id);
                 drop(_publish_guard);
                 self.cleanup_dead_sessions();
                 eprintln!("[vtermrs] Detached from session: {}", target_id);
@@ -4138,6 +4147,7 @@ impl Server {
                     let mut sessions = self.sessions.write();
                     sessions.remove(&id_to_remove)
                 };
+                blocked_input_seqs.remove(&id_to_remove);
 
                 if let Some(mut session) = removed {
                     #[cfg(unix)]
@@ -4206,11 +4216,14 @@ impl Server {
                     // Per-connection FIFO barrier (R28-H01): if any earlier sequenced input
                     // for this session was rejected with PTY_BUSY, reject all higher seqs
                     // immediately so pipelined inputs can never overtake an earlier chunk.
+                    const MAX_BLOCKED_INPUT_SEQS: usize = 4096;
                     if let Some(s) = seq {
                         if let Some(blocked) = blocked_input_seqs.get_mut(&lookup_id) {
                             if let Some(&min_blocked) = blocked.first() {
                                 if s > min_blocked {
-                                    blocked.insert(s);
+                                    if blocked.len() < MAX_BLOCKED_INPUT_SEQS {
+                                        blocked.insert(s);
+                                    }
                                     return Ok(ServerMessage::InputRejected {
                                         code: "PTY_BUSY".to_string(),
                                         message: "PTY input queue is full".to_string(),
@@ -4238,10 +4251,17 @@ impl Server {
                         }
                         Err(crossbeam_channel::TrySendError::Full(_)) => {
                             if let Some(s) = seq {
-                                blocked_input_seqs
-                                    .entry(lookup_id.clone())
-                                    .or_default()
-                                    .insert(s);
+                                const MAX_BLOCKED_SESSIONS: usize = 64;
+                                if blocked_input_seqs.contains_key(&lookup_id)
+                                    || blocked_input_seqs.len() < MAX_BLOCKED_SESSIONS
+                                {
+                                    let entry = blocked_input_seqs
+                                        .entry(lookup_id.clone())
+                                        .or_default();
+                                    if entry.len() < MAX_BLOCKED_INPUT_SEQS {
+                                        entry.insert(s);
+                                    }
+                                }
                             }
                             Ok(ServerMessage::InputRejected {
                                 code: "PTY_BUSY".to_string(),

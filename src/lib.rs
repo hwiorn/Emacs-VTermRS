@@ -3183,6 +3183,9 @@ fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
             if let Some(check_fn) = *check_fn_ptr {
                 let exit_status = check_fn(raw_env as *mut c_void);
                 if exit_status != 0 {
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
                     if let Some(clear_fn) = *clear_fn_ptr {
                         clear_fn(raw_env as *mut c_void);
                     }

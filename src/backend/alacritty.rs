@@ -59,7 +59,10 @@ mod imp {
         fn send_event(&self, event: AlacrittyEvent) {
             match event {
                 AlacrittyEvent::PtyWrite(text) => {
-                    self.output_buffer.lock().extend(text.as_bytes());
+                    crate::backend::push_bounded_output_deque(
+                        &mut self.output_buffer.lock(),
+                        text.as_bytes(),
+                    );
                 }
                 AlacrittyEvent::Title(title) => {
                     *self.title.write() = if title.is_empty() {
@@ -893,7 +896,7 @@ mod imp {
 
         fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
             let bytes = encode_unichar(c, modifiers);
-            self.output_buffer.lock().extend(bytes);
+            crate::backend::push_bounded_output_deque(&mut self.output_buffer.lock(), &bytes);
         }
 
         fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
@@ -906,23 +909,23 @@ mod imp {
                 )
             };
             let bytes = encode_xterm_key(key, modifiers, app_cursor, app_keypad);
-            self.output_buffer.lock().extend(bytes);
+            crate::backend::push_bounded_output_deque(&mut self.output_buffer.lock(), &bytes);
         }
 
         fn keyboard_start_paste(&mut self) {
             if self.term.read().mode().contains(TermMode::BRACKETED_PASTE) {
-                self.output_buffer.lock().extend(b"\x1b[200~");
+                crate::backend::push_bounded_output_deque(&mut self.output_buffer.lock(), b"\x1b[200~");
             }
         }
 
         fn keyboard_end_paste(&mut self) {
             if self.term.read().mode().contains(TermMode::BRACKETED_PASTE) {
-                self.output_buffer.lock().extend(b"\x1b[201~");
+                crate::backend::push_bounded_output_deque(&mut self.output_buffer.lock(), b"\x1b[201~");
             }
         }
 
         fn keyboard_string(&mut self, s: &str) {
-            self.output_buffer.lock().extend(s.as_bytes());
+            crate::backend::push_bounded_output_deque(&mut self.output_buffer.lock(), s.as_bytes());
         }
 
         fn output_read(&mut self, buf: &mut [u8]) -> usize {
@@ -936,6 +939,7 @@ mod imp {
                     buf[first..len].copy_from_slice(&back[..(len - first)]);
                 }
                 out.drain(..len);
+                crate::backend::maybe_shrink_output_deque(&mut out);
             }
             len
         }

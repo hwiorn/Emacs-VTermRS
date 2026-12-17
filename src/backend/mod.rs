@@ -15,6 +15,86 @@ pub mod wezterm;
 
 use anyhow::Result;
 use bitflags::bitflags;
+use std::collections::VecDeque;
+
+/// Hard cap on unread backend PTY output buffer bytes (256 KiB) to prevent
+/// unbounded heap growth under terminal query floods or stalled readers.
+pub const MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
+/// Shrink drained output buffers back to 4 KiB once capacity exceeds 64 KiB.
+pub const OUTPUT_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
+/// Hard cap on accumulated VT window title bytes (4 KiB).
+pub const MAX_TITLE_BYTES: usize = 4096;
+
+#[inline]
+pub fn push_bounded_output_deque(buf: &mut VecDeque<u8>, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    if data.len() >= MAX_OUTPUT_BUFFER_BYTES {
+        buf.clear();
+        buf.extend(&data[data.len() - MAX_OUTPUT_BUFFER_BYTES..]);
+        return;
+    }
+    let overflow = buf
+        .len()
+        .saturating_add(data.len())
+        .saturating_sub(MAX_OUTPUT_BUFFER_BYTES);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend(data);
+}
+
+#[inline]
+pub fn maybe_shrink_output_deque(buf: &mut VecDeque<u8>) {
+    if buf.is_empty() && buf.capacity() > OUTPUT_BUFFER_SHRINK_THRESHOLD {
+        buf.shrink_to(4096);
+    }
+}
+
+#[inline]
+pub fn push_bounded_output_vec(buf: &mut Vec<u8>, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    if data.len() >= MAX_OUTPUT_BUFFER_BYTES {
+        buf.clear();
+        buf.extend_from_slice(&data[data.len() - MAX_OUTPUT_BUFFER_BYTES..]);
+        return;
+    }
+    let overflow = buf
+        .len()
+        .saturating_add(data.len())
+        .saturating_sub(MAX_OUTPUT_BUFFER_BYTES);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend_from_slice(data);
+}
+
+#[inline]
+pub fn maybe_shrink_output_vec(buf: &mut Vec<u8>) {
+    if buf.is_empty() && buf.capacity() > OUTPUT_BUFFER_SHRINK_THRESHOLD {
+        buf.shrink_to(4096);
+    }
+}
+
+#[inline]
+pub fn push_bounded_title(title: &mut String, fragment: &str) {
+    let remaining = MAX_TITLE_BYTES.saturating_sub(title.len());
+    if remaining == 0 {
+        return;
+    }
+    if fragment.len() <= remaining {
+        title.push_str(fragment);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !fragment.is_char_boundary(end) {
+            end -= 1;
+        }
+        title.push_str(&fragment[..end]);
+    }
+}
 
 pub trait VtBackend: Send + Sync {
     fn new(rows: u16, cols: u16) -> Result<Self>
@@ -540,4 +620,34 @@ pub(crate) fn encode_unichar(c: char, mods: Modifiers) -> Vec<u8> {
     let mut buf = [0u8; 4];
     out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
     out
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    #[test]
+    fn test_v0162_bounded_output_buffers_and_title_caps() {
+        let mut dq = VecDeque::new();
+        let big = vec![b'a'; MAX_OUTPUT_BUFFER_BYTES + 10_000];
+        push_bounded_output_deque(&mut dq, &big);
+        assert_eq!(dq.len(), MAX_OUTPUT_BUFFER_BYTES);
+        dq.clear();
+        maybe_shrink_output_deque(&mut dq);
+        assert!(dq.capacity() <= OUTPUT_BUFFER_SHRINK_THRESHOLD);
+
+        let mut v = Vec::new();
+        push_bounded_output_vec(&mut v, &big);
+        assert_eq!(v.len(), MAX_OUTPUT_BUFFER_BYTES);
+        v.clear();
+        maybe_shrink_output_vec(&mut v);
+        assert!(v.capacity() <= OUTPUT_BUFFER_SHRINK_THRESHOLD);
+
+        let mut title = String::new();
+        for _ in 0..2000 {
+            push_bounded_title(&mut title, "한글");
+        }
+        assert!(title.len() <= MAX_TITLE_BYTES);
+        assert!(std::str::from_utf8(title.as_bytes()).is_ok());
+    }
 }

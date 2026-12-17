@@ -9722,5 +9722,170 @@ with foreground color and curly underline style preserved."
         (vtermrs--tramp-connect "sess-2")
         (should (null tramp-flag))))))
 
+;;; 394. v0.1.62 Memory and Resource Leak Guards
+(ert-deftest vtermrs-ref-v0162-memory-and-resource-leak-guards ()
+  "Ref test: v0.1.62 memory & resource leak guards across Elisp queues, hooks, images, audio, markers, and detached DB."
+  ;; 1. Pending pre/deferred event queue caps + temp-file cleanup on eviction
+  (with-temp-buffer
+    (setq-local vtermrs--term 'fake-term)
+    (let* ((tmp-dir (make-temp-file "vtermrs-v0162-q" t))
+           (dropped-file (expand-file-name "dropped.png" tmp-dir))
+           (kept-file (expand-file-name "kept.png" tmp-dir)))
+      (unwind-protect
+          (progn
+            (with-temp-file dropped-file (insert "x"))
+            (with-temp-file kept-file (insert "y"))
+            (let ((vtermrs--max-pending-pre-events 3)
+                  (vtermrs--max-pending-deferred-events 2)
+                  (events (list (list 'inline-image "a" "temp-file" dropped-file 1 1)
+                                (list 'inline-image "b" "inline" nil 1 1)
+                                (list 'inline-image "c" "temp-file" kept-file 1 1)
+                                '(title "t1") '(title "t2") '(title "t3") '(title "t4"))))
+              (cl-letf (((symbol-function 'vtermrs--poll-events) (lambda (_) events)))
+                (vtermrs--poll-and-handle-pre-events t))
+              (should (= (length vtermrs--pending-deferred-events) 2))
+              (should (= (length vtermrs--pending-pre-events) 3))
+              (should-not (file-exists-p dropped-file))
+              (should (file-exists-p kept-file))))
+        (delete-directory tmp-dir t))))
+
+  ;; 2. change-major-mode-hook registers vtermrs--cleanup
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'vtermrs--setup-virtual-scrollback) #'ignore))
+      (vtermrs-mode)
+      (should (memq #'vtermrs--cleanup change-major-mode-hook))
+      ;; Avoid running full cleanup on temp buffer exit
+      (remove-hook 'kill-buffer-hook #'vtermrs--cleanup t)
+      (remove-hook 'change-major-mode-hook #'vtermrs--cleanup t)))
+
+  ;; 3. Server input retry queue cap + retry-attempt TTL stops 25ms timer
+  (with-temp-buffer
+    (setq-local vtermrs--server-process 'fake-proc)
+    (setq-local vtermrs--session-id "sess-cap")
+    (setq-local vtermrs--server-in-flight-inputs (make-list 64 (cons 0 [1])))
+    (setq-local vtermrs--server-retry-inputs nil)
+    (let ((vtermrs--server-max-retry-inputs 3)
+          (vtermrs--server-max-retry-attempts 2))
+      (dotimes (i 5)
+        (vtermrs--server-send-input (format "%d" i)))
+      (should (= (length vtermrs--server-retry-inputs) 3))
+      (should (timerp vtermrs--server-retry-timer))
+      ;; Two stalled flushes without progress should drop queue & cancel timer
+      (vtermrs--server-flush-input-retries)
+      (should (= vtermrs--server-retry-attempts 1))
+      (should (timerp vtermrs--server-retry-timer))
+      (vtermrs--server-flush-input-retries)
+      (should (null vtermrs--server-retry-inputs))
+      (should (null vtermrs--server-in-flight-inputs))
+      (should (null vtermrs--server-retry-timer))))
+
+  ;; 4. Owned temp-image entry cap + Kitty overlay replacement + image-flush
+  (with-temp-buffer
+    (insert "line1\n")
+    (let* ((tmp-dir (make-temp-file "vtermrs-v0162-img" t))
+           (f1 (expand-file-name "i1.png" tmp-dir))
+           (f2 (expand-file-name "i2.png" tmp-dir))
+           (f3 (expand-file-name "i3.png" tmp-dir))
+           (flushed nil))
+      (unwind-protect
+          (progn
+            (dolist (f (list f1 f2 f3))
+              (with-temp-file f (insert "")))
+            (let ((vtermrs-max-owned-temp-images 2)
+                  (vtermrs-max-image-cache-bytes 1000000))
+              (vtermrs--register-owned-temp-image f1)
+              (vtermrs--register-owned-temp-image f2)
+              (vtermrs--register-owned-temp-image f3)
+              (should (= (hash-table-count vtermrs--owned-temp-images) 2))
+              (should-not (file-exists-p f1)))
+            ;; Kitty Display overlay replacement & image-flush
+            (let ((fake-spec '(image :type png :data "abc")))
+              (cl-letf (((symbol-function 'create-image) (lambda (&rest _) fake-spec))
+                        ((symbol-function 'image-flush) (lambda (spec &rest _) (push spec flushed))))
+                (vtermrs--kitty-display-image "abc" nil 100 100 42 nil)
+                (vtermrs--kitty-display-image "abc" nil 100 100 42 nil)
+                (let ((ovs (cl-remove-if-not
+                            (lambda (ov) (equal (overlay-get ov 'vtermrs-kitty-id) 42))
+                            (overlays-in (point-min) (point-max)))))
+                  (should (= (length ovs) 1))
+                  (should (= (length flushed) 1))))))
+        (delete-directory tmp-dir t))))
+
+  ;; 5. Audio player clears query-on-exit-flag & OSC 133 detaches replaced markers
+  (with-temp-buffer
+    (insert "prompt$ cmd")
+    (goto-char (point-min))
+    (vtermrs--handle-shell-integration 'prompt-start)
+    (let ((old-prompt vtermrs--prompt-start-marker))
+      (should (marker-position old-prompt))
+      (goto-char (point-max))
+      (vtermrs--handle-shell-integration 'prompt-start)
+      (should (null (marker-position old-prompt)))
+      (should (marker-position vtermrs--prompt-start-marker)))
+    (let ((audio-flag 'unset))
+      (let ((vtermrs-audio-player "true"))
+        (cl-letf (((symbol-function 'start-process) (lambda (&rest _) 'fake-audio-proc))
+                  ((symbol-function 'set-process-query-on-exit-flag)
+                   (lambda (p flag)
+                     (when (eq p 'fake-audio-proc)
+                       (setq audio-flag flag))))
+                  ((symbol-function 'processp) (lambda (p) (eq p 'fake-audio-proc))))
+          (vtermrs--play-audio "/tmp/fake.wav")
+          (should (null audio-flag))))))
+
+  ;; 6. vtermrs-detached dead-socket poll cap finalizes stale sessions & stops timer
+  (require 'vtermrs-detached)
+  (let* ((vtermrs-detached--sessions (make-hash-table :test 'equal))
+         (vtermrs-detached--socket-fail-counts (make-hash-table :test 'equal))
+         (vtermrs-detached-max-unreachable-polls 2)
+         (vtermrs-detached-db-file nil)
+         (stopped nil)
+         (sess (vtermrs-detached-session--create
+                :id "dead-1"
+                :command "sleep 1"
+                :backend 'server
+                :state 'active
+                :server-session-id "srv-dead-1"
+                :server-socket "/tmp/nonexistent-vtermrs-v0162.sock")))
+    (puthash "dead-1" sess vtermrs-detached--sessions)
+    (cl-letf (((symbol-function 'vtermrs--session-server-running-p) (lambda () nil))
+              ((symbol-function 'vtermrs-detached--stop-poll-timer) (lambda () (setq stopped t))))
+      (vtermrs-detached-sync-server-sessions)
+      (should (vtermrs-detached-session-active-p sess))
+      (should-not stopped)
+      (vtermrs-detached-sync-server-sessions)
+      (should-not (vtermrs-detached-session-active-p sess))
+      (should stopped)))
+
+  ;; 7. vtermrs-detached inactive session auto-pruning in DB save
+  (let* ((tmp-dir (make-temp-file "vtermrs-v0162-db" t))
+         (vtermrs-detached-db-file (expand-file-name "sessions.eld" tmp-dir))
+         (vtermrs-detached-log-directory (expand-file-name "logs" tmp-dir))
+         (vtermrs-detached-max-inactive-sessions 2)
+         (vtermrs-detached--sessions (make-hash-table :test 'equal))
+         (vtermrs-detached--dirty-ids (make-hash-table :test 'equal))
+         (vtermrs-detached--annotation-dirty-ids (make-hash-table :test 'equal))
+         (vtermrs-detached--deleted-ids (make-hash-table :test 'equal))
+         (vtermrs-detached--loaded-ids (make-hash-table :test 'equal)))
+    (unwind-protect
+        (progn
+          (make-directory vtermrs-detached-log-directory t)
+          (dolist (spec '(("old-1" 100.0) ("mid-2" 200.0) ("new-3" 300.0)))
+            (let* ((id (car spec))
+                   (ts (cadr spec))
+                   (log (expand-file-name (concat id ".log") vtermrs-detached-log-directory))
+                   (s (vtermrs-detached-session--create
+                       :id id :command "echo" :state 'inactive
+                       :started-at ts :ended-at ts :log-file log)))
+              (with-temp-file log (insert "log"))
+              (puthash id s vtermrs-detached--sessions)
+              (puthash id t vtermrs-detached--dirty-ids)))
+          (vtermrs-detached--save-db)
+          (should (= (hash-table-count vtermrs-detached--sessions) 2))
+          (should-not (gethash "old-1" vtermrs-detached--sessions))
+          (should-not (file-exists-p (expand-file-name "old-1.log" vtermrs-detached-log-directory)))
+          (should (= (hash-table-count vtermrs-detached--loaded-ids) 2)))
+      (delete-directory tmp-dir t))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

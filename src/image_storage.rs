@@ -642,11 +642,14 @@ impl ImageStorage {
         }
     }
 
-    /// Evict oldest images until we have room for new_size bytes
+    /// Evict oldest images until we have room for new_size bytes and entry count
     fn evict_if_needed(&mut self, new_size: u64) {
+        const MAX_IMAGE_STORAGE_ENTRIES: usize = 1024;
         let limit = self.limits.total_storage_limit as u64;
 
-        while self.total_size.load(Ordering::SeqCst) + new_size > limit {
+        while self.images.len() >= MAX_IMAGE_STORAGE_ENTRIES
+            || self.total_size.load(Ordering::SeqCst) + new_size > limit
+        {
             if let Some(&oldest_id) = self.insertion_order.first() {
                 self.remove(oldest_id);
             } else {
@@ -869,5 +872,14 @@ mod tests {
         );
 
         assert!(id.is_none());
+    }
+
+    #[test]
+    fn test_v0162_image_storage_zero_byte_entry_cap() {
+        let mut storage = ImageStorage::new(ImageLimits::default());
+        for _ in 0..1200 {
+            let _ = storage.store(ImageSource::Inline(Vec::new()), None, None, ImageFormat::Unknown);
+        }
+        assert!(storage.count() <= 1024);
     }
 }

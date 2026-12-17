@@ -201,7 +201,7 @@ mod imp {
     impl io::Write for SharedWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let mut state = self.0 .0.lock();
-            state.buf.extend(buf);
+            crate::backend::push_bounded_output_deque(&mut state.buf, buf);
             self.0 .1.notify_all();
             Ok(buf.len())
         }
@@ -942,7 +942,7 @@ mod imp {
 
         fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
             let bytes = encode_unichar(c, modifiers);
-            self.output.0.lock().buf.extend(bytes);
+            crate::backend::push_bounded_output_deque(&mut self.output.0.lock().buf, &bytes);
         }
 
         fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
@@ -973,18 +973,18 @@ mod imp {
 
         fn keyboard_start_paste(&mut self) {
             if self.terminal.lock().bracketed_paste_enabled() {
-                self.output.0.lock().buf.extend(b"\x1b[200~");
+                crate::backend::push_bounded_output_deque(&mut self.output.0.lock().buf, b"\x1b[200~");
             }
         }
 
         fn keyboard_end_paste(&mut self) {
             if self.terminal.lock().bracketed_paste_enabled() {
-                self.output.0.lock().buf.extend(b"\x1b[201~");
+                crate::backend::push_bounded_output_deque(&mut self.output.0.lock().buf, b"\x1b[201~");
             }
         }
 
         fn keyboard_string(&mut self, s: &str) {
-            self.output.0.lock().buf.extend(s.as_bytes());
+            crate::backend::push_bounded_output_deque(&mut self.output.0.lock().buf, s.as_bytes());
         }
 
         fn output_read(&mut self, buf: &mut [u8]) -> usize {
@@ -1007,6 +1007,7 @@ mod imp {
                     buf[first..len].copy_from_slice(&back[..(len - first)]);
                 }
                 state.buf.drain(..len);
+                crate::backend::maybe_shrink_output_deque(&mut state.buf);
             }
             len
         }
