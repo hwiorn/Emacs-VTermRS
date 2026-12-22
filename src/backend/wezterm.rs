@@ -837,6 +837,17 @@ mod imp {
             }
         }
 
+        fn is_row_wrapped(&self, row: u16) -> bool {
+            if row + 1 >= self.rows {
+                return false;
+            }
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
+            let screen = terminal.screen_mut();
+            let phys_row = screen.scrollback_or_visible_row(row as i32);
+            screen.line_mut(phys_row).last_cell_was_wrapped()
+        }
+
         fn get_screen_line(&self, row: u16) -> Vec<Cell> {
             if row >= self.rows {
                 return vec![Cell::new(' '); self.cols as usize];

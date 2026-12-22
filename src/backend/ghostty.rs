@@ -632,6 +632,20 @@ mod imp {
             build_cell_fast(raw_cell, style, &grapheme_buf[..g_len])
         }
 
+        fn is_row_wrapped(&self, row: u16) -> bool {
+            let inner = self.inner.lock();
+            if row + 1 >= inner.rows {
+                return false;
+            }
+            let point = Point::Active(PointCoordinate { x: 0, y: row as u32 });
+            inner
+                .terminal
+                .grid_ref(point)
+                .and_then(|gref| gref.row())
+                .and_then(|r| r.is_wrapped())
+                .unwrap_or(false)
+        }
+
         fn get_screen_line(&self, row: u16) -> Vec<Cell> {
             let inner = self.inner.lock();
             let cols = inner.cols;

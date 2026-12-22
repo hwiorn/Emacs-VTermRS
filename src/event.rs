@@ -178,6 +178,7 @@ pub struct EventChannel {
     damage_pending: Arc<AtomicBool>,
     /// Lines that have left the top of the screen so far.
     scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
+    wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
     scrollback_ring:
@@ -195,6 +196,7 @@ impl EventChannel {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             scrolled_lines: Arc::default(),
+            wrapped_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
             scrollback_ring: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
@@ -225,6 +227,7 @@ impl EventChannel {
             signal_pending: Arc::clone(&self.signal_pending),
             damage_pending: Arc::clone(&self.damage_pending),
             scrolled_lines: Arc::clone(&self.scrolled_lines),
+            wrapped_lines: Arc::clone(&self.wrapped_lines),
             resync_needed: Arc::clone(&self.resync_needed),
             scrollback_clear_dropped: Arc::clone(&self.scrollback_clear_dropped),
             scrollback_ring: Arc::clone(&self.scrollback_ring),
@@ -402,6 +405,9 @@ impl Drop for EventChannel {
     }
 }
 
+/// Lines whose wrapping is remembered to follow images through a reflow.
+const MAX_WRAPPED_LINES: usize = 65_536;
+
 #[derive(Clone)]
 pub struct EventSender {
     sender: Sender<TermEvent>,
@@ -409,6 +415,7 @@ pub struct EventSender {
     damage_pending: Arc<AtomicBool>,
     /// Lines that have left the top of the screen so far.
     scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
+    wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
     scrollback_ring:
@@ -422,7 +429,35 @@ impl EventSender {
         self.scrolled_lines.load(Ordering::Acquire)
     }
 
-    pub fn send(&self, mut event: TermEvent) {
+    /// Whether each of the last lines that left the screen went on in the next
+    /// line, oldest first.
+    pub fn wrapped_lines(&self) -> Vec<bool> {
+        self.wrapped_lines.lock().iter().copied().collect()
+    }
+
+    fn log_wrapped_lines(&self, event: &TermEvent) {
+        let mut wrapped = self.wrapped_lines.lock();
+        match event {
+            TermEvent::ScrollbackPushBatch(lines) => {
+                wrapped.extend(lines.iter().map(|line| line.wrapped))
+            }
+            TermEvent::ScrollbackPush(line) => wrapped.push_back(line.wrapped),
+            TermEvent::ScrollbackPop(count) => {
+                let left = wrapped.len().saturating_sub(*count);
+                wrapped.truncate(left);
+            }
+            _ => {}
+        }
+        let excess = wrapped.len().saturating_sub(MAX_WRAPPED_LINES);
+        wrapped.drain(..excess);
+    }
+
+    pub fn send(&self, event: TermEvent) {
+        self.deliver(event);
+    }
+
+    /// Send EVENT and return whether it was accepted rather than dropped.
+    pub fn deliver(&self, mut event: TermEvent) -> bool {
         let scrolled = match &event {
             TermEvent::ScrollbackPushBatch(lines) => lines.len() as i64,
             TermEvent::ScrollbackPush(_) => 1,
@@ -431,6 +466,7 @@ impl EventSender {
         };
         if scrolled != 0 {
             self.scrolled_lines.fetch_add(scrolled, Ordering::AcqRel);
+            self.log_wrapped_lines(&event);
         }
         // Coalesce redundant Damage events per drain cycle: backends already
         // track exact damage bounds in get_damage(), so spamming 10+ Damage
@@ -438,7 +474,7 @@ impl EventSender {
         if matches!(event, TermEvent::Damage { .. })
             && self.damage_pending.swap(true, Ordering::AcqRel)
         {
-            return;
+            return true;
         }
 
         // Route scrollback pushes through a bounded FIFO oldest-evicting ring so
@@ -471,7 +507,7 @@ impl EventSender {
                 {
                     notify_emacs(fd);
                 }
-                return;
+                return true;
             }
             TermEvent::ScrollbackPush(line) => {
                 {
@@ -490,7 +526,7 @@ impl EventSender {
                 {
                     notify_emacs(fd);
                 }
-                return;
+                return true;
             }
             TermEvent::ScrollbackPop(ref mut count) => {
                 // Cancel the most recently buffered un-drained scrollback push first
@@ -500,7 +536,7 @@ impl EventSender {
                     *count -= 1;
                 }
                 if *count == 0 {
-                    return;
+                    return true;
                 }
             }
             TermEvent::ScrollbackClear => {
@@ -519,7 +555,7 @@ impl EventSender {
                 if next > MAX_BUFFERED_PAYLOAD_BYTES {
                     self.resync_needed.store(true, Ordering::Release);
                     event.cleanup_owned_temp_file();
-                    return;
+                    return false;
                 }
                 match self.buffered_payload_bytes.compare_exchange_weak(
                     cur,
@@ -552,6 +588,7 @@ impl EventSender {
 
         // Non-blocking try_send prevents copy-mode pauses or event floods
         // from ever blocking the producer or growing unboundedly to OOM.
+        let mut delivered = true;
         match self.sender.try_send(event) {
             Ok(()) => {}
             Err(err) => {
@@ -570,6 +607,7 @@ impl EventSender {
                         }
                     }
                 }
+                delivered = false;
                 let dropped = err.into_inner();
                 let was_sb_clear = matches!(dropped, TermEvent::ScrollbackClear);
                 dropped.cleanup_owned_temp_file();
@@ -594,6 +632,7 @@ impl EventSender {
         {
             notify_emacs(fd);
         }
+        delivered
     }
 }
 
@@ -605,6 +644,7 @@ impl EventSender {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             scrolled_lines: Arc::default(),
+            wrapped_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
             scrollback_ring: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),

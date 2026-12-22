@@ -12,7 +12,7 @@ use libvterm_rs::{
     vterm_keyboard_unichar, vterm_obtain_screen, vterm_obtain_state, vterm_output_read,
     vterm_screen_enable_altscreen, vterm_screen_flush_damage, vterm_screen_get_cell,
     vterm_screen_is_eol, vterm_screen_reset, vterm_screen_set_callbacks, vterm_set_size,
-    vterm_set_utf8, vterm_state_set_default_colors, VTerm, VTermColor, VTermKey, VTermModifier,
+    vterm_set_utf8, vterm_state_get_lineinfo, vterm_state_set_default_colors, VTerm, VTermColor, VTermKey, VTermModifier,
     VTermPos, VTermProp, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell,
     VTermScreenCellAttrs, VTermState, VTermValue,
 };
@@ -30,6 +30,14 @@ const INTERNAL_SCROLLBACK_CAP: usize = 1000;
 struct CallbackContext {
     state: RwLock<BackendState>,
     event_tx: RwLock<Option<EventSender>>,
+    vt_state: *mut VTermState,
+}
+
+/// Whether the text of the row before ROW goes on in ROW.
+#[cfg(feature = "backend-libvtermrs")]
+fn row_continues(state: *const VTermState, row: c_int) -> bool {
+    // Safety: the pointer is null or valid until the terminal changes.
+    unsafe { vterm_state_get_lineinfo(state, row).as_ref() }.is_some_and(|l| l.continuation != 0)
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -352,7 +360,9 @@ unsafe extern "C" fn sb_pushline_callback(
         return 1;
     }
     let cells_slice = std::slice::from_raw_parts(cells, cols as usize);
-    let line = scrollback_line_from_libvtermrs_cells(cells_slice);
+    let mut line = scrollback_line_from_libvtermrs_cells(cells_slice);
+    // The line information has scrolled already.
+    line.wrapped = row_continues(ctx.vt_state, 0);
     let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
     drop(tx_guard);
 
@@ -503,6 +513,7 @@ impl VtBackend for LibvtermrsBackend {
                 max_scrollback_cap: INTERNAL_SCROLLBACK_CAP,
             }),
             event_tx: RwLock::new(None),
+            vt_state: state,
         });
         let ctx_ptr = Box::into_raw(ctx);
 
@@ -554,6 +565,18 @@ impl VtBackend for LibvtermrsBackend {
             return Cell::new(' ');
         }
         Self::cell_from_vterm(&cell)
+    }
+
+    fn reflows(&self) -> bool {
+        false
+    }
+
+    fn is_row_wrapped(&self, row: u16) -> bool {
+        if row + 1 >= self.rows {
+            return false;
+        }
+        let _guard = self.lock.lock();
+        row_continues(self.state, row as c_int + 1)
     }
 
     fn get_screen_line(&self, row: u16) -> Vec<Cell> {

@@ -1682,10 +1682,38 @@ fn visible_links<'a>(env: &'a Env, term_handle: Value<'a>, all: Value<'a>) -> Re
     env.call("list", list.as_slice())
 }
 
+/// Return `(COLUMNS LINE...)`: the terminal width and those 1-based buffer
+/// lines from FIRST to LAST whose text goes on in the next line.
+#[defun]
+fn wrapped_lines<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    first: i64,
+    last: i64,
+) -> Result<Value<'a>> {
+    let (cols, lines) = match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => handle.read().wrapped_lines(first, last),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().wrapped_lines(first, last),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().wrapped_lines(first, last),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().wrapped_lines(first, last),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().wrapped_lines(first, last),
+    };
+    let mut list = vec![(cols as i64).into_lisp(env)?];
+    for line in lines {
+        list.push(line.into_lisp(env)?);
+    }
+    env.call("list", list.as_slice())
+}
+
 /// Return what happened to images since the last call, after a redraw, or nil:
-/// `(ORIGIN LAST-LINE ALT OP...)`. Line L of the main screen is the buffer line
-/// ORIGIN + L, 1-based. ALT means that the alternate screen is shown. OP is
-/// `(place LINE COL ALT)`, `(erase LINE ALT)` or `(shift N)`.
+/// `(ORIGIN LAST-LINE SCREEN-START ALT OP...)`. Line L of the main screen is the
+/// buffer line ORIGIN + L, 1-based. ALT means that the alternate screen is
+/// shown. OP is `(place LINE COL ALT)`, `(erase LINE ALT)`,
+/// `(move FIRST LAST BY ALT)` or `(reflow (LINE . BY)...)`; see `ImageOp`.
 /// With SHOWN, the caller has images to place, so the reply is never nil.
 #[defun]
 fn image_ops<'a>(env: &'a Env, term_handle: Value<'a>, shown: Value<'a>) -> Result<Value<'a>> {
@@ -1701,12 +1729,13 @@ fn image_ops<'a>(env: &'a Env, term_handle: Value<'a>, shown: Value<'a>) -> Resu
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => handle.read().image_ops(shown),
     };
-    let Some((origin, last_line, alt, ops)) = reply else {
+    let Some((origin, last_line, screen_start, alt, ops)) = reply else {
         return ().into_lisp(env);
     };
     let mut list = vec![
         origin.into_lisp(env)?,
         last_line.into_lisp(env)?,
+        screen_start.into_lisp(env)?,
         alt.into_lisp(env)?,
     ];
     for op in ops {
@@ -1725,8 +1754,22 @@ fn image_ops<'a>(env: &'a Env, term_handle: Value<'a>, shown: Value<'a>) -> Resu
                 "list",
                 [env.intern("erase")?, line.into_lisp(env)?, alt.into_lisp(env)?],
             )?,
-            ImageOp::Shift(lines) => {
-                env.call("list", [env.intern("shift")?, lines.into_lisp(env)?])?
+            ImageOp::Move { first, last, by, alt } => env.call(
+                "list",
+                [
+                    env.intern("move")?,
+                    first.into_lisp(env)?,
+                    last.into_lisp(env)?,
+                    by.into_lisp(env)?,
+                    alt.into_lisp(env)?,
+                ],
+            )?,
+            ImageOp::Reflow(moves) => {
+                let mut op = vec![env.intern("reflow")?];
+                for (line, by) in moves {
+                    op.push(env.cons(line, by)?);
+                }
+                env.call("list", op.as_slice())?
             }
         });
     }

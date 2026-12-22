@@ -399,6 +399,9 @@ mod tests {
         assert_eq!(reply("a=p,i=5"), "\x1b_Gi=5;OK\x1b\\");
         assert_eq!(reply("a=T,i=6,q=1"), "");
         assert_eq!(reply("a=T"), "");
+        // An unsupported selector deletes nothing.
+        assert_eq!(reply("a=d,d=C"), "");
+        assert_eq!(reply("a=p,i=5"), "\x1b_Gi=5;OK\x1b\\");
         assert_eq!(reply("a=d,d=I,i=5"), "");
         assert_eq!(reply("a=p,i=5,q=1"), "\x1b_Gi=5;ENOENT:image not found\x1b\\");
         assert_eq!(reply("a=p,i=5,q=2"), "");

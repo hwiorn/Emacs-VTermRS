@@ -757,6 +757,17 @@ pub struct ScrollRegion {
     pub origin_mode: bool,
 }
 
+/// How a sequence moves whole rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RowShift {
+    Insert(u32),
+    Delete(u32),
+    Up(u32),
+    Down(u32),
+    /// ESC M: down by one if the cursor is on the top row.
+    ReverseIndex,
+}
+
 /// A screen operation that needs backend state (size, cursor, contents) and so
 /// cannot be expressed as bytes by the interceptor alone.
 #[derive(Debug, Clone, PartialEq)]
@@ -765,6 +776,9 @@ pub enum ScreenMark {
     ImagePlaced,
     /// The images from the cursor on, or on the whole screen, were erased.
     ImagesErased { whole_screen: bool },
+    /// The next sequence moves rows, and has done so at `RowsShifted`.
+    RowsShifting { shift: RowShift, region: ScrollRegion },
+    RowsShifted,
     /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
     MoveScreenToScrollback { region: ScrollRegion },
     /// OSC 8 with a URI: the text that follows is linked.
@@ -1131,8 +1145,16 @@ impl OscInterceptor {
                 self.state = ParserState::EscapeIntermediate;
             }
             _ => {
+                let reverse_index = byte == b'M' && self.track_images;
+                if reverse_index {
+                    self.mark_row_shift(RowShift::ReverseIndex);
+                }
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
+                if reverse_index {
+                    self.screen_marks
+                        .push((self.passthrough.len(), ScreenMark::RowsShifted));
+                }
                 match byte {
                     b'8' | b'D' | b'E' => self.mark_for_links(ScreenMark::CursorMoved),
                     b'M' => self.mark_for_links(ScreenMark::RowsMoved),
@@ -1532,6 +1554,10 @@ impl OscInterceptor {
         }
     }
 
+    pub fn tracks_images(&self) -> bool {
+        self.track_images
+    }
+
     pub fn take_insert_mode_used(&mut self) -> bool {
         std::mem::replace(&mut self.insert_mode_used, self.insert_mode)
     }
@@ -1861,15 +1887,57 @@ impl OscInterceptor {
         }
     }
 
+    /// How the CSI ending in FINAL_BYTE moves rows, if there may be images.
+    fn row_shift(&self, final_byte: u8) -> Option<RowShift> {
+        if !self.track_images || !self.csi_intermediate.is_empty() || self.csi_params.len() > 1 {
+            return None;
+        }
+        let count = self.csi_params.first().copied().unwrap_or(1).max(1);
+        match final_byte {
+            b'L' => Some(RowShift::Insert(count)),
+            b'M' => Some(RowShift::Delete(count)),
+            b'S' => Some(RowShift::Up(count)),
+            b'T' => Some(RowShift::Down(count)),
+            _ => None,
+        }
+    }
+
+    fn mark_row_shift(&mut self, shift: RowShift) {
+        let region = self.scroll_region;
+        self.screen_marks.push((
+            self.passthrough.len(),
+            ScreenMark::RowsShifting { shift, region },
+        ));
+    }
+
     fn pass_through_csi(&mut self, final_byte: u8) {
         if final_byte == b'b' {
             // REP writes text without text bytes: marked before it happens.
             self.mark_for_links(ScreenMark::ScreenTailErased);
         }
+        let row_shift = self.row_shift(final_byte);
+        if let Some(shift) = row_shift {
+            self.mark_row_shift(shift);
+        }
         self.passthrough.push(0x1B);
         self.passthrough.push(b'[');
         self.passthrough.extend_from_slice(&self.csi_raw);
         self.passthrough.push(final_byte);
+        if row_shift.is_some() {
+            self.screen_marks
+                .push((self.passthrough.len(), ScreenMark::RowsShifted));
+        }
+        if self.track_images
+            && final_byte == b'h'
+            && self.csi_intermediate == b"?"
+            && self.csi_params.iter().any(|p| matches!(p, 47 | 1047 | 1049))
+        {
+            // The alternate screen starts blank.
+            self.screen_marks.push((
+                self.passthrough.len(),
+                ScreenMark::ImagesErased { whole_screen: true },
+            ));
+        }
         if self.track_images && final_byte == b'J' && self.csi_intermediate.is_empty() {
             let whole_screen = match self.csi_params.first().copied().unwrap_or(0) {
                 0 => Some(false),
@@ -3605,10 +3673,7 @@ impl OscInterceptor {
 
         if let Some(ref sender) = self.event_sender {
             if inline {
-                self.screen_marks
-                    .push((self.passthrough.len(), ScreenMark::ImagePlaced));
-                self.track_images = true;
-                sender.send(TermEvent::InlineImage(InlineImage {
+                let delivered = sender.deliver(TermEvent::InlineImage(InlineImage {
                     name,
                     width,
                     height,
@@ -3616,6 +3681,11 @@ impl OscInterceptor {
                     data: event_data,
                     source,
                 }));
+                if delivered {
+                    self.screen_marks
+                        .push((self.passthrough.len(), ScreenMark::ImagePlaced));
+                    self.track_images = true;
+                }
             } else {
                 sender.send(TermEvent::FileTransfer(FileTransfer {
                     name: name.unwrap_or_else(|| "download".to_string()),
@@ -4092,13 +4162,12 @@ impl OscInterceptor {
         if let (KittyImageAction::Delete, Some(selector)) = (image.action, delete_selector) {
             // Lowercase removes placements only; uppercase also frees the data.
             image.free_data = selector.is_ascii_uppercase();
-            if image.free_data {
-                match image.image_id {
-                    Some(id) if id > 0 => {
-                        self.kitty_ids.remove(&id);
-                    }
-                    _ => self.kitty_ids.clear(),
+            match (selector, image.image_id) {
+                ('A', _) => self.kitty_ids.clear(),
+                ('I', Some(id)) => {
+                    self.kitty_ids.remove(&id);
                 }
+                _ => {}
             }
             match selector {
                 'a' | 'A' => {
@@ -4418,14 +4487,10 @@ impl OscInterceptor {
                 KittyImageAction::Display => !self.kitty_ids.contains(&id),
                 _ => false,
             };
-            if matches!(
+            let shown = matches!(
                 image.action,
                 KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
-            ) {
-                self.screen_marks
-                    .push((self.passthrough.len(), ScreenMark::ImagePlaced));
-                self.track_images = true;
-            }
+            );
             let wants_reply = image.action == KittyImageAction::Query
                 || (id > 0
                     && matches!(
@@ -4468,7 +4533,11 @@ impl OscInterceptor {
                     }
                 }
             }
-            sender.send(TermEvent::KittyImage(image));
+            if sender.deliver(TermEvent::KittyImage(image)) && shown {
+                self.screen_marks
+                    .push((self.passthrough.len(), ScreenMark::ImagePlaced));
+                self.track_images = true;
+            }
             if let Some(reply) = reply {
                 sender.send(TermEvent::TerminalReply(reply));
             }
@@ -4673,10 +4742,11 @@ impl OscInterceptor {
         match self.parse_sixel(sixel_data) {
             Some(image) => {
                 if let Some(ref sender) = self.event_sender {
-                    self.screen_marks
-                        .push((self.passthrough.len(), ScreenMark::ImagePlaced));
-                    self.track_images = true;
-                    sender.send(TermEvent::SixelImage(image));
+                    if sender.deliver(TermEvent::SixelImage(image)) {
+                        self.screen_marks
+                            .push((self.passthrough.len(), ScreenMark::ImagePlaced));
+                        self.track_images = true;
+                    }
                 }
             }
             None => {

@@ -7,7 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::backend::VtBackend;
 use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
-use crate::images::{ImageLog, ImageOp};
+use crate::images::{ImageLog, ImageOp, Layout};
+use crate::osc_interceptor::RowShift;
 use crate::links::{LinkSpan, Links};
 use crate::osc_interceptor::{OscInterceptor, ScreenMark};
 use crate::renderer::BatchRenderer;
@@ -73,14 +74,15 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        let cursor_line = || {
-            self.event_channel.sender().scrolled_lines() + self.backend.read().get_cursor().row as i64
-        };
-        let line_before = cursor_line();
+        let layout = (cols != self.width && self.interceptor.lock().tracks_images())
+            .then(|| self.layout(self.width))
+            .flatten();
         self.backend.write().resize(rows, cols)?;
-        let moved = cursor_line() - line_before;
-        if cols != self.width && moved != 0 && !self.backend.read().is_alt_screen() {
-            self.images.lock().push(ImageOp::Shift(moved));
+        if let (Some(old), Some(new)) = (layout, self.layout(cols)) {
+            let moves = old.moves_to(&new);
+            if !moves.is_empty() {
+                self.images.lock().push(ImageOp::Reflow(moves));
+            }
         }
         let mut interceptor = self.interceptor.lock();
         interceptor.set_screen_size(rows, cols);
@@ -301,12 +303,80 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         Ok(())
     }
 
+    /// The layout of the main screen and its history in COLS columns, if it is
+    /// shown and a new width can change it.
+    fn layout(&self, cols: u16) -> Option<Layout> {
+        let backend = self.backend.read();
+        if backend.is_alt_screen() || !backend.reflows() {
+            return None;
+        }
+        let sender = self.event_channel.sender();
+        let cursor = backend.get_cursor();
+        let mut wrapped = sender.wrapped_lines();
+        wrapped.extend((0..=cursor.row).map(|row| backend.is_row_wrapped(row)));
+        Some(Layout {
+            wrapped,
+            cursor_line: sender.scrolled_lines() + cursor.row as i64,
+            cols: cols.into(),
+        })
+    }
+
+    /// Log which rows moved in the sequence before `ScreenMark::RowsShifted`.
+    fn log_row_shift(&self, backend: &dyn VtBackend) -> Option<ImageOp> {
+        let (shift, region, cursor_row, scrolled) = self.images.lock().shifting.take()?;
+        let rows = backend.get_rows() as i64;
+        let (top, bottom) = match region.margins {
+            Some((top, bottom)) => (
+                top as i64 - 1,
+                if bottom == 0 { rows } else { rows.min(bottom.into()) },
+            ),
+            None => (0, rows),
+        };
+        let in_region = (top..bottom).contains(&cursor_row);
+        let (first, by) = match shift {
+            RowShift::Insert(n) if in_region => (cursor_row, i64::from(n)),
+            RowShift::Delete(n) if in_region => (cursor_row, -i64::from(n)),
+            RowShift::Up(n) => (top, -i64::from(n)),
+            RowShift::Down(n) => (top, n.into()),
+            RowShift::ReverseIndex if cursor_row == top => (top, 1),
+            _ => return None,
+        };
+        let alt = backend.is_alt_screen();
+        // Rows that went to the scrollback keep their line numbers.
+        let saved = self.event_channel.sender().scrolled_lines() - scrolled;
+        let (by, base) = if alt { (by, 0) } else { (by + saved, scrolled) };
+        (by != 0).then_some(ImageOp::Move {
+            first: base + first,
+            last: base + bottom,
+            by,
+            alt,
+        })
+    }
+
     /// Log where MARK, which was just reached in the stream, affects images.
     fn track_image_mark(&self, mark: &ScreenMark) {
-        if !matches!(mark, ScreenMark::ImagePlaced | ScreenMark::ImagesErased { .. }) {
+        if !matches!(
+            mark,
+            ScreenMark::ImagePlaced
+                | ScreenMark::ImagesErased { .. }
+                | ScreenMark::RowsShifting { .. }
+                | ScreenMark::RowsShifted
+        ) {
             return;
         }
         let backend = self.backend.read();
+        if let ScreenMark::RowsShifting { shift, region } = mark {
+            let scrolled = self.event_channel.sender().scrolled_lines();
+            let cursor_row = backend.get_cursor().row.into();
+            self.images.lock().shifting = Some((*shift, *region, cursor_row, scrolled));
+            return;
+        }
+        if *mark == ScreenMark::RowsShifted {
+            if let Some(op) = self.log_row_shift(&*backend) {
+                self.images.lock().push(op);
+            }
+            return;
+        }
         let alt = backend.is_alt_screen();
         let top = if alt {
             0
@@ -331,10 +401,17 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         });
     }
 
-    /// The buffer line of line 0, the last buffer line, whether the alternate
-    /// screen is active, and the image operations since the last call. `None`
+    /// The terminal width and the wrapped buffer lines in FIRST..=LAST.
+    pub fn wrapped_lines(&self, first: i64, last: i64) -> (u16, Vec<i64>) {
+        let scrollback = self.scrollback.read();
+        let lines = self.renderer.lock().wrapped_lines(&scrollback, first, last);
+        (self.width, lines)
+    }
+
+    /// The buffer line of line 0, the last buffer line, that of the first screen
+    /// row, whether the alternate screen is active, and the image operations since the last call. `None`
     /// if there are none, unless images are SHOWN.
-    pub fn image_ops(&self, shown: bool) -> Option<(i64, i64, bool, Vec<ImageOp>)> {
+    pub fn image_ops(&self, shown: bool) -> Option<(i64, i64, i64, bool, Vec<ImageOp>)> {
         let ops = self.images.lock().take();
         if ops.is_empty() && !shown {
             return None;
@@ -344,6 +421,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         Some((
             screen_start - self.event_channel.sender().scrolled_lines(),
             screen_start + backend.get_rows() as i64 - 1,
+            screen_start,
             backend.is_alt_screen(),
             ops,
         ))
@@ -381,7 +459,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             ScreenMark::RowsMoved => links.rows_moved(&*backend, scrolled),
             ScreenMark::MoveScreenToScrollback { .. }
             | ScreenMark::ImagePlaced
-            | ScreenMark::ImagesErased { .. } => {}
+            | ScreenMark::ImagesErased { .. }
+            | ScreenMark::RowsShifting { .. }
+            | ScreenMark::RowsShifted => {}
         }
     }
 

@@ -508,6 +508,10 @@ impl VtBackend for LibvtermBackend {
         Ok(())
     }
 
+    fn reflows(&self) -> bool {
+        false
+    }
+
     fn get_cursor(&self) -> CursorPos {
         #[cfg(feature = "backend-libvterm")]
         {

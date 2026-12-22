@@ -11007,7 +11007,107 @@ BODY calls (feed STRING) to write input and render."
      (vtermrs-ref--should-show '(("a" . 5)) (concat "a" five) "\e_Ga=p,i=5\e\\")
      (vtermrs-ref--should-show '(("b" . 5)) (concat "a" five "\r\nb" five)))))
 
+(ert-deftest vtermrs-ref-image-survives-redraws-of-its-line ()
+  "Ref test: an image drawn again where it was replaces the old one."
+  (vtermrs-ref--image-cases
+   (vtermrs-ref--should-show
+    '(("frame 3"))
+    (concat "\e[Hframe 1\e[K" vtermrs-ref--sixel) (concat "\e[Hframe 2\e[K" vtermrs-ref--sixel)
+    (concat "\e[Hframe 3\e[K" vtermrs-ref--sixel))))
+
+(ert-deftest vtermrs-ref-image-above-reflowed-text ()
+  "Ref test: text that wraps below an image does not move it."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")) (long (make-string 38 ?x)))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n" long) '(5 . 10))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n" long "\r\nb") '(5 . 10) '(5 . 40))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n" long "\r\nb")
+                               '(5 . 10) "\r\n1\r\n2\r\n3\r\n4\r\n5"))))
+
+(ert-deftest vtermrs-ref-image-follows-moved-rows ()
+  "Ref test: inserting, deleting and scrolling rows takes the images along."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")))
+     (dolist (move '("\e[H\e[L" "\e[H\eM" "\e[T" "\e[H\e[2L\e[M"))
+       (vtermrs-ref--should-show '(("a" . 5)) (concat "\r\na" image "\r\nb") move))
+     (vtermrs-ref--should-show nil (concat "\r\na" image "\r\nb") "\e[2;1H\e[M")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "\e[?1049h\e[H\r\na" image) "\e[S")
+     (vtermrs-ref--should-show nil (concat "\e[?1049h\e[Ha" image) "\e[?1049l\e[?1049ha")
+     ;; The row is cut off; growing again does not bring it back.
+     (vtermrs-ref--should-show nil (concat "\r\n\r\n" image "\e[H") '(1 . 40) '(5 . 40)))))
+
+(ert-deftest vtermrs-ref-image-events-beyond-the-limit ()
+  "Ref test: images whose events were dropped do not displace the others."
+  (let ((vtermrs-ref--link-scrollback 400))
+    (vtermrs-ref--image-cases
+     (when (eq method 'normal)
+       (should (equal (list backend
+                            (car (last (images (mapconcat
+                                                (lambda (i) (format "%d%s" i vtermrs-ref--sixel))
+                                                (number-sequence 1 260) "\r\n")))))
+                      (list backend '("260"))))))))
+
+(ert-deftest vtermrs-ref-image-sent-just-before-exit ()
+  "Ref test: the last redraw puts a waiting image in its line."
+  (vtermrs-ref--image-cases
+   (vtermrs-ref--with-link-term 5 method
+     (vtermrs--write-input vtermrs--term
+                           (concat "1\r\nhere" vtermrs-ref--sixel "\r\n3\r\n4"))
+     (vtermrs--poll-and-handle-pre-events)
+     (let ((inhibit-read-only t)) (vtermrs--finish-exit "finished\n"))
+     (should (equal (list backend method (vtermrs-ref--images))
+                    (list backend method '(("here"))))))))
+
+(ert-deftest vtermrs-ref-image-files-live-as-long-as-their-images ()
+  "Ref test: a file of an image without an ID goes with that image only."
+  (with-temp-buffer
+    (let* ((dir (make-temp-file "vtermrs-img" t))
+           (files (mapcar (lambda (n) (expand-file-name n dir)) '("1.png" "2.png"))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vtermrs--create-sized-image)
+                     (lambda (&rest _) (list 'image :type 'png))))
+            (cl-loop for file in files for line from 0 do
+                     (with-temp-file file)
+                     (let ((vtermrs--image-anchor (list line 0 nil))
+                           (vtermrs--image-screen '(1 5 1 nil)))
+                       (vtermrs--kitty-display-image nil file 10 10 nil t t)))
+            (should (equal (mapcar #'file-exists-p files) '(t t)))
+            (vtermrs--delete-image (car vtermrs--images))
+            (should (equal (mapcar #'file-exists-p files) '(nil t)))
+            (vtermrs--flush-and-remove-image-overlays (point-min) (point-max))
+            (should (equal (mapcar #'file-exists-p files) '(nil nil))))
+        (delete-directory dir t)))))
+
+(ert-deftest vtermrs-ref-narrowed-buffer-is-not-corrupted ()
+  "Ref test: output that arrives while the buffer is narrowed is drawn right."
+  (vtermrs-ref--link-cases
+   (vtermrs-ref--with-link-term 5 method
+     (feed (mapconcat (lambda (i) (format "l%d" i)) (number-sequence 1 12) "\r\n"))
+     (feed "x")
+     (narrow-to-region 4 24)
+     (feed "\r\nNEW")
+     (widen)
+     (should (equal (list backend method (mapcar #'string-trim-right
+                                                 (split-string (buffer-string) "\n")))
+                    (list backend method
+                          (append (mapcar (lambda (i) (format "l%d" i)) (number-sequence 1 11))
+                                  '("l12x" "NEW"))))))))
+
 ;;; Audit 25: render cost
+(ert-deftest vtermrs-ref-many-images-do-not-slow-a-frame ()
+  "Ref test: a frame does not look for images that are not on the screen."
+  (let ((vtermrs-ref--link-scrollback 400) (walked 0))
+    (vtermrs-ref--image-cases
+     (when (eq method 'normal)
+       (vtermrs-ref--with-link-term 5 method
+         (dotimes (i 200) (feed (format "%d%s\r\n" i vtermrs-ref--sixel)))
+         (let ((count (lambda (n &rest _) (cl-incf walked (abs (or n 1))))))
+           (setq walked 0)
+           (advice-add 'forward-line :before count)
+           (unwind-protect (progn (feed "x") (feed "\r\ny"))
+             (advice-remove 'forward-line count)))
+         (ert-info ((format "%s" backend)) (should (< walked 100))))))))
+
 (ert-deftest vtermrs-ref-hidden-buffer-renders-rarely-until-shown ()
   "Ref test: output of a buffer that no window shows waits a little."
   (let ((buf (generate-new-buffer " *vtermrs-hidden*")) (delay nil) (renders 0))
@@ -11047,6 +11147,29 @@ BODY calls (feed STRING) to write input and render."
                 (advice-remove 'forward-line count)))
             (ert-info ((format "%s %s" backend redraw))
               (should (< walked 300)))))))))
+
+(ert-deftest vtermrs-ref-copy-joins-wrapped-lines ()
+  "Ref test: copied text has no newline where the terminal wrapped it."
+  (vtermrs-ref--link-cases
+   (let ((long (concat (make-string 38 ?a) "  bb " (make-string 60 ?c)))
+         (wide (concat (make-string 39 ?w) "한글" (make-string 40 ?x))))
+     (vtermrs-ref--with-link-term 5 method
+       (feed (concat long "\r\n" wide "\r\nend\r\n" (make-string 40 ?f) "\r\nlast"))
+       (cl-flet ((copied () (mapcar #'string-trim-right
+                                    (split-string (filter-buffer-substring
+                                                   (point-min) (point-max))
+                                                  "\n"))))
+         (let ((want (list long wide "end" (make-string 40 ?f) "last")))
+           (should (equal (list backend method (copied)) (list backend method want)))
+           ;; Output that arrives in copy mode does not confuse it.
+           (vtermrs-copy-mode 1)
+           (vtermrs--write-input vtermrs--term "\r\n1\r\n2\r\n3\r\n4")
+           (should (equal (list backend method (copied)) (list backend method want)))
+           ;; Part of a wrapped line.
+           (goto-char (point-min))
+           (search-forward "bb ccc")
+           (should (equal (filter-buffer-substring 37 (point)) "aa  bb ccc"))
+           (vtermrs-copy-mode -1)))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -843,6 +843,16 @@ mod imp {
             Self::cell_from_alacritty(&grid[point])
         }
 
+        fn is_row_wrapped(&self, row: u16) -> bool {
+            if row + 1 >= self.rows || self.cols == 0 {
+                return false;
+            }
+            let term = self.term.read();
+            term.grid()[Line(row as i32)][Column(self.cols as usize - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        }
+
         fn get_screen_line(&self, row: u16) -> Vec<Cell> {
             if row >= self.rows {
                 return vec![Cell::new(' '); self.cols as usize];

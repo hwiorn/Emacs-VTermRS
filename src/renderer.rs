@@ -156,6 +156,8 @@ pub struct BatchRenderer {
     buffer_lines: std::cell::Cell<Option<i64>>,
     /// `buffer-chars-modified-tick` when `buffer_lines` was last right.
     buffer_tick: Option<i64>,
+    /// Which screen rows were wrapped when they were last drawn.
+    wrapped_rows: Vec<bool>,
     sb_window_start: usize,
     sb_window_limit: usize,
     sb_window_trimmed: bool,
@@ -238,6 +240,7 @@ impl BatchRenderer {
             prev_rows: Vec::new(),
             buffer_lines: std::cell::Cell::new(None),
             buffer_tick: None,
+            wrapped_rows: Vec::new(),
             sb_window_start: 0,
             sb_window_limit: 0,
             sb_window_trimmed: false,
@@ -396,6 +399,11 @@ impl BatchRenderer {
     /// Forget the known line count if anything else changed the buffer.
     fn begin_frame(&mut self, env: &Env) -> Result<()> {
         if self.buffer_lines.get().is_some() {
+            // Narrowing does not count as a change, but hides lines.
+            if env.call("buffer-narrowed-p", [])?.is_not_nil() {
+                self.buffer_lines.set(None);
+                return Ok(());
+            }
             let tick: i64 = env.call("buffer-chars-modified-tick", [])?.into_rust()?;
             if self.buffer_tick != Some(tick) {
                 self.buffer_lines.set(None);
@@ -404,7 +412,10 @@ impl BatchRenderer {
         Ok(())
     }
 
-    fn end_frame(&mut self, env: &Env) -> Result<()> {
+    fn end_frame(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+        self.wrapped_rows.clear();
+        self.wrapped_rows
+            .extend((0..backend.get_rows()).map(|row| backend.is_row_wrapped(row)));
         if self.buffer_lines.get().is_some() {
             self.buffer_tick = Some(env.call("buffer-chars-modified-tick", [])?.into_rust()?);
         }
@@ -451,6 +462,27 @@ impl BatchRenderer {
         self.last_cursor_hidden || backend.get_cursor() != self.last_cursor
     }
 
+    /// The buffer lines (1-based) in FIRST..=LAST that were wrapped, so that
+    /// the newline after them is not part of the text.
+    pub fn wrapped_lines(&self, scrollback: &RingScrollback, first: i64, last: i64) -> Vec<i64> {
+        let first = first.max(1);
+        let last_scrollback = last.min(self.sb_current);
+        let mut lines = Vec::new();
+        if first <= last_scrollback {
+            let (start, _) = self.effective_sb_window(scrollback.len());
+            let count = (last_scrollback - first + 1) as usize;
+            let range = scrollback.get_oldest_range(start + first as usize - 1, count);
+            lines.extend((first..).zip(range).filter(|(_, l)| l.wrapped).map(|(n, _)| n));
+        }
+        lines.extend(
+            (self.sb_current + 1..=last)
+                .zip(&self.wrapped_rows)
+                .filter(|(n, wrapped)| **wrapped && *n >= first)
+                .map(|(n, _)| n),
+        );
+        lines
+    }
+
     /// Buffer line (1-based) of the first screen row.
     pub fn screen_start_line(&self) -> i64 {
         self.sb_current + 1
@@ -463,7 +495,7 @@ impl BatchRenderer {
         self.begin_frame(env)?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-        self.end_frame(env)
+        self.end_frame(env, backend)
     }
 
     fn park_cursor_or_adjust(
@@ -626,7 +658,7 @@ impl BatchRenderer {
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
-        self.end_frame(env)
+        self.end_frame(env, backend)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2841,7 +2873,7 @@ impl BatchRenderer {
                 env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
             }
             self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-            return self.end_frame(env);
+            return self.end_frame(env, backend);
         }
 
         let vtermrs_sym = env.intern("vtermrs")?;
@@ -2908,7 +2940,7 @@ impl BatchRenderer {
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
-        self.end_frame(env)
+        self.end_frame(env, backend)
     }
 
     fn parse_face_string<'a>(&self, env: &'a Env, face_str: &str) -> Result<Value<'a>> {
@@ -3526,7 +3558,7 @@ impl BatchRenderer {
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
-        self.end_frame(env)
+        self.end_frame(env, backend)
     }
 }
 

@@ -165,6 +165,14 @@ pub trait VtBackend: Send + Sync {
     fn is_alt_screen(&self) -> bool {
         false
     }
+    /// Whether a new width wraps the text again instead of cutting it.
+    fn reflows(&self) -> bool {
+        true
+    }
+    /// Whether the text of ROW goes on in the next row because it did not fit.
+    fn is_row_wrapped(&self, _row: u16) -> bool {
+        false
+    }
 
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
