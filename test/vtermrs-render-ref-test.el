@@ -3252,7 +3252,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (vtermrs--write-input
          term
          "\033_Ga=T,f=24,s=1,v=1,i=7,m=1;AAAA\033\\\033_Gi=7,m=0;BBBB\033\\\033_Ga=d,d=a\033\\")
-        (let ((events (vtermrs--poll-events term)))
+        (let ((events (cl-remove-if-not (lambda (ev) (eq (car ev) 'kitty-image))
+                                        (vtermrs--poll-events term))))
           (should (= (length events) 2))
           (let ((img (nth 0 events))
                 (del (nth 1 events)))
@@ -10923,6 +10924,131 @@ BODY calls (feed STRING) to write input and render."
                                                (and (memq 'my-hook vtermrs-mode-hook) t))))))
                (buffer-string))))
     (should (string-match-p (regexp-quote "(result \"/bin/early\" 78 t)") out))))
+
+;;; Audit 25: images
+(defun vtermrs-ref--kitty (keys)
+  "Return a Kitty graphics command that sends a 1x1 image with KEYS."
+  (format "\e_Gf=24,s=1,v=1,%s;AAAA\e\\" keys))
+
+(defconst vtermrs-ref--sixel "\ePq#0;2;0;0;0#0~~\e\\")
+
+(defun vtermrs-ref--images ()
+  "Return the shown images as a list of (LINE-TEXT . KITTY-ID)."
+  (mapcar (lambda (ov)
+            (save-excursion
+              (goto-char (overlay-start ov))
+              (cons (string-trim (buffer-substring-no-properties
+                                  (line-beginning-position) (line-end-position)))
+                    (overlay-get ov 'vtermrs-kitty-id))))
+          (sort (cl-remove-if-not (lambda (ov) (overlay-get ov 'vtermrs-image))
+                                  (overlays-in (point-min) (point-max)))
+                (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+
+(defmacro vtermrs-ref--image-cases (&rest body)
+  "Run BODY for every backend and method in a 5x40 terminal with fake graphics.
+\(images INPUT...) feeds each INPUT and returns the images shown afterwards."
+  `(cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+             ;; Batch Emacs lacks what a graphical one uses for colors.
+             ((symbol-function 'xw-color-values) (lambda (&rest _) '(0 0 0)))
+             ((symbol-function 'create-image)
+              (lambda (&rest _) (list 'image :type 'pbm :data "x")))
+             ((symbol-function 'vtermrs--create-sized-image)
+              (lambda (&rest _) (list 'image :type 'pbm :data "x"))))
+     (vtermrs-ref--link-cases
+      (cl-flet ((images (&rest inputs)
+                  (vtermrs-ref--with-link-term 5 method
+                    (dolist (input inputs)
+                      (if (stringp input)
+                          (feed input)
+                        (vtermrs--set-size vtermrs--term (car input) (cdr input))
+                        (feed "")))
+                    (vtermrs-ref--images))))
+        ,@body))))
+
+(defmacro vtermrs-ref--should-show (want &rest inputs)
+  "Check that INPUTS show the images WANT, naming the backend on failure."
+  `(should (equal (list backend method (images ,@inputs))
+                  (list backend method ,want))))
+
+(ert-deftest vtermrs-ref-image-stays-with-its-line ()
+  "Ref test: an image belongs to the line it was sent on."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\nb\r\nc"))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\nb") "\r\nc\r\nd" "\e[1;1Ha")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image) "\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6" "\r\n7")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\nb") '(4 . 40) '(6 . 40))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\nb") '(5 . 30))
+     ;; vim and back
+     (vtermrs-ref--should-show nil (concat "a" image "\r\nb") "\e[?1049h\e[Hvim")
+     (vtermrs-ref--should-show '(("a" . 5))
+                               (concat "a" image "\r\nb") "\e[?1049h\e[Hvim" "\e[?1049l")
+     (vtermrs-ref--should-show '(("top" . 5))
+                               (concat "\e[?1049h\e[Htop" image) "\e[5;1Hx\e[1;1Ht" "\e[3;1Hy")
+     (vtermrs-ref--should-show nil (concat "\e[?1049h\e[Htop" image) "\e[?1049l"))))
+
+(ert-deftest vtermrs-ref-image-goes-with-erased-screen ()
+  "Ref test: erasing the screen erases its images, but not those above it."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")))
+     (dolist (erase '("\e[H\e[2J" "\e[H\e[J" "\ec" "\e[H\e[2J\e[3J"))
+       (vtermrs-ref--should-show nil (concat "a" image) (concat erase "new")))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\nb") "\e[J" "\e[K")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n1\r\n2\r\n3\r\n4\r\n5")
+                               "\e[H\e[2J"))))
+
+(ert-deftest vtermrs-ref-image-replacement ()
+  "Ref test: which images a new one replaces."
+  (vtermrs-ref--image-cases
+   (let ((anonymous (vtermrs-ref--kitty "a=T")) (five (vtermrs-ref--kitty "a=T,i=5")))
+     (vtermrs-ref--should-show '(("a")) (concat "a" vtermrs-ref--sixel) vtermrs-ref--sixel
+                               vtermrs-ref--sixel)
+     (vtermrs-ref--should-show '(("a") ("b")) (concat "a" anonymous "\r\nb" anonymous))
+     (vtermrs-ref--should-show '(("a" . 5) ("b" . 5))
+                               (concat "a" five "\r\nb\e_Ga=p,i=5\e\\"))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" five) "\e_Ga=p,i=5\e\\")
+     (vtermrs-ref--should-show '(("b" . 5)) (concat "a" five "\r\nb" five)))))
+
+;;; Audit 25: render cost
+(ert-deftest vtermrs-ref-hidden-buffer-renders-rarely-until-shown ()
+  "Ref test: output of a buffer that no window shows waits a little."
+  (let ((buf (generate-new-buffer " *vtermrs-hidden*")) (delay nil) (renders 0))
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'run-at-time)
+                     (lambda (time &rest _) (setq delay time) 'timer))
+                    ((symbol-function 'cancel-timer) #'ignore)
+                    ((symbol-function 'vtermrs--do-render) (lambda () (cl-incf renders))))
+            (with-current-buffer buf
+              (setq vtermrs--last-render-time (float-time))
+              (vtermrs--schedule-render)
+              (should (>= delay 0.2))
+              (setq vtermrs--render-timer nil)
+              (vtermrs--render-when-shown (selected-window))
+              (should (= renders 1))
+              (switch-to-buffer buf)
+              (vtermrs--schedule-render)
+              (should (< delay 0.1)))))
+      (with-current-buffer buf (setq vtermrs--render-timer nil))
+      (kill-buffer buf))))
+
+(ert-deftest vtermrs-ref-frame-cost-does-not-grow-with-scrollback ()
+  "Ref test: a frame does not walk through the scrollback."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (redraw '(vtermrs--redraw vtermrs--redraw-diff vtermrs--redraw-char-diff))
+      (let ((vtermrs-backend backend) (vtermrs-ref--link-scrollback 3000) (walked 0))
+        (vtermrs-ref--with-link-term 10 'normal
+          (cl-flet ((draw (s) (vtermrs--write-input vtermrs--term s)
+                      (let ((inhibit-read-only t)) (funcall redraw vtermrs--term))))
+            (draw (mapconcat #'number-to-string (number-sequence 1 3000) "\r\n"))
+            (draw "x")
+            (let ((count (lambda (n &rest _) (cl-incf walked (abs (or n 1))))))
+              (advice-add 'forward-line :before count)
+              (unwind-protect
+                  (progn (draw "y") (draw "\r\nnew line") (draw "\e[3;3Hz"))
+                (advice-remove 'forward-line count)))
+            (ert-info ((format "%s %s" backend redraw))
+              (should (< walked 300)))))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

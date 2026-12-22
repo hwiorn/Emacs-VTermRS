@@ -35,6 +35,8 @@ struct CallbackContext {
 #[cfg(feature = "backend-libvtermrs")]
 struct BackendState {
     damage: DamageRegion,
+    /// The rows that `damage` spans, unless it is a full redraw.
+    damaged_rows: std::collections::BTreeSet<u16>,
     cursor: CursorPos,
     is_invalidated: bool,
     alt_screen: bool,
@@ -234,6 +236,7 @@ unsafe extern "C" fn damage_callback(rect: VTermRect, user: *mut c_void) -> c_in
             guard.damage.start_row = guard.damage.start_row.min(start_row);
             guard.damage.end_row = guard.damage.end_row.max(end_row);
         }
+        guard.damaged_rows.extend(start_row..end_row);
         guard.is_invalidated = true;
     }
 
@@ -485,6 +488,7 @@ impl VtBackend for LibvtermrsBackend {
 
         let ctx = Box::new(CallbackContext {
             state: RwLock::new(BackendState {
+                damaged_rows: Default::default(),
                 damage: DamageRegion {
                     start_row: 0,
                     end_row: safe_rows,
@@ -674,16 +678,26 @@ impl VtBackend for LibvtermrsBackend {
                 start_row: guard.damage.start_row,
                 end_row: guard.damage.end_row.min(self.rows),
                 is_full_redraw: guard.damage.is_full_redraw
-                    || (guard.damage.start_row == 0 && guard.damage.end_row >= self.rows),
+                    || guard.damaged_rows.range(..self.rows).count() >= self.rows as usize,
             }
         } else {
             DamageRegion::default()
         }
     }
 
+    fn get_damaged_regions(&self) -> Vec<DamageRegion> {
+        let damage = self.get_damage();
+        if damage.is_full_redraw {
+            return vec![damage];
+        }
+        let state = self.ctx().state.read();
+        DamageRegion::from_rows(state.damaged_rows.range(..self.rows).copied())
+    }
+
     fn clear_damage(&mut self) {
         let mut guard = self.ctx().state.write();
         guard.damage = DamageRegion::default();
+        guard.damaged_rows.clear();
         guard.is_invalidated = false;
     }
 

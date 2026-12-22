@@ -560,6 +560,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--get-scrollback-slice "vtermrs-module")
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
 (declare-function vtermrs--visible-links "vtermrs-module")
+(declare-function vtermrs--image-ops "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event-px "vtermrs-module")
@@ -1461,11 +1462,13 @@ frame-coalesced screens are never mutated before redraw."
           (vtermrs--apply-hyperlinks)
           (let ((to-run vtermrs--pending-deferred-events))
             (setq vtermrs--pending-deferred-events nil)
+            (vtermrs--take-image-ops)
             (when to-run
               (condition-case err
                   (vtermrs--handle-events to-run)
                 (error
-                 (message "vtermrs: Image event handler error: %s" (error-message-string err)))))))
+                 (message "vtermrs: Image event handler error: %s" (error-message-string err)))))
+            (vtermrs--sync-images)))
         ;; Sync windows to live cursor point (preserving intentionally scrolled-up
         ;; selected viewports unless keyboard input requested scrolling to bottom).
         (when (buffer-live-p (current-buffer))
@@ -1487,6 +1490,14 @@ frame-coalesced screens are never mutated before redraw."
                (buffer-live-p (current-buffer)))
       (vtermrs--maybe-trigger-virtual-scroll))))
 
+(defconst vtermrs--hidden-render-delay 0.25
+  "Seconds between renders of a buffer that no window shows.")
+
+(defun vtermrs--render-when-shown (_window)
+  "Render the output that arrived while no window showed the buffer."
+  (when vtermrs--render-pending
+    (vtermrs--do-render)))
+
 (defun vtermrs--schedule-render ()
   "Schedule a render with frame coalescing."
   (setq vtermrs--render-pending t)
@@ -1501,7 +1512,11 @@ frame-coalesced screens are never mutated before redraw."
              ;; Keep a tiny coalescing floor (<= 4ms) so multi-chunk PTY bursts
              ;; (e.g. vim ?25l..?25h or shell \r\n + prompt) batch into one frame.
              (min-delay (min interval 0.004))
-             (delay (max min-delay (- interval elapsed)))
+             (delay (max min-delay
+                         (- (if (get-buffer-window nil t)
+                                interval
+                              vtermrs--hidden-render-delay)
+                            elapsed)))
              (buf (current-buffer)))  ; Capture buffer at schedule time
         (setq vtermrs--render-timer
               (run-at-time delay nil
@@ -2204,6 +2219,7 @@ With prefix ARG, keep the region without copying."
   (buffer-disable-undo)
   (setq buffer-read-only t)
   (setq-local scroll-conservatively 101)
+  (add-hook 'window-buffer-change-functions #'vtermrs--render-when-shown nil t)
   (setq-local scroll-margin 0)
   (setq-local hscroll-margin 0)
   (setq-local hscroll-step 1)
@@ -4710,6 +4726,79 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
 (defvar-local vtermrs--owned-audio-files nil
   "FIFO list of expanded audio file paths written by this buffer in `vtermrs-audio-directory'.")
 
+(defvar-local vtermrs--images nil
+  "Images of a direct-mode buffer as (OVERLAY LINE COL ALT).
+LINE counts like the lines of `vtermrs--image-ops'.")
+
+(defvar-local vtermrs--image-ops nil
+  "Operations from the function `vtermrs--image-ops' that wait for their event.")
+
+(defvar-local vtermrs--image-screen nil
+  "Last (ORIGIN LAST-LINE ALT) from the function `vtermrs--image-ops'.")
+
+(defvar vtermrs--image-anchor nil
+  "The (LINE COL ALT) of the image event being handled.")
+
+(defun vtermrs--take-image-ops ()
+  "Fetch where images were shown and erased since the last redraw."
+  (when-let* ((reply (and (user-ptrp vtermrs--term)
+                          (fboundp 'vtermrs--image-ops)
+                          (vtermrs--image-ops vtermrs--term (and vtermrs--images t)))))
+    (setq vtermrs--image-screen (cl-subseq reply 0 3)
+          vtermrs--image-ops (append vtermrs--image-ops (nthcdr 3 reply)))))
+
+(defun vtermrs--next-image-anchor ()
+  "Apply the pending image operations up to the next image, and return its place."
+  (let ((anchor nil))
+    (while (and vtermrs--image-ops (not anchor))
+      (pcase (pop vtermrs--image-ops)
+        (`(place . ,place) (setq anchor place))
+        (`(shift ,lines)
+         (dolist (image vtermrs--images)
+           (unless (nth 3 image)
+             (cl-incf (nth 1 image) lines))))
+        (`(erase ,line ,alt)
+         (dolist (image vtermrs--images)
+           (when (and (eq (nth 3 image) alt) (>= (nth 1 image) line))
+             (vtermrs--delete-image image))))))
+    anchor))
+
+(defun vtermrs--delete-image (image)
+  "Remove IMAGE, an element of `vtermrs--images', for good."
+  (let ((spec (overlay-get (car image) 'vtermrs-image-spec)))
+    (when (and (fboundp 'image-flush) (eq (car-safe spec) 'image))
+      (ignore-errors (image-flush spec))))
+  (delete-overlay (car image))
+  (setq vtermrs--images (delq image vtermrs--images)))
+
+(defun vtermrs--image-position (line alt)
+  "Return the buffer position for an image at LINE, or nil if it is not shown.
+ALT means that LINE belongs to the alternate screen."
+  (pcase-let* ((`(,origin ,last-line ,alt-shown) vtermrs--image-screen)
+               (buffer-line (if alt (1+ line) (+ origin line))))
+    (when (and (eq alt alt-shown) (<= 1 buffer-line last-line))
+      (save-excursion
+        (goto-char (point-max))
+        (forward-line (- buffer-line last-line))
+        (line-end-position)))))
+
+(defun vtermrs--sync-images ()
+  "Put the images back in their lines after a redraw."
+  ;; Images whose event was lost are not shown.
+  (while vtermrs--image-ops
+    (vtermrs--next-image-anchor))
+  (dolist (image vtermrs--images)
+    (pcase-let* ((`(,ov ,line ,_ ,alt) image)
+                 (pos (vtermrs--image-position line alt)))
+      (cond
+       (pos
+        (unless (and (overlay-buffer ov) (= (overlay-start ov) pos))
+          (move-overlay ov pos pos (current-buffer))))
+       ((or alt (< (+ (car vtermrs--image-screen) line) 1))
+        (vtermrs--delete-image image))
+       ;; The main screen's images wait until the alternate screen ends.
+       (t (delete-overlay ov))))))
+
 (defun vtermrs--flush-and-remove-image-overlays (beg end &optional prop val)
   "Flush Emacs C image-cache entries for matching overlays in BEG..END, then remove them."
   (let ((prop (or prop 'vtermrs-image))
@@ -4724,6 +4813,13 @@ retained per vtermrs buffer before FIFO eviction (R19-H02)."
                                  (get-text-property 1 'display after))))))
             (when (and (consp spec) (eq (car spec) 'image))
               (ignore-errors (image-flush spec)))))))
+    (let ((all (and (= beg (point-min)) (= end (point-max))))
+          (inside (overlays-in beg end)))
+      (setq vtermrs--images
+            (cl-remove-if (lambda (image)
+                            (and (equal (overlay-get (car image) prop) val)
+                                 (or all (memq (car image) inside))))
+                          vtermrs--images)))
     (remove-overlays beg end prop val)))
 
 (defun vtermrs--register-owned-audio-file (path)
@@ -5354,17 +5450,21 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
           ('attention-request
            (vtermrs--handle-attention-request (nth 1 event)))
           ('inline-image
-           (vtermrs--handle-inline-image (nth 1 event) (nth 2 event) (nth 3 event)
-                                         (nth 4 event) (nth 5 event) (nth 6 event)))
+           (let ((vtermrs--image-anchor (vtermrs--next-image-anchor)))
+             (vtermrs--handle-inline-image (nth 1 event) (nth 2 event) (nth 3 event)
+                                           (nth 4 event) (nth 5 event) (nth 6 event))))
           ('file-transfer
            (vtermrs--handle-file-transfer (nth 1 event) (nth 2 event)
                                           (nth 3 event) (nth 4 event)))
           ('audio-data
            (vtermrs--handle-audio-data (nth 1 event) (nth 2 event) (nth 3 event)))
           ('kitty-image
-           (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
-                                        (nth 4 event) (nth 5 event) (nth 6 event)
-                                        (nth 7 event) (nth 8 event) (nth 9 event)))
+           (let ((vtermrs--image-anchor
+                  (and (member (nth 1 event) '("TransmitAndDisplay" "Display"))
+                       (vtermrs--next-image-anchor))))
+             (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
+                                          (nth 4 event) (nth 5 event) (nth 6 event)
+                                          (nth 7 event) (nth 8 event) (nth 9 event))))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -5393,7 +5493,8 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
              (setq rang-bell t)
              (ding)))
           ('sixel-image
-           (vtermrs--handle-sixel-image (nth 1 event) (nth 2 event) (nth 4 event)))
+           (let ((vtermrs--image-anchor (vtermrs--next-image-anchor)))
+             (vtermrs--handle-sixel-image (nth 1 event) (nth 2 event) (nth 4 event))))
           ('window-size-query
            (vtermrs--handle-window-size-query))
           ('emacs-shell-command
@@ -5569,9 +5670,17 @@ palette overrides. Clamps iterations to actual stack depth (R22-H03)."
 Does not insert raw text or newlines into the terminal buffer, so buffer line
 counts stay synchronized with the VT grid and scoped `vtermrs' text redraws
 do not wipe the image."
-  (let* ((anchor (save-excursion
-                   (end-of-line)
-                   (point)))
+  (let* ((anchor (or (and vtermrs--image-anchor
+                          (vtermrs--image-position (nth 0 vtermrs--image-anchor)
+                                                   (nth 2 vtermrs--image-anchor)))
+                     (line-end-position)))
+         ;; The same image drawn again at the same place replaces the old one.
+         (_ (dolist (old (overlays-in anchor anchor))
+              (let ((image (assq old vtermrs--images)))
+                (when (and (overlay-get old 'vtermrs-image)
+                           (equal (overlay-get old 'vtermrs-kitty-id) kitty-id)
+                           (equal (cdr image) vtermrs--image-anchor))
+                  (vtermrs--delete-image (or image (list old)))))))
          (ov (make-overlay anchor anchor nil t nil))
          (str (concat "\n" (propertize (or placeholder "[image]") 'display image))))
     (overlay-put ov 'vtermrs-image t)
@@ -5581,6 +5690,10 @@ do not wipe the image."
       (overlay-put ov 'vtermrs-image-file file-path))
     (when kitty-id
       (overlay-put ov 'vtermrs-kitty-id kitty-id))
+    (when vtermrs--image-anchor
+      (setq vtermrs--images
+            (append vtermrs--images
+                    (list (cons ov (copy-sequence vtermrs--image-anchor))))))
     ov))
 
 (defun vtermrs--handle-sixel-image (width height ppm-b64)
@@ -5757,7 +5870,9 @@ gone, the scrollback was rebuilt and ALL of them are set again."
   (if (fboundp 'vtermrs--redraw-force)
       (vtermrs--redraw-force vtermrs--term)
     (vtermrs--redraw vtermrs--term))
-  (vtermrs--apply-hyperlinks))
+  (vtermrs--apply-hyperlinks)
+  (vtermrs--take-image-ops)
+  (vtermrs--sync-images))
 
 (defun vtermrs--handle-mouse-mode-changed (_mode _enabled)
   "Handle mouse mode change event by refreshing cached mouse state."
@@ -6603,12 +6718,14 @@ Returns non-nil if the image was displayed successfully."
                  (file-path (vtermrs--kitty-store-entry table key (cons 'file file-path))))))
             (let ((inhibit-read-only t)
                   (inhibit-modification-hooks t)
-                  (kitty-key (or id 0)))
-              (unless store-p
+                  (kitty-key (and (integerp id) (> id 0) id)))
+              ;; New data for an ID replaces its placements; showing it again
+              ;; adds one.
+              (when (and store-p kitty-key)
                 (vtermrs--flush-and-remove-image-overlays
                  (point-min) (point-max) 'vtermrs-kitty-id kitty-key))
               (vtermrs--place-image-overlay
-               image (format "[kitty:%d]" kitty-key) file-path kitty-key))
+               image (format "[kitty:%d]" (or kitty-key 0)) file-path kitty-key))
             t))
       (error
        (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))

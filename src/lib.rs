@@ -12,6 +12,7 @@ pub mod event;
 pub mod frame_protocol;
 pub mod image_storage;
 mod io;
+mod images;
 mod links;
 pub mod osc_interceptor;
 mod renderer;
@@ -1677,6 +1678,57 @@ fn visible_links<'a>(env: &'a Env, term_handle: Value<'a>, all: Value<'a>) -> Re
                 settled.into_lisp(env)?,
             ],
         )?);
+    }
+    env.call("list", list.as_slice())
+}
+
+/// Return what happened to images since the last call, after a redraw, or nil:
+/// `(ORIGIN LAST-LINE ALT OP...)`. Line L of the main screen is the buffer line
+/// ORIGIN + L, 1-based. ALT means that the alternate screen is shown. OP is
+/// `(place LINE COL ALT)`, `(erase LINE ALT)` or `(shift N)`.
+/// With SHOWN, the caller has images to place, so the reply is never nil.
+#[defun]
+fn image_ops<'a>(env: &'a Env, term_handle: Value<'a>, shown: Value<'a>) -> Result<Value<'a>> {
+    let shown = shown.is_not_nil();
+    let reply = match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => handle.read().image_ops(shown),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().image_ops(shown),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().image_ops(shown),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().image_ops(shown),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().image_ops(shown),
+    };
+    let Some((origin, last_line, alt, ops)) = reply else {
+        return ().into_lisp(env);
+    };
+    let mut list = vec![
+        origin.into_lisp(env)?,
+        last_line.into_lisp(env)?,
+        alt.into_lisp(env)?,
+    ];
+    for op in ops {
+        use crate::images::ImageOp;
+        list.push(match op {
+            ImageOp::Place { line, col, alt } => env.call(
+                "list",
+                [
+                    env.intern("place")?,
+                    line.into_lisp(env)?,
+                    (col as i64).into_lisp(env)?,
+                    alt.into_lisp(env)?,
+                ],
+            )?,
+            ImageOp::EraseFrom { line, alt } => env.call(
+                "list",
+                [env.intern("erase")?, line.into_lisp(env)?, alt.into_lisp(env)?],
+            )?,
+            ImageOp::Shift(lines) => {
+                env.call("list", [env.intern("shift")?, lines.into_lisp(env)?])?
+            }
+        });
     }
     env.call("list", list.as_slice())
 }

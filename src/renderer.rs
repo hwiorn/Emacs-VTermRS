@@ -150,6 +150,12 @@ pub struct BatchRenderer {
     alt_screen: bool,
     saved_sb_current: i64,
     prev_rows: Vec<Option<RowHash>>,
+    /// Lines of the main screen's buffer while they are known for certain, so
+    /// that screen rows can be found from the end instead of scanning the
+    /// whole scrollback.
+    buffer_lines: std::cell::Cell<Option<i64>>,
+    /// `buffer-chars-modified-tick` when `buffer_lines` was last right.
+    buffer_tick: Option<i64>,
     sb_window_start: usize,
     sb_window_limit: usize,
     sb_window_trimmed: bool,
@@ -230,6 +236,8 @@ impl BatchRenderer {
             alt_screen: false,
             saved_sb_current: 0,
             prev_rows: Vec::new(),
+            buffer_lines: std::cell::Cell::new(None),
+            buffer_tick: None,
             sb_window_start: 0,
             sb_window_limit: 0,
             sb_window_trimmed: false,
@@ -258,6 +266,7 @@ impl BatchRenderer {
         let changed = active != self.alt_screen;
         if changed {
             self.prev_rows.clear();
+            self.buffer_lines.set(None);
         }
         if active && !self.alt_screen {
             self.saved_sb_current = self.sb_current;
@@ -362,6 +371,9 @@ impl BatchRenderer {
             return Ok(false);
         }
         let total_expected = self.sb_current.max(0) + height.max(1);
+        if self.buffer_lines.get() == Some(total_expected) {
+            return Ok(false);
+        }
         let saved: i64 = env.call("point", [])?.into_rust()?;
         let pmin = env.call("point-min", [])?;
         let pmax: i64 = env.call("point-max", [])?.into_rust()?;
@@ -377,7 +389,30 @@ impl BatchRenderer {
             line_end < pmax
         };
         env.call("goto-char", [saved.into_lisp(env)?])?;
+        self.buffer_lines.set((!desynced).then_some(total_expected));
         Ok(desynced)
+    }
+
+    /// Forget the known line count if anything else changed the buffer.
+    fn begin_frame(&mut self, env: &Env) -> Result<()> {
+        if self.buffer_lines.get().is_some() {
+            let tick: i64 = env.call("buffer-chars-modified-tick", [])?.into_rust()?;
+            if self.buffer_tick != Some(tick) {
+                self.buffer_lines.set(None);
+            }
+        }
+        Ok(())
+    }
+
+    fn end_frame(&mut self, env: &Env) -> Result<()> {
+        if self.buffer_lines.get().is_some() {
+            self.buffer_tick = Some(env.call("buffer-chars-modified-tick", [])?.into_rust()?);
+        }
+        Ok(())
+    }
+
+    fn buffer_lines_changed(&self, by: i64) {
+        self.buffer_lines.set(self.buffer_lines.get().map(|n| n + by));
     }
 
     pub fn reset_for_method_switch(&mut self) {
@@ -425,9 +460,10 @@ impl BatchRenderer {
         let cursor = backend.get_cursor();
         let win = Self::preferred_buffer_window(env)?;
         let saved_point: i64 = env.call("point", [])?.into_rust()?;
+        self.begin_frame(env)?;
         let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-        Ok(())
+        self.end_frame(env)
     }
 
     fn park_cursor_or_adjust(
@@ -512,6 +548,7 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        self.begin_frame(env)?;
         self.check_buffer_empty_desync(env, height)?;
 
         // Detect if the user is scrolled up reading scrollback so we preserve point
@@ -549,6 +586,8 @@ impl BatchRenderer {
                 let img_sym = env.intern("vtermrs-image")?;
                 env.call("remove-overlays", [nil, nil, vtermrs_sym, t_sym])?;
                 env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
+                self.buffer_lines.set(None);
+                self.needs_full_rebuild = false;
                 self.refresh_lines(env, backend, 0, height as i32, cols)?;
                 self.sb_window_start = 0;
                 self.sb_window_limit = 0;
@@ -587,7 +626,7 @@ impl BatchRenderer {
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
-        Ok(())
+        self.end_frame(env)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,6 +726,7 @@ impl BatchRenderer {
                 }
                 self.sb_current = expected_sb as i64;
                 self.linenum = self.sb_current + height;
+                self.buffer_lines.set(Some(self.linenum));
                 self.sb_pending = 0;
                 self.needs_full_rebuild = false;
                 if win.is_not_nil() && !user_scrolled_up {
@@ -752,6 +792,7 @@ impl BatchRenderer {
 
             self.sb_current += rendered;
             self.linenum += rendered;
+            self.buffer_lines_changed(rendered);
             self.sb_pending = 0;
 
             // Keep Emacs buffer strictly bounded to `scrollback.len()` when the
@@ -773,6 +814,7 @@ impl BatchRenderer {
                 self.evicted_chars += del_end.into_rust::<i64>()? - pmin.into_rust::<i64>()?;
                 self.sb_current -= excess;
                 self.linenum -= excess;
+                self.buffer_lines_changed(-excess);
                 if self.sb_window_trimmed {
                     self.sb_window_start = sb_len.saturating_sub(self.sb_current as usize);
                 }
@@ -945,6 +987,7 @@ impl BatchRenderer {
             self.goto_line(env, del_linenr)?;
             self.delete_lines(env, del_cnt)?;
             self.linenum = max_linenum;
+            self.buffer_lines.set(None);
         }
 
         Ok(())
@@ -1020,6 +1063,7 @@ impl BatchRenderer {
 
         self.sb_current = sb_count as i64;
         self.linenum = self.sb_current + height;
+        self.buffer_lines.set(Some(self.linenum));
         self.sb_pending = 0;
         self.sb_window_start = sb_start;
         self.sb_window_limit = if self.sb_window_trimmed {
@@ -1747,12 +1791,20 @@ impl BatchRenderer {
                 self.initialized = false;
                 self.sb_current = 0;
                 self.prev_rows.clear();
+                self.buffer_lines.set(None);
             }
         }
         Ok(())
     }
 
     fn goto_line(&self, env: &Env, linenr: i64) -> Result<()> {
+        if let Some(lines) = self.buffer_lines.get() {
+            if linenr <= lines && linenr > lines / 2 {
+                env.call("goto-char", [env.call("point-max", [])?])?;
+                env.call("forward-line", [(linenr - lines).into_lisp(env)?])?;
+                return Ok(());
+            }
+        }
         env.call("goto-char", [env.call("point-min", [])?])?;
         if linenr > 1 {
             let rem: i64 = env
@@ -1766,6 +1818,7 @@ impl BatchRenderer {
                 rem
             };
             if missing > 0 {
+                self.buffer_lines.set(None);
                 env.call("goto-char", [env.call("point-max", [])?])?;
                 let newlines = "\n".repeat(missing as usize);
                 env.call("insert", [newlines.as_str().into_lisp(env)?])?;
@@ -2734,6 +2787,7 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        self.begin_frame(env)?;
         self.check_buffer_empty_desync(env, height)?;
 
         let win = Self::preferred_buffer_window(env)?;
@@ -2743,6 +2797,7 @@ impl BatchRenderer {
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
+            self.buffer_lines.set(None);
             self.prev_rows.clear();
             self.initialized = true;
             if !self.alt_screen && !scrollback.is_empty() {
@@ -2786,7 +2841,7 @@ impl BatchRenderer {
                 env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
             }
             self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
-            return Ok(());
+            return self.end_frame(env);
         }
 
         let vtermrs_sym = env.intern("vtermrs")?;
@@ -2853,7 +2908,7 @@ impl BatchRenderer {
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
-        Ok(())
+        self.end_frame(env)
     }
 
     fn parse_face_string<'a>(&self, env: &'a Env, face_str: &str) -> Result<Value<'a>> {
@@ -3255,6 +3310,7 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        self.begin_frame(env)?;
         self.check_buffer_empty_desync(env, height)?;
 
         let win = Self::preferred_buffer_window(env)?;
@@ -3265,6 +3321,7 @@ impl BatchRenderer {
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
+            self.buffer_lines.set(None);
             self.prev_rows.clear();
             self.initialized = true;
             force_full = true;
@@ -3469,7 +3526,7 @@ impl BatchRenderer {
         }
         self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
 
-        Ok(())
+        self.end_frame(env)
     }
 }
 

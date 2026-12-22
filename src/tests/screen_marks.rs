@@ -354,4 +354,45 @@ mod tests {
     fn alacritty_width_change_keeps_history() {
         run_width_change_keeps_history(crate::backend::alacritty::AlacrittyBackend::new(4, 20).unwrap());
     }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
+    fn kitty_commands_with_an_id_get_a_reply() {
+        let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap();
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        let mut reply = |keys: &str| {
+            let input = format!("\x1b_Gf=24,s=1,v=1,{keys};AAAA\x1b\\");
+            term.write_input(input.as_bytes()).unwrap();
+            let events = term.drain_events();
+            events
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    TermEvent::TerminalReply(reply) => Some(reply),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        assert_eq!(reply("a=p,i=5"), "\x1b_Gi=5;ENOENT:image not found\x1b\\");
+        assert_eq!(reply("a=t,i=5"), "\x1b_Gi=5;OK\x1b\\");
+        assert_eq!(reply("a=p,i=5"), "\x1b_Gi=5;OK\x1b\\");
+        assert_eq!(reply("a=T,i=6,q=1"), "");
+        assert_eq!(reply("a=T"), "");
+        assert_eq!(reply("a=d,d=I,i=5"), "");
+        assert_eq!(reply("a=p,i=5,q=1"), "\x1b_Gi=5;ENOENT:image not found\x1b\\");
+        assert_eq!(reply("a=p,i=5,q=2"), "");
+    }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
+    fn sixel_without_colors_uses_the_vt340_palette() {
+        let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap();
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"\x1bPq#2~\x1b\\").unwrap();
+        let events = term.drain_events();
+        let Some(TermEvent::SixelImage(image)) = events.first() else {
+            panic!("no image: {events:?}");
+        };
+        // Register 2 is red: 80%, 13%, 13%.
+        assert_eq!(&image.data[..3], &[204, 33, 33]);
+    }
 }

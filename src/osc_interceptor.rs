@@ -711,6 +711,26 @@ enum ParserState {
 // Interceptor
 // =============================================================================
 
+/// Colour registers of the VT340 in percent, for images that define none.
+const SIXEL_DEFAULT_COLORS: [(u32, u32, u32); 16] = [
+    (0, 0, 0),
+    (20, 20, 80),
+    (80, 13, 13),
+    (20, 80, 20),
+    (80, 20, 80),
+    (20, 80, 80),
+    (80, 80, 20),
+    (53, 53, 53),
+    (26, 26, 26),
+    (33, 33, 60),
+    (60, 26, 26),
+    (33, 60, 33),
+    (60, 33, 60),
+    (33, 60, 60),
+    (60, 60, 33),
+    (80, 80, 80),
+];
+
 /// Largest repeat, scroll or edit count passed on to a backend.
 const MAX_CSI_COUNT: u32 = 4096;
 
@@ -741,6 +761,10 @@ pub struct ScrollRegion {
 /// cannot be expressed as bytes by the interceptor alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScreenMark {
+    /// An image event was sent for the cursor position.
+    ImagePlaced,
+    /// The images from the cursor on, or on the whole screen, were erased.
+    ImagesErased { whole_screen: bool },
     /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
     MoveScreenToScrollback { region: ScrollRegion },
     /// OSC 8 with a URI: the text that follows is linked.
@@ -800,6 +824,10 @@ pub struct OscInterceptor {
     clear_scrollback_seen: bool,
     /// Marks with their byte offset in the output of the current `process` call.
     screen_marks: Vec<(usize, ScreenMark)>,
+    /// An image was shown, so erased screen parts have to be marked.
+    track_images: bool,
+    /// Kitty image IDs that can be displayed again.
+    kitty_ids: std::collections::HashSet<u32>,
     /// Record the marks that can invalidate links.
     track_links: bool,
     alt_screen: bool,
@@ -869,6 +897,8 @@ impl OscInterceptor {
             application_cursor_keys: false,
             clear_scrollback_seen: false,
             screen_marks: Vec::new(),
+            track_images: false,
+            kitty_ids: Default::default(),
             track_links: false,
             alt_screen: false,
             scroll_region: ScrollRegion::default(),
@@ -1082,6 +1112,12 @@ impl OscInterceptor {
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
                 self.mark_for_links(ScreenMark::RowsMoved);
+                if self.track_images {
+                    self.screen_marks.push((
+                        self.passthrough.len(),
+                        ScreenMark::ImagesErased { whole_screen: true },
+                    ));
+                }
                 self.state = ParserState::Ground;
             }
             0x1B => {
@@ -1834,6 +1870,19 @@ impl OscInterceptor {
         self.passthrough.push(b'[');
         self.passthrough.extend_from_slice(&self.csi_raw);
         self.passthrough.push(final_byte);
+        if self.track_images && final_byte == b'J' && self.csi_intermediate.is_empty() {
+            let whole_screen = match self.csi_params.first().copied().unwrap_or(0) {
+                0 => Some(false),
+                2 => Some(true),
+                _ => None,
+            };
+            if let Some(whole_screen) = whole_screen {
+                self.screen_marks.push((
+                    self.passthrough.len(),
+                    ScreenMark::ImagesErased { whole_screen },
+                ));
+            }
+        }
         if self.track_links {
             let param = self.csi_params.first().copied().unwrap_or(0);
             let mark = match final_byte {
@@ -3556,6 +3605,9 @@ impl OscInterceptor {
 
         if let Some(ref sender) = self.event_sender {
             if inline {
+                self.screen_marks
+                    .push((self.passthrough.len(), ScreenMark::ImagePlaced));
+                self.track_images = true;
                 sender.send(TermEvent::InlineImage(InlineImage {
                     name,
                     width,
@@ -4040,6 +4092,14 @@ impl OscInterceptor {
         if let (KittyImageAction::Delete, Some(selector)) = (image.action, delete_selector) {
             // Lowercase removes placements only; uppercase also frees the data.
             image.free_data = selector.is_ascii_uppercase();
+            if image.free_data {
+                match image.image_id {
+                    Some(id) if id > 0 => {
+                        self.kitty_ids.remove(&id);
+                    }
+                    _ => self.kitty_ids.clear(),
+                }
+            }
             match selector {
                 'a' | 'A' => {
                     image.image_id = None;
@@ -4346,7 +4406,42 @@ impl OscInterceptor {
         image.source = Some(source);
 
         if let Some(ref sender) = self.event_sender {
-            if image.action == KittyImageAction::Query {
+            let id = image.image_id.unwrap_or(0);
+            let rejected = matches!(image.source, Some(ImageSource::Rejected { .. }));
+            let unknown = match image.action {
+                KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay => {
+                    if !rejected {
+                        self.kitty_ids.insert(id);
+                    }
+                    false
+                }
+                KittyImageAction::Display => !self.kitty_ids.contains(&id),
+                _ => false,
+            };
+            if matches!(
+                image.action,
+                KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
+            ) {
+                self.screen_marks
+                    .push((self.passthrough.len(), ScreenMark::ImagePlaced));
+                self.track_images = true;
+            }
+            let wants_reply = image.action == KittyImageAction::Query
+                || (id > 0
+                    && matches!(
+                        image.action,
+                        KittyImageAction::Transmit
+                            | KittyImageAction::TransmitAndDisplay
+                            | KittyImageAction::Display
+                    ));
+            let mut reply = None;
+            if unknown && id > 0 {
+                if quiet < 2 {
+                    reply = Some(format!(
+                        "\x1b_Gi={id};ENOENT:image not found\x1b\\"
+                    ));
+                }
+            } else if wants_reply {
                 let id_prefix = match (image.image_id, image.image_number) {
                     (Some(id), Some(num)) if id > 0 && num > 0 => format!("i={},I={}", id, num),
                     (Some(id), _) if id > 0 => format!("i={}", id),
@@ -4357,23 +4452,26 @@ impl OscInterceptor {
                     Some(ImageSource::Rejected { reason }) => {
                         // Per Kitty Graphics spec, q=1 suppresses OK only; q=2 suppresses errors too.
                         if quiet < 2 {
-                            sender.send(TermEvent::TerminalReply(format!(
+                            reply = Some(format!(
                                 "\x1b_G{};EINVAL:{}\x1b\\",
                                 id_prefix, reason
-                            )));
+                            ));
                         }
                     }
                     _ => {
                         if quiet == 0 {
-                            sender.send(TermEvent::TerminalReply(format!(
+                            reply = Some(format!(
                                 "\x1b_G{};OK\x1b\\",
                                 id_prefix
-                            )));
+                            ));
                         }
                     }
                 }
             }
             sender.send(TermEvent::KittyImage(image));
+            if let Some(reply) = reply {
+                sender.send(TermEvent::TerminalReply(reply));
+            }
             true
         } else {
             if let Some(ImageSource::TempFile(ref path)) = image.source {
@@ -4575,6 +4673,9 @@ impl OscInterceptor {
         match self.parse_sixel(sixel_data) {
             Some(image) => {
                 if let Some(ref sender) = self.event_sender {
+                    self.screen_marks
+                        .push((self.passthrough.len(), ScreenMark::ImagePlaced));
+                    self.track_images = true;
                     sender.send(TermEvent::SixelImage(image));
                 }
             }
@@ -4659,9 +4760,9 @@ impl OscInterceptor {
         let mut y: u32 = 0;
         let mut has_drawn_pixels = false;
 
-        for i in 0..16 {
-            let gray = (i * 255 / 15) as u8;
-            palette[i] = (gray, gray, gray);
+        for (entry, (r, g, b)) in palette.iter_mut().zip(SIXEL_DEFAULT_COLORS) {
+            let to_u8 = |percent: u32| (percent * 255 / 100) as u8;
+            *entry = (to_u8(r), to_u8(g), to_u8(b));
         }
 
         let mut i = 0;

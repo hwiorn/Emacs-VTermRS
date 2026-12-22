@@ -7,6 +7,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::backend::VtBackend;
 use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
+use crate::images::{ImageLog, ImageOp};
 use crate::links::{LinkSpan, Links};
 use crate::osc_interceptor::{OscInterceptor, ScreenMark};
 use crate::renderer::BatchRenderer;
@@ -27,6 +28,7 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub renderer: Mutex<BatchRenderer>,
     pub interceptor: Mutex<OscInterceptor>,
     links: Mutex<Links>,
+    images: Mutex<ImageLog>,
     pub width: u16,
     pub height: u16,
 }
@@ -64,13 +66,22 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             renderer: Mutex::new(BatchRenderer::new()),
             interceptor: Mutex::new(interceptor),
             links: Mutex::new(Links::default()),
+            images: Mutex::new(ImageLog::default()),
             width: cols,
             height: rows,
         })
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        let cursor_line = || {
+            self.event_channel.sender().scrolled_lines() + self.backend.read().get_cursor().row as i64
+        };
+        let line_before = cursor_line();
         self.backend.write().resize(rows, cols)?;
+        let moved = cursor_line() - line_before;
+        if cols != self.width && moved != 0 && !self.backend.read().is_alt_screen() {
+            self.images.lock().push(ImageOp::Shift(moved));
+        }
         let mut interceptor = self.interceptor.lock();
         interceptor.set_screen_size(rows, cols);
         if interceptor.scroll_region().margins.is_some() {
@@ -275,6 +286,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             self.feed_tracking_links(&filtered[start..offset])?;
             start = offset;
             crate::backend::apply_screen_mark(&mut *self.backend.write(), &mark)?;
+            self.track_image_mark(&mark);
             self.track_link_mark(mark);
         }
         self.feed_tracking_links(&filtered[start..])?;
@@ -287,6 +299,54 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             self.backend.write().clear_scrollback();
         }
         Ok(())
+    }
+
+    /// Log where MARK, which was just reached in the stream, affects images.
+    fn track_image_mark(&self, mark: &ScreenMark) {
+        if !matches!(mark, ScreenMark::ImagePlaced | ScreenMark::ImagesErased { .. }) {
+            return;
+        }
+        let backend = self.backend.read();
+        let alt = backend.is_alt_screen();
+        let top = if alt {
+            0
+        } else {
+            self.event_channel.sender().scrolled_lines()
+        };
+        let cursor = backend.get_cursor();
+        let line = top + cursor.row as i64;
+        self.images.lock().push(match mark {
+            ScreenMark::ImagePlaced => ImageOp::Place {
+                line,
+                col: cursor.col,
+                alt,
+            },
+            ScreenMark::ImagesErased { whole_screen: true } => {
+                ImageOp::EraseFrom { line: top, alt }
+            }
+            _ => ImageOp::EraseFrom {
+                line: line + i64::from(cursor.col > 0),
+                alt,
+            },
+        });
+    }
+
+    /// The buffer line of line 0, the last buffer line, whether the alternate
+    /// screen is active, and the image operations since the last call. `None`
+    /// if there are none, unless images are SHOWN.
+    pub fn image_ops(&self, shown: bool) -> Option<(i64, i64, bool, Vec<ImageOp>)> {
+        let ops = self.images.lock().take();
+        if ops.is_empty() && !shown {
+            return None;
+        }
+        let screen_start = self.renderer.lock().screen_start_line();
+        let backend = self.backend.read();
+        Some((
+            screen_start - self.event_channel.sender().scrolled_lines(),
+            screen_start + backend.get_rows() as i64 - 1,
+            backend.is_alt_screen(),
+            ops,
+        ))
     }
 
     /// Update the links for MARK, which was just reached in the stream.
@@ -319,7 +379,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             ScreenMark::RowErased => links.row_erased(&*backend, scrolled),
             ScreenMark::ScreenTailErased => links.screen_tail_erased(&*backend, scrolled),
             ScreenMark::RowsMoved => links.rows_moved(&*backend, scrolled),
-            ScreenMark::MoveScreenToScrollback { .. } => {}
+            ScreenMark::MoveScreenToScrollback { .. }
+            | ScreenMark::ImagePlaced
+            | ScreenMark::ImagesErased { .. } => {}
         }
     }
 
