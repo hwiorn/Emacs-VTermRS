@@ -490,7 +490,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 24. OSC 52 Clipboard Safe in Non-GUI / TTY Emacs (-nw)
 (ert-deftest vtermrs-ref-osc52-clipboard-safe-in-tty-emacs ()
   "Ref test: OSC 52 clipboard set must not error in TTY Emacs and must populate `kill-ring'."
-  (let ((vtermrs-enable-osc52-clipboard t)
+  (let ((vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
         (interprogram-cut-function nil)
         (kill-ring nil))
     (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) nil))
@@ -697,6 +697,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 35. Bright ANSI Colors (SGR 90-97 fg & 100-107 bg)
 (ert-deftest vtermrs-ref-sgr-bright-colors-90-107 ()
   "Ref test: Bright ANSI fg (91) and bg (104) map to palette indices 9 and 12 across all 4 backends."
+  (vtermrs--sync-theme-palette)
   (dolist (b vtermrs-ref--backends)
     (let ((vtermrs-backend b))
       (with-temp-buffer
@@ -3625,7 +3626,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 (ert-deftest vtermrs-ref-osc52-korean-kill-ring-integration ()
   "Ref test: Handling OSC 52 clipboard-set with Korean UTF-8 populates Emacs kill-ring."
   (let ((vtermrs-backend 'libvtermrs)
-        (vtermrs-enable-osc52-clipboard t)
+        (vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
         (b64 (base64-encode-string (encode-coding-string "한글복사테스트" 'utf-8) t)))
     (with-temp-buffer
       (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
@@ -4582,7 +4583,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 228. OSC 52 Clipboard Resilience: Nil/Oversized Set & Dead-Process Query Safe
 (ert-deftest vtermrs-ref-osc52-clipboard-guards ()
   "Ref test: OSC 52 clipboard handlers ignore nil/oversized data and dead processes."
-  (let ((vtermrs-enable-osc52-clipboard t)
+  (let ((vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
         (kill-ring '("INITIAL_CLIP")))
     ;; Nil data must not throw wrong-type-argument stringp
     (vtermrs--handle-clipboard-set 'clipboard nil)
@@ -5009,7 +5010,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 (ert-deftest vtermrs-ref-multi-protocol-combined-session-resilience ()
   "Ref test: Interleaved OSC 2/4/7/8/10/52/104/110/133 + CJK + RGB text renders cleanly in one burst."
   (let ((vtermrs-backend 'libvtermrs)
-        (vtermrs-enable-osc52-clipboard t)
+        (vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
         (kill-ring '("OLD")))
     (with-temp-buffer
       (let ((vtermrs--term (vtermrs--new 6 50 50 nil nil nil nil nil))
@@ -5715,7 +5716,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
   (with-temp-buffer
     (let ((vtermrs--title nil)
           (default-directory "/")
-          (vtermrs-enable-osc52-clipboard t)
+          (vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
           (kill-ring '("OLD"))
           (ding-count 0))
       (cl-letf (((symbol-function 'ding) (lambda (&rest _) (setq ding-count (1+ ding-count)))))
@@ -7492,7 +7493,7 @@ and sanitizes control characters for TitleChanged."
 (ert-deftest vtermrs-ref-osc52-whitespace-and-unpadded-base64 ()
   "Ref test: OSC 52 clipboard decoding accepts embedded newlines/whitespace and unpadded base64."
   (let ((vtermrs-backend 'libvtermrs)
-        (vtermrs-enable-osc52-clipboard t)
+        (vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
         (captured nil))
     (with-temp-buffer
       (cl-letf (((symbol-function 'kill-new) (lambda (s &rest _) (push s captured)))
@@ -9185,7 +9186,7 @@ with foreground color and curly underline style preserved."
   (with-temp-buffer
     (setq-local vtermrs--server-mode t)
     (setq-local vtermrs--session-id "srv-clip-1")
-    (let ((vtermrs-enable-osc52-clipboard t)
+    (let ((vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t)
           (sent-inputs nil))
       (cl-letf (((symbol-function 'current-kill) (lambda (_n &optional _do) "hello"))
                 ((symbol-function 'vtermrs--server-send-input)
@@ -9206,7 +9207,7 @@ with foreground color and curly underline style preserved."
         (sent nil)
         (polled nil)
         (kill-ring '("old-clip"))
-        (vtermrs-enable-osc52-clipboard t))
+        (vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t))
     (unwind-protect
         (with-current-buffer buf
           (setq-local vtermrs--term 'fake-term)
@@ -9238,7 +9239,7 @@ with foreground color and curly underline style preserved."
   (let ((buf (generate-new-buffer " *vtermrs-osc52-empty*"))
         (sent nil)
         (kill-ring nil)
-        (vtermrs-enable-osc52-clipboard t))
+        (vtermrs-enable-osc52-clipboard t) (vtermrs-enable-osc52-clipboard-read t))
     (unwind-protect
         (with-current-buffer buf
           (setq-local vtermrs--term 'fake-term)
@@ -9487,6 +9488,7 @@ with foreground color and curly underline style preserved."
     (unwind-protect
         (with-current-buffer buf
           (setq-local vtermrs-enable-osc52-clipboard t)
+          (setq-local vtermrs-enable-osc52-clipboard-read t)
           (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
                     ((symbol-function 'gui-get-selection)
                      (lambda (type _data-type)
@@ -10769,6 +10771,158 @@ BODY calls (feed STRING) to write input and render."
                          (list backend cols 5000))))
         (should (string-match-p "\\`line 191\nline 192\n" (buffer-string)))
         (should (string-match-p "line 5199\nline 5200" (buffer-string)))))))
+
+;;; Audit 25: direct mode
+(ert-deftest vtermrs-ref-pty-size-is-not-set-by-emacs ()
+  "Ref test: only vtermrs sizes the PTY, so shell and emulator agree."
+  (let ((vtermrs-shell "/bin/sh") (vtermrs-enable-session-management nil)
+        (vtermrs-buffer-name " *vtermrs-ref-pty*") (kill-buffer-query-functions nil)
+        buf)
+    (save-window-excursion
+      (vtermrs-direct)
+      (setq buf (current-buffer)))
+    (unwind-protect
+        (with-current-buffer buf
+          (should (eq (process-get vtermrs--process 'adjust-window-size-function)
+                      #'ignore)))
+      (with-current-buffer buf (setq-local kill-buffer-query-functions nil))
+      (kill-buffer buf))))
+
+(ert-deftest vtermrs-ref-clipboard-is-not-readable-by-default ()
+  "Ref test: programs read the clipboard only after the user allowed it."
+  (dolist (allowed '(nil t))
+    (with-temp-buffer
+      (let ((vtermrs-enable-osc52-clipboard t) (sent nil))
+        (setq-local vtermrs--term 'fake vtermrs--process 'fake)
+        (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                  ((symbol-function 'vtermrs--encode-clipboard-response)
+                   (lambda (&rest _) "response"))
+                  ((symbol-function 'process-send-string) (lambda (_ s) (push s sent)))
+                  ((symbol-function 'vtermrs--server-send-input) (lambda (s) (push s sent)))
+                  ((symbol-function 'gui-get-selection) (lambda (&rest _) "SECRET"))
+                  ((symbol-function 'current-kill) (lambda (&rest _) "SECRET")))
+          (should-not (default-value 'vtermrs-enable-osc52-clipboard-read))
+          (let ((vtermrs-enable-osc52-clipboard-read allowed))
+            (vtermrs--handle-clipboard-query "c")
+            (setq-local vtermrs--server-mode t)
+            (vtermrs--server-render-frame
+             nil '(((event_type . "ClipboardQuery") (selection . "c")))))
+          (should (= (length sent) (if allowed 2 0))))))))
+
+(ert-deftest vtermrs-ref-host-terminal-paste ()
+  "Ref test: a paste from the host terminal of `emacs -nw' reaches the shell."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (let ((sent nil))
+      (should (eq (command-remapping 'xterm-paste) #'vtermrs-xterm-paste))
+      (cl-letf (((symbol-function 'vtermrs-send-string)
+                 (lambda (s &optional paste) (push (list s paste) sent))))
+        (vtermrs-xterm-paste '(xterm-paste "a\nb")))
+      (should (equal sent '(("a\nb" t)))))))
+
+(defun vtermrs-ref--click (type col row)
+  "Return a mouse event of TYPE at COL and ROW of the selected window."
+  (list type (list (selected-window) (point) (cons col row) 0 nil nil
+                   (cons col row) nil '(0 . 0) '(1 . 1))))
+
+(ert-deftest vtermrs-ref-mouse-reports-terminal-cells ()
+  "Ref test: mouse positions count from the live screen, not from the window."
+  (vtermrs-ref--with-link-term 10 'normal
+    (feed (concat (mapconcat #'number-to-string (number-sequence 1 30) "\r\n")
+                  "\e[?1000h\e[?1006h"))
+    (setq-local vtermrs--last-size '(10 . 40))
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'vtermrs--send-mouse-raw)
+                 (lambda (_type _button row col &rest _) (push (list col row) sent))))
+        (cl-flet ((click (top col row)
+                    (setq sent nil)
+                    (set-window-start nil (save-excursion
+                                            (goto-char (point-min))
+                                            (forward-line top) (point)))
+                    (vtermrs--mouse-event-to-terminal
+                     (vtermrs-ref--click 'down-mouse-1 col row))
+                    (car sent)))
+          ;; 20 lines of scrollback precede the 10 rows of the screen.
+          (should (equal (click 20 3 4) '(3 4)))
+          (should (equal (click 18 3 4) '(3 2)))
+          (should (equal (click 25 3 1) '(3 6)))
+          (should-not (click 10 3 4))
+          (should (equal (click 20 60 15) '(39 9))))))))
+
+(ert-deftest vtermrs-ref-exit-in-copy-mode-keeps-region ()
+  "Ref test: the end of the process waits until copy mode ends."
+  (vtermrs-ref--with-link-term 5 'normal
+    (let ((proc (make-pipe-process :name "vtermrs-exit" :noquery t
+                                   :buffer (current-buffer) :sentinel #'ignore))
+          (exits 0))
+      (setq-local vtermrs--process proc)
+      (add-hook 'vtermrs-exit-functions (lambda (&rest _) (cl-incf exits)) nil t)
+      (feed "one\r\ntwo")
+      (vtermrs-copy-mode 1)
+      (goto-char (point-min)) (set-mark (point)) (forward-char 3)
+      (vtermrs--write-input vtermrs--term "\r\nlast words")
+      (delete-process proc)
+      (vtermrs--sentinel proc "finished\n")
+      (should (equal (list (point) (mark)) (list (+ 3 (point-min)) (point-min))))
+      (should-not (string-match-p "last words\\|Process" (buffer-string)))
+      (vtermrs-copy-mode -1)
+      (should (string-match-p "last words\\(?:.\\|\n\\)*Process finished" (buffer-string)))
+      (should (= exits 1)))))
+
+(ert-deftest vtermrs-ref-prompt-marks-alone-do-not-mean-idle ()
+  "Ref test: without C and D marks, a child process tells that a command runs."
+  (with-temp-buffer
+    (let ((child nil))
+      (setq-local vtermrs--process 'fake)
+      (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                ((symbol-function 'process-running-child-p) (lambda (_) child)))
+        (vtermrs--handle-shell-integration 'prompt-start nil)
+        (vtermrs--handle-shell-integration 'prompt-end nil)
+        (should-not (vtermrs--process-running-p))
+        (setq child 4242)
+        (should (vtermrs--process-running-p))
+        ;; Once the shell marks its commands, the marks decide.
+        (vtermrs--handle-shell-integration 'command-start nil)
+        (vtermrs--handle-shell-integration 'command-finished 0)
+        (vtermrs--handle-shell-integration 'prompt-start nil)
+        (should-not (vtermrs--process-running-p))))))
+
+(ert-deftest vtermrs-ref-link-click-goes-to-mouse-program ()
+  "Ref test: a program that tracks the mouse gets the click on a link."
+  (dolist (tracking '(nil t))
+    (with-temp-buffer
+      (insert (propertize "link" 'vtermrs-hyperlink "http://a"))
+      (goto-char (point-min))
+      (let ((opened nil) (forwarded nil)
+            (event (vtermrs-ref--click 'mouse-1 1 0)))
+        (save-window-excursion
+          (switch-to-buffer (current-buffer))
+          (cl-letf (((symbol-function 'browse-url) (lambda (&rest _) (setq opened t)))
+                    ((symbol-function 'vtermrs--mouse-enabled-for-event-p)
+                     (lambda (&rest _) tracking))
+                    ((symbol-function 'vtermrs--mouse-event-to-terminal)
+                     (lambda (_) (setq forwarded t))))
+            (vtermrs-open-hyperlink-at-point event)))
+        (should (equal (list opened forwarded) (list (not tracking) tracking)))))))
+
+(ert-deftest vtermrs-ref-compat-keeps-settings-made-before-loading ()
+  "Ref test: vterm settings made before vtermrs-compat loads take effect."
+  (let ((out (with-temp-buffer
+               (call-process
+                (expand-file-name invocation-name invocation-directory) nil t nil
+                "-Q" "--batch" "-L" (file-name-directory (locate-library "vtermrs.el"))
+                "--eval" (prin1-to-string
+                          '(progn (setq vterm-shell "/bin/early" vterm-max-scrollback 77
+                                        vtermrs-install-dir "/nonexistent")
+                                  (add-hook 'vterm-mode-hook 'my-hook)
+                                  (defvar vtermrs--module-loaded t)
+                                  (provide 'vtermrs-module)
+                                  (require 'vtermrs-compat)
+                                  (setq vterm-max-scrollback 78)
+                                  (print (list 'result vtermrs-shell vtermrs-max-scrollback
+                                               (and (memq 'my-hook vtermrs-mode-hook) t))))))
+               (buffer-string))))
+    (should (string-match-p (regexp-quote "(result \"/bin/early\" 78 t)") out))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

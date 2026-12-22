@@ -1999,6 +1999,7 @@ These keys will not be sent to the terminal."
     (define-key map [remap self-insert-command] #'vtermrs--self-insert)
     (define-key map [remap yank]                #'vtermrs-yank)
     (define-key map [remap yank-pop]            #'vtermrs-yank-pop)
+    (define-key map [remap xterm-paste]         #'vtermrs-xterm-paste)
     ;; Special control keys
     (define-key map (kbd "C-]")                 #'vtermrs--self-insert)
     (define-key map (kbd "M-<")                 #'vtermrs--self-insert)
@@ -2122,6 +2123,12 @@ before sending to prevent paste-escape injection."
               (process-send-string vtermrs--process output)))
           (vtermrs-send-key "<end_paste>")))))))
 
+(defun vtermrs-xterm-paste (event)
+  "Send the text of xterm-paste EVENT, pasted into the host terminal."
+  (interactive "e")
+  (when (stringp (nth 1 event))
+    (vtermrs-send-string (nth 1 event) t)))
+
 (defun vtermrs-yank-pop ()
   "Paste an earlier kill into the terminal.
 A terminal cannot take back text it already received, so unlike `yank-pop'
@@ -2169,6 +2176,8 @@ this adds the chosen kill instead of replacing the last paste."
            (buffer-live-p (current-buffer)))
       (let ((frame (pop vtermrs--server-deferred-frames)))
         (vtermrs--server-render-frame frame nil t)))
+     ((and vtermrs--exit-event (buffer-live-p (current-buffer)))
+      (vtermrs--finish-exit vtermrs--exit-event))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
       (vtermrs--do-render)))))
@@ -2224,7 +2233,8 @@ With prefix ARG, keep the region without copying."
 ;;; ============================================================
 
 (defvar-local vtermrs--osc133-seen nil
-  "Non-nil once any OSC 133 shell integration marker has been observed in this buffer.")
+  "Which OSC 133 shell integration marks this buffer has seen.
+nil for none, `prompt' for prompt marks only, t once a command was marked.")
 
 (defun vtermrs--process-running-p ()
   "Check if the shell process is actively running a command.
@@ -2235,9 +2245,14 @@ are not killed without confirmation."
             (and vtermrs--server-mode
                  vtermrs--server-process
                  (process-live-p vtermrs--server-process)))
-    (if vtermrs--osc133-seen
-        (not (null vtermrs--command-start-marker))
-      t)))
+    (pcase vtermrs--osc133-seen
+      ('nil t)
+      ('prompt (if vtermrs--server-mode
+                   t
+                 (condition-case nil
+                     (and (process-running-child-p vtermrs--process) t)
+                   (error t))))
+      (_ (not (null vtermrs--command-start-marker))))))
 
 (defun vtermrs--update-activity-time ()
   "Update last activity timestamp."
@@ -4147,7 +4162,7 @@ already fired when FRAME first arrived."
                      (when (stringp shape)
                        (vtermrs--handle-cursor-shape-changed (intern shape)))))
                   ("ClipboardQuery"
-                   (when vtermrs-enable-osc52-clipboard
+                   (when vtermrs-enable-osc52-clipboard-read
                      (let* ((sel-raw (cdr (assoc 'selection event)))
                             (sel (cond
                                   ((equal sel-raw "primary") "p")
@@ -4940,22 +4955,35 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
                                     (error-message-string err))))))
               (when deferred-events
                 (setq vtermrs--pending-deferred-events
-                      (nconc vtermrs--pending-deferred-events (nreverse deferred-events)))))
-            (when (and (buffer-live-p buf) vtermrs--term)
-              (ignore-errors (vtermrs--redraw-final)))
-            (when (and (buffer-live-p buf) vtermrs--pending-deferred-events)
-              (let ((deferred vtermrs--pending-deferred-events))
-                (setq vtermrs--pending-deferred-events nil)
-                (condition-case err
-                    (vtermrs--handle-events deferred)
-                  (error (message "vtermrs: Sentinel deferred event error: %s"
-                                  (error-message-string err)))))))
+                      (nconc vtermrs--pending-deferred-events (nreverse deferred-events))))))
           (when (buffer-live-p buf)
-            (vtermrs--cleanup-exit-status-and-cursor))
-          (when (buffer-live-p buf)
-            (goto-char (point-max))
-            (insert (format "\n\nProcess %s\n" (string-trim-right event)))
-            (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event))))))))
+            (if vtermrs-copy-mode
+                (setq vtermrs--exit-event event)
+              (vtermrs--finish-exit event)))))))))
+
+(defvar-local vtermrs--exit-event nil
+  "Sentinel event of a process that exited during `vtermrs-copy-mode'.")
+
+(defun vtermrs--finish-exit (event)
+  "Show the last output and EVENT, and run `vtermrs-exit-functions'."
+  (let ((buf (current-buffer))
+        (inhibit-read-only t))
+    (setq vtermrs--exit-event nil)
+    (when vtermrs--term
+      (ignore-errors (vtermrs--redraw-final)))
+    (when vtermrs--pending-deferred-events
+      (let ((deferred vtermrs--pending-deferred-events))
+        (setq vtermrs--pending-deferred-events nil)
+        (condition-case err
+            (vtermrs--handle-events deferred)
+          (error (message "vtermrs: Sentinel deferred event error: %s"
+                          (error-message-string err))))))
+    (when (buffer-live-p buf)
+      (vtermrs--cleanup-exit-status-and-cursor))
+    (when (buffer-live-p buf)
+      (goto-char (point-max))
+      (insert (format "\n\nProcess %s\n" (string-trim-right event)))
+      (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event))))
 
 ;;;###autoload
 (defun vtermrs-switch-backend (backend)
@@ -5075,6 +5103,13 @@ Passes ARG to `vtermrs'."
         (pop-to-buffer buf))
       buf)))
 
+(defun vtermrs--window-columns (window)
+  "Return how many terminal columns fit in WINDOW beside its line numbers."
+  (- (window-body-width window)
+     (if (buffer-local-value 'display-line-numbers (window-buffer window))
+         (+ 2 (with-selected-window window (line-number-display-width)))
+       0)))
+
 (defun vtermrs-direct (&optional arg)
   "Create a new vtermrs terminal in Direct mode (local PTY).
 With prefix ARG, prompt for shell command.
@@ -5089,7 +5124,7 @@ This bypasses server detection and always uses the Rust module directly."
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
-    (let* ((width (min 1000 (max 2 (window-body-width))))
+    (let* ((width (min 1000 (max 2 (vtermrs--window-columns (selected-window)))))
            (height (min 500 (max 1 (window-body-height))))
            (is-remote (file-remote-p default-directory))
            ;; When running over TRAMP on a Unix remote host from Windows Emacs,
@@ -5147,6 +5182,8 @@ This bypasses server detection and always uses the Rust module directly."
                       :connection-type conn-type
                       :file-handler t)))
           (setq vtermrs--process proc)
+          ;; Emacs would size the PTY for its own idea of the window.
+          (process-put proc 'adjust-window-size-function #'ignore)
           (set-process-query-on-exit-flag proc nil)
           (unless is-windows
             (set-process-window-size proc height width)))))
@@ -5160,7 +5197,7 @@ This bypasses server detection and always uses the Rust module directly."
            (max-h (if server-p 200 500))
            (max-w (if server-p 400 1000))
            (height (min max-h (max (window-body-height win) 1)))
-           (width (min max-w (max (window-body-width win) 2)))
+           (width (min max-w (max (vtermrs--window-columns win) 2)))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
         (if server-p
@@ -5235,8 +5272,15 @@ METHOD should be one of: `normal', `row-diff', `char-diff'."
 ;;; Event Handlers (OSC/CSI intercepted events)
 ;;; ============================================================
 
+(defcustom vtermrs-enable-osc52-clipboard-read nil
+  "Let programs in the terminal read the clipboard with OSC 52.
+Any program, also on a remote host, can then see what you copied."
+  :type 'boolean
+  :group 'vtermrs)
+
 (defvar vtermrs-enable-osc52-clipboard t
-  "When non-nil, allow terminal applications to access the clipboard via OSC 52.")
+  "When non-nil, allow terminal applications to set the clipboard via OSC 52.
+See `vtermrs-enable-osc52-clipboard-read' for reading it.")
 
 (defvar vtermrs-osc52-clipboard-selection 'clipboard
   "Which selection to use for OSC 52 clipboard operations.
@@ -5607,7 +5651,7 @@ Guards against non-string or oversized (>1MB) payloads."
 (defun vtermrs--handle-clipboard-query (selection)
   "Handle clipboard query event for SELECTION.
 Sends the clipboard content back to the terminal."
-  (when (and vtermrs-enable-osc52-clipboard vtermrs--term vtermrs--process
+  (when (and vtermrs-enable-osc52-clipboard-read vtermrs--term vtermrs--process
              (or (not (processp vtermrs--process))
                  (process-live-p vtermrs--process)))
     (let* ((data (or (when (display-graphic-p)
@@ -5634,7 +5678,8 @@ Sends the clipboard content back to the terminal."
         (process-send-string vtermrs--process response)))))
 
 (defun vtermrs-open-hyperlink-at-point (&optional event)
-  "Open the OSC 8 hyperlink at point or mouse EVENT via `browse-url'."
+  "Open the OSC 8 hyperlink at point or mouse EVENT via `browse-url'.
+A program that tracks the mouse gets EVENT instead."
   (interactive (list last-nonmenu-event))
   (let* ((start (and (consp event) (consp (event-start event)) (event-start event)))
          (win (and start (posn-window start)))
@@ -5642,8 +5687,11 @@ Sends the clipboard content back to the terminal."
          (pos (if start (posn-point start) (point))))
     (with-current-buffer buf
       (let ((uri (and (integerp pos) (get-text-property pos 'vtermrs-hyperlink))))
-        (when (and (stringp uri) (not (string-empty-p uri)))
-          (funcall (or vtermrs-hyperlink-handler #'browse-url) uri))))))
+        (cond
+         ((and start (vtermrs--mouse-enabled-for-event-p event))
+          (vtermrs--mouse-event-to-terminal event))
+         ((and (stringp uri) (not (string-empty-p uri)))
+          (funcall (or vtermrs-hyperlink-handler #'browse-url) uri)))))))
 
 (defvar vtermrs-hyperlink-map
   (let ((map (make-sparse-keymap)))
@@ -6191,7 +6239,7 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
   "Handle shell integration MARK with optional EXIT-CODE."
   (pcase mark
     ('prompt-start
-     (setq vtermrs--osc133-seen t)
+     (unless vtermrs--osc133-seen (setq vtermrs--osc133-seen 'prompt))
      (when (markerp vtermrs--command-start-marker)
        (set-marker vtermrs--command-start-marker nil))
      (setq vtermrs--command-start-marker nil)
@@ -6199,7 +6247,7 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
        (set-marker vtermrs--prompt-start-marker nil))
      (setq vtermrs--prompt-start-marker (point-marker)))
     ('prompt-end
-     (setq vtermrs--osc133-seen t))
+     (unless vtermrs--osc133-seen (setq vtermrs--osc133-seen 'prompt)))
     ('command-start
      (setq vtermrs--osc133-seen t)
      (when (markerp vtermrs--command-start-marker)
@@ -6726,6 +6774,46 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
       (unless active
         (setq vtermrs--last-mouse-move-pos nil)))))
 
+(defun vtermrs--posn-screen-offset (pos)
+  "Return how many rows the window of POS starts below the live screen's top.
+Negative while the window starts in the scrollback, nil if unknown."
+  (let ((win (posn-window pos)))
+    (when (window-live-p win)
+      (with-current-buffer (window-buffer win)
+        (when (and (derived-mode-p 'vtermrs-mode) (consp vtermrs--last-size))
+          (let* ((start (window-start win))
+                 (top (save-excursion
+                        (goto-char (point-max))
+                        (forward-line (- 1 (car vtermrs--last-size)))
+                        (point))))
+            (if (>= start top)
+                (count-lines top start)
+              (- (count-lines start top)))))))))
+
+(defun vtermrs--posn-terminal-cell (pos)
+  "Return the terminal cell (COL . ROW) at mouse position POS.
+Return nil if POS is in the scrollback."
+  (let ((cell (posn-col-row pos))
+        (offset (vtermrs--posn-screen-offset pos)))
+    (if (not (and offset (consp cell) (integerp (car cell)) (integerp (cdr cell))))
+        cell
+      (let ((row (+ (cdr cell) offset))
+            (size (buffer-local-value 'vtermrs--last-size
+                                      (window-buffer (posn-window pos)))))
+        (when (>= row 0)
+          (cons (min (car cell) (1- (cdr size)))
+                (min row (1- (car size)))))))))
+
+(defun vtermrs--posn-terminal-pixels (pos)
+  "Return the pixel position (X . Y) of POS relative to the live screen."
+  (let ((xy (posn-x-y pos))
+        (offset (vtermrs--posn-screen-offset pos)))
+    (if (and offset (consp xy) (integerp (cdr xy)))
+        (cons (car xy)
+              (max 0 (+ (cdr xy) (* offset (window-default-line-height
+                                            (posn-window pos))))))
+      xy)))
+
 (defun vtermrs-mouse-movement (event)
   "Forward buttonless `mouse-movement' EVENT when DEC 1003 (any-event) is active."
   (interactive "e")
@@ -6733,10 +6821,10 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
     (let* ((pos (event-start event))
            (win (and (consp pos) (posn-window pos)))
            (area (and (consp pos) (posn-area pos)))
-           (col-row (and (consp pos) (posn-col-row pos)))
+           (col-row (and (consp pos) (vtermrs--posn-terminal-cell pos)))
            (col (and (consp col-row) (car col-row)))
            (row (and (consp col-row) (cdr col-row)))
-           (xy (and (consp pos) (posn-x-y pos)))
+           (xy (and (consp pos) (vtermrs--posn-terminal-pixels pos)))
            (px (and (consp xy) (integerp (car xy)) (car xy)))
            (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
       (when (and (window-live-p win) (null area)
@@ -6773,10 +6861,10 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
          (pos (if use-end end-pos start-pos))
          (window (if is-drag start-win (posn-window pos)))
          (area (posn-area pos))
-         (col-row (posn-col-row pos))
+         (col-row (vtermrs--posn-terminal-cell pos))
          (col (and (consp col-row) (car col-row)))
          (row (and (consp col-row) (cdr col-row)))
-         (xy (posn-x-y pos))
+         (xy (vtermrs--posn-terminal-pixels pos))
          (px (and (consp xy) (integerp (car xy)) (car xy)))
          (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
     (when (and (null area) (integerp col) (integerp row))
@@ -6838,10 +6926,10 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                     (let* ((pos (event-start ev))
                            (ev-win (posn-window pos))
                            (area (posn-area pos))
-                           (col-row (posn-col-row pos))
+                           (col-row (vtermrs--posn-terminal-cell pos))
                            (col (and (consp col-row) (car col-row)))
                            (row (and (consp col-row) (cdr col-row)))
-                           (xy (posn-x-y pos))
+                           (xy (vtermrs--posn-terminal-pixels pos))
                            (px (and (consp xy) (integerp (car xy)) (car xy)))
                            (py (and (consp xy) (integerp (cdr xy)) (cdr xy))))
                       (when (and (eq ev-win win) (null area)
@@ -6863,12 +6951,12 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                            (in-win (and (consp pos)
                                         (eq (posn-window pos) win)
                                         (null (posn-area pos))))
-                           (col-row (and in-win (posn-col-row pos)))
+                           (col-row (and in-win (vtermrs--posn-terminal-cell pos)))
                            (col (if (and (consp col-row) (integerp (car col-row)))
                                     (car col-row) last-col))
                            (row (if (and (consp col-row) (integerp (cdr col-row)))
                                     (cdr col-row) last-row))
-                           (xy (and in-win (posn-x-y pos)))
+                           (xy (and in-win (vtermrs--posn-terminal-pixels pos)))
                            (px (if (and (consp xy) (integerp (car xy))) (car xy) last-px))
                            (py (if (and (consp xy) (integerp (cdr xy))) (cdr xy) last-py))
                            (pixel-mode (vtermrs--pixel-mouse-enabled-p))
@@ -6913,10 +7001,10 @@ Emacs mouse window-focus, drag selection, or context menu."
             (with-current-buffer (if win (window-buffer win) (current-buffer))
               (when (vtermrs--mouse-motion-enabled-p)
                 (let* ((pos (event-start event))
-                       (col-row (posn-col-row pos))
+                       (col-row (vtermrs--posn-terminal-cell pos))
                        (col (and (consp col-row) (car col-row)))
                        (row (and (consp col-row) (cdr col-row)))
-                       (xy (posn-x-y pos))
+                       (xy (vtermrs--posn-terminal-pixels pos))
                        (px (and (consp xy) (integerp (car xy)) (car xy)))
                        (py (and (consp xy) (integerp (cdr xy)) (cdr xy)))
                        (mods (event-modifiers event)))
