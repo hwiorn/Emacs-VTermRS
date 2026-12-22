@@ -1440,7 +1440,10 @@ impl OscInterceptor {
             // DECSTR - Soft Terminal Reset (CSI ! p)
             (b'p', b"!") => {
                 self.reset_terminal_modes();
-                false
+                self.pass_through_csi(final_byte);
+                // Alacritty ignores DECSTR and would stay in insert mode.
+                self.passthrough.extend_from_slice(b"\x1b[4l");
+                true
             }
             // CSI 14 t - XTWINOPS Report window text area size in pixels
             (b't', b"") if self.csi_params.as_slice() == [14] => {

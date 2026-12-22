@@ -265,9 +265,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             let filtered = interceptor.process(data);
             let marks = interceptor.take_screen_marks();
             let cleared = interceptor.take_clear_scrollback_seen();
-            self.links
-                .lock()
-                .set_insert_mode(interceptor.take_insert_mode_used());
+            let insert_mode = interceptor.take_insert_mode_used();
+            drop(interceptor);
+            self.links.lock().set_insert_mode(insert_mode);
             (filtered, marks, cleared)
         };
         let mut start = 0;

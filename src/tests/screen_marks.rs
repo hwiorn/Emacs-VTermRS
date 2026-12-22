@@ -192,6 +192,54 @@ mod tests {
         assert_eq!(screen(&term), ["", "  bb", "c", ""]);
     }
 
+    fn run_erase_in_synchronized_update<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        let fill = "\x1b[r\x1b[?6l\x1b[H\x1b[2Jaaaa\r\nbbbb\r\ncccc\r\ndddd";
+        for (input, want) in [
+            // The saved cursor belongs to the program.
+            (
+                "\x1b[4;5H\x1b7\x1b[?2026h\x1b[H\x1b[2Jnew\x1b[?2026l\x1b8X",
+                ["new", "", "", "    X"],
+            ),
+            (
+                "\x1b[?2026h\x1b[2;3H\x1b[1J\x1b[?2026l",
+                ["", "   b", "cccc", "dddd"],
+            ),
+            (
+                "\x1b[2;4r\x1b[?6h\x1b[?2026h\x1b[1;3H\x1b[2J\x1b[?2026l",
+                ["", "", "", ""],
+            ),
+            ("\x1b[2;3H\x1b[01J", ["", "   b", "cccc", "dddd"]),
+        ] {
+            term.write_input(fill.as_bytes()).unwrap();
+            term.write_input(input.as_bytes()).unwrap();
+            assert_eq!(screen(&term), want, "{input:?}");
+        }
+        assert!(pushed_lines(&term).is_empty());
+    }
+
+    fn run_soft_reset_ends_insert_mode<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"\x1b[4h\x1b[!p\x1b[Habcd\x1b[1;2HX").unwrap();
+        assert_eq!(screen(&term)[0], "aXcd");
+    }
+
+    fn run_alt_screen_modes<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"main").unwrap();
+        for mode in [47, 1047, 1049] {
+            let enter = format!("\x1b7\x1b[?{mode}h\x1b[H\x1b[2Jalt");
+            term.write_input(enter.as_bytes()).unwrap();
+            assert_eq!(screen(&term), ["alt", "", "", ""], "{mode}");
+            assert!(term.backend.read().is_alt_screen(), "{mode}");
+            let leave = format!("\x1b[2J\x1b[?{mode}l\x1b8");
+            term.write_input(leave.as_bytes()).unwrap();
+            assert_eq!(screen(&term), ["main", "", "", ""], "{mode}");
+            assert_eq!(term.backend.read().get_cursor().col, 4, "{mode}");
+        }
+        assert!(pushed_lines(&term).is_empty());
+    }
+
     fn run_no_half_characters<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         for seq in ["\x1b[P", "\x1b[@", "\x1b[X", "x"] {
@@ -260,6 +308,18 @@ mod tests {
                 #[test]
                 fn redraw_adds_no_history() {
                     run_redraw_adds_no_history(new());
+                }
+                #[test]
+                fn erase_in_synchronized_update() {
+                    run_erase_in_synchronized_update(new());
+                }
+                #[test]
+                fn soft_reset_ends_insert_mode() {
+                    run_soft_reset_ends_insert_mode(new());
+                }
+                #[test]
+                fn alt_screen_modes() {
+                    run_alt_screen_modes(new());
                 }
                 #[test]
                 fn no_half_characters() {

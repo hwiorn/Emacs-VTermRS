@@ -114,6 +114,34 @@ mod imp {
         saw_1049: bool,
     }
 
+    /// Sequences that alacritty_terminal ignores or treats differently.
+    enum Replacement {
+        /// ED 1, or ED 2 if `all`.
+        Erase { all: bool },
+        /// Modes 47 and 1047, which alacritty does not know.
+        AltScreen(bool),
+    }
+
+    impl Replacement {
+        /// The replacement for the CSI with the given BODY, which follows
+        /// `ESC [`, and the length of that sequence in BODY.
+        fn for_csi(body: &[u8]) -> Option<(Self, usize)> {
+            let zeros = body.iter().take_while(|&&b| b == b'0').count();
+            let body = &body[zeros..];
+            [
+                (&b"1J"[..], Self::Erase { all: false }),
+                (b"2J", Self::Erase { all: true }),
+                (b"?47h", Self::AltScreen(true)),
+                (b"?47l", Self::AltScreen(false)),
+                (b"?1047h", Self::AltScreen(true)),
+                (b"?1047l", Self::AltScreen(false)),
+            ]
+            .into_iter()
+            .find(|(sequence, _)| body.starts_with(sequence))
+            .map(|(sequence, replacement)| (replacement, zeros + sequence.len()))
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum AltExitKind {
         None,
@@ -262,23 +290,28 @@ mod imp {
                 .sync_timeout()
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
-                let mut term = self.term.write();
-                parser.stop_sync(&mut *term);
-                if !term.mode().contains(TermMode::ALT_SCREEN)
-                    && self
-                        .pending_clear_scrollback_on_primary
-                        .swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
-                    term.grid_mut().clear_history();
-                    self.prev_scrollback_len
-                        .store(0, std::sync::atomic::Ordering::Release);
-                }
-                self.capture_scrollback_shared(&mut term, false);
-                self.sync_flushed_pending
-                    .store(true, std::sync::atomic::Ordering::Release);
+                self.flush_sync(&mut parser);
                 return true;
             }
             false
+        }
+
+        /// Process the output that PARSER buffered for a synchronized update.
+        fn flush_sync(&self, parser: &mut Processor) {
+            let mut term = self.term.write();
+            parser.stop_sync(&mut *term);
+            if !term.mode().contains(TermMode::ALT_SCREEN)
+                && self
+                    .pending_clear_scrollback_on_primary
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                term.grid_mut().clear_history();
+                self.prev_scrollback_len
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
+            self.capture_scrollback_shared(&mut term, false);
+            self.sync_flushed_pending
+                .store(true, std::sync::atomic::Ordering::Release);
         }
 
         pub fn is_invalidated(&self) -> bool {
@@ -444,11 +477,13 @@ mod imp {
         /// ED 2, so programs that redraw in a loop would push the real history
         /// out, and its ED 1 forgets the first row when the cursor is on the second.
         fn erase_screen(&mut self, all: bool) -> Result<()> {
-            let buffering = self.parser.lock().sync_timeout().sync_timeout().is_some();
-            if buffering && all {
-                // The cursor row is unknown until the synchronized update ends.
-                self.process_plain_input(b"\x1b7\x1b[A\x1b[2K\x1b8")?;
-            } else if !buffering {
+            // The cursor row is known only once buffered output is processed. The
+            // interceptor keeps holding back redraws until the update ends.
+            {
+                let mut parser = self.parser.lock();
+                if parser.sync_timeout().sync_timeout().is_some() {
+                    self.flush_sync(&mut parser);
+                }
                 let mut term = self.term.write();
                 if term.grid().cursor.point.line == Line(1) {
                     term.grid_mut().reset_region(..Line(1));
@@ -781,16 +816,19 @@ mod imp {
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
             let mut data = data;
-            while let Some((pos, all)) = memchr::memmem::find_iter(data, b"\x1b[")
-                .find_map(|pos| match data.get(pos + 2..pos + 4) {
-                    Some(b"1J") => Some((pos, false)),
-                    Some(b"2J") => Some((pos, true)),
-                    _ => None,
+            while let Some((pos, replacement, len)) = memchr::memmem::find_iter(data, b"\x1b[")
+                .find_map(|pos| {
+                    let (replacement, len) = Replacement::for_csi(&data[pos + 2..])?;
+                    Some((pos, replacement, len))
                 })
             {
                 self.process_plain_input(&data[..pos])?;
-                self.erase_screen(all)?;
-                data = &data[pos + 4..];
+                match replacement {
+                    Replacement::Erase { all } => self.erase_screen(all)?,
+                    Replacement::AltScreen(true) => self.process_plain_input(b"\x1b[?1049h")?,
+                    Replacement::AltScreen(false) => self.process_plain_input(b"\x1b[?1049l")?,
+                }
+                data = &data[pos + 2 + len..];
             }
             self.process_plain_input(data)
         }

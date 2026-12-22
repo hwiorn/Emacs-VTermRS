@@ -10010,6 +10010,48 @@ PRESERVE is the preserveAspectRatio flag."
         (set-process-sentinel proc #'ignore)
         (delete-process proc)))))
 
+(ert-deftest vtermrs-ref-server-reconnect-in-place ()
+  "Ref test: a disconnected buffer, local or remote, attaches again as it is."
+  (dolist (remote '(nil "/ssh:nohost.invalid:/tmp/"))
+    (with-temp-buffer
+      (let ((lost (make-pipe-process :name "vtermrs-lost" :noquery t
+                                     :buffer (current-buffer)))
+            (fresh (make-pipe-process :name "vtermrs-fresh" :noquery t))
+            (connected nil) (tunnel-dir nil) (said nil))
+        (setq-local vtermrs--server-mode t
+                    vtermrs--session-id "s"
+                    vtermrs--server-attached t
+                    vtermrs--server-remote-directory remote
+                    vtermrs--server-process lost)
+        (insert "last screen")
+        (should-error (vtermrs-server-reconnect) :type 'user-error)
+        (cl-letf (((symbol-function 'message)
+                   (lambda (f &rest a) (push (apply #'format f a) said) nil))
+                  ((symbol-function 'vtermrs--tramp-start-tunnel)
+                   (lambda (&rest _) (setq tunnel-dir default-directory) (cons 4242 nil)))
+                  ((symbol-function 'vtermrs--server-connect)
+                   (lambda (id) (setq connected (list 'local id)
+                                      vtermrs--server-process fresh)))
+                  ((symbol-function 'vtermrs--tramp-connect)
+                   (lambda (id) (setq connected (list vtermrs--tramp-tunnel-port id)
+                                      vtermrs--server-process fresh))))
+          (funcall (if remote #'vtermrs--tramp-sentinel #'vtermrs--server-sentinel)
+                   lost "connection broken\n")
+          (should (string-match-p "disconnected" (vtermrs--mode-line-indicator)))
+          (vtermrs--server-send-input "x")
+          (should (string-match-p "vtermrs-server-reconnect" (car said)))
+          (vtermrs-server-reconnect)
+          (should (equal connected (list (if remote 4242 'local) "s")))
+          (should (equal tunnel-dir remote))
+          ;; The server refuses: the last screen stays.
+          (vtermrs--server-handle-message
+           '((type . "Error") (code . "INTERNAL_ERROR") (message . "not found")))
+          (should-not (process-live-p fresh))
+          (should (equal vtermrs--server-ended "disconnected"))
+          (should (equal (buffer-string) "last screen")))
+        (set-process-sentinel lost #'ignore)
+        (delete-process lost)))))
+
 (ert-deftest vtermrs-ref-server-failed-attach-closes-buffer ()
   "Ref test: an attach the server refuses leaves no buffer or connection."
   (dolist (attached '(nil t))

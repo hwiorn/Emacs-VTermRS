@@ -3227,8 +3227,8 @@ When KEEP-TUNNEL-PROC is non-nil, do not delete a tunnel process `eq' to it."
   (let ((old-proc vtermrs--server-process))
     (setq vtermrs--server-process nil)
     (when (and old-proc (process-live-p old-proc))
-      (ignore-errors (set-process-filter old-proc nil))
-      (ignore-errors (set-process-sentinel old-proc nil))
+      (ignore-errors (set-process-filter old-proc #'ignore))
+      (ignore-errors (set-process-sentinel old-proc #'ignore))
       (ignore-errors (delete-process old-proc))))
   (when (and vtermrs--tramp-tunnel-process
              (not (eq vtermrs--tramp-tunnel-process keep-tunnel-proc))
@@ -3259,6 +3259,7 @@ touching caller buffer-local tunnel state (R14-H03)."
       ;; Store transferred tunnel info
       (setq vtermrs--tramp-tunnel-port tunnel-port)
       (setq vtermrs--tramp-tunnel-process tunnel-proc)
+      (setq vtermrs--server-remote-directory default-directory)
       ;; Connect to remote server via tunnel; if this errors, caller still owns
       ;; the tunnel so its unwind-protect cleanly stops it.
       (vtermrs--tramp-connect session-id))
@@ -3302,7 +3303,9 @@ PROC is the network process, EVENT describes what happened."
         (when (eq proc vtermrs--server-process)
           (ignore-errors (set-process-filter proc nil))
           (message "vtermrs: Remote server connection %s" (string-trim event))
-          (setq vtermrs--server-process nil)
+          (setq vtermrs--server-process nil
+                vtermrs--server-ended "disconnected")
+          (force-mode-line-update)
           (vtermrs--server-clear-input-queues)
           ;; Clean up SSH tunnel
           (vtermrs--tramp-stop-tunnel)
@@ -3333,6 +3336,26 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
         (vtermrs--server-connect session-id)))
     (switch-to-buffer buf)
     buf))
+
+(defun vtermrs-server-reconnect ()
+  "Attach this buffer again to its session after the connection was lost."
+  (interactive)
+  (unless (equal vtermrs--server-ended "disconnected")
+    (user-error "This buffer has not lost a vtermrs server connection"))
+  (vtermrs--cleanup-existing-server-connection)
+  (if (not vtermrs--server-remote-directory)
+      (vtermrs--server-connect vtermrs--session-id)
+    (let ((tunnel (let ((default-directory vtermrs--server-remote-directory))
+                    (vtermrs--tramp-start-tunnel t))))
+      (unless (car-safe tunnel)
+        (error "Failed to establish SSH tunnel to remote vtermrs server"))
+      (setq vtermrs--tramp-tunnel-port (car tunnel)
+            vtermrs--tramp-tunnel-process (cdr tunnel))
+      (condition-case err
+          (vtermrs--tramp-connect vtermrs--session-id)
+        (error
+         (vtermrs--tramp-stop-tunnel)
+         (signal (car err) (cdr err)))))))
 
 (defun vtermrs--server-connect (session-id)
   "Connect to vtermrs server for SESSION-ID and start receiving frames."
@@ -3373,6 +3396,9 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
 
 (defvar-local vtermrs--server-ended nil
   "Why the server session takes no more input: \"exited\" or \"disconnected\".")
+
+(defvar-local vtermrs--server-remote-directory nil
+  "TRAMP directory whose host runs the session, or nil for a local session.")
 
 (defvar-local vtermrs--server-ended-process nil
   "Connection held after the shell exited, for `keep-until-detach'.
@@ -3561,13 +3587,17 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
                 (cdr (assoc 'message msg)))
-       ;; Nothing will ever be shown here if the attach itself failed.
-       (when-let* ((proc (and (not vtermrs--server-attached) vtermrs--server-process)))
+       ;; The attach itself failed.  Without an earlier screen, nothing will
+       ;; ever be shown here.
+       (when-let* ((proc (and (or vtermrs--server-ended (not vtermrs--server-attached))
+                              vtermrs--server-process)))
          (setq vtermrs--server-process nil)
          (when (processp proc)
            (set-process-sentinel proc #'ignore)
            (delete-process proc))
-         (kill-buffer)))
+         (vtermrs--tramp-stop-tunnel)
+         (unless vtermrs--server-attached
+           (kill-buffer))))
       (_
        nil))))
 
@@ -4270,7 +4300,10 @@ is refused as a whole."
                     (process-live-p vtermrs--server-process))
                 vtermrs--session-id))
       (when vtermrs--server-ended
-        (message "vtermrs: Session %s; input ignored" vtermrs--server-ended)
+        (message "vtermrs: Session %s; input ignored%s" vtermrs--server-ended
+                 (if (equal vtermrs--server-ended "disconnected")
+                     " (M-x vtermrs-server-reconnect)"
+                   ""))
         nil)
     (let* ((bytes (if (stringp data)
                       ;; Convert string to list of byte values
