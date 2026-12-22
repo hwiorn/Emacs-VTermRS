@@ -8051,18 +8051,16 @@ with foreground color and curly underline style preserved."
     (should (= vtermrs--sb-window-start 15))
     (should (= vtermrs--sb-window-limit 25)))
 
-  ;; S-09 & P-06: >64 deferred frames sets overflow & triggers resize resync on copy-mode exit;
+  ;; S-09 & P-06: deferred frames are merged so they stay bounded;
   ;;              MouseModeChanged event toggles vtermrs--server-mouse-enabled.
   (with-temp-buffer
     (setq-local vtermrs--server-mode t)
     (setq-local vtermrs--last-size '(24 . 80))
     (setq-local vtermrs-copy-mode t)
     (setq-local vtermrs--server-deferred-frames nil)
-    (setq-local vtermrs--server-deferred-overflow nil)
     (dotimes (_ 70)
       (vtermrs--server-render-frame '((r . []) (full . :json-false)) nil))
-    (should (= (length vtermrs--server-deferred-frames) 64))
-    (should vtermrs--server-deferred-overflow)
+    (should (= (length vtermrs--server-deferred-frames) 1))
 
     ;; P-06: MouseModeChanged tracks multi-mode set (1000/1002/1003); disabling 1006 must not clobber 1000
     (setq-local vtermrs--server-mouse-modes nil)
@@ -8673,21 +8671,21 @@ with foreground color and curly underline style preserved."
     (vtermrs-detached-log-mode)
     (should (eq (key-binding (kbd "g")) #'vtermrs-detached-log-refresh)))
 
-  ;; 2. Exiting vtermrs-copy-mode after deferred overflow requests Resync (not Resize)
+  ;; 2. Output that ends during copy mode shows on exit without a connection
   (with-temp-buffer
     (vtermrs-mode)
     (setq-local vtermrs--server-mode t)
-    (setq-local vtermrs--server-deferred-overflow t)
-    (let ((resync-called nil)
-          (resize-called nil))
-      (cl-letf (((symbol-function 'vtermrs--server-request-resync)
-                 (lambda () (setq resync-called t)))
-                ((symbol-function 'vtermrs--server-send-resize)
-                 (lambda (_r _c) (setq resize-called t))))
-        (vtermrs-copy-mode 1)
-        (vtermrs-copy-mode -1)
-        (should resync-called)
-        (should-not resize-called))))
+    (cl-flet ((frame (row text)
+                `((r . (((i . ,row) (c . ,(mapcar (lambda (c) `((c . ,(string c)))) text)))))
+                  (cr . 0) (cc . 0) (nr . 2) (nc . 6) (full . :json-false))))
+      (vtermrs--server-render-frame (frame 0 "before") nil)
+      (vtermrs-copy-mode 1)
+      (vtermrs--server-render-frame (frame 1 "second") nil)
+      (dotimes (i 100)
+        (vtermrs--server-render-frame (frame 0 (format "row%03d" i)) nil))
+      (should (string-prefix-p "before" (buffer-string)))
+      (vtermrs-copy-mode -1)
+      (should (string-match-p "\\`row099\nsecond" (buffer-string)))))
 
   ;; 3. vterm.el compatibility arities: send-string (paste-p), send-key (5 args), yank (arg)
   (with-temp-buffer
@@ -9362,9 +9360,9 @@ with foreground color and curly underline style preserved."
           (setq-local vtermrs--server-process 'fake-net-proc)
           (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
                     ((symbol-function 'set-process-filter)
-                     (lambda (_p fn) (when (null fn) (setq filter-cleared t))))
+                     (lambda (_p fn) (when (eq fn #'ignore) (setq filter-cleared t))))
                     ((symbol-function 'set-process-sentinel)
-                     (lambda (_p fn) (when (null fn) (setq sentinel-cleared t))))
+                     (lambda (_p fn) (when (eq fn #'ignore) (setq sentinel-cleared t))))
                     ((symbol-function 'delete-process)
                      (lambda (p)
                        (setq deleted-proc p
@@ -9940,6 +9938,157 @@ PRESERVE is the preserveAspectRatio flag."
       (should (equal (plist-get props :width) (nth 1 case)))
       (should (equal (plist-get props :height) (nth 2 case))))))
 
+;;; Audit 24: server mode input, connection state and session settings
+(ert-deftest vtermrs-ref-server-oversized-input-is-refused-whole ()
+  "Ref test: input that cannot be queued is refused, never cut in the middle."
+  (with-temp-buffer
+    (setq-local vtermrs--server-process 'fake
+                vtermrs--session-id "s")
+    (let ((vtermrs--server-max-retry-inputs 3)
+          (vtermrs--server-input-chunk-bytes 10)
+          (sent nil))
+      (cl-letf (((symbol-function 'process-send-string) (lambda (_p s) (push s sent)))
+                ((symbol-function 'vtermrs--server-schedule-input-retry) #'ignore))
+        (vtermrs--server-send-input (make-string 680 ?x))
+        (should-not sent)
+        (should-not vtermrs--server-retry-inputs)
+        (vtermrs--server-send-input (make-string 670 ?x))
+        (should (= (length sent) 64))
+        (should (equal (mapcar #'car vtermrs--server-retry-inputs) '(65 66 67)))
+        ;; A rejected packet goes back into a full queue without losing any.
+        (vtermrs--server-handle-message
+         '((type . "InputRejected") (code . "PTY_BUSY") (message . "") (seq . 1)))
+        (should (equal (mapcar #'car vtermrs--server-retry-inputs) '(1 65 66 67)))
+        ;; The server waits for the packet it rejected, so after giving up the
+        ;; next input takes over its number.
+        (let ((vtermrs--server-max-retry-attempts 1))
+          (vtermrs--server-flush-input-retries)
+          (setq vtermrs--server-in-flight-inputs (make-list 64 '(9 . [1]))
+                vtermrs--server-retry-inputs '((1 . [1]) (65 . [1])))
+          (vtermrs--server-flush-input-retries))
+        (setq sent nil)
+        (vtermrs--server-send-input "a")
+        (should (string-match-p "\"seq\":1}" (car sent)))))))
+
+(ert-deftest vtermrs-ref-server-create-splits-shell-and-sends-term ()
+  "Ref test: `vtermrs-shell' arguments and TERM reach the server."
+  (let ((vtermrs-term-environment-variable "screen-256color")
+        (vtermrs-shell "/bin/sh -c \"echo hi\"")
+        (default-directory "/")
+        (sent nil))
+    (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+               (lambda (msg) (push msg sent) '((type . "Created") (session_id . "x"))))
+              ((symbol-function 'vtermrs--tramp-server-send-message)
+               (lambda (msg) (push msg sent) '((type . "Created") (session_id . "x")))))
+      (vtermrs--server-create-session)
+      (vtermrs--tramp-create-session))
+    (should (= (length sent) 2))
+    (dolist (msg sent)
+      (should (equal (alist-get 'shell msg) "/bin/sh"))
+      (should (equal (append (alist-get 'args msg) nil) '("-c" "echo hi")))
+      (should (equal (gethash "TERM" (alist-get 'env msg)) "screen-256color")))))
+
+(ert-deftest vtermrs-ref-server-lost-connection-is-visible ()
+  "Ref test: a dead server buffer says so, and typing into it is reported."
+  (dolist (case '((exit . "exited") (drop . "disconnected")))
+    (with-temp-buffer
+      (let ((proc (make-pipe-process :name "vtermrs-lost" :noquery t :buffer (current-buffer)))
+            (said nil))
+        (setq-local vtermrs--server-mode t
+                    vtermrs--session-id "s"
+                    vtermrs--server-process proc)
+        (cl-letf (((symbol-function 'message)
+                   (lambda (f &rest a) (push (apply #'format f a) said))))
+          (if (eq (car case) 'exit)
+              (vtermrs--server-handle-message
+               '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+            (vtermrs--server-sentinel proc "connection broken by remote peer\n"))
+          (should (string-match-p (cdr case) (vtermrs--mode-line-indicator)))
+          (setq said nil)
+          (should-not (vtermrs--server-send-input "x"))
+          (should (string-match-p (cdr case) (car said))))
+        (set-process-sentinel proc #'ignore)
+        (delete-process proc)))))
+
+(ert-deftest vtermrs-ref-server-failed-attach-closes-buffer ()
+  "Ref test: an attach the server refuses leaves no buffer or connection."
+  (dolist (attached '(nil t))
+    (let* ((buf (generate-new-buffer " *vtermrs-attach*"))
+           (proc (make-pipe-process :name "vtermrs-attach" :noquery t)))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local vtermrs--server-mode t
+                        vtermrs--session-id "s"
+                        vtermrs--server-process proc)
+            (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t)
+            (when attached
+              (vtermrs--server-handle-message '((type . "Attached") (session_id . "s"))))
+            (vtermrs--server-handle-message
+             '((type . "Error") (code . "INTERNAL_ERROR") (message . "not found")))
+            (should (eq (buffer-live-p buf) attached))
+            (should (eq (and (process-live-p proc) t) attached)))
+        (when (process-live-p proc) (delete-process proc))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest vtermrs-ref-server-modified-keys-match-direct-mode ()
+  "Ref test: modified RET, TAB and control characters send what direct mode sends."
+  (let ((vtermrs--server-kitty-keyboard-flags 0))
+    (pcase-dolist (`(,key ,shift ,meta ,ctrl ,want)
+                   '(("<return>" nil nil t "\e[13;5u") ("<return>" nil t t "\e[13;7u")
+                     ("<return>" nil nil nil "\r") ("<return>" nil t nil "\e\r")
+                     ("<tab>" nil nil t "\e[9;5u") ("<tab>" t nil t "\e[1;6Z")
+                     ("<tab>" t nil nil "\e[Z") ("<tab>" nil t nil "\e\t")
+                     ("<backtab>" nil nil nil "\e[Z") ("<backtab>" nil t nil "\e[1;4Z")
+                     (";" nil nil t "\e[59;5u") (";" nil t t "\e[59;7u")
+                     ("a" nil nil t "\C-a")))
+      (should (equal (list key (vtermrs--key-to-bytes key shift meta ctrl))
+                     (list key want))))))
+
+(ert-deftest vtermrs-ref-start-server-from-remote-buffer-is-local ()
+  "Ref test: `vtermrs-start-server' looks for and installs the local binary."
+  (let ((default-directory "/ssh:nohost.invalid:/tmp/") (dirs nil))
+    (cl-letf (((symbol-function 'vtermrs--find-server-binary)
+               (lambda (&rest _) (push default-directory dirs) nil))
+              ((symbol-function 'yes-or-no-p) (lambda (_) t))
+              ((symbol-function 'vtermrs-install-server)
+               (lambda (&rest _) (push default-directory dirs))))
+      (vtermrs-start-server))
+    (should (= (length dirs) 3))
+    (should-not (cl-some #'file-remote-p dirs))))
+
+;;; Audit 24: session exit policy
+(ert-deftest vtermrs-ref-server-create-sends-exit-policy ()
+  "Ref test: the server is told what to do with the session once its shell exits."
+  (dolist (case '((destroy "destroy") (keep-for-review "review")
+                  (keep-until-detach "until-detach")))
+    (let ((vtermrs-session-on-shell-exit (car case))
+          (vtermrs-session-review-timeout 7)
+          (sent nil))
+      (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+                 (lambda (msg) (setq sent msg) '((type . "Created") (session_id . "x")))))
+        (vtermrs--session-server-create-session "/bin/sh" nil "/" nil 24 80))
+      (should (equal (alist-get 'on_exit sent) (cadr case)))
+      (should (equal (alist-get 'review_secs sent) 7)))))
+
+(ert-deftest vtermrs-ref-server-exit-keeps-connection-until-detach ()
+  "Ref test: `keep-until-detach' holds the connection until the buffer goes away."
+  (dolist (policy '(keep-until-detach keep-for-review))
+    (let ((vtermrs-session-on-shell-exit policy)
+          (proc (make-pipe-process :name "vtermrs-exit-test" :noquery t)))
+      (unwind-protect
+          (with-temp-buffer
+            (setq-local vtermrs--server-mode t
+                        vtermrs--session-id "s"
+                        vtermrs--server-process proc)
+            (vtermrs--server-handle-message
+             '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+            (should-not vtermrs--server-process)
+            (should (eq (and (process-live-p proc) t)
+                        (eq policy 'keep-until-detach)))
+            (vtermrs--cleanup)
+            (should-not (process-live-p proc)))
+        (when (process-live-p proc) (delete-process proc))))))
+
 ;;; Audit 23: server mode
 (ert-deftest vtermrs-ref-server-create-session-expands-cwd ()
   "Ref test: the server gets an absolute cwd; it cannot resolve `~/'."
@@ -10419,11 +10568,8 @@ BODY calls (feed STRING) to write input and render."
    (vtermrs-ref--with-link-term 6 method
      (feed (concat (make-string 36 ?.) (vtermrs-ref--osc8 "http://1" "한글")))
      (feed (vtermrs-ref--osc8 "http://2" "open"))
-     (dolist (link (vtermrs-ref--links))
-       (should (member (cons (list backend method) link)
-                       `(((,backend ,method) "한글" . "http://1")
-                         ((,backend ,method) "한" . "http://1")
-                         ((,backend ,method) "open" . "http://2"))))))
+     (should (equal (list backend method (vtermrs-ref--links))
+                    `(,backend ,method (("한글" . "http://1") ("open" . "http://2"))))))
    ;; A wide character that does not fit leaves old text in the last cell.
    (vtermrs-ref--with-link-term 6 method
      (feed (make-string 40 ?z))
@@ -10432,6 +10578,80 @@ BODY calls (feed STRING) to write input and render."
                         (goto-char (point-min)) (move-to-column 39) (point))))
        (when (eq (char-after last-cell) ?z)
          (should-not (get-text-property last-cell 'vtermrs-hyperlink)))))))
+
+(ert-deftest vtermrs-ref-osc8-links-survive-later-text ()
+  "Ref test: text that does not touch a link leaves it alone."
+  (let ((prompt (concat "\r\n" (vtermrs-ref--osc8 "u:1" "LNK") "$ "))
+        (edge (concat (make-string 37 ?p) (vtermrs-ref--osc8 "u:1" "LNK"))))
+    (vtermrs-ref--link-cases
+     (dolist (case
+              `(;; readline inserts in the middle of the line
+                (,prompt "abc" "\b\b" "Xbc\b\b")
+                (,prompt "abc" "\b \b")
+                ;; zsh suggests the rest of the line
+                (,prompt "l\e[90ms -la\e[39m\b\b\b\b\b\b")
+                ;; zsh marks output without a final newline
+                (,(concat "a\r\n" (vtermrs-ref--osc8 "u:1" "LNK"))
+                 ,(concat "%" (make-string 39 ?\s) "\r \r$ "))
+                ;; the link ends in the last column
+                (,edge "more") (,edge "한글")
+                ;; libvterm-rs forgets the pending wrap on SGR and overwrites
+                ;; the last cell, so there the link is really gone.
+                ,@(unless (eq backend 'libvtermrs) `((,edge "\e[1mmore"))) (,edge "\r\nmore")
+                (,edge "한")
+                (,(concat edge "more"))))
+       (vtermrs-ref--with-link-term 6 method
+         (dolist (input case) (feed input))
+         (should (equal (list backend method case (vtermrs-ref--links))
+                        `(,backend ,method ,case (("LNK" . "u:1")))))))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (concat edge (vtermrs-ref--osc8 "u:2" "MNO")))
+       (should (equal (list backend method (vtermrs-ref--links))
+                      `(,backend ,method (("LNK" . "u:1") ("MNO" . "u:2"))))))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (concat (make-string 37 ?p) (vtermrs-ref--osc8 "u:1" "LNK한글")))
+       (should (equal (list backend method (vtermrs-ref--links))
+                      `(,backend ,method (("LNK" . "u:1") ("한글" . "u:1"))))))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (concat (make-string 39 ?p) (vtermrs-ref--osc8 "u:1" "한글")))
+       (should (equal (list backend method (mapconcat #'car (vtermrs-ref--links) ""))
+                      `(,backend ,method "한글"))))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (concat (vtermrs-ref--osc8 "u:1" (make-string 80 ?u)) "more"))
+       ;; The end of the last row stays unlinked: the link may not have filled it.
+       (should (<= 79 (apply #'+ (mapcar (lambda (l) (length (remove ?\n (car l))))
+                                         (vtermrs-ref--links)))))))))
+
+(ert-deftest vtermrs-ref-osc8-overwriting-the-last-column-drops-link ()
+  "Ref test: a link ending in the last column goes when that cell is rewritten."
+  (vtermrs-ref--link-cases
+   (dolist (move '("\e[1;40H" "\e[1;1H\e[39C" "\b\e[C"))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (concat (make-string 37 ?p) (vtermrs-ref--osc8 "u:1" "LNK")))
+       (feed (concat move "K"))
+       (should (equal (list backend method move (vtermrs-ref--links))
+                      `(,backend ,method ,move nil)))))))
+
+(ert-deftest vtermrs-ref-osc8-margins-left-by-the-alternate-screen ()
+  "Ref test: rows moved inside margins set on the alternate screen drop links."
+  (vtermrs-ref--link-cases
+   (vtermrs-ref--with-link-term 4 method
+     (feed (concat "\r\n\r\n" (vtermrs-ref--osc8 "u:1" "same") "\r\n"))
+     (feed "\e[?1049h\e[2;4r")
+     (feed "\e[?1049l\e[4;1H")
+     (feed "\nsame\r\n")
+     (should (equal (list backend method (vtermrs-ref--links))
+                    `(,backend ,method nil))))))
+
+(ert-deftest vtermrs-ref-osc8-index-and-next-line-in-link ()
+  "Ref test: ESC E and ESC D inside a link do not link the cells they skip."
+  (vtermrs-ref--link-cases
+   (dolist (case '("\r\nold text here\r\e]8;;u:1\e\\X\eEnew\e]8;;\e\\"
+                   "\r\n\r\nwordwordword\e[2;1H\e]8;;u:1\e\\ABC\eDnew\e]8;;\e\\"))
+     (vtermrs-ref--with-link-term 6 method
+       (feed case)
+       (should (equal (list backend method case (vtermrs-ref--links))
+                      `(,backend ,method ,case (("new" . "u:1")))))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -305,6 +305,10 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                 }
             }
             ScreenMark::HyperlinkEnd => links.finish(&*backend, scrolled),
+            // Margins set on the alternate screen stay in effect after it.
+            ScreenMark::CursorMoved if self.interceptor.lock().scroll_region().margins.is_some() => {
+                links.rows_moved(&*backend, scrolled)
+            }
             ScreenMark::CursorMoved => links.cursor_moved(&*backend, scrolled),
             ScreenMark::RowTailChanged => links.row_tail_changed(&*backend, scrolled),
             ScreenMark::RowErased => links.row_erased(&*backend, scrolled),
@@ -314,32 +318,55 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         }
     }
 
-    /// Feed output to the backend. While a link is open, its text is recorded
-    /// piece by piece around control characters, because the cells they skip
-    /// are not part of the link.
+    /// Feed output to the backend. While a link is open or on the screen, text
+    /// is fed piece by piece around control characters: the cells they skip are
+    /// not part of an open link, and each piece starts at a known cursor.
     fn feed_tracking_links(&self, bytes: &[u8]) -> Result<()> {
         let mut rest = bytes;
-        while self.links.lock().has_open_link() {
+        while !rest.is_empty() && self.links_on_screen() {
             let is_control = |b: &u8| matches!(b, 0x08..=0x0d);
-            let Some(start) = rest.iter().position(is_control) else {
-                break;
-            };
+            let start = rest.iter().position(is_control).unwrap_or(rest.len());
             let len = rest[start..].iter().take_while(|&b| is_control(b)).count();
-            self.feed_backend(&rest[..start])?;
-            let uri = {
-                let backend = self.backend.read();
-                let scrolled = self.event_channel.sender().scrolled_lines();
-                self.links.lock().suspend(&*backend, scrolled)
-            };
-            self.feed_backend(&rest[start..start + len])?;
-            if let Some(uri) = uri {
-                let backend = self.backend.read();
-                let scrolled = self.event_channel.sender().scrolled_lines();
-                self.links.lock().start(&*backend, scrolled, uri);
-            }
+            self.feed_near_links(&rest[..start])?;
+            let control = &rest[start..start + len];
             rest = &rest[start + len..];
+            if control.is_empty() {
+                break;
+            }
+            let uri = self.with_links(|links, backend, scrolled| links.suspend(backend, scrolled));
+            self.feed_backend(control)?;
+            if let Some(uri) = uri {
+                self.with_links(|links, backend, scrolled| links.start(backend, scrolled, uri));
+            }
         }
         self.feed_backend(rest)
+    }
+
+    /// Feed TEXT, without cursor movement, and drop the links it overwrites.
+    fn feed_near_links(&self, mut text: &[u8]) -> Result<()> {
+        while let Some(first) =
+            self.with_links(|links, backend, scrolled| links.before_write(backend, scrolled, text))
+        {
+            let (head, tail) = text.split_at(first.len);
+            self.feed_backend(head)?;
+            self.with_links(|links, backend, scrolled| {
+                links.after_first_char(backend, scrolled, first)
+            });
+            text = tail;
+        }
+        self.feed_backend(text)
+    }
+
+    fn links_on_screen(&self) -> bool {
+        self.with_links(|links, backend, scrolled| {
+            links.has_open_link() || (!links.idle(scrolled) && !backend.is_alt_screen())
+        })
+    }
+
+    fn with_links<T>(&self, f: impl FnOnce(&mut Links, &dyn VtBackend, i64) -> T) -> T {
+        let backend = self.backend.read();
+        let scrolled = self.event_channel.sender().scrolled_lines();
+        f(&mut self.links.lock(), &*backend, scrolled)
     }
 
     /// The buffer line (1-based) of the first screen row and the links to show
@@ -361,15 +388,6 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         if filtered.is_empty() {
             return Ok(());
         }
-        {
-            let backend = self.backend.read();
-            let scrolled = self.event_channel.sender().scrolled_lines();
-            let mut links = self.links.lock();
-            if !links.idle(scrolled) && !backend.is_alt_screen() {
-                links.before_write(&*backend, scrolled, filtered);
-            }
-        }
-
         // Fast-path: pure ASCII / escape sequences need no NFC normalization or allocation.
         if filtered.is_ascii() {
             return self.backend.write().process_input(filtered);

@@ -5,6 +5,7 @@
 //! followed. A missing link is harmless; a wrong URL is not.
 
 use crate::backend::{CursorPos, VtBackend};
+use unicode_normalization::char::canonical_combining_class;
 
 /// Oldest spans are forgotten beyond this number.
 const MAX_SPANS: usize = 512;
@@ -31,6 +32,14 @@ struct OpenLink {
     last_cell_was_empty: bool,
     /// The start may be the last cell of the row before `line` instead.
     uncertain: bool,
+}
+
+/// The first character of a write at the end of a row.
+pub struct FirstChar {
+    /// The bytes up to its end.
+    pub len: usize,
+    line: i64,
+    col: u16,
 }
 
 #[derive(Default)]
@@ -60,20 +69,9 @@ fn may_wrap(backend: &dyn VtBackend) -> bool {
         || (col + 2 == cols && backend.get_screen_cell(row, col).width > 1)
 }
 
-/// Where a write puts its text, as far as links are concerned.
-#[derive(Debug, PartialEq, Eq)]
-enum Text {
-    None,
-    /// On the cursor row, from the cursor or, after moving back, anywhere.
-    CursorRow { goes_back: bool },
-    /// Only on later rows.
-    LaterRows,
-}
-
-fn scan_text(bytes: &[u8]) -> Text {
-    let mut first_row = true;
-    let mut text_seen = false;
-    let mut goes_back = false;
+/// The end of the first character of BYTES, with the marks that combine with
+/// it, or `None` when BYTES holds only escape sequences and control characters.
+fn first_char_end(bytes: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -89,36 +87,32 @@ fn scan_text(bytes: &[u8]) -> Text {
                         i += 1;
                     }
                 }
+                i += 1;
             }
-            b'\n' | 0x0b | 0x0c => {
-                if text_seen {
-                    break;
-                }
-                first_row = false;
-            }
-            b'\r' | 0x08 if first_row => goes_back = true,
             b if b >= 0x20 && b != 0x7f => {
-                if !first_row {
-                    return Text::LaterRows;
-                }
-                text_seen = true;
+                let run = bytes[i..].iter().take(MAX_CHAR_BYTES).position(|&b| b < 0x20);
+                let end = run.map_or(bytes.len().min(i + MAX_CHAR_BYTES), |len| i + len);
+                let text = String::from_utf8_lossy(&bytes[i..end]);
+                let len: usize = text
+                    .chars()
+                    .enumerate()
+                    .take_while(|&(n, c)| n == 0 || combines(c))
+                    .map(|(_, c)| c.len_utf8())
+                    .sum();
+                return Some((i + len).min(end));
             }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
-    if text_seen {
-        // `text CR LF` does not come back to the row.
-        let row = &bytes[..i.min(bytes.len())];
-        let end = row
-            .iter()
-            .rposition(|&b| b != b'\r')
-            .map_or(0, |last| last + 1);
-        let goes_back = goes_back && row[..end].iter().any(|b| matches!(b, b'\r' | 0x08));
-        Text::CursorRow { goes_back }
-    } else {
-        Text::None
-    }
+    None
+}
+
+/// Longest character with combining marks that is kept in one piece.
+const MAX_CHAR_BYTES: usize = 32;
+
+/// Whether C joins the character before it, including conjoining Hangul.
+fn combines(c: char) -> bool {
+    canonical_combining_class(c) != 0 || matches!(c, '\u{1160}'..='\u{11ff}')
 }
 
 impl OpenLink {
@@ -208,7 +202,10 @@ impl Links {
             {
                 // A wide character that does not fit goes to the next row and
                 // can leave old text in the last cell.
-                cols - 1
+                let filled = line == link.line
+                    && link.last_cell_was_empty
+                    && last_cell_filled(backend, row as u16);
+                cols - u16::from(!filled)
             } else {
                 cols
             };
@@ -248,19 +245,38 @@ impl Links {
             .retain(|s| s.line < line || (s.line == line && s.end_col <= col));
     }
 
-    /// Drop the spans that BYTES, about to be written, can overwrite.
-    pub fn before_write(&mut self, backend: &dyn VtBackend, scrolled: i64, bytes: &[u8]) {
+    /// Drop the spans that BYTES, about to be written, can overwrite. BYTES must
+    /// not contain characters that move the cursor.
+    ///
+    /// If it is unclear whether the text overwrites the last column or wraps,
+    /// only the returned part may be written, followed by `after_first_char`.
+    pub fn before_write(
+        &mut self,
+        backend: &dyn VtBackend,
+        scrolled: i64,
+        bytes: &[u8],
+    ) -> Option<FirstChar> {
+        let len = first_char_end(bytes)?;
         let cursor = backend.get_cursor();
         let line = scrolled + cursor.row as i64;
-        match scan_text(bytes) {
-            Text::None => {}
-            Text::CursorRow { goes_back: true } => self.drop_after(line, 0),
-            // With a pending wrap this also drops a link in the last cell,
-            // because the text might go there after all.
-            Text::CursorRow { goes_back: false } => {
-                self.drop_after(line, cursor.col.min(backend.get_cols().saturating_sub(1)))
-            }
-            Text::LaterRows => self.drop_after(line, u16::MAX),
+        let unclear = may_wrap(backend)
+            && self.spans.iter().any(|s| s.line == line && s.end_col > cursor.col);
+        if !unclear {
+            self.drop_after(line, cursor.col);
+            return None;
+        }
+        self.spans.retain(|s| s.line <= line);
+        Some(FirstChar {
+            len,
+            line,
+            col: cursor.col,
+        })
+    }
+
+    /// Drop the spans that FIRST overwrote because it did not wrap.
+    pub fn after_first_char(&mut self, backend: &dyn VtBackend, scrolled: i64, first: FirstChar) {
+        if scrolled + backend.get_cursor().row as i64 == first.line {
+            self.drop_after(first.line, first.col);
         }
     }
 

@@ -492,7 +492,10 @@ so a failed transfer never corrupts an existing binary or falsely reports succes
   "Start vtermrs server locally.
 Downloads and installs the server if not found."
   (interactive)
-  (let ((binary (vtermrs--find-server-binary)))
+  (let* ((default-directory (if (file-remote-p default-directory)
+                                (expand-file-name "~/")
+                              default-directory))
+         (binary (vtermrs--find-server-binary)))
     (unless binary
       (if (yes-or-no-p "vtermrs server not found. Download and install? ")
           (progn
@@ -1612,21 +1615,32 @@ Returns a string suitable for sending to the terminal."
       (setq result nil))
      ;; Special keys (support both Emacs angle-bracket names and short names)
      ((member key '("RET" "<return>"))
-      (setq result (if meta "\e\r" "\r")))
+      (setq result (cond (ctrl (format "\e[13;%du" (if meta 7 5)))
+                         (meta "\e\r")
+                         (t "\r"))))
+     ((or (member key '("<backtab>" "<iso-lefttab>"))
+          (and shift (member key '("TAB" "<tab>"))))
+      (setq result (if (or meta ctrl)
+                       (format "\e[1;%dZ" (+ 2 (if meta 2 0) (if ctrl 4 0)))
+                     "\e[Z")))
      ((member key '("TAB" "<tab>"))
-      (setq result (cond (shift "\e[Z") (meta "\e\t") (t "\t"))))
-     ((member key '("<backtab>" "<iso-lefttab>"))
-      (setq result "\e[Z"))
+      (setq result (cond (ctrl (format "\e[9;%du" mod))
+                         (meta "\e\t")
+                         (t "\t"))))
      ((member key '("ESC" "<escape>"))
-      (setq result (if meta "\e\e" "\e")))
+      (setq result (cond ((or shift ctrl) (format "\e[27;%du" mod))
+                         (meta "\e\e")
+                         (t "\e"))))
      ((member key '("DEL" "backspace" "<backspace>"))
       (setq result (cond
+                    (shift (format "\e[127;%du" mod))
                     ((and meta ctrl) "\e\x08")
                     (meta "\e\177")
                     (ctrl "\x08")
                     (t "\177"))))
      ((member key '("SPC" "<space>"))
       (setq result (cond
+                    (shift (format "\e[32;%du" mod))
                     ((and meta ctrl) "\e\0")
                     (ctrl "\0")
                     (meta "\e ")
@@ -1705,10 +1719,10 @@ Returns a string suitable for sending to the terminal."
                   ((or (= char ?_) (= char ?/)) 31)
                   ((= char ??) 127)
                   (t nil))))
-            (when ctrl-byte
-              (setq result (if meta
-                               (concat "\e" (string ctrl-byte))
-                             (string ctrl-byte))))))
+            (setq result
+                  (cond ((null ctrl-byte) (format "\e[%d;%du" char (if meta 7 5)))
+                        (meta (concat "\e" (string ctrl-byte)))
+                        (t (string ctrl-byte))))))
          ;; Meta modifier
          (meta
           (setq result (concat "\e" key)))
@@ -2151,17 +2165,10 @@ this adds the chosen kill instead of replacing the last paste."
       (vtermrs--sync-windows-to-cursor vtermrs--last-cursor-point t))
     (cond
      ((and vtermrs--server-mode
-           (or vtermrs--server-deferred-frames vtermrs--server-deferred-overflow)
+           vtermrs--server-deferred-frames
            (buffer-live-p (current-buffer)))
-      (let ((overflow vtermrs--server-deferred-overflow)
-            (pending (nreverse vtermrs--server-deferred-frames)))
-        (setq vtermrs--server-deferred-frames nil
-              vtermrs--server-deferred-overflow nil)
-        (if overflow
-            (vtermrs--server-request-resync)
-          (dolist (frame pending)
-            (when (buffer-live-p (current-buffer))
-              (vtermrs--server-render-frame frame nil t))))))
+      (let ((frame (pop vtermrs--server-deferred-frames)))
+        (vtermrs--server-render-frame frame nil t)))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
       (vtermrs--do-render)))))
@@ -2288,6 +2295,9 @@ Returns t to proceed, nil to abort exit."
 (defun vtermrs--mode-line-indicator ()
   "Return mode-line indicator for session status."
   (cond
+   (vtermrs--server-ended
+    (propertize (format " [session:%s]" vtermrs--server-ended) 'face 'error))
+
    ((and vtermrs-enable-session-management vtermrs--session-id)
     (if (vtermrs--process-running-p)
         (propertize " [session:running]" 'face 'success)
@@ -2808,6 +2818,14 @@ Falls back to hex string FALLBACK when Emacs is headless or face has no color."
                             (ash (nth 2 vals) -8))))))
     rgb))
 
+(defun vtermrs--server-exit-policy-alist ()
+  "Return the Create fields for `vtermrs-session-on-shell-exit'."
+  `((on_exit . ,(pcase vtermrs-session-on-shell-exit
+                  ('destroy "destroy")
+                  ('keep-until-detach "until-detach")
+                  (_ "review")))
+    (review_secs . ,(max 0 (truncate vtermrs-session-review-timeout)))))
+
 (defun vtermrs--server-theme-color-alist ()
   "Return alist of active Emacs theme fg/bg/cursor RGB triples for server Create/Attach."
   (let ((fg (vtermrs--theme-rgb-triple 'default :foreground "#C5C8C6"))
@@ -2824,7 +2842,7 @@ Falls back to hex string FALLBACK when Emacs is headless or face has no color."
 SHELL is the shell to run.
 ARGS is a list of arguments (can be nil for empty).
 CWD is the working directory.
-ENV is an alist of environment variables (can be nil for empty).
+ENV is a hash table of environment variables (can be nil for empty).
 ROWS and COLS are the terminal dimensions."
   (condition-case err
       (let ((response (vtermrs--session-server-send-message
@@ -2836,7 +2854,8 @@ ROWS and COLS are the terminal dimensions."
                           (env . ,(or env (make-hash-table)))
                           (rows . ,rows)
                           (cols . ,cols))
-                        (vtermrs--server-theme-color-alist)))))
+                        (vtermrs--server-theme-color-alist)
+                        (vtermrs--server-exit-policy-alist)))))
         (if (equal (cdr (assoc 'type response)) "Created")
             (cdr (assoc 'session_id response))
           (error "Server returned error: %s" (cdr (assoc 'message response)))))
@@ -2887,14 +2906,26 @@ Returns a list of plists with session information."
       ('zellij (vtermrs--zellij-list-sessions))
       (_ nil))))
 
+(defun vtermrs--split-shell (shell)
+  "Split command line SHELL into (PROGRAM . ARGS)."
+  (or (split-string-and-unquote (or shell ""))
+      (list (vtermrs--default-shell))))
+
+(defun vtermrs--server-session-env ()
+  "Return the environment to set in new server sessions."
+  (let ((env (make-hash-table :test 'equal)))
+    (puthash "TERM" vtermrs-term-environment-variable env)
+    env))
+
 (defun vtermrs--server-create-session ()
   "Create a new session on vtermrs server with default settings.
 Returns the session ID on success, nil on failure."
-  (let* ((shell (or vtermrs-shell (vtermrs--default-shell)))
+  (let* ((shell (vtermrs--split-shell vtermrs-shell))
          (cwd (file-local-name (expand-file-name (or default-directory "~"))))
          (rows (max 24 (window-body-height)))
          (cols (max 80 (window-body-width))))
-    (vtermrs--session-server-create-session shell nil cwd nil rows cols)))
+    (vtermrs--session-server-create-session
+     (car shell) (cdr shell) cwd (vtermrs--server-session-env) rows cols)))
 
 (defun vtermrs-create-session (&optional session-name)
   "Create a new session with optional SESSION-NAME.
@@ -3163,6 +3194,7 @@ the existing buffer's tunnel (R14-H03)."
                          (not (string-match-p "\\`[A-Za-z]:\\|cmd\\(\\.exe\\)?\\'\\|\\`/opt/homebrew/" local-shell)))
                     local-shell
                   "/bin/sh"))
+         (command (vtermrs--split-shell shell))
          (cwd (or (file-remote-p default-directory 'localname)
                   (expand-file-name "~")))
          (rows (max 24 (window-body-height)))
@@ -3171,13 +3203,14 @@ the existing buffer's tunnel (R14-H03)."
         (let ((response (vtermrs--tramp-server-send-message
                          (append
                           `((type . "Create")
-                            (shell . ,shell)
-                            (args . [])
+                            (shell . ,(car command))
+                            (args . ,(vconcat (cdr command)))
                             (cwd . ,cwd)
-                            (env . ,(make-hash-table))
+                            (env . ,(vtermrs--server-session-env))
                             (rows . ,rows)
                             (cols . ,cols))
-                          (vtermrs--server-theme-color-alist)))))
+                          (vtermrs--server-theme-color-alist)
+                          (vtermrs--server-exit-policy-alist)))))
           (if (equal (cdr (assoc 'type response)) "Created")
               (cdr (assoc 'session_id response))
             (error "Server returned error: %s" (cdr (assoc 'message response)))))
@@ -3190,6 +3223,7 @@ the existing buffer's tunnel (R14-H03)."
 before re-initializing `vtermrs-mode' (H-08).
 When KEEP-TUNNEL-PROC is non-nil, do not delete a tunnel process `eq' to it."
   (vtermrs--server-clear-input-queues)
+  (vtermrs--server-release-ended-session)
   (let ((old-proc vtermrs--server-process))
     (setq vtermrs--server-process nil)
     (when (and old-proc (process-live-p old-proc))
@@ -3332,6 +3366,22 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
 (defvar-local vtermrs--server-discarding-line nil
   "Non-nil while discarding the remainder of an oversized server JSON line (R12-H05).")
 
+(defvar-local vtermrs--server-attached nil
+  "Non-nil once the server accepted the attach of this buffer.")
+
+(defvar-local vtermrs--server-ended nil
+  "Why the server session takes no more input: \"exited\" or \"disconnected\".")
+
+(defvar-local vtermrs--server-ended-process nil
+  "Connection held after the shell exited, for `keep-until-detach'.
+The server keeps the session until this connection closes.")
+
+(defun vtermrs--server-release-ended-session ()
+  "Close `vtermrs--server-ended-process', letting the server drop the session."
+  (when vtermrs--server-ended-process
+    (delete-process vtermrs--server-ended-process)
+    (setq vtermrs--server-ended-process nil)))
+
 (defun vtermrs--server-request-resync ()
   "Request a full-frame resync from the vtermrs server after a frame drop/parse error (R12-H05)."
   (when (and vtermrs--server-process
@@ -3424,6 +3474,8 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
     (pcase type
       ("Attached"
        (let ((actual-id (cdr (assoc 'session_id msg))))
+         (setq vtermrs--server-attached t
+               vtermrs--server-ended nil)
          (when (and (stringp actual-id) (not (string-empty-p actual-id)))
            (setq vtermrs--session-id actual-id))
          (message "vtermrs: Attached to session %s" actual-id)
@@ -3457,14 +3509,17 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
            (if (integerp code)
                (message "vtermrs: Session exited (exit %d)" code)
              (message "vtermrs: Session exited"))
+           (setq vtermrs--server-ended "exited")
            (when-let* ((proc vtermrs--server-process))
              (setq vtermrs--server-process nil)
-             (ignore-errors (set-process-filter proc nil))
-             (ignore-errors (set-process-sentinel proc nil))
-             (when (process-live-p proc)
-               (ignore-errors (delete-process proc))))
+             (ignore-errors (set-process-filter proc #'ignore))
+             (ignore-errors (set-process-sentinel proc #'ignore))
+             (if (eq vtermrs-session-on-shell-exit 'keep-until-detach)
+                 (setq vtermrs--server-ended-process proc)
+               (when (process-live-p proc)
+                 (ignore-errors (delete-process proc)))))
            (vtermrs--server-clear-input-queues)
-           (when (fboundp 'vtermrs--tramp-stop-tunnel)
+           (unless vtermrs--server-ended-process
              (vtermrs--tramp-stop-tunnel))
            (when (fboundp 'vtermrs-detached-sync-server-sessions)
              (ignore-errors (vtermrs-detached-sync-server-sessions)))
@@ -3498,13 +3553,19 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                (setq vtermrs--server-retry-inputs
                      (sort (cons entry vtermrs--server-retry-inputs)
                            (lambda (a b) (< (car a) (car b)))))
-               (vtermrs--server-cap-retry-inputs)
                (vtermrs--server-schedule-input-retry))
            (message "vtermrs: Server input rejected [%s]: %s" code message-str))))
       ("Error"
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
-                (cdr (assoc 'message msg))))
+                (cdr (assoc 'message msg)))
+       ;; Nothing will ever be shown here if the attach itself failed.
+       (when-let* ((proc (and (not vtermrs--server-attached) vtermrs--server-process)))
+         (setq vtermrs--server-process nil)
+         (when (processp proc)
+           (set-process-sentinel proc #'ignore)
+           (delete-process proc))
+         (kill-buffer)))
       (_
        nil))))
 
@@ -3753,10 +3814,7 @@ Each function is called with one argument: the status plist, or nil on clear."
   :group 'vtermrs)
 
 (defvar-local vtermrs--server-deferred-frames nil
-  "Reverse-ordered queue of server frames received during `vtermrs-copy-mode'.")
-
-(defvar-local vtermrs--server-deferred-overflow nil
-  "Non-nil when incremental frames were evicted during `vtermrs-copy-mode'.")
+  "The merged server frames received during `vtermrs-copy-mode', as a list of one.")
 
 (defvar-local vtermrs--server-padded-row nil
   "Row index padded with trailing spaces by `move-to-column' in server mode.")
@@ -3773,6 +3831,29 @@ Each function is called with one argument: the status plist, or nil on clear."
                   (or (vectorp first-row)
                       (and (listp first-row)
                            (not (assoc 'i first-row)))))))))
+
+(defun vtermrs--server-merge-frames (old new)
+  "Return a frame that updates the screen like frame OLD followed by NEW.
+Its size is bounded by the number of rows, however many frames are merged."
+  (cl-flet ((rows (frame) (append (or (alist-get 'r frame) (alist-get 'rows frame)) nil)))
+    (let* ((new-rows (rows new))
+           (old-rows (rows old))
+           (full (vtermrs--server-rows-full-p (alist-get 'full old) old-rows)))
+      (if (or (null old)
+              (vtermrs--server-rows-full-p (alist-get 'full new) new-rows))
+          new
+        (let ((table (make-hash-table)) (merged nil))
+          (cl-loop for row in old-rows for i from 0
+                   do (cond (full (puthash i row table))
+                            ((listp row) (puthash (alist-get 'i row) row table))))
+          (dolist (row new-rows)
+            (when (listp row) (puthash (alist-get 'i row) row table)))
+          (if full
+              (setq merged (cl-loop for i below (length old-rows) collect (gethash i table)))
+            (maphash (lambda (_ row) (push row merged)) table))
+          `((r . ,merged)
+            (full . ,(if full t :json-false))
+            ,@(cl-remove-if (lambda (field) (memq (car-safe field) '(r rows full))) new)))))))
 
 (defvar-local vtermrs--server-frame-title nil
   "Title carried by the last rendered server frame.")
@@ -3821,15 +3902,9 @@ already fired when FRAME first arrived."
         (when has-cv
           (vtermrs--handle-cursor-visibility visible-p))
         (if vtermrs-copy-mode
-          (progn
-            (when (vtermrs--server-rows-full-p is-full-frame rows)
-              (setq vtermrs--server-deferred-frames nil
-                    vtermrs--server-deferred-overflow nil))
-            (push frame vtermrs--server-deferred-frames)
-            ;; Cap deferred frames during copy-mode to prevent unbounded OOM under floods
-            (when (> (length vtermrs--server-deferred-frames) 64)
-              (setcdr (nthcdr 63 vtermrs--server-deferred-frames) nil)
-              (setq vtermrs--server-deferred-overflow t)))
+          (setq vtermrs--server-deferred-frames
+                (list (vtermrs--server-merge-frames
+                       (car vtermrs--server-deferred-frames) frame)))
         (let* ((selected-win (let ((w (selected-window)))
                                (and (window-live-p w)
                                     (eq (window-buffer w) (current-buffer))
@@ -3853,8 +3928,8 @@ already fired when FRAME first arrived."
               (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
                   (let* ((row-data (if (vectorp rows) (aref rows i) (nth i rows)))
-                         (cells (if (listp row-data)
-                                    (or (cdr (assoc 'c row-data)) row-data)
+                         (cells (if (and (listp row-data) (assoc 'c row-data))
+                                    (cdr (assoc 'c row-data))
                                   row-data))
                          (rendered (vtermrs--server-render-row cells)))
                     (puthash i rendered vtermrs--server-row-cache)
@@ -4080,7 +4155,9 @@ PROC is the network process, EVENT describes what happened."
         (when (eq proc vtermrs--server-process)
           (ignore-errors (set-process-filter proc nil))
           (message "vtermrs: Server connection %s" (string-trim event))
-          (setq vtermrs--server-process nil)
+          (setq vtermrs--server-process nil
+                vtermrs--server-ended "disconnected")
+          (force-mode-line-update)
           (vtermrs--server-clear-input-queues)
           (vtermrs--cleanup-exit-status-and-cursor))))))
 
@@ -4105,14 +4182,6 @@ PROC is the network process, EVENT describes what happened."
 (defvar-local vtermrs--server-retry-attempts 0
   "Consecutive retry ticks without progress for `vtermrs--server-retry-inputs'.")
 
-(defun vtermrs--server-cap-retry-inputs ()
-  "Bound `vtermrs--server-retry-inputs' to `vtermrs--server-max-retry-inputs'."
-  (let ((excess (- (length vtermrs--server-retry-inputs)
-                   vtermrs--server-max-retry-inputs)))
-    (when (> excess 0)
-      (setq vtermrs--server-retry-inputs
-            (nthcdr excess vtermrs--server-retry-inputs)))))
-
 (defun vtermrs--server-clear-input-queues ()
   "Cancel pending server-mode input retry timer and clear in-flight queues."
   (when (timerp vtermrs--server-retry-timer)
@@ -4131,11 +4200,13 @@ PROC is the network process, EVENT describes what happened."
     (push (cons seq bytes-vec) vtermrs--server-in-flight-inputs)
     (process-send-string
      vtermrs--server-process
-     (concat (json-encode `((type . "Input")
-                            (session_id . ,vtermrs--session-id)
-                            (data . ,bytes-vec)
-                            (seq . ,seq)))
-             "\n"))))
+     (let ((msg `((type . "Input")
+                  (session_id . ,vtermrs--session-id)
+                  (data . ,bytes-vec)
+                  (seq . ,seq))))
+       ;; `json-encode' takes about 0.1 s for a full packet.
+       (concat (if (fboundp 'json-serialize) (json-serialize msg) (json-encode msg))
+               "\n")))))
 
 (defun vtermrs--server-flush-input-retries ()
   "Flush queued server-mode retry inputs in ascending sequence order."
@@ -4166,6 +4237,9 @@ PROC is the network process, EVENT describes what happened."
             (progn
               (message "vtermrs: Dropping %d stalled server input packet(s) after retry timeout"
                        (length vtermrs--server-retry-inputs))
+              ;; The server accepts nothing else before the packet it rejected
+              ;; first, so the next input has to take its number.
+              (setq vtermrs--server-input-seq (1- (caar vtermrs--server-retry-inputs)))
               (vtermrs--server-clear-input-queues))
           (vtermrs--server-schedule-input-retry)))))))
 
@@ -4187,11 +4261,15 @@ Keeps serialized JSON well below the server's 16 MiB line limit (R29-M01).")
 
 (defun vtermrs--server-send-input (data)
   "Send input DATA to the server with chunking, backpressure, and lossless retry.
-DATA can be a string or a list of bytes."
-  (when (and vtermrs--server-process
-             (or (not (processp vtermrs--server-process))
-                 (process-live-p vtermrs--server-process))
-             vtermrs--session-id)
+DATA can be a string or a list of bytes.  Input that does not fit in the queue
+is refused as a whole."
+  (if (not (and vtermrs--server-process
+                (or (not (processp vtermrs--server-process))
+                    (process-live-p vtermrs--server-process))
+                vtermrs--session-id))
+      (when vtermrs--server-ended
+        (message "vtermrs: Session %s; input ignored" vtermrs--server-ended)
+        nil)
     (let* ((bytes (if (stringp data)
                       ;; Convert string to list of byte values
                       (mapcar #'identity (encode-coding-string data 'utf-8))
@@ -4199,7 +4277,15 @@ DATA can be a string or a list of bytes."
                     data))
            (bytes-vec (vconcat bytes))
            (total (length bytes-vec))
+           (queued (length vtermrs--server-retry-inputs))
+           (room (+ (if (> queued 0)
+                        0
+                      (max 0 (- 64 (length vtermrs--server-in-flight-inputs))))
+                    (max 0 (- vtermrs--server-max-retry-inputs queued))))
            (offset 0))
+      (when (> total (* room vtermrs--server-input-chunk-bytes))
+        (message "vtermrs: Input of %d bytes does not fit in the queue; nothing sent" total)
+        (setq offset total))
       (while (< offset total)
         (let* ((end (min total (+ offset vtermrs--server-input-chunk-bytes)))
                (chunk (if (and (= offset 0) (= end total))
@@ -4212,7 +4298,6 @@ DATA can be a string or a list of bytes."
               (progn
                 (setq vtermrs--server-retry-inputs
                       (append vtermrs--server-retry-inputs (list (cons seq chunk))))
-                (vtermrs--server-cap-retry-inputs)
                 (vtermrs--server-schedule-input-retry))
             (vtermrs--server-send-input-packet seq chunk)))))))
 
@@ -4523,6 +4608,8 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
         (ignore-errors (delete-process proc)))))
    ((and vtermrs-enable-session-management vtermrs--session-id (not vtermrs--server-mode))
     (ignore-errors (vtermrs--detach-session vtermrs--session-id))))
+
+  (vtermrs--server-release-ended-session)
 
   ;; Close any live TRAMP SSH tunnel process to prevent orphaned ssh processes
   (when (fboundp 'vtermrs--tramp-stop-tunnel)

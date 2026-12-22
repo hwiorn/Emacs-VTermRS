@@ -756,3 +756,114 @@ fn test_cli_detach_restores_host_terminal_modes() {
     assert!(row(0).starts_with('a') && row(2).starts_with('c'), "{:?}", row(0));
     assert!(row(3).starts_with("[vtermrs] Detached"), "{:?}", row(3));
 }
+
+/// Create a shell with an exit policy and attach to it.
+fn start_shell(server: &TestServer, policy: &str) -> (TestClient, String) {
+    let mut client = server.connect();
+    let create = format!(
+        r#"{{"type":"Create","shell":"/bin/sh","args":[],"cwd":"/tmp","env":{{}},"rows":24,"cols":80,{policy}}}"#
+    );
+    client.stream.write_all(create.as_bytes()).unwrap();
+    client.stream.write_all(b"\n").unwrap();
+    let ServerMessage::Created { session_id } = client.read_message() else {
+        panic!("Expected Created");
+    };
+    client.send(&ClientMessage::Attach {
+        session_id: session_id.clone(),
+        force: false,
+    });
+    (client, session_id)
+}
+
+/// Like `start_shell`, but let the shell exit and read SessionExit.
+fn exited_shell(server: &TestServer, policy: &str) -> (TestClient, String) {
+    let (mut client, session_id) = start_shell(server, policy);
+    write_input(&mut client, &session_id, "echo last-$((40+2)); exit\n");
+    read_exit(&mut client);
+    (client, session_id)
+}
+
+fn read_exit(client: &mut TestClient) {
+    while !matches!(client.read_message(), ServerMessage::SessionExit { .. }) {}
+}
+
+fn session_listed(server: &TestServer, session_id: &str) -> bool {
+    match server.connect().send(&ClientMessage::List) {
+        ServerMessage::Sessions { sessions } => sessions.iter().any(|s| s.id == session_id),
+        other => panic!("Expected Sessions, got {other:?}"),
+    }
+}
+
+fn wait_until_gone(server: &TestServer, session_id: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while session_listed(server, session_id) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session was not removed"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn test_exit_policy_destroy_removes_session() {
+    let server = TestServer::start();
+    let (client, session_id) = exited_shell(&server, r#""on_exit":"destroy""#);
+    drop(client);
+    wait_until_gone(&server, &session_id);
+}
+
+#[test]
+fn test_exit_policy_review_keeps_last_screen_until_timeout() {
+    let server = TestServer::start();
+    let started = std::time::Instant::now();
+    let (client, session_id) = exited_shell(&server, r#""on_exit":"review","review_secs":4"#);
+    drop(client);
+
+    let mut late = server.connect();
+    let attached = late.send(&ClientMessage::Attach {
+        session_id: session_id.clone(),
+        force: false,
+    });
+    assert!(
+        matches!(attached, ServerMessage::Attached { .. }),
+        "{attached:?}"
+    );
+    read_until(&mut late, "last-42");
+    read_exit(&mut late);
+    drop(late);
+
+    wait_until_gone(&server, &session_id);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+}
+
+#[test]
+fn test_exit_policy_until_detach_keeps_session_while_attached() {
+    let server = TestServer::start();
+    let (client, session_id) = exited_shell(&server, r#""on_exit":"until-detach""#);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(session_listed(&server, &session_id));
+    drop(client);
+    wait_until_gone(&server, &session_id);
+}
+
+#[test]
+fn test_exit_policy_until_detach_waits_for_a_first_viewer() {
+    let server = TestServer::start();
+    let (mut client, session_id) = start_shell(&server, r#""on_exit":"until-detach""#);
+    write_input(&mut client, &session_id, "sleep 1; echo last-$((40+2)); exit\n");
+    drop(client);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(session_listed(&server, &session_id));
+
+    let mut late = server.connect();
+    late.send(&ClientMessage::Attach {
+        session_id: session_id.clone(),
+        force: false,
+    });
+    read_until(&mut late, "last-42");
+    read_exit(&mut late);
+    assert!(session_listed(&server, &session_id));
+    drop(late);
+    wait_until_gone(&server, &session_id);
+}

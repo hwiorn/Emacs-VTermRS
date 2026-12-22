@@ -1076,7 +1076,7 @@ impl OscInterceptor {
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
                 match byte {
-                    b'8' => self.mark_for_links(ScreenMark::CursorMoved),
+                    b'8' | b'D' | b'E' => self.mark_for_links(ScreenMark::CursorMoved),
                     b'M' => self.mark_for_links(ScreenMark::RowsMoved),
                     _ => {}
                 }

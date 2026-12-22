@@ -117,6 +117,10 @@ Uses Zellij as session backend. Modern alternative to tmux.
 (defcustom vtermrs-session-review-timeout 30
   "Seconds to keep dead session for review.")
 
+;; Both options apply to vtermrs server sessions and are sent when a session
+;; is created. A kept session is listed as dead; attaching to it shows its
+;; last screen.
+
 (defcustom vtermrs-auto-reattach 'last
   "Auto-reattach behavior when vtermrs server is running.
 - `last': Reattach to most recently used session

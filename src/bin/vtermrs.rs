@@ -205,6 +205,21 @@ enum Commands {
     Server,
 }
 
+/// What happens to an interactive session once its shell has exited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ExitPolicy {
+    /// Remove it as soon as no client is attached.
+    #[default]
+    Destroy,
+    /// Keep its last screen available for `review_secs`.
+    Review,
+    /// Keep it until a client that saw the exit has left.
+    UntilDetach,
+}
+
+const DEFAULT_REVIEW_SECS: u32 = 30;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 enum ClientMessage {
@@ -232,6 +247,10 @@ enum ClientMessage {
         bg_color: Option<[u8; 3]>,
         #[serde(default)]
         cursor_color: Option<[u8; 3]>,
+        #[serde(default)]
+        on_exit: ExitPolicy,
+        #[serde(default)]
+        review_secs: Option<u32>,
     },
     GetLog {
         session_id: String,
@@ -822,6 +841,12 @@ struct Session {
     writer_wake_tx: Option<std::fs::File>,
     reaping: Arc<AtomicBool>,
     output_finished: bool,
+    exit_policy: ExitPolicy,
+    review_time: std::time::Duration,
+    /// Set when the shell has exited under `ExitPolicy::Review`.
+    review_until: Option<std::time::Instant>,
+    /// A client was attached at or after the shell's exit.
+    exit_seen: bool,
     sync_flush_scheduled: Arc<AtomicBool>,
     frame_publish_lock: Arc<parking_lot::Mutex<()>>,
     #[allow(dead_code)]
@@ -1307,6 +1332,10 @@ impl Session {
                 writer_wake_tx,
                 reaping: Arc::new(AtomicBool::new(false)),
                 output_finished: false,
+                exit_policy: ExitPolicy::default(),
+                review_time: std::time::Duration::from_secs(DEFAULT_REVIEW_SECS.into()),
+                review_until: None,
+                exit_seen: false,
                 sync_flush_scheduled: Arc::new(AtomicBool::new(false)),
                 frame_publish_lock: Arc::new(parking_lot::Mutex::new(())),
                 backend_type,
@@ -3590,18 +3619,21 @@ impl Server {
                                         .attached_clients
                                         .retain(|c| Arc::ptr_eq(&c.writer, &writer));
                                 }
-                                if !session.output_finished {
-                                    session
-                                        .attached_clients
-                                        .retain(|c| !Arc::ptr_eq(&c.writer, &writer));
+                                session
+                                    .attached_clients
+                                    .retain(|c| !Arc::ptr_eq(&c.writer, &writer));
+                                // A finished session has nothing left to send, but
+                                // `UntilDetach` ends when its viewers leave.
+                                if !session.output_finished
+                                    || session.exit_policy == ExitPolicy::UntilDetach
+                                {
                                     session.attached_clients.push(AttachedClient {
                                         writer: Arc::clone(&writer),
                                         mode: client_mode,
                                     });
-                                    None
-                                } else {
-                                    Some(session.exit_code)
                                 }
+                                session.exit_seen |= session.output_finished;
+                                session.output_finished.then_some(session.exit_code)
                             } else {
                                 Some(None)
                             }
@@ -3610,7 +3642,6 @@ impl Server {
                             dw.abort();
                         }
                         if let Some(exit_code) = already_exited {
-                            attached_session = None;
                             let _ = send_message(
                                 &writer,
                                 &ServerMessage::SessionExit {
@@ -3773,6 +3804,8 @@ impl Server {
                 fg_color,
                 bg_color,
                 cursor_color,
+                on_exit,
+                review_secs,
             } => {
                 let backend_type = backend.unwrap_or(self.default_backend);
                 // Atomically check and reserve session name before spawning PTY so
@@ -3799,7 +3832,7 @@ impl Server {
                 };
 
                 let session_id = self.generate_id();
-                let (session, pty_reader, shutdown_wake_rx) = Session::new(
+                let (mut session, pty_reader, shutdown_wake_rx) = Session::new(
                     session_id.clone(),
                     name,
                     shell,
@@ -3812,6 +3845,10 @@ impl Server {
                     command,
                     log_file,
                 )?;
+                session.exit_policy = on_exit;
+                session.review_time = std::time::Duration::from_secs(
+                    review_secs.unwrap_or(DEFAULT_REVIEW_SECS).into(),
+                );
                 session.set_default_colors(
                     fg_color.map(|c| (c[0], c[1], c[2])),
                     bg_color.map(|c| (c[0], c[1], c[2])),
@@ -4726,38 +4763,71 @@ fn broadcast_binary_frame(sessions: &Sessions, session_id: &str, frame: &BinaryF
 }
 
 fn cleanup_dead_sessions_map(sessions: &Sessions) {
-    const MAX_RETAINED_DETACHED: usize = 256;
-    let mut sessions = sessions.write();
+    const MAX_RETAINED: usize = 256;
+    let now = std::time::Instant::now();
+    let mut reviews: Vec<std::time::Duration> = Vec::new();
+    let mut map = sessions.write();
     let mut dead_ids: Vec<String> = Vec::new();
-    let mut dead_detached: Vec<(i64, String)> = Vec::new();
+    let mut retained: Vec<(i64, String)> = Vec::new();
 
-    for (id, s) in sessions.iter_mut() {
+    for (id, s) in map.iter_mut() {
         // Clean up only AFTER PTY EOF + final frame publish have completed (R12-H01).
-        if s.output_finished && s.attached_clients.is_empty() {
+        if !s.output_finished {
+            continue;
+        }
+        s.exit_seen |= !s.attached_clients.is_empty();
+        let keep = s.command.is_some()
+            || match s.exit_policy {
+                ExitPolicy::Destroy => false,
+                ExitPolicy::UntilDetach => !s.exit_seen,
+                ExitPolicy::Review => {
+                    let until = *s.review_until.get_or_insert_with(|| {
+                        reviews.push(s.review_time);
+                        now + s.review_time
+                    });
+                    now < until
+                }
+            };
+        if s.attached_clients.is_empty() {
             s.release_finished_resources();
-            if s.command.is_none() {
-                dead_ids.push(id.clone());
-            } else {
+            if keep {
                 let ts = s.ended_at.unwrap_or(s.created).timestamp();
-                dead_detached.push((ts, id.clone()));
+                retained.push((ts, id.clone()));
+            } else {
+                dead_ids.push(id.clone());
             }
         }
     }
 
-    if dead_detached.len() > MAX_RETAINED_DETACHED {
-        dead_detached.sort_by_key(|(ts, _)| *ts);
-        let overflow = dead_detached.len() - MAX_RETAINED_DETACHED;
-        for (_, id) in dead_detached.into_iter().take(overflow) {
+    if retained.len() > MAX_RETAINED {
+        retained.sort_by_key(|(ts, _)| *ts);
+        let overflow = retained.len() - MAX_RETAINED;
+        for (_, id) in retained.into_iter().take(overflow) {
             dead_ids.push(id);
         }
     }
 
     for id in dead_ids {
         eprintln!("[vtermrs] Cleaning up dead session: {}", id);
-        if let Some(session) = sessions.get(&id) {
+        if let Some(session) = map.get(&id) {
             session.shutdown.store(true, Ordering::Relaxed);
         }
-        sessions.remove(&id);
+        map.remove(&id);
+    }
+    drop(map);
+
+    for review_time in reviews {
+        let sessions = Arc::clone(sessions);
+        let timer = thread::Builder::new()
+            .name("vtermrs-review".to_string())
+            .spawn(move || {
+                thread::sleep(review_time);
+                cleanup_dead_sessions_map(&sessions);
+            });
+        if let Err(e) = timer {
+            // The session is still removed by the next cleanup after its deadline.
+            eprintln!("[vtermrs] Failed to start review timer: {}", e);
+        }
     }
 }
 
@@ -5089,6 +5159,8 @@ fn cmd_new(
         fg_color: None,
         bg_color: None,
         cursor_color: None,
+        on_exit: ExitPolicy::default(),
+        review_secs: None,
     })?;
 
     match response {
