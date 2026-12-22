@@ -880,6 +880,13 @@ server sockets so multi-server setups never drop polling or mis-finalize jobs (R
 
 ;;; Local / TRAMP Process Execution Fallback
 
+(defun vtermrs-detached--hold-pty (argv)
+  "Wrap the local command ARGV so the PTY outlives it for a moment.
+On macOS the last output of a short command is sometimes lost when its exit
+closes the PTY.  The outer shell keeps the PTY open while Emacs reads and
+returns the exit status of ARGV."
+  (append '("/bin/sh" "-c" "\"$@\"; s=$?; sleep 0.05; exit $s" "sh") argv))
+
 (defun vtermrs-detached--start-local-process (session)
   "Start SESSION using `start-file-process' with output streamed to its log file.
 Creates the log file BEFORE spawning the process and terminates the process if
@@ -901,8 +908,12 @@ any post-spawn initialization step fails so no untracked command can run (R15-H0
     (write-region "" nil log-file nil 'silent)
     (let* ((shell-base (downcase (file-name-nondirectory shell)))
            (shell-flag (if (member shell-base '("cmd" "cmd.exe")) "/C" "-c"))
-           (proc (start-file-process proc-name nil shell shell-flag
-                                     (vtermrs-detached-session-command session)))
+           (argv (list shell shell-flag (vtermrs-detached-session-command session)))
+           (proc (apply #'start-file-process proc-name nil
+                        (if (and (eq system-type 'darwin)
+                                 (not (file-remote-p default-directory)))
+                            (vtermrs-detached--hold-pty argv)
+                          argv)))
            (setup-ok nil))
       (unwind-protect
           (progn
@@ -984,7 +995,8 @@ When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
                       (vtermrs-detached-session-server-socket session))
                      (cons "" nil)))
                 (t (cons "" nil))))
-         (raw (or (car pair) ""))
+         ;; The PTY turns "\n" into "\r\n"; a lone "\r" is a progress redraw.
+         (raw (replace-regexp-in-string "\r+\n" "\n" (or (car pair) "")))
          (truncated (and (cdr pair) t)))
     (cons (if strip-ansi (ansi-color-filter-apply raw) raw) truncated)))
 

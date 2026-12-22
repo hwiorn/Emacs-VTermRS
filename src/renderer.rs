@@ -157,6 +157,9 @@ pub struct BatchRenderer {
     last_cursor_hidden: bool,
     alt_screen_just_entered: bool,
     alt_screen_just_exited: bool,
+    /// Characters dropped from the top of the buffer during the current render
+    /// because the scrollback ring evicted their lines.
+    evicted_chars: i64,
     last_padded_row: Option<usize>,
 }
 
@@ -234,6 +237,7 @@ impl BatchRenderer {
             last_cursor_hidden: false,
             alt_screen_just_entered: false,
             alt_screen_just_exited: false,
+            evicted_chars: 0,
             last_padded_row: None,
         }
     }
@@ -429,9 +433,10 @@ impl BatchRenderer {
         user_scrolled_up: bool,
         saved_point: i64,
     ) -> Result<()> {
+        let evicted_chars = std::mem::take(&mut self.evicted_chars);
         if user_scrolled_up {
             let pmax: i64 = env.call("point-max", [])?.into_rust()?;
-            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+            env.call("goto-char", [(saved_point - evicted_chars).clamp(1, pmax).into_lisp(env)?])?;
         } else if Self::is_cursor_hidden(env) {
             self.last_cursor_hidden = true;
             if self.alt_screen && self.alt_screen_just_entered {
@@ -748,6 +753,7 @@ impl BatchRenderer {
                 env.call("remove-overlays", [pmin, del_end, vtermrs_sym, t_sym])?;
                 env.call("remove-overlays", [pmin, del_end, img_sym, t_sym])?;
                 env.call("delete-region", [pmin, del_end])?;
+                self.evicted_chars += del_end.into_rust::<i64>()? - pmin.into_rust::<i64>()?;
                 self.sb_current -= excess;
                 self.linenum -= excess;
                 if self.sb_window_trimmed {

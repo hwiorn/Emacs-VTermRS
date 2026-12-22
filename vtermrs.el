@@ -1890,16 +1890,54 @@ Returns a list like: ((\"m\" shift meta ctrl))."
             (define-key esc-map key #'vtermrs--self-insert-meta)))))
     (define-key map "\e" esc-map)))
 
+(defun vtermrs--set-keymap-exceptions (symbol value)
+  "Set SYMBOL to VALUE and update the bindings of an existing `vtermrs-mode-map'.
+Only keys that were added or removed change; prefix keymaps are left alone."
+  (let ((old (and (default-boundp symbol) (default-value symbol))))
+    (set-default symbol value)
+    (when (boundp 'vtermrs-mode-map)
+      (dolist (key (append old value))
+        (let ((excepted (member key value))
+              (keys (kbd key)))
+          (unless (or (and excepted (member key old))
+                      (keymapp (lookup-key vtermrs-mode-map keys)))
+            (define-key vtermrs-mode-map keys
+              (cond (excepted nil)
+                    ((and (string-prefix-p "M-" key) (integerp (aref keys 0)))
+                     #'vtermrs--self-insert-meta)
+                    (t #'vtermrs--self-insert)))))))))
+
+(defun vtermrs--bind-modified-special-keys (map exceptions)
+  "Bind special keys with Shift, Control and Meta in MAP, excluding EXCEPTIONS.
+Without a binding Emacs drops Shift or runs an unrelated global command.
+Left out on purpose: S-prior and S-next scroll, S-insert pastes, C-insert copies."
+  (dolist (key (append '("up" "down" "left" "right" "home" "end" "insert"
+                         "delete" "prior" "next")
+                       (mapcar (lambda (n) (format "f%d" n))
+                               (number-sequence 1 12))))
+    (dolist (mods '("S-" "C-" "M-" "C-S-" "M-S-" "C-M-" "C-M-S-"))
+      (let ((name (format "%s<%s>" mods key)))
+        (unless (or (member name '("S-<prior>" "S-<next>" "S-<insert>" "C-<insert>"))
+                    (member name exceptions))
+          (define-key map (kbd name) #'vtermrs--self-insert))))))
+
+(defun vtermrs-send-ctrl-slash ()
+  "Send C-/ as terminals do: the same byte as C-_ (0x1f)."
+  (interactive)
+  (vtermrs-send-key "_" nil nil t))
+
 (defcustom vtermrs-keymap-exceptions
   '("C-c" "C-x" "C-g" "C-h" "C-u" "M-x" "M-o" "C-y" "M-y")
   "Exceptions for keymap bindings.
 These keys will not be sent to the terminal."
   :type '(repeat string)
+  :set #'vtermrs--set-keymap-exceptions
   :group 'vtermrs)
 
 (defvar vtermrs-mode-map
   (let ((map (make-sparse-keymap)))
     (vtermrs--exclude-keys map vtermrs-keymap-exceptions)
+    (vtermrs--bind-modified-special-keys map vtermrs-keymap-exceptions)
     ;; Special keys
     (define-key map [tab]                       #'vtermrs-send-tab)
     (define-key map (kbd "TAB")                 #'vtermrs-send-tab)
@@ -1914,15 +1952,7 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "RET")                 #'vtermrs-send-return)
     (define-key map [S-return]                  #'vtermrs-send-shift-return)
     (define-key map (kbd "S-RET")               #'vtermrs-send-shift-return)
-    ;; Arrow keys with modifiers
-    (define-key map [C-left]                    #'vtermrs--self-insert)
-    (define-key map [M-left]                    #'vtermrs--self-insert)
-    (define-key map [C-right]                   #'vtermrs--self-insert)
-    (define-key map [M-right]                   #'vtermrs--self-insert)
-    (define-key map [C-up]                      #'vtermrs--self-insert)
-    (define-key map [C-down]                    #'vtermrs--self-insert)
-    (define-key map [M-up]                      #'vtermrs--self-insert)
-    (define-key map [M-down]                    #'vtermrs--self-insert)
+    (define-key map [C-return]                  #'vtermrs--self-insert)
     ;; Arrow keys
     (define-key map [left]                      #'vtermrs--self-insert)
     (define-key map [right]                     #'vtermrs--self-insert)
@@ -1935,13 +1965,12 @@ These keys will not be sent to the terminal."
     (define-key map [S-next]                    #'scroll-up-command)
     (define-key map [home]                      #'vtermrs--self-insert)
     (define-key map [end]                       #'vtermrs--self-insert)
-    (define-key map [C-home]                    #'vtermrs--self-insert)
-    (define-key map [C-end]                     #'vtermrs--self-insert)
     (define-key map [insert]                    #'vtermrs--self-insert)
     (define-key map [escape]                    #'vtermrs--self-insert)
     ;; Remap commands
     (define-key map [remap self-insert-command] #'vtermrs--self-insert)
     (define-key map [remap yank]                #'vtermrs-yank)
+    (define-key map [remap yank-pop]            #'vtermrs-yank-pop)
     ;; Special control keys
     (define-key map (kbd "C-]")                 #'vtermrs--self-insert)
     (define-key map (kbd "M-<")                 #'vtermrs--self-insert)
@@ -1949,6 +1978,7 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-SPC")               #'vtermrs--self-insert)
     (define-key map (kbd "S-SPC")               #'vtermrs-send-space)
     (define-key map (kbd "C-_")                 #'vtermrs--self-insert)
+    (define-key map (kbd "C-/")                 #'vtermrs-send-ctrl-slash)
     (define-key map (kbd "M-.")                 #'vtermrs--self-insert)
     (define-key map (kbd "M-,")                 #'vtermrs--self-insert)
     (define-key map (kbd "C-\\")                #'vtermrs--self-insert)
@@ -2063,6 +2093,16 @@ before sending to prevent paste-escape injection."
             (when (and output (stringp output) (vtermrs--process-live-p))
               (process-send-string vtermrs--process output)))
           (vtermrs-send-key "<end_paste>")))))))
+
+(defun vtermrs-yank-pop ()
+  "Paste an earlier kill into the terminal.
+A terminal cannot take back text it already received, so unlike `yank-pop'
+this adds the chosen kill instead of replacing the last paste."
+  (interactive)
+  (vtermrs-send-string (if (fboundp 'read-from-kill-ring)
+                           (read-from-kill-ring "Paste from kill-ring: ")
+                         (current-kill 1))
+                       t))
 
 (defvar vtermrs-copy-mode-map
   (let ((map (make-sparse-keymap)))
@@ -2247,22 +2287,25 @@ Returns t to proceed, nil to abort exit."
 (defun vtermrs--default-buffer-name (session-info)
   "Generate default buffer name from SESSION-INFO.
 SESSION-INFO is a plist with :shell, :cwd, :title."
-  (let* ((title (plist-get session-info :title))
-         (cwd (plist-get session-info :cwd))
-         (shell (plist-get session-info :shell))
-         (base-name (cond
-                     (title (format "*vtermrs:%s*" title))
-                     (cwd (format "*vtermrs:%s*" (file-name-nondirectory 
-                                                   (directory-file-name cwd))))
-                     (t (format "*vtermrs:%s*" (file-name-nondirectory shell))))))
-    (generate-new-buffer-name base-name)))
+  (let ((title (plist-get session-info :title))
+        (cwd (plist-get session-info :cwd))
+        (shell (plist-get session-info :shell)))
+    (cond
+     ((equal title "") "*vtermrs*")
+     (title (format "*vtermrs: %s*" title))
+     (cwd (format "*vtermrs:%s*" (file-name-nondirectory
+                                  (directory-file-name cwd))))
+     (t (format "*vtermrs:%s*" (file-name-nondirectory shell))))))
 
 (defvar-local vtermrs--title nil
   "Latest terminal title received via OSC 0/2.")
 
+(defvar-local vtermrs--keep-buffer-name nil
+  "Non-nil when the caller named this buffer, so titles must not rename it.")
+
 (defun vtermrs--update-buffer-name ()
-  "Update buffer name based on current session state."
-  (when vtermrs--term
+  "Update buffer name with `vtermrs-buffer-name-function'."
+  (unless vtermrs--keep-buffer-name
     (let* ((title vtermrs--title)
            (new-name (funcall vtermrs-buffer-name-function
                               (list :title title
@@ -2834,7 +2877,7 @@ Returns a list of plists with session information."
   "Create a new session on vtermrs server with default settings.
 Returns the session ID on success, nil on failure."
   (let* ((shell (or vtermrs-shell (vtermrs--default-shell)))
-         (cwd (or default-directory (expand-file-name "~")))
+         (cwd (file-local-name (expand-file-name (or default-directory "~"))))
          (rows (max 24 (window-body-height)))
          (cols (max 80 (window-body-width))))
     (vtermrs--session-server-create-session shell nil cwd nil rows cols)))
@@ -3287,6 +3330,19 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                               (session_id . ,vtermrs--session-id)))
                "\n")))))
 
+(defun vtermrs--server-parse-json (line)
+  "Parse server message LINE into alists and lists.
+JSON null reads as nil and false as `:json-false'.  The native parser is about
+ten times faster on full frames; Emacs 27 can be built without it."
+  (if (fboundp 'json-parse-string)
+      (json-parse-string line :object-type 'alist :array-type 'list
+                         :null-object nil :false-object :json-false)
+    (let ((json-object-type 'alist)
+          (json-array-type 'list)
+          (json-key-type 'symbol)
+          (json-false :json-false))
+      (json-read-from-string line))))
+
 (defun vtermrs--server-filter (proc output)
   "Process filter for server connection.
 PROC is the network process, OUTPUT is the received data.
@@ -3339,12 +3395,8 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                   (dolist (line complete-lines)
                     (when (and (buffer-live-p buf) (> (length line) 0))
                       (condition-case err
-                          (let* ((json-object-type 'alist)
-                                 (json-array-type 'list)
-                                 (json-key-type 'symbol)
-                                 (json-false :json-false)
-                                 (msg (json-read-from-string line)))
-                            (vtermrs--server-handle-message msg))
+                          (vtermrs--server-handle-message
+                           (vtermrs--server-parse-json line))
                         (error
                          (setq need-resync t)
                          (message "vtermrs: Failed to parse server message: %s"
@@ -3708,6 +3760,12 @@ Each function is called with one argument: the status plist, or nil on clear."
                       (and (listp first-row)
                            (not (assoc 'i first-row)))))))))
 
+(defvar-local vtermrs--server-frame-title nil
+  "Title carried by the last rendered server frame.")
+
+(defvar-local vtermrs--server-frame-directory nil
+  "Directory carried by the last rendered server frame.")
+
 (defun vtermrs--server-render-frame (frame events &optional replay)
   "Render FRAME data and process EVENTS from server.
 Supports diff-based updates: only changed rows are sent.
@@ -3730,13 +3788,18 @@ already fired when FRAME first arrived."
                           (and cursor-visible (not (eq cursor-visible :json-false)))
                         vtermrs--cursor-visible))
            (saved-pt (point)))
+      ;; Every frame repeats the title and directory.  Apply them only on change
+      ;; so they do not undo `rename-buffer' or `cd' done by the user.
       (unless replay
-        (when title
+        (when (and title (not (equal title vtermrs--server-frame-title)))
+          (setq vtermrs--server-frame-title title)
           (condition-case err
               (vtermrs--handle-window-title-changed title)
             (error (message "vtermrs: Title hook error: %s" (error-message-string err)))))
         (when (and (buffer-live-p (current-buffer))
-                   directory (stringp directory) (> (length directory) 0))
+                   directory (stringp directory) (> (length directory) 0)
+                   (not (equal directory vtermrs--server-frame-directory)))
+          (setq vtermrs--server-frame-directory directory)
           (condition-case err
               (vtermrs--handle-directory-changed directory t)
             (error (message "vtermrs: Directory hook error: %s" (error-message-string err))))))
@@ -5014,8 +5077,7 @@ METHOD should be one of: `normal', `row-diff', `char-diff'."
    (list (intern (completing-read "Render method: "
                                   '("normal" "row-diff" "char-diff")
                                   nil t))))
-  (setq vtermrs-render-method method
-        vtermrs--row-cache nil)
+  (setq vtermrs-render-method method)
   (when (and (derived-mode-p 'vtermrs-mode) vtermrs--term)
     (when (and (user-ptrp vtermrs--term) (fboundp 'vtermrs--reset-render-cache))
       (vtermrs--reset-render-cache vtermrs--term))
@@ -5132,7 +5194,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
           ('kitty-image
            (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
                                         (nth 4 event) (nth 5 event) (nth 6 event)
-                                        (nth 7 event)))
+                                        (nth 7 event) (nth 8 event) (nth 9 event)))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -5687,10 +5749,7 @@ Strips control characters and avoids ugly empty-title buffer names."
   (when (stringp title)
     (let ((clean (replace-regexp-in-string "[\x00-\x1f\x7f]+" "" title)))
       (setq vtermrs--title clean)
-      (rename-buffer (if (string-empty-p clean)
-                         "*vtermrs*"
-                       (format "*vtermrs: %s*" clean))
-                     t))))
+      (vtermrs--update-buffer-name))))
 
 (defvar-local vtermrs--custom-palette nil
   "Buffer-local 256-entry OSC 4 color palette overrides (lazily allocated per buffer).")
@@ -6062,6 +6121,7 @@ Each function receives NAME and VALUE as arguments.")
 (defun vtermrs--parse-image-dimension (dim-str &optional axis)
   "Parse image dimension DIM-STR (string or integer).
 Returns clamped pixel value (1..4096) or nil. Supports: N, Npx, N%, auto.
+An integer is a pixel count; the string N is a cell count, as in OSC 1337.
 When AXIS is `height', percentage values scale against `window-body-height'."
   (cond
    ((integerp dim-str)
@@ -6079,11 +6139,46 @@ When AXIS is `height', percentage values scale against `window-body-height'."
                      (window-body-width nil t))))
         (min 4096 (max 1 (/ (* base pct) 100)))))
      ((string-match "^\\([0-9]+\\)$" dim-str)
-      (let ((px (string-to-number dim-str)))
-        (when (> px 0) (min px 4096))))
+      (vtermrs--cells-to-image-pixels (string-to-number dim-str) axis))
      ((string-equal dim-str "auto") nil)
      (t nil)))
    (t nil)))
+
+(defun vtermrs--cells-to-image-pixels (cells axis)
+  "Return the pixel size of CELLS character cells along AXIS, clamped to 4096.
+AXIS is `height' for rows; anything else means columns.  Returns nil unless
+CELLS is a positive integer."
+  (when (and (integerp cells) (> cells 0))
+    (min 4096 (* (min cells 4096)
+                 (if (eq axis 'height) (frame-char-height) (frame-char-width))))))
+
+(declare-function image-size "image.c")
+(declare-function image-flush "image.c")
+
+(defun vtermrs--create-sized-image (data file-path width height stretch max-w max-h)
+  "Create an image from DATA (a unibyte string) or FILE-PATH.
+WIDTH and HEIGHT are explicit pixel sizes or nil.  One of them alone scales the
+image with its aspect ratio.  Both give the exact size when STRETCH is non-nil;
+otherwise the image is fitted inside that box.  With neither, or when a text
+frame cannot measure the image, the native size is
+kept, capped to MAX-W by MAX-H."
+  (let ((make (lambda (&rest props)
+                (apply #'create-image (or data file-path) nil (and data t)
+                       :scale 1.0 props))))
+    (cond
+     ((and width height (not stretch) (display-graphic-p))
+      (let* ((native (funcall make))
+             (size (image-size native t))
+             (ratio (min (/ (float width) (max 1 (car size)))
+                         (/ (float height) (max 1 (cdr size))))))
+        (image-flush native)
+        (funcall make
+                 :width (max 1 (round (* ratio (car size))))
+                 :height (max 1 (round (* ratio (cdr size)))))))
+     ((and width height stretch) (funcall make :width width :height height))
+     ((and width (not height)) (funcall make :width width))
+     ((and height (not width)) (funcall make :height height))
+     (t (funcall make :max-width (or width max-w) :max-height (or height max-h))))))
 
 (defun vtermrs--handle-inline-image (name source-type source-data width height preserve-aspect)
   "Handle inline image with NAME, SOURCE-TYPE, SOURCE-DATA, WIDTH, HEIGHT, PRESERVE-ASPECT.
@@ -6101,17 +6196,13 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
                          (_ nil)))
                  (parsed-width (vtermrs--parse-image-dimension width 'width))
                  (parsed-height (vtermrs--parse-image-dimension height 'height))
-                 (max-w (or parsed-width (window-body-width nil t)))
-                 (max-h (or parsed-height (/ (window-body-height nil t) 2)))
                  (image (cond
-                         (data (create-image data nil t
-                                             :max-width max-w
-                                             :max-height max-h
-                                             :scale 1.0))
-                         (file-path (create-image file-path nil nil
-                                                  :max-width max-w
-                                                  :max-height max-h
-                                                  :scale 1.0))
+                         ((or data file-path)
+                          (vtermrs--create-sized-image
+                           data file-path parsed-width parsed-height
+                           (not preserve-aspect)
+                           (window-body-width nil t)
+                           (/ (window-body-height nil t) 2)))
                          ((string= source-type "rejected")
                           (message "vtermrs: Image rejected: %s" source-data)
                           nil))))
@@ -6206,12 +6297,14 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
     (setq vtermrs--kitty-images (make-hash-table :test 'equal)))
   vtermrs--kitty-images)
 
-(defun vtermrs--handle-kitty-image (action format source-type source-data width height id)
+(defun vtermrs--handle-kitty-image (action _format source-type source-data width height id
+                                           &optional columns rows)
   "Handle Kitty graphics protocol image.
-ACTION is the action type, FORMAT is the image format,
+ACTION is the action type,
 SOURCE-TYPE is \"inline\", \"temp-file\", \"file\", \"shm\", or \"rejected\",
 SOURCE-DATA is base64 data, file path, shm name, or error reason,
-WIDTH and HEIGHT are dimensions, ID is image id."
+WIDTH and HEIGHT are dimensions, ID is image id.
+COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
   (let* ((is-temp (equal source-type "temp-file"))
          (file-path (when (and (or is-temp (equal source-type "file")) (stringp source-data))
                       source-data))
@@ -6235,6 +6328,8 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                (max-h (if (and (integerp height) (> height 0))
                           height
                         (/ (window-body-height nil t) 2)))
+               (area (cons (vtermrs--cells-to-image-pixels columns 'width)
+                           (vtermrs--cells-to-image-pixels rows 'height)))
                (table (vtermrs--ensure-kitty-images)))
           (pcase action
             ("Transmit"
@@ -6255,37 +6350,38 @@ WIDTH and HEIGHT are dimensions, ID is image id."
             ("TransmitAndDisplay"
              (when (and (or data file-path)
                         (if is-temp
-                            (vtermrs--kitty-display-image data file-path max-w max-h id t t)
-                          (vtermrs--kitty-display-image data file-path max-w max-h id t)))
+                            (vtermrs--kitty-display-image data file-path max-w max-h id t t area)
+                          (vtermrs--kitty-display-image data file-path max-w max-h id t nil area)))
                (setq retained t)))
             ("Display"
              (let ((stored (gethash (or id 0) table)))
                (when stored
                  (pcase stored
-                   (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil))
-                   (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil))
-                   ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil))))))
+                   (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil nil area))
+                   (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil nil area))
+                   ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil nil area))))))
+            ("DeletePlacements"
+             (if (or (null id) (equal id 0))
+                 (vtermrs--flush-and-remove-image-overlays (point-min) (point-max))
+               (vtermrs--flush-and-remove-image-overlays
+                (point-min) (point-max) 'vtermrs-kitty-id id)))
             ("Delete"
              (vtermrs--kitty-delete-entry table (or id 0) (or (null id) (equal id 0))))
             (_ nil)))))
       (when (and is-temp (not retained))
         (vtermrs--delete-owned-temp-image file-path t)))))
 
-(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p &optional is-temp)
+(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p &optional is-temp area)
   "Display a Kitty image with DATA or FILE-PATH.
 MAX-W and MAX-H are maximum dimensions, ID is image id.
 If STORE-P is non-nil, store the image data in the hash table.
 If IS-TEMP is non-nil, register FILE-PATH in `vtermrs--owned-temp-images' on success.
+AREA is a cons of explicit display pixels (WIDTH . HEIGHT), each possibly nil.
 Returns non-nil if the image was displayed successfully."
   (when (or data file-path)
     (condition-case err
-        (let ((image (cond
-                      (data (create-image data nil t
-                                          :max-width max-w
-                                          :max-height max-h))
-                      (file-path (create-image file-path nil nil
-                                               :max-width max-w
-                                               :max-height max-h)))))
+        (let ((image (vtermrs--create-sized-image
+                      data file-path (car area) (cdr area) t max-w max-h)))
           (when image
             (when (and is-temp file-path)
               (vtermrs--register-owned-temp-image file-path))

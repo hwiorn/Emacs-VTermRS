@@ -450,4 +450,36 @@ mod conformance {
 
     #[cfg(feature = "backend-alacritty")]
     conformance_suite!(alacritty, crate::backend::alacritty::AlacrittyBackend);
+
+    /// Reading rows after every chunk uses the dirty-row cache; a first read at
+    /// the end rebuilds everything.  Both must show the same screen.
+    #[cfg(feature = "backend-ghostty")]
+    #[test]
+    fn ghostty_incremental_rows_match_full_read() {
+        use crate::backend::ghostty::GhosttyBackend;
+        const PIECES: [&str; 18] = [
+            "hello", "\r\n", "\u{d55c}\u{ae00}", "\x1b[31mred\x1b[0m", "\x1b[H", "\x1b[2J", "\x1b[3;5H", "\x1b[K",
+            "\x1b[2;4r", "\x1b[r", "\x1b[L", "\x1b[M", "\x1bM", "\n\n\n", "\x1b[?1049h", "\x1b[?1049l", "\x1b[2S",
+            "\x1b[4;30Hwrapping text",
+        ];
+        for seed in 0..200u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut incremental = GhosttyBackend::new(6, 40).unwrap();
+            let mut fresh = GhosttyBackend::new(6, 40).unwrap();
+            let mut log = Vec::new();
+            for _ in 0..30 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let piece = PIECES[(state % PIECES.len() as u64) as usize];
+                log.push(piece);
+                incremental.process_input(piece.as_bytes()).unwrap();
+                fresh.process_input(piece.as_bytes()).unwrap();
+                let _ = incremental.get_screen_rows_batch(0, 6);
+            }
+            let a = incremental.get_screen_rows_batch(0, 6);
+            let b = fresh.get_screen_rows_batch(0, 6);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "seed {seed}: {log:?}");
+        }
+    }
 }

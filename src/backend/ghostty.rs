@@ -687,7 +687,6 @@ mod imp {
             if let Ok(snapshot) = render_state.update(terminal) {
                 let full_rebuild = full_redraw
                     || *cache_full_rebuild
-                    || !*cache_valid
                     || cached_rows.len() != rows as usize;
                 if full_rebuild {
                     cached_rows.resize_with(rows as usize, || vec![Cell::new(' '); cols as usize]);
@@ -777,6 +776,7 @@ mod imp {
                     }
                     // Discard partial snapshot and fall through to GridRef fallback.
                     *cache_valid = false;
+                    *cache_full_rebuild = true;
                 }
             }
 

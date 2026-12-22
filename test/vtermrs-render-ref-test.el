@@ -3243,7 +3243,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 
 ;;; 158. Kitty Graphics Chunked Transfer (m=1 -> m=0) Preserves First-Chunk Metadata + Delete
 (ert-deftest vtermrs-ref-kitty-graphics-chunked-metadata-and-delete ()
-  "Ref test: Chunked Kitty APC G preserves TransmitAndDisplay/Rgb/dimensions from chunk 1; a=d emits Delete."
+  "Ref test: Chunked Kitty APC G preserves TransmitAndDisplay/Rgb/dimensions from chunk 1; a=d,d=a emits DeletePlacements."
   (let ((vtermrs-backend 'libvtermrs))
     (with-temp-buffer
       (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
@@ -3262,7 +3262,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (= (nth 6 img) 1))
             (should (> (length (nth 4 img)) 0))
             (should (eq (nth 0 del) 'kitty-image))
-            (should (equal (nth 1 del) "Delete"))))))))
+            ;; Lowercase `d=a' removes placements without freeing the data.
+            (should (equal (nth 1 del) "DeletePlacements"))))))))
 
 ;;; 159. Mouse Modes (DEC 1000/1002/1003/1006) Enable & Disable Events
 (ert-deftest vtermrs-ref-mouse-modes-enable-disable-events ()
@@ -4918,7 +4919,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (let ((b64 (base64-encode-string "\211PNG\0\1" t)))
         (vtermrs--handle-kitty-image "Transmit" "png" "inline" b64 16 16 7)
         (cl-letf (((symbol-function 'vtermrs--kitty-display-image)
-                   (lambda (d f _w _h _id _store)
+                   (lambda (d f _w _h _id _store &rest _)
                      (setq seen-data d seen-file f))))
           (vtermrs--handle-kitty-image "Display" "png" "inline" "" 16 16 7))
         (should (equal seen-data "\211PNG\0\1"))
@@ -9370,6 +9371,7 @@ with foreground color and curly underline style preserved."
 ;;; 387. v0.1.53 20th-Pass Fresh Audit Regressions
 (ert-deftest vtermrs-ref-v0153-twentieth-pass-audit-regressions ()
   "Ref test: SessionExit & vtermrs--cleanup clear sentinels before delete-process; vterm--delete-lines is a no-op for out-of-range lines."
+  (require 'vtermrs-compat)
   ;; 1. SessionExit clears server sentinel before delete-process so exit cleanup doesn't double-run
   (let ((buf (generate-new-buffer " *vtermrs-session-exit-no-sentinel*"))
         (sentinel-cleared nil)
@@ -9652,6 +9654,7 @@ with foreground color and curly underline style preserved."
 ;;; 392. v0.1.59 26th-Pass Fresh Audit Regressions
 (ert-deftest vtermrs-ref-v0159-csi22j-scrollback-window-and-compat-delete-lines ()
   "Ref test: CSI 22 J resets Rust virtual scrollback window to (0 0 0) so earlier scrollback remains reachable; vterm--delete-lines deletes non-empty final line without trailing newline."
+  (require 'vtermrs-compat)
   ;; 1. CSI 22 J syncs Rust scrollback window back to (0 0 0)
   (let ((buf (generate-new-buffer " *vtermrs-v0159-csi22j*")))
     (unwind-protect
@@ -9886,6 +9889,260 @@ with foreground color and curly underline style preserved."
           (should-not (file-exists-p (expand-file-name "old-1.log" vtermrs-detached-log-directory)))
           (should (= (hash-table-count vtermrs-detached--loaded-ids) 2)))
       (delete-directory tmp-dir t))))
+
+;;; Audit 23: iTerm2 inline image sizing
+(defun vtermrs-ref--inline-image-props (width height preserve)
+  "Return the image properties used to display an inline image of WIDTH x HEIGHT.
+PRESERVE is the preserveAspectRatio flag."
+  (let (props)
+    (cl-letf (((symbol-function 'create-image)
+               (lambda (_data _type _data-p &rest p) (setq props p) '(image)))
+              ((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+              ((symbol-function 'image-size) (lambda (&rest _) '(200 . 200)))
+              ((symbol-function 'image-flush) #'ignore)
+              ((symbol-function 'vtermrs--place-image-overlay) #'ignore)
+              ((symbol-function 'frame-char-width) (lambda (&rest _) 8))
+              ((symbol-function 'frame-char-height) (lambda (&rest _) 16)))
+      (with-temp-buffer
+        (let ((vtermrs-enable-inline-images t))
+          (vtermrs--handle-inline-image "x" "inline" "AAAA" width height preserve))))
+    props))
+
+(ert-deftest vtermrs-ref-inline-image-bare-number-is-cells ()
+  "Ref test: iTerm2 `width=N' without a unit means N character cells, not pixels."
+  (cl-letf (((symbol-function 'frame-char-width) (lambda (&rest _) 8))
+            ((symbol-function 'frame-char-height) (lambda (&rest _) 16)))
+    (should (= (vtermrs--parse-image-dimension "40" 'width) 320))
+    (should (= (vtermrs--parse-image-dimension "10" 'height) 160))
+    (should (= (vtermrs--parse-image-dimension "9999" 'width) 4096))
+    (should (null (vtermrs--parse-image-dimension "0" 'width)))))
+
+(ert-deftest vtermrs-ref-inline-image-explicit-size-scales-up ()
+  "Ref test: an explicit size sets the display size instead of only capping it."
+  (let ((props (vtermrs-ref--inline-image-props "40" "" t)))
+    (should (= (plist-get props :width) 320))
+    (should-not (plist-get props :height)))
+  (let ((props (vtermrs-ref--inline-image-props "auto" "10" t)))
+    (should (= (plist-get props :height) 160))
+    (should-not (plist-get props :width))))
+
+(ert-deftest vtermrs-ref-inline-image-preserve-aspect-ratio ()
+  "Ref test: preserveAspectRatio=0 stretches to the box; 1 fits inside it."
+  (let ((props (vtermrs-ref--inline-image-props "100px" "300px" nil)))
+    (should (= (plist-get props :width) 100))
+    (should (= (plist-get props :height) 300)))
+  (let ((props (vtermrs-ref--inline-image-props "100px" "300px" t)))
+    (should (= (plist-get props :width) 100))
+    (should (= (plist-get props :height) 100))))
+
+(ert-deftest vtermrs-ref-inline-image-auto-size-only-shrinks ()
+  "Ref test: with no explicit size the native size is kept, capped to the window."
+  (let ((props (vtermrs-ref--inline-image-props "" "" t)))
+    (should-not (plist-get props :width))
+    (should-not (plist-get props :height))
+    (should (plist-get props :max-width))
+    (should (plist-get props :max-height))))
+
+(ert-deftest vtermrs-ref-kitty-image-columns-rows-size ()
+  "Ref test: Kitty `c='/`r=' reach the display size through the real event path."
+  (dolist (case '(("c=10,r=5" 80 80) ("c=10" 80 nil) ("r=5" nil 80) ("" nil nil)))
+    (let ((props 'unset)
+          (vtermrs-enable-inline-images t)
+          (term (vtermrs--new 6 50 50 nil nil nil nil nil)))
+      (cl-letf (((symbol-function 'create-image)
+                 (lambda (_data _type _data-p &rest p) (setq props p) '(image)))
+                ((symbol-function 'vtermrs--place-image-overlay) #'ignore)
+                ((symbol-function 'frame-char-width) (lambda (&rest _) 8))
+                ((symbol-function 'frame-char-height) (lambda (&rest _) 16)))
+        (with-temp-buffer
+          (vtermrs--write-input
+           term (format "\e_Ga=T,f=100,i=7%s;iVBORw0KGgo=\e\\"
+                        (if (string-empty-p (car case)) "" (concat "," (car case)))))
+          (vtermrs--handle-events (vtermrs--poll-events term))))
+      (should (listp props))
+      (should (equal (plist-get props :width) (nth 1 case)))
+      (should (equal (plist-get props :height) (nth 2 case))))))
+
+;;; Audit 23: server mode
+(ert-deftest vtermrs-ref-server-create-session-expands-cwd ()
+  "Ref test: the server gets an absolute cwd; it cannot resolve `~/'."
+  (let ((default-directory "~/") sent)
+    (cl-letf (((symbol-function 'vtermrs--session-server-create-session)
+               (lambda (_shell _args cwd &rest _) (setq sent cwd) "id")))
+      (vtermrs--server-create-session))
+    (should (equal sent (expand-file-name "~/")))))
+
+(ert-deftest vtermrs-ref-server-frame-title-and-directory-apply-on-change ()
+  "Ref test: repeated frame title/directory must not undo the user's own changes."
+  (let ((titles nil) (dirs nil))
+    (cl-letf (((symbol-function 'vtermrs--handle-window-title-changed)
+               (lambda (title) (push title titles)))
+              ((symbol-function 'vtermrs--handle-directory-changed)
+               (lambda (dir &rest _) (push dir dirs))))
+      (with-temp-buffer
+        (setq-local vtermrs--server-mode t)
+        (dolist (frame '(((t . "one") (d . "/tmp/") (nr . 2) (nc . 10))
+                         ((t . "one") (d . "/tmp/") (nr . 2) (nc . 10))
+                         ((t . "two") (d . "/usr/") (nr . 2) (nc . 10))))
+          (vtermrs--server-render-frame frame nil))))
+    (should (equal (reverse titles) '("one" "two")))
+    (should (equal (reverse dirs) '("/tmp/" "/usr/")))))
+
+(ert-deftest vtermrs-ref-server-json-parser-parity ()
+  "Ref test: the server line parser keeps the alist/list/:json-false/nil shape."
+  (let ((line "{\"type\":\"Frame\",\"a\":[1,{\"b\":false}],\"n\":null,\"o\":{},\"e\":[],\"s\":\"\\uac00 \\u001b\",\"t\":true,\"f\":1.5}"))
+    (should (equal (vtermrs--server-parse-json line)
+                   '((type . "Frame") (a 1 ((b . :json-false))) (n) (o) (e)
+                     (s . "가 \e") (t . t) (f . 1.5))))
+    (should-error (vtermrs--server-parse-json "{\"a\":"))))
+
+(ert-deftest vtermrs-ref-detached-output-normalizes-crlf ()
+  "Ref test: PTY CRLF line endings do not leak into the log view or copied text."
+  (require 'vtermrs-detached)
+  (let* ((log (make-temp-file "vtermrs-log-"))
+         (session (vtermrs-detached-session--create :id "x" :log-file log)))
+    (unwind-protect
+        (progn
+          (with-temp-file log
+            (set-buffer-multibyte nil)
+            (insert "a\r\nb\r\r\n10%\r20%\r\n"))
+          (dolist (strip '(t nil))
+            (should (equal (vtermrs-detached-session-output-with-meta session strip)
+                           '("a\nb\n10%\r20%\n")))))
+      (delete-file log))))
+
+;;; Audit 23: reading position with a full scrollback ring
+(ert-deftest vtermrs-ref-scrolled-up-point-stable-when-ring-evicts ()
+  "Ref test: point stays on the same text while a full ring drops old lines."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method)
+          (buf (generate-new-buffer " *vtermrs-ref-evict*")))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer buf)
+            (vtermrs-mode)
+            (setq vtermrs--term (vtermrs--new 6 40 50 nil nil nil nil nil))
+            (setq-local vtermrs-render-method method)
+            (dotimes (i 100)
+              (vtermrs--write-input vtermrs--term (format "LINE_%03d\r\n" i)))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (goto-char (point-min))
+            (should (search-forward "LINE_080" nil t))
+            (beginning-of-line)
+            (set-window-start (selected-window) (point) t)
+            (set-window-point (selected-window) (point))
+            (dotimes (k 5)
+              (dotimes (i 3)
+                (vtermrs--write-input vtermrs--term (format "NEW_%d_%d\r\n" k i)))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (should (equal (list method k (buffer-substring-no-properties
+                                             (point) (min (point-max) (+ (point) 8))))
+                             (list method k "LINE_080")))))
+        (kill-buffer buf)))))
+
+(ert-deftest vtermrs-ref-kitty-delete-placements-keeps-data ()
+  "Ref test: Kitty `d=i' removes placements but keeps the image for a later `a=p'."
+  (with-temp-buffer
+    (let ((vtermrs-enable-inline-images t) (shown nil))
+      (vtermrs--handle-kitty-image "Transmit" "png" "inline" "QUFB" 0 0 7)
+      (let ((ov (make-overlay (point-min) (point-min))))
+        (overlay-put ov 'vtermrs-image t)
+        (overlay-put ov 'vtermrs-kitty-id 7)
+        (vtermrs--handle-kitty-image "DeletePlacements" "png" "inline" "" 0 0 7)
+        (should-not (overlay-buffer ov)))
+      (cl-letf (((symbol-function 'vtermrs--kitty-display-image)
+                 (lambda (data &rest _) (setq shown data))))
+        (vtermrs--handle-kitty-image "Display" "png" "inline" "" 0 0 7))
+      (should (equal shown "AAA")))))
+
+;;; Audit 23: keys, buffer names, yank-pop
+(ert-deftest vtermrs-ref-modified-special-keys-are-bound ()
+  "Ref test: every modified special key reaches the terminal with its modifiers."
+  (let ((vtermrs--server-mode t) sent)
+    (cl-letf (((symbol-function 'vtermrs-send-key)
+               (lambda (key &optional shift meta ctrl)
+                 (push (list key (and shift t) (and meta t) (and ctrl t)) sent))))
+      (dolist (case '(("S-<up>" "<up>" t nil nil) ("S-<left>" "<left>" t nil nil)
+                      ("S-<home>" "<home>" t nil nil) ("S-<f5>" "<f5>" t nil nil)
+                      ("C-S-<left>" "<left>" t nil t) ("M-S-<left>" "<left>" t t nil)
+                      ("C-<f5>" "<f5>" nil nil t) ("C-<return>" "<return>" nil nil t)
+                      ("C-<delete>" "<delete>" nil nil t) ("C-<next>" "<next>" nil nil t)
+                      ("C-M-<right>" "<right>" nil t t) ("C-/" "_" nil nil t)))
+        (setq sent nil)
+        (let* ((keys (kbd (car case)))
+               (cmd (lookup-key vtermrs-mode-map keys))
+               (last-command-event (aref keys (1- (length keys)))))
+          (should (list (car case) (commandp cmd)))
+          (should (commandp cmd))
+          (call-interactively cmd)
+          (should (equal (cons (car case) sent) (list (car case) (cdr case)))))))
+    ;; Scrolling and Emacs paste/copy conventions stay.
+    (should (eq (lookup-key vtermrs-mode-map (kbd "S-<prior>")) 'scroll-down-command))
+    (should-not (lookup-key vtermrs-mode-map (kbd "S-<insert>")))
+    (should-not (lookup-key vtermrs-mode-map (kbd "C-<insert>")))))
+
+(ert-deftest vtermrs-ref-buffer-name-function-is-used-for-titles ()
+  "Ref test: titles name the buffer through `vtermrs-buffer-name-function'."
+  (let ((vtermrs-buffer-name-function
+         (lambda (info) (format " MINE:%s" (plist-get info :title)))))
+    (with-temp-buffer
+      (vtermrs--handle-window-title-changed "one")
+      (should (equal (buffer-name) " MINE:one"))
+      (setq-local vtermrs--keep-buffer-name t)
+      (vtermrs--handle-window-title-changed "two")
+      (should (equal (buffer-name) " MINE:one"))
+      (should (equal vtermrs--title "two"))))
+  (with-temp-buffer
+    (vtermrs--handle-window-title-changed "host: ~")
+    (should (equal (buffer-name) "*vtermrs: host: ~*"))
+    ;; The same title must not flip the name to a <2> variant.
+    (vtermrs--handle-window-title-changed "host: ~")
+    (should (equal (buffer-name) "*vtermrs: host: ~*"))
+    (vtermrs--handle-window-title-changed "")
+    (should (string-prefix-p "*vtermrs*" (buffer-name)))))
+
+(ert-deftest vtermrs-ref-compat-explicit-name-survives-title ()
+  "Ref test: (vterm NAME) finds its buffer again after the shell sets a title."
+  (require 'vtermrs-compat)
+  (let ((buf (generate-new-buffer " *vtermrs-compat-name*")))
+    (unwind-protect
+        (save-window-excursion
+          (with-current-buffer buf (setq major-mode 'vtermrs-mode))
+          (cl-letf (((symbol-function 'vtermrs) (lambda (&rest _) buf)))
+            (vterm " foo-term"))
+          (with-current-buffer buf (vtermrs--handle-window-title-changed "sh"))
+          (should (eq (get-buffer " foo-term") buf)))
+      (kill-buffer buf))))
+
+(ert-deftest vtermrs-ref-yank-pop-pastes-into-terminal ()
+  "Ref test: `M-y' pastes the chosen kill through the terminal, not the buffer."
+  (should (eq (lookup-key vtermrs-mode-map [remap yank-pop]) 'vtermrs-yank-pop))
+  (let (sent)
+    (cl-letf (((symbol-function 'read-from-kill-ring) (lambda (&rest _) "older"))
+              ((symbol-function 'vtermrs-send-string)
+               (lambda (string &optional paste-p) (push (list string paste-p) sent))))
+      (with-temp-buffer
+        (setq buffer-read-only t)
+        (call-interactively #'vtermrs-yank-pop)))
+    (should (equal sent '(("older" t))))))
+
+(ert-deftest vtermrs-ref-keymap-exceptions-apply-after-load ()
+  "Ref test: customizing the exceptions updates the existing keymap."
+  (let ((old vtermrs-keymap-exceptions)
+        (vtermrs-mode-map (copy-keymap vtermrs-mode-map)))
+    (unwind-protect
+        (progn
+          (should (lookup-key vtermrs-mode-map (kbd "C-t")))
+          (customize-set-variable 'vtermrs-keymap-exceptions '("C-c" "C-t" "M-z"))
+          (should-not (lookup-key vtermrs-mode-map (kbd "C-t")))
+          (should-not (lookup-key vtermrs-mode-map (kbd "M-z")))
+          (should (eq (lookup-key vtermrs-mode-map (kbd "C-x")) 'vtermrs--self-insert))
+          (should (eq (lookup-key vtermrs-mode-map (kbd "M-x")) 'vtermrs--self-insert-meta))
+          (should (keymapp (lookup-key vtermrs-mode-map (kbd "C-c")))))
+      (customize-set-variable 'vtermrs-keymap-exceptions old))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

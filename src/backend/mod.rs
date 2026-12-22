@@ -234,6 +234,41 @@ pub struct Cell {
     pub underline_color: Option<Color>,
 }
 
+/// Apply a screen operation found in the byte stream by the OSC interceptor.
+pub fn apply_screen_mark(
+    backend: &mut dyn VtBackend,
+    mark: crate::osc_interceptor::ScreenMark,
+) -> Result<()> {
+    match mark {
+        crate::osc_interceptor::ScreenMark::MoveScreenToScrollback => {
+            if backend.is_alt_screen() {
+                // The alternate screen has no scrollback; only the erase applies.
+                return backend.process_input(b"\x1b[2J");
+            }
+            let rows = backend.get_rows();
+            let used = backend
+                .get_screen_rows_batch(0, rows)
+                .iter()
+                .rposition(|row| {
+                    row.iter()
+                        .any(|c| !matches!(c.char(), ' ' | '\0') || c.bg != Color::Default)
+                })
+                .map_or(0, |last| last + 1);
+            if used == 0 {
+                return Ok(());
+            }
+            let cursor = backend.get_cursor();
+            // Line feeds on the last row are what moves lines into scrollback.
+            let mut seq = format!("\x1b[{rows};1H").into_bytes();
+            seq.resize(seq.len() + used, b'\n');
+            seq.extend_from_slice(
+                format!("\x1b[{};{}H", cursor.row + 1, cursor.col + 1).as_bytes(),
+            );
+            backend.process_input(&seq)
+        }
+    }
+}
+
 impl Cell {
     pub fn new(c: char) -> Self {
         let mut chars = ['\0'; 6];

@@ -33,7 +33,8 @@ If ARG is a string, switch to or create a vtermrs buffer with that name
           (let ((buf (vtermrs)))
             (when (buffer-live-p buf)
               (with-current-buffer buf
-                (rename-buffer arg t)))
+                (rename-buffer arg t)
+                (setq-local vtermrs--keep-buffer-name t)))
             buf)))
     (vtermrs arg)))
 
@@ -49,7 +50,8 @@ If ARG is a string, use it as the buffer name."
           (let ((buf (vtermrs-other-window)))
             (when (buffer-live-p buf)
               (with-current-buffer buf
-                (rename-buffer arg t)))
+                (rename-buffer arg t)
+                (setq-local vtermrs--keep-buffer-name t)))
             buf)))
     (vtermrs-other-window arg)))
 
@@ -58,6 +60,7 @@ If ARG is a string, use it as the buffer name."
 (defalias 'vterm-send-string 'vtermrs-send-string)
 (defalias 'vterm-send-return 'vtermrs-send-return)
 (defalias 'vterm-copy-mode 'vtermrs-copy-mode)
+(defalias 'vterm-yank-pop 'vtermrs-yank-pop)
 (defalias 'vterm-copy-mode-done 'vtermrs-copy-mode-done)
 
 ;; Variable compatibility aliases for `vterm.el' users and third-party packages

@@ -8,4 +8,5 @@ mod renderer_integration;
 mod renderer_scrollback;
 mod scrollback_consistency;
 mod scrollback_renderer_matrix;
+mod screen_marks;
 mod unicode_backend;

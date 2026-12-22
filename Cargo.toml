@@ -6,6 +6,7 @@ resolver = "2"
 name = "emacs-vtermrs"
 version = "0.1.62"
 edition = "2021"
+autobenches = false # benches/backend_bench.rs is built as a [[bin]] below
 authors = ["Tim Lee <hwiorn@gmail.com>"]
 description = "Emacs Vterm(e)rs: High-performance terminal emulator module for Emacs in Rust"
 
@@ -105,6 +106,7 @@ strip = false
 [[bin]]
 name = "backend_bench"
 path = "benches/backend_bench.rs"
+test = false # includes src modules by path; their unit tests run in the lib target
 
 [[bin]]
 name = "vtermrs"

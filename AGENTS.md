@@ -107,7 +107,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | OSC 52 | ✅ | Clipboard |
 | OSC 133 | ✅ | Shell integration |
 | OSC 1337 | ✅ | iTerm2 images/files |
-| Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), animation (a=f), composition (a=c) |
+| Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), display size (c/r), delete by image or all (d=a/i). Animation (a=f/a) and composition (a=c) are parsed but not rendered |
 | Sixel Graphics | ✅ | DCS Pq sequences, palette support |
 | Kitty Keyboard | ✅ | CSI > u, < u, ? u |
 | Mouse Modes | ✅ | DEC 1000/1002/1003/1006 |

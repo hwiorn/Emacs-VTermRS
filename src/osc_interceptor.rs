@@ -213,6 +213,24 @@ pub struct KittyImage {
     pub src_y: Option<u32>,
     pub dst_x: Option<u32>,
     pub dst_y: Option<u32>,
+    /// For a delete: also free the stored image, not only its placements.
+    pub free_data: bool,
+}
+
+impl KittyImage {
+    /// Display area as `(columns, rows)`; 0 means unspecified.
+    ///
+    /// The `c`/`r` keys carry frame numbers for animation actions and the
+    /// display size only for the actions that place an image.
+    pub fn display_cells(&self) -> (u32, u32) {
+        match self.action {
+            KittyImageAction::TransmitAndDisplay | KittyImageAction::Display => (
+                self.base_frame.unwrap_or(0),
+                self.frame_number.unwrap_or(0),
+            ),
+            _ => (0, 0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -702,6 +720,14 @@ const MAX_DCS_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
 const SHRINK_THRESHOLD_BYTES: usize = 64 * 1024;
 const SHRINK_TARGET_BYTES: usize = 4096;
 
+/// A screen operation that needs backend state (size, cursor, contents) and so
+/// cannot be expressed as bytes by the interceptor alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenMark {
+    /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
+    MoveScreenToScrollback,
+}
+
 pub struct OscInterceptor {
     state: ParserState,
     osc_param: u32,
@@ -740,6 +766,11 @@ pub struct OscInterceptor {
     application_cursor_keys: bool,
     /// Set when stateful parser completes an OSC 1337 ClearScrollback (even split across chunks).
     clear_scrollback_seen: bool,
+    /// Marks with their byte offset in the output of the current `process` call.
+    screen_marks: Vec<(usize, ScreenMark)>,
+    alt_screen: bool,
+    /// Kitty keyboard flags and stack of the screen that is not active.
+    other_screen_keyboard: (KittyKeyboardFlags, Vec<KittyKeyboardFlags>),
     /// Active OSC 7501 Program Status reports in oldest-to-newest update order
     /// (matches Emacs `vtermrs--program-status-map` eviction & reattach order).
     program_statuses: Vec<(Option<String>, ProgramStatus)>,
@@ -794,6 +825,9 @@ impl OscInterceptor {
             bracketed_paste: false,
             application_cursor_keys: false,
             clear_scrollback_seen: false,
+            screen_marks: Vec::new(),
+            alt_screen: false,
+            other_screen_keyboard: Default::default(),
             program_statuses: Vec::new(),
             kitty_chunk_discarding_id: None,
             overflow_utf8_cont: 0,
@@ -908,6 +942,7 @@ impl OscInterceptor {
         }
 
         self.passthrough.clear();
+        self.screen_marks.clear();
         self.passthrough.reserve(input.len());
 
         let mut i = 0;
@@ -994,6 +1029,7 @@ impl OscInterceptor {
             b'c' => {
                 // RIS (Full Terminal Reset): restore cursor visibility, clear mouse & sync_output
                 self.reset_terminal_modes();
+                self.alt_screen = false;
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
                 self.state = ParserState::Ground;
@@ -1351,6 +1387,8 @@ impl OscInterceptor {
     }
 
     fn handle_move_screen_to_scrollback(&mut self) {
+        self.screen_marks
+            .push((self.passthrough.len(), ScreenMark::MoveScreenToScrollback));
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::MoveScreenToScrollback);
         }
@@ -1413,11 +1451,37 @@ impl OscInterceptor {
         self.active_kitty_chunk_id = None;
         self.kitty_chunk_discarding_id = None;
         self.sync_output = false;
+        self.other_screen_keyboard = Default::default();
         if self.kitty_keyboard_flags.to_bits() != 0 || !self.kitty_keyboard_stack.is_empty() {
             self.kitty_keyboard_flags = KittyKeyboardFlags::default();
             self.kitty_keyboard_stack.clear();
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::KittyKeyboardPop(
+                    self.kitty_keyboard_flags.clone(),
+                ));
+            }
+        }
+    }
+
+    /// The main and alternate screens keep independent Kitty keyboard state, so
+    /// a program that dies on the alternate screen leaves the shell unaffected.
+    fn switch_keyboard_screen(&mut self, alt_screen: bool) {
+        if self.alt_screen == alt_screen {
+            return;
+        }
+        self.alt_screen = alt_screen;
+        let previous = self.kitty_keyboard_flags.to_bits();
+        std::mem::swap(
+            &mut self.kitty_keyboard_flags,
+            &mut self.other_screen_keyboard.0,
+        );
+        std::mem::swap(
+            &mut self.kitty_keyboard_stack,
+            &mut self.other_screen_keyboard.1,
+        );
+        if self.kitty_keyboard_flags.to_bits() != previous {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::KittyKeyboardPush(
                     self.kitty_keyboard_flags.clone(),
                 ));
             }
@@ -1432,6 +1496,10 @@ impl OscInterceptor {
             .filter(|&n| n > 0)
             .unwrap_or(1)
             .min(u16::MAX as u32) as u16;
+        // Scroll the screen down.  The new top lines stay blank: backends cannot
+        // take lines back out of the scrollback.
+        self.passthrough
+            .extend_from_slice(format!("\x1b[{}T", lines.min(4096)).as_bytes());
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::Unscroll(lines));
         }
@@ -1474,6 +1542,7 @@ impl OscInterceptor {
                         sender.send(TermEvent::CursorVisibilityChanged(true));
                     }
                 }
+                self.switch_keyboard_screen(enable);
                 return;
             }
             1004 => {
@@ -1863,7 +1932,7 @@ impl OscInterceptor {
             3008 => self.handle_osc_3008(),
             666 => self.handle_osc_666(),
             701 => self.handle_osc_701(),
-            5522 => self.handle_osc_52(),
+            5522 => self.handle_osc_5522(),
             7501 => self.handle_osc_7501(),
             7750 => self.handle_osc_7750(),
             7770 => self.handle_osc_7770(),
@@ -3150,6 +3219,34 @@ impl OscInterceptor {
         true
     }
 
+    /// Kitty clipboard protocol: `5522;key=value:...;payload`.  Packets are
+    /// consumed, never taken for OSC 52 data, and requests report ENOSYS.
+    /// The plain `5522;c;<base64>` form is still handled like OSC 52.
+    fn handle_osc_5522(&mut self) -> bool {
+        let metadata = self.osc_payload.split(|&b| b == b';').next().unwrap_or(&[]);
+        if !metadata.contains(&b'=') {
+            return self.handle_osc_52();
+        }
+        let field = |name: &[u8]| {
+            metadata.split(|&b| b == b':').find_map(|kv| {
+                let value = kv.strip_prefix(name)?;
+                let safe = value
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(b));
+                (safe && !value.is_empty() && value.len() <= 128)
+                    .then(|| String::from_utf8_lossy(value).into_owned())
+            })
+        };
+        let request = field(b"type=").filter(|t| t == "read" || t == "write");
+        if let (Some(request), Some(sender)) = (request, &self.event_sender) {
+            let id = field(b"id=").map_or(String::new(), |id| format!(":id={id}"));
+            sender.send(TermEvent::TerminalReply(format!(
+                "\x1b]5522;type={request}:status=ENOSYS{id}\x1b\\"
+            )));
+        }
+        true
+    }
+
     fn handle_osc_52(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
@@ -3669,6 +3766,7 @@ impl OscInterceptor {
             src_y: None,
             dst_x: None,
             dst_y: None,
+            free_data: true,
         };
 
         for param in params_str.split(',') {
@@ -3691,10 +3789,12 @@ impl OscInterceptor {
         }
 
         let mut quiet: u8 = 0;
+        let mut delete_selector = None;
         for param in params_str.split(',') {
             if let Some((key, value)) = param.split_once('=') {
                 match key {
                     "a" => {}
+                    "d" => delete_selector = value.chars().next(),
                     "q" => quiet = value.parse().unwrap_or(0),
                     "i" => image.image_id = value.parse().ok(),
                     "I" => image.image_number = value.parse().ok(),
@@ -3770,7 +3870,13 @@ impl OscInterceptor {
                         }
                     }
                     "z" => image.frame_gap = value.parse().ok(),
-                    "Y" => image.background_color = value.parse().ok(),
+                    "Y" => {
+                        if image.action == KittyImageAction::Compose {
+                            image.dst_y = value.parse().ok();
+                        } else {
+                            image.background_color = value.parse().ok();
+                        }
+                    }
                     "X" => {
                         if image.action == KittyImageAction::Compose {
                             image.dst_x = value.parse().ok();
@@ -3783,6 +3889,21 @@ impl OscInterceptor {
                     "C" => image.compose_mode = value.parse().ok(),
                     _ => {}
                 }
+            }
+        }
+
+        if let (KittyImageAction::Delete, Some(selector)) = (image.action, delete_selector) {
+            // Lowercase removes placements only; uppercase also frees the data.
+            image.free_data = selector.is_ascii_uppercase();
+            match selector {
+                'a' | 'A' => {
+                    image.image_id = None;
+                    image.image_number = None;
+                }
+                'i' | 'I' if image.image_id.is_some() => {}
+                // Position, z-index, placement and frame selectors are not
+                // tracked here; ignoring them must not delete everything.
+                _ => return true,
             }
         }
 
@@ -3903,6 +4024,14 @@ impl OscInterceptor {
         let source = if image.action == KittyImageAction::Query && base64_error {
             ImageSource::Rejected {
                 reason: "Invalid base64 in Kitty graphics payload".to_string(),
+            }
+        } else if image.action == KittyImageAction::Query
+            && !matches!(image.transmission, KittyTransmission::Direct)
+        {
+            // The medium cannot be confirmed without opening it (see below), and
+            // a remote client would pick a path this host does not have.
+            ImageSource::Rejected {
+                reason: "only direct transmission can be queried".to_string(),
             }
         } else if !is_transmit_action {
             // Non-transmit actions (Query/Display/Delete/Animate/Compose) must never
@@ -4671,6 +4800,11 @@ impl OscInterceptor {
         self.kitty_chunk_discarding_id = None;
         self.application_cursor_keys = false;
         self.clear_scrollback_seen = false;
+    }
+
+    /// Marks recorded by the last `process` call, in stream order.
+    pub fn take_screen_marks(&mut self) -> Vec<(usize, ScreenMark)> {
+        std::mem::take(&mut self.screen_marks)
     }
 
     pub fn take_clear_scrollback_seen(&mut self) -> bool {
@@ -6741,7 +6875,7 @@ mod tests {
         let input = b"\x1b[+T";
         let output = interceptor.process(input);
 
-        assert!(output.is_empty());
+        assert_eq!(output, b"\x1b[1T");
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::Unscroll(lines) => {
@@ -6757,7 +6891,7 @@ mod tests {
         let input = b"\x1b[5+T";
         let output = interceptor.process(input);
 
-        assert!(output.is_empty());
+        assert_eq!(output, b"\x1b[5T");
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::Unscroll(lines) => {
@@ -7122,6 +7256,100 @@ mod tests {
             })
             .collect();
         assert_eq!(decrqm, vec!["\x1b[?1;2$y", "\x1b[?1;1$y"]);
+    }
+
+    fn replies(rx: &crossbeam_channel::Receiver<TermEvent>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                TermEvent::TerminalReply(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_kitty_query_non_direct_medium_is_not_confirmed() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        for medium in ["f", "t", "s"] {
+            let seq = format!("\x1b_Gi=1,a=q,t={medium},f=24,s=1,v=1;L25vbmV4aXN0ZW50\x1b\\");
+            interceptor.process(seq.as_bytes());
+            let got = replies(&rx);
+            assert_eq!(got.len(), 1, "t={medium}: {got:?}");
+            assert!(got[0].starts_with("\x1b_Gi=1;EINVAL:"), "t={medium}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn test_osc_5522_packets_never_set_clipboard() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        for meta in ["type=read", "id=a1:type=read", "type=wdata:mime=dGV4dA=="] {
+            let out = interceptor.process(format!("\x1b]5522;{meta};dGV4dC9wbGFpbg==\x1b\\").as_bytes());
+            assert!(out.is_empty());
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(
+                !events.iter().any(|e| matches!(e, TermEvent::ClipboardSet { .. } | TermEvent::ClipboardQuery(_))),
+                "{meta}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_osc_5522_read_reports_unsupported() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        interceptor.process(b"\x1b]5522;id=a1:type=read;dGV4dC9wbGFpbg==\x1b\\");
+        assert_eq!(replies(&rx), ["\x1b]5522;type=read:status=ENOSYS:id=a1\x1b\\"]);
+        // The reply is typed into the shell, so a hostile id must not be echoed.
+        interceptor.process(b"\x1b]5522;id=a\nb:type=read;\x1b\\");
+        assert_eq!(replies(&rx), ["\x1b]5522;type=read:status=ENOSYS\x1b\\"]);
+    }
+
+    #[test]
+    fn test_kitty_keyboard_flags_are_per_screen() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let flags = |rx: &crossbeam_channel::Receiver<TermEvent>| -> Vec<u32> {
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    TermEvent::KittyKeyboardQuery(bits) => Some(bits),
+                    _ => None,
+                })
+                .collect()
+        };
+        interceptor.process(b"\x1b[>2u\x1b[?1049h");
+        interceptor.process(b"\x1b[?u");
+        assert_eq!(flags(&rx), [0]);
+        // Repeated enable must not swap back.
+        interceptor.process(b"\x1b[>1u\x1b[?1049h\x1b[?u");
+        assert_eq!(flags(&rx), [1]);
+        // The application dies without popping its flags.
+        interceptor.process(b"\x1b[?1049l\x1b[?u");
+        assert_eq!(flags(&rx), [2]);
+        interceptor.process(b"\x1b[?1049l\x1b[?u");
+        assert_eq!(flags(&rx), [2]);
+    }
+
+    #[test]
+    fn test_kitty_delete_selectors() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let mut run = |keys: &str| -> Vec<(Option<u32>, bool)> {
+            interceptor.process(format!("\x1b_Ga=d{keys}\x1b\\").as_bytes());
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    TermEvent::KittyImage(img) => Some((img.image_id, img.free_data)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(run(",d=a"), [(None, false)]);
+        assert_eq!(run(",d=A,i=7"), [(None, true)]);
+        assert_eq!(run(",d=i,i=7"), [(Some(7), false)]);
+        assert_eq!(run(",d=I,i=7"), [(Some(7), true)]);
+        // Selectors this module cannot resolve must not delete everything.
+        for keys in [",d=c", ",d=C", ",d=p,x=1,y=1", ",d=z,z=1", ",d=i"] {
+            assert_eq!(run(keys), [], "{keys}");
+        }
+        // Without `d` the long-standing behaviour stays: id, or everything.
+        assert_eq!(run(",i=7"), [(Some(7), true)]);
+        assert_eq!(run(""), [(None, true)]);
     }
 
     #[test]

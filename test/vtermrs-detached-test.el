@@ -113,6 +113,16 @@
         (should (string-match-p "FAIL_MSG" (vtermrs-detached-session-output s-fail t)))
         (should (= (length notified) 2))))))
 
+(ert-deftest vtermrs-detached-test-short-command-output-is-not-lost ()
+  "Short commands keep their output and exit code even when they exit at once."
+  (vtermrs-detached-test--with-sandbox
+    (dotimes (i 15)
+      (let ((s (vtermrs-detached-start-session
+                (format "echo \"RUN '%d'\"; exit 7" i) 'shell-command "/tmp/")))
+        (should (vtermrs-detached-test--wait-inactive s 5.0))
+        (should (equal (vtermrs-detached-session-output s t) (format "RUN '%d'\n" i)))
+        (should (= (vtermrs-detached-session-exit-code s) 7))))))
+
 (ert-deftest vtermrs-detached-test-view-copy-diff-annotate-and-delete ()
   "View buffer enables compilation-minor-mode; copy, diff, annotate, and delete work end-to-end."
   (vtermrs-detached-test--with-sandbox

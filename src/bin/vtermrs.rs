@@ -1614,14 +1614,24 @@ impl Session {
     fn process_pty_output_chunk(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         const MAX_PENDING_EVENTS: usize = 2048;
 
-        let mut filtered = self.interceptor.lock().process(data);
+        let (mut filtered, marks) = {
+            let mut interceptor = self.interceptor.lock();
+            let filtered = interceptor.process(data);
+            (filtered, interceptor.take_screen_marks())
+        };
 
         let mut replies = Vec::new();
         let mut backend_replies = Vec::new();
-        if !filtered.is_empty() {
+        if !filtered.is_empty() || !marks.is_empty() {
             if let Some(ref backend_arc) = self.backend {
                 let mut backend = backend_arc.write();
-                backend.process_input(&filtered)?;
+                let mut start = 0;
+                for (offset, mark) in marks {
+                    backend.process_input(&filtered[start..offset])?;
+                    start = offset;
+                    emacs_vtermrs::backend::apply_screen_mark(&mut **backend, mark)?;
+                }
+                backend.process_input(&filtered[start..])?;
                 let mut reply_buf = [0u8; 4096];
                 loop {
                     let n = backend.output_read(&mut reply_buf);

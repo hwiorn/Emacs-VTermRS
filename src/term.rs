@@ -248,26 +248,35 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     fn write_input_chunk(&self, data: &[u8]) -> Result<()> {
-        let (filtered, osc_cleared) = {
+        let (filtered, marks, osc_cleared) = {
             let mut interceptor = self.interceptor.lock();
             let filtered = interceptor.process(data);
+            let marks = interceptor.take_screen_marks();
             let cleared = interceptor.take_clear_scrollback_seen();
-            (filtered, cleared)
+            (filtered, marks, cleared)
         };
+        let mut start = 0;
+        for (offset, mark) in marks {
+            self.feed_backend(&filtered[start..offset])?;
+            start = offset;
+            crate::backend::apply_screen_mark(&mut *self.backend.write(), mark)?;
+        }
+        self.feed_backend(&filtered[start..])?;
+        if osc_cleared {
+            self.backend.write().clear_scrollback();
+        }
+        Ok(())
+    }
+
+    /// Feed intercepted output to the backend, NFC-normalizing its text.
+    fn feed_backend(&self, filtered: &[u8]) -> Result<()> {
         if filtered.is_empty() {
-            if osc_cleared {
-                self.backend.write().clear_scrollback();
-            }
             return Ok(());
         }
 
         // Fast-path: pure ASCII / escape sequences need no NFC normalization or allocation.
         if filtered.is_ascii() {
-            self.backend.write().process_input(&filtered)?;
-            if osc_cleared {
-                self.backend.write().clear_scrollback();
-            }
-            return Ok(());
+            return self.backend.write().process_input(filtered);
         }
 
         // Normalize contiguous printable/UTF-8 text spans (including ASCII base characters
@@ -356,11 +365,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             }
         }
 
-        self.backend.write().process_input(&normalized)?;
-        if osc_cleared {
-            self.backend.write().clear_scrollback();
-        }
-        Ok(())
+        self.backend.write().process_input(&normalized)
     }
 
     pub fn read_output(&self, buf: &mut [u8]) -> usize {

@@ -2023,7 +2023,12 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
             TermEvent::KittyImage(img) => {
                 use crate::image_storage::ImageSource;
-                let action_str = format!("{:?}", img.action);
+                let action_str = match img.action {
+                    crate::osc_interceptor::KittyImageAction::Delete if !img.free_data => {
+                        "DeletePlacements".to_string()
+                    }
+                    action => format!("{action:?}"),
+                };
 
                 let (format_str, source_type, source_data) =
                     if let Some(converted) = prepare_kitty_image_payload(img) {
@@ -2055,6 +2060,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (format_str, source_type, source_data)
                     };
 
+                let (columns, rows) = img.display_cells();
                 result_events.push(env.call(
                     "list",
                     [
@@ -2066,6 +2072,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (img.width.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.height.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.image_id.unwrap_or(0) as i64).into_lisp(env)?,
+                        (columns as i64).into_lisp(env)?,
+                        (rows as i64).into_lisp(env)?,
                     ],
                 )?);
             }
@@ -4055,6 +4063,7 @@ mod protocol_unit_tests {
             src_y: None,
             dst_x: None,
             dst_y: None,
+            free_data: true,
         };
 
         // Uncompressed 2x1 RGB24 -> PPM
