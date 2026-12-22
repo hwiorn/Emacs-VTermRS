@@ -565,3 +565,162 @@ fn test_server_attach_binary() {
         _ => panic!("Expected Attached response, got {:?}", attach_response),
     }
 }
+
+/// Update the row texts in SCREEN from a full or diff frame.
+fn apply_frame(screen: &mut HashMap<u64, String>, frame: &serde_json::Value) {
+    for row in frame["r"].as_array().expect("rows") {
+        let text = row["c"]
+            .as_array()
+            .expect("cells")
+            .iter()
+            .filter_map(|cell| cell["c"].as_str())
+            .collect();
+        screen.insert(row["i"].as_u64().expect("row index"), text);
+    }
+}
+
+fn attach_shell(server: &TestServer) -> (TestClient, String) {
+    let mut client = server.connect();
+    let created = client.send(&ClientMessage::Create {
+        name: None,
+        shell: "/bin/sh".to_string(),
+        args: vec![],
+        cwd: "/tmp".to_string(),
+        env: HashMap::from([("PS1".to_string(), "$ ".to_string())]),
+        rows: 24,
+        cols: 80,
+    });
+    let ServerMessage::Created { session_id } = created else {
+        panic!("Expected Created, got {created:?}");
+    };
+    let attached = client.send(&ClientMessage::Attach {
+        session_id: session_id.clone(),
+        force: false,
+    });
+    assert!(matches!(attached, ServerMessage::Attached { .. }), "{attached:?}");
+    (client, session_id)
+}
+
+fn write_input(client: &mut TestClient, session_id: &str, text: &str) {
+    let msg = serde_json::to_string(&ClientMessage::Input {
+        session_id: session_id.to_string(),
+        data: text.as_bytes().to_vec(),
+    })
+    .unwrap();
+    client.stream.write_all(msg.as_bytes()).unwrap();
+    client.stream.write_all(b"\n").unwrap();
+}
+
+/// Read frames until the screen contains `needle`; returns the frame count.
+fn read_until(client: &mut TestClient, needle: &str) -> usize {
+    let mut screen = HashMap::new();
+    let mut frames = 0;
+    loop {
+        let mut line = String::new();
+        let n = client
+            .reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("no {needle:?} after {frames} frames: {e}"));
+        assert!(n > 0, "server closed the connection after {frames} frames");
+        if let ServerMessage::Frame { frame, .. } =
+            serde_json::from_str(&line).expect("complete JSON line")
+        {
+            frames += 1;
+            apply_frame(&mut screen, &frame);
+            if screen.values().any(|row| row.contains(needle)) {
+                return frames;
+            }
+        }
+    }
+}
+
+#[test]
+fn test_stalled_client_stays_connected_and_catches_up() {
+    let server = TestServer::start();
+    let (mut client, session_id) = attach_shell(&server);
+    // Far more output than the socket holds, while the client reads nothing.
+    write_input(&mut client, &session_id, "seq 1 20000; echo EN''D_MARK\n");
+    thread::sleep(Duration::from_millis(2500));
+    read_until(&mut client, "END_MARK");
+    write_input(&mut client, &session_id, "echo STILL''_ALIVE\n");
+    read_until(&mut client, "STILL_ALIVE");
+}
+
+#[test]
+fn test_stalled_client_does_not_block_others() {
+    let server = TestServer::start();
+    let (mut stalled, session_id) = attach_shell(&server);
+    let mut other = server.connect();
+    let attached = other.send(&ClientMessage::Attach {
+        session_id: session_id.clone(),
+        force: false,
+    });
+    assert!(matches!(attached, ServerMessage::Attached { .. }), "{attached:?}");
+    write_input(&mut stalled, &session_id, "seq 1 3000; echo EN''D_MARK\n");
+    let start = std::time::Instant::now();
+    read_until(&mut other, "END_MARK");
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    read_until(&mut stalled, "END_MARK");
+}
+
+#[test]
+fn test_cli_detach_restores_host_terminal_modes() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::Read;
+
+    let server = TestServer::start();
+    let (mut client, session_id) = attach_shell(&server);
+    let pty = native_pty_system()
+        .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vtermrs"));
+    cmd.args(["attach", &session_id]);
+    cmd.env("TMPDIR", &server.temp_dir);
+    cmd.env("VTERMRS_SOCKET_DIR", &server.temp_dir);
+    let mut cli = pty.slave.spawn_command(cmd).unwrap();
+    drop(pty.slave);
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let pump = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let wait_for = |needle: &str| {
+        for _ in 0..100 {
+            if String::from_utf8_lossy(&seen.lock().unwrap()).contains(needle) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("no {needle:?} in {:?}", String::from_utf8_lossy(&seen.lock().unwrap()));
+    };
+
+    wait_for("$ ");
+    write_input(
+        &mut client,
+        &session_id,
+        "printf '\\033[?1049h\\033[?1003h\\033[?1006h\\033[?2004h\\033[?25lIN''_TUI'\n",
+    );
+    wait_for("IN_TUI");
+    let mut keys = pty.master.take_writer().unwrap();
+    keys.write_all(b"\x02d").unwrap();
+    keys.flush().unwrap();
+    wait_for("Detached from session");
+    cli.wait().unwrap();
+    pump.join().unwrap();
+
+    let output = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    let after = &output[output.rfind("IN_TUI").unwrap()..];
+    let message = after.find("Detached from session").unwrap();
+    for reset in ["\x1b[?1003l", "\x1b[?1006l", "\x1b[?2004l", "\x1b[?1047l", "\x1b[?25h"] {
+        let at = after.find(reset).unwrap_or_else(|| panic!("no {reset:?} in {after:?}"));
+        assert!(at < message, "{reset:?} must precede the detach message");
+    }
+}

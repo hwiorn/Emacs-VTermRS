@@ -32,6 +32,7 @@ use std::thread;
 use std::time::Duration;
 
 use emacs_vtermrs::backend::{Cell, CellAttrs, Color, VtBackend};
+use emacs_vtermrs::client_writer::ClientWriter;
 use emacs_vtermrs::event::TermEvent;
 use emacs_vtermrs::frame_protocol::{
     BinaryCell, BinaryColor, BinaryFrameData, BinaryRowData, BinaryTermEvent,
@@ -711,7 +712,7 @@ enum ClientMode {
 }
 
 struct AttachedClient {
-    writer: Arc<Mutex<IpcStream>>,
+    writer: Arc<ClientWriter>,
     mode: ClientMode,
 }
 
@@ -757,7 +758,7 @@ impl RowHashCache {
 
 struct PtyWriteItem {
     data: Vec<u8>,
-    ack_writer: Option<Arc<Mutex<IpcStream>>>,
+    ack_writer: Option<Arc<ClientWriter>>,
     seq: Option<u64>,
 }
 
@@ -2924,8 +2925,16 @@ impl Server {
                         break;
                     }
                     Ok(n) => {
-                        let data = &buf[..n];
+                        let unlogged = coalesce_buf.len();
+                        coalesce_buf.extend_from_slice(&buf[..n]);
+                        #[cfg(unix)]
+                        read_until_frame_due(
+                            &mut pty_reader,
+                            &mut coalesce_buf,
+                            last_frame_time + FRAME_INTERVAL,
+                        );
                         if let Some(ref writer) = log_writer {
+                            let data = &coalesce_buf[unlogged..];
                             let mut guard = writer.lock();
                             if let Err(e) = guard.write_all(data).and_then(|_| guard.flush()) {
                                 let sessions_lock = sessions.read();
@@ -2939,13 +2948,10 @@ impl Server {
                                 }
                             }
                         }
-                        coalesce_buf.extend_from_slice(data);
 
                         // Always emit a frame on each PTY read return so the final frame
                         // (e.g., shell prompt after command output) is never dropped before
                         // blocking on the next pty_reader.read().
-                        let now = std::time::Instant::now();
-                        let _ = FRAME_INTERVAL;
                         // Serialize frame generation + raw_replay_buf update + broadcast with
                         // handle_attach and sync-flush watchdog so newly attached Raw CLI clients
                         // never receive duplicate replay + live output.
@@ -3143,8 +3149,7 @@ impl Server {
                             );
                         }
 
-                        last_frame_time = now;
-                        let _ = last_frame_time;
+                        last_frame_time = std::time::Instant::now();
                         if let Some(msg) = frame_msg {
                             broadcast_to_session(
                                 &sessions,
@@ -3473,12 +3478,8 @@ impl Server {
         eprintln!("[vtermrs] Client connected: {}", peer_id);
 
         stream.set_nonblocking(false)?;
-        stream
-            .set_write_timeout(Some(Duration::from_millis(500)))
-            .ok();
-
         let mut reader = BufReader::new(stream.try_clone()?);
-        let writer = Arc::new(Mutex::new(stream));
+        let writer = new_client_writer(&self.sessions, stream)?;
         let mut line = String::new();
         let mut attached_session: Option<String> = None;
         let mut client_mode = ClientMode::Raw;
@@ -3642,11 +3643,15 @@ impl Server {
                         };
                         if let Some((frame_opt, bframe_opt)) = initial {
                             if let Some(frame_msg) = frame_opt {
-                                if send_message(&writer, &frame_msg).is_err() {
+                                let sent = encode_message(&frame_msg)
+                                    .and_then(|bytes| Ok(writer.send_snapshot(bytes)?));
+                                if sent.is_err() {
                                     break;
                                 }
                             } else if let Some(bframe) = bframe_opt {
-                                if send_binary_frame(&writer, &bframe).is_err() {
+                                let sent = encode_binary_frame(&bframe)
+                                    .and_then(|bytes| Ok(writer.send_snapshot(bytes)?));
+                                if sent.is_err() {
                                     break;
                                 }
                             }
@@ -3659,7 +3664,7 @@ impl Server {
                         // Gate on `output_finished` (not `is_alive()`) so a session whose child
                         // exited while PTY output is still draining still delivers its final
                         // frames and SessionExit (R11-H01).
-                        let mut displaced_writers: Vec<Arc<Mutex<IpcStream>>> = Vec::new();
+                        let mut displaced_writers: Vec<Arc<ClientWriter>> = Vec::new();
                         let already_exited: Option<Option<i32>> = {
                             let mut sessions = self.sessions.write();
                             if let Some(session) = sessions.get_mut(session_id) {
@@ -3690,9 +3695,7 @@ impl Server {
                             }
                         };
                         for dw in displaced_writers {
-                            if let Ok(s) = dw.lock() {
-                                let _ = s.shutdown(std::net::Shutdown::Both);
-                            }
+                            dw.abort();
                         }
                         if let Some(exit_code) = already_exited {
                             attached_session = None;
@@ -3748,7 +3751,7 @@ impl Server {
     fn handle_attach(
         &self,
         session_id: &str,
-        writer: &Arc<Mutex<IpcStream>>,
+        writer: &Arc<ClientWriter>,
         client_mode: &mut ClientMode,
         attached_session: &mut Option<String>,
         target_mode: ClientMode,
@@ -3815,7 +3818,7 @@ impl Server {
     fn handle_message(
         &self,
         msg: ClientMessage,
-        writer: &Arc<Mutex<IpcStream>>,
+        writer: &Arc<ClientWriter>,
         attached_session: &mut Option<String>,
         client_mode: &mut ClientMode,
         blocked_input_seqs: &mut HashMap<String, std::collections::BTreeSet<u64>>,
@@ -3835,38 +3838,7 @@ impl Server {
                         .map(|s| Arc::clone(&s.frame_publish_lock))
                 };
                 let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
-                let snapshot = {
-                    let sessions = self.sessions.read();
-                    sessions.get(&lookup_id).map(|session| {
-                        // Include complete protocol mode snapshot (both enabled and disabled
-                        // states) so Resync restores mouse/focus/bracketed-paste accurately (R13-H03).
-                        let full_proto = session.interceptor.lock().snapshot_full_protocol_events();
-                        match *client_mode {
-                            ClientMode::Frame => (
-                                Some(ServerMessage::Frame {
-                                    frame: session.get_frame_snapshot(),
-                                    events: Session::map_serializable_events(&full_proto),
-                                }),
-                                None,
-                            ),
-                            ClientMode::FrameBinary => (
-                                None,
-                                Some(
-                                    session.get_binary_frame_snapshot(
-                                        Session::map_binary_events(&full_proto),
-                                    ),
-                                ),
-                            ),
-                            ClientMode::Raw => (None, None),
-                        }
-                    })
-                };
-                if let Some((json_opt, bin_opt)) = snapshot {
-                    if let Some(msg) = json_opt {
-                        let _ = send_message(writer, &msg);
-                    } else if let Some(bframe) = bin_opt {
-                        let _ = send_binary_frame(writer, &bframe);
-                    }
+                if send_session_snapshot(&self.sessions, &lookup_id, writer, *client_mode) {
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {
@@ -4548,12 +4520,51 @@ impl Server {
     }
 }
 
-fn send_message(writer: &Arc<Mutex<IpcStream>>, msg: &ServerMessage) -> Result<()> {
-    let json = serde_json::to_string(msg)?;
-    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
-    stream.write_all(json.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+/// Append PTY output to BUF until the next frame is DUE, so a burst becomes one
+/// frame per interval. EOF and errors are left for the caller's next read.
+#[cfg(unix)]
+fn read_until_frame_due(pty: &mut PtyReaderHandle, buf: &mut Vec<u8>, due: std::time::Instant) {
+    use std::os::unix::io::AsRawFd;
+    const MAX_BURST: usize = 256 * 1024;
+    let mut chunk = [0u8; 8192];
+    while buf.len() < MAX_BURST {
+        let left = due.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let mut fd = libc::pollfd {
+            fd: pty.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = left.as_millis().max(1) as libc::c_int;
+        if unsafe { libc::poll(&mut fd, 1, timeout) } <= 0 {
+            return;
+        }
+        match pty.read(&mut chunk) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return,
+        }
+    }
+}
+
+fn encode_message(msg: &ServerMessage) -> Result<Vec<u8>> {
+    let mut json = serde_json::to_vec(msg)?;
+    json.push(b'\n');
+    Ok(json)
+}
+
+/// Queue MSG for the client. A frame without events may be skipped when the
+/// client has fallen behind; a snapshot replaces it later.
+fn send_message(writer: &ClientWriter, msg: &ServerMessage) -> Result<()> {
+    match msg {
+        ServerMessage::Frame { events, .. } if events.is_empty() => {
+            if !writer.skips_frames() {
+                writer.send_frame(encode_message(msg)?)?;
+            }
+        }
+        _ => writer.send(encode_message(msg)?)?,
+    }
     Ok(())
 }
 
@@ -4562,15 +4573,102 @@ fn send_message(writer: &Arc<Mutex<IpcStream>>, msg: &ServerMessage) -> Result<(
 /// demultiplex binary frames and JSON control replies without length collisions.
 const BINARY_FRAME_MAGIC: &[u8; 4] = b"\x00VTB";
 
-fn send_binary_frame(writer: &Arc<Mutex<IpcStream>>, frame: &BinaryFrameData) -> Result<()> {
+fn encode_binary_frame(frame: &BinaryFrameData) -> Result<Vec<u8>> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(frame)?;
-    let len = bytes.len() as u32;
-    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
-    stream.write_all(BINARY_FRAME_MAGIC)?;
-    stream.write_all(&len.to_le_bytes())?;
-    stream.write_all(&bytes)?;
-    stream.flush()?;
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.extend_from_slice(BINARY_FRAME_MAGIC);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Binary counterpart of `send_message` for frames.
+fn send_binary_frame(writer: &ClientWriter, frame: &BinaryFrameData) -> Result<()> {
+    if !frame.events.is_empty() {
+        writer.send(encode_binary_frame(frame)?)?;
+    } else if !writer.skips_frames() {
+        writer.send_frame(encode_binary_frame(frame)?)?;
+    }
     Ok(())
+}
+
+/// Send the full screen and protocol state of SESSION_ID. Returns false when the
+/// session does not exist. The caller must hold the session's publish lock.
+fn send_session_snapshot(
+    sessions: &Sessions,
+    session_id: &str,
+    writer: &ClientWriter,
+    mode: ClientMode,
+) -> bool {
+    let encoded = {
+        let sessions = sessions.read();
+        let Some(session) = sessions.get(session_id) else {
+            return false;
+        };
+        // Include complete protocol mode snapshot (both enabled and disabled
+        // states) so it restores mouse/focus/bracketed-paste accurately (R13-H03).
+        let full_proto = session.interceptor.lock().snapshot_full_protocol_events();
+        match mode {
+            ClientMode::Frame => encode_message(&ServerMessage::Frame {
+                frame: session.get_frame_snapshot(),
+                events: Session::map_serializable_events(&full_proto),
+            }),
+            ClientMode::FrameBinary => encode_binary_frame(
+                &session.get_binary_frame_snapshot(Session::map_binary_events(&full_proto)),
+            ),
+            ClientMode::Raw => return true,
+        }
+    };
+    let sent = encoded.and_then(|bytes| Ok(writer.send_snapshot(bytes)?));
+    if let Err(e) = sent {
+        eprintln!("[vtermrs] Snapshot for session {session_id} failed: {e}");
+        writer.abort();
+    }
+    true
+}
+
+/// Replace the frames a slow client skipped with the current screen.
+fn resync_client(sessions: &Sessions, writer: &Arc<ClientWriter>) {
+    let target = sessions.read().iter().find_map(|(id, session)| {
+        let client = session
+            .attached_clients
+            .iter()
+            .find(|c| Arc::ptr_eq(&c.writer, writer))?;
+        Some((id.clone(), client.mode, Arc::clone(&session.frame_publish_lock)))
+    });
+    if let Some((session_id, mode, publish_lock)) = target {
+        let _publish_guard = publish_lock.lock();
+        send_session_snapshot(sessions, &session_id, writer, mode);
+    }
+}
+
+/// Create the output queue of a client. Its snapshot requests run on their own
+/// thread because they wait for the publish lock, whose holder may in turn be
+/// waiting for this client's queue.
+fn new_client_writer(sessions: &Sessions, stream: IpcStream) -> Result<Arc<ClientWriter>> {
+    let cell: Arc<std::sync::OnceLock<std::sync::Weak<ClientWriter>>> = Arc::default();
+    let sessions = Arc::clone(sessions);
+    let request_cell = Arc::clone(&cell);
+    let writer = ClientWriter::new(stream, move || {
+        let Some(writer) = request_cell.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let sessions = Arc::clone(&sessions);
+        let spawned = thread::Builder::new()
+            .name("vtermrs-client-resync".to_string())
+            .spawn({
+                let writer = Arc::clone(&writer);
+                move || resync_client(&sessions, &writer)
+            });
+        if let Err(e) = spawned {
+            eprintln!("[vtermrs] Cannot resync a slow client: {e}");
+            writer.abort();
+        }
+    })
+    .context("Cannot start client writer")?;
+    let writer = Arc::new(writer);
+    let _ = cell.set(Arc::downgrade(&writer));
+    Ok(writer)
 }
 
 fn broadcast_to_session(
@@ -4693,9 +4791,7 @@ fn remove_failed_clients(
         // immediately observes disconnection instead of silently continuing to
         // send keystrokes to a frozen screen (H-05).
         for fw in failed_writers {
-            if let Ok(stream) = fw.lock() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
+            fw.abort();
         }
     }
 }
@@ -5093,6 +5189,18 @@ fn cmd_attach(
     Ok(())
 }
 
+/// Undo the modes a program in the session may have set on the host terminal:
+/// alternate screen, mouse, focus, paste, cursor keys, cursor and colors.
+/// Every reset is a no-op when the mode is off, so this can run repeatedly.
+fn leave_inner_terminal_modes() {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(
+        b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
+          \x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?1047l\x1b[0 q\x1b[?25h",
+    );
+    let _ = stdout.flush();
+}
+
 #[cfg(unix)]
 fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     use std::os::fd::BorrowedFd;
@@ -5129,6 +5237,7 @@ fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     // run_interactive_loop uses poll(POLLIN) before reading stdin_fd.
     let result = run_interactive_loop(client, session_id);
 
+    leave_inner_terminal_modes();
     {
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(b"\x1b[<u");
@@ -5740,6 +5849,8 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
                         }
                     }
 
+                    // First, so the message lands on the main screen.
+                    leave_inner_terminal_modes();
                     let mut stdout = std::io::stdout();
                     let _ = stdout.write_all(
                         format!(
@@ -5967,6 +6078,7 @@ mod windows_console {
 
     impl Drop for ConsoleModeGuard {
         fn drop(&mut self) {
+            super::leave_inner_terminal_modes();
             unsafe {
                 if let Some(h_in) = self.stdin_handle {
                     let _ = SetConsoleMode(h_in, self.orig_in_mode);

@@ -7,6 +7,7 @@ use crate::event::RawFd;
 use std::sync::Arc;
 
 pub mod backend;
+pub mod client_writer;
 pub mod event;
 pub mod frame_protocol;
 pub mod image_storage;
