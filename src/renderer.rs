@@ -715,6 +715,18 @@ impl BatchRenderer {
                 .collect();
             let rendered = sb_rows.len() as i64;
             if rendered > 0 {
+                // An overlay at the insertion point would grow over the new
+                // lines and keep its color there. All screen rows are drawn
+                // again below, so drop the overlays first.
+                env.call(
+                    "remove-overlays",
+                    [
+                        env.call("point", [])?,
+                        env.call("point-max", [])?,
+                        env.intern("vtermrs")?,
+                        env.intern("t")?,
+                    ],
+                )?;
                 let (block_text, block_spans) =
                     Self::build_rows_block_text_and_spans(&sb_rows, cols, true);
                 let start_pos: i64 = env.call("point", [])?.into_rust()?;

@@ -267,12 +267,17 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         };
         let mut start = 0;
         for (offset, mark) in marks {
-            self.feed_backend(&filtered[start..offset])?;
+            self.feed_tracking_links(&filtered[start..offset])?;
             start = offset;
             crate::backend::apply_screen_mark(&mut *self.backend.write(), &mark)?;
             self.track_link_mark(mark);
         }
-        self.feed_backend(&filtered[start..])?;
+        self.feed_tracking_links(&filtered[start..])?;
+        // Only now: marks later in this write may belong to a new link.
+        let scrolled = self.event_channel.sender().scrolled_lines();
+        if self.links.lock().idle(scrolled) {
+            self.interceptor.lock().stop_tracking_links();
+        }
         if osc_cleared {
             self.backend.write().clear_scrollback();
         }
@@ -287,6 +292,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         if backend.is_alt_screen() {
             // Main screen links wait. Full screen programs move rows in ways
             // that cannot be followed, so their links are not shown.
+            links.cancel();
             return;
         }
         match mark {
@@ -306,9 +312,34 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             ScreenMark::RowsMoved => links.rows_moved(&*backend, scrolled),
             ScreenMark::MoveScreenToScrollback { .. } => {}
         }
-        if links.idle(scrolled) {
-            self.interceptor.lock().stop_tracking_links();
+    }
+
+    /// Feed output to the backend. While a link is open, its text is recorded
+    /// piece by piece around control characters, because the cells they skip
+    /// are not part of the link.
+    fn feed_tracking_links(&self, bytes: &[u8]) -> Result<()> {
+        let mut rest = bytes;
+        while self.links.lock().has_open_link() {
+            let is_control = |b: &u8| matches!(b, 0x08..=0x0d);
+            let Some(start) = rest.iter().position(is_control) else {
+                break;
+            };
+            let len = rest[start..].iter().take_while(|&b| is_control(b)).count();
+            self.feed_backend(&rest[..start])?;
+            let uri = {
+                let backend = self.backend.read();
+                let scrolled = self.event_channel.sender().scrolled_lines();
+                self.links.lock().suspend(&*backend, scrolled)
+            };
+            self.feed_backend(&rest[start..start + len])?;
+            if let Some(uri) = uri {
+                let backend = self.backend.read();
+                let scrolled = self.event_channel.sender().scrolled_lines();
+                self.links.lock().start(&*backend, scrolled, uri);
+            }
+            rest = &rest[start + len..];
         }
+        self.feed_backend(rest)
     }
 
     /// The buffer line (1-based) of the first screen row and the links to show

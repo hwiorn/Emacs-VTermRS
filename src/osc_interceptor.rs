@@ -1106,7 +1106,13 @@ impl OscInterceptor {
         } else if (0x20..=0x2F).contains(&byte) {
             self.passthrough.push(byte);
         } else {
+            let decaln = byte == b'8' && self.passthrough.last() == Some(&b'#');
             self.passthrough.push(byte);
+            if decaln {
+                // DECALN homes the cursor; some backends keep a pending wrap.
+                self.passthrough.extend_from_slice(b"\x1b[H");
+                self.mark_for_links(ScreenMark::RowsMoved);
+            }
             self.state = ParserState::Ground;
         }
     }
@@ -1746,6 +1752,10 @@ impl OscInterceptor {
     }
 
     fn pass_through_csi(&mut self, final_byte: u8) {
+        if final_byte == b'b' {
+            // REP writes text without text bytes: marked before it happens.
+            self.mark_for_links(ScreenMark::ScreenTailErased);
+        }
         self.passthrough.push(0x1B);
         self.passthrough.push(b'[');
         self.passthrough.extend_from_slice(&self.csi_raw);

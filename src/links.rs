@@ -26,6 +26,11 @@ struct OpenLink {
     uri: String,
     line: i64,
     col: u16,
+    /// The last cell of the starting row was empty, so if it is filled at the
+    /// end, the link did it.
+    last_cell_was_empty: bool,
+    /// The start may be the last cell of the row before `line` instead.
+    uncertain: bool,
 }
 
 #[derive(Default)]
@@ -36,48 +41,108 @@ pub struct Links {
     shown: bool,
 }
 
-/// Cursor position where the next character goes. Backends report the last
-/// column while a wrap is pending; the character then goes to the next row.
-fn write_position(backend: &dyn VtBackend, scrolled: i64) -> (i64, u16) {
-    let CursorPos { row, col } = backend.get_cursor();
-    let cols = backend.get_cols();
-    let wraps = col >= cols
-        || (col + 1 == cols
-            && !matches!(backend.get_screen_cell(row, col).char(), ' ' | '\0'));
-    let line = scrolled + row as i64;
-    if wraps {
-        (line + 1, 0)
-    } else {
-        (line, col)
-    }
+/// Whether the last cell of ROW holds a character or the second half of one.
+fn last_cell_filled(backend: &dyn VtBackend, row: u16) -> bool {
+    let last = backend.get_cols().saturating_sub(1);
+    !matches!(backend.get_screen_cell(row, last).char(), ' ' | '\0')
+        || (last > 0 && backend.get_screen_cell(row, last - 1).width > 1)
 }
 
-/// Whether BYTES contain text, as opposed to control sequences only, and
-/// whether a carriage return or backspace moves back on the first row.
-fn scan_text(bytes: &[u8]) -> (bool, bool) {
+/// Whether the next character may go to the row after the cursor row. Backends
+/// report the last column both before it is written and while a wrap is
+/// pending, so this can be a false alarm when the cell was filled earlier.
+fn may_wrap(backend: &dyn VtBackend) -> bool {
+    let CursorPos { row, col } = backend.get_cursor();
+    let cols = backend.get_cols();
+    col >= cols
+        || (col + 1 == cols && last_cell_filled(backend, row))
+        // wezterm stays on the first half of a wide character at the end.
+        || (col + 2 == cols && backend.get_screen_cell(row, col).width > 1)
+}
+
+/// Where a write puts its text, as far as links are concerned.
+#[derive(Debug, PartialEq, Eq)]
+enum Text {
+    None,
+    /// On the cursor row, from the cursor or, after moving back, anywhere.
+    CursorRow { goes_back: bool },
+    /// Only on later rows.
+    LaterRows,
+}
+
+fn scan_text(bytes: &[u8]) -> Text {
     let mut first_row = true;
+    let mut text_seen = false;
     let mut goes_back = false;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            0x1b if bytes.get(i + 1) == Some(&b'[') => {
-                i += 2;
-                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+            0x1b => {
+                i += 1;
+                if bytes.get(i) == Some(&b'[') {
                     i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                        i += 1;
+                    }
                 }
             }
-            0x1b => i += 1,
-            b'\n' | 0x0b | 0x0c => first_row = false,
-            b'\r' | 0x08 if first_row => {
-                let line_feed_follows = matches!(bytes.get(i + 1), Some(b'\n' | b'\r'));
-                goes_back |= !line_feed_follows;
+            b'\n' | 0x0b | 0x0c => {
+                if text_seen {
+                    break;
+                }
+                first_row = false;
             }
-            b if b >= 0x20 && b != 0x7f => return (true, goes_back),
+            b'\r' | 0x08 if first_row => goes_back = true,
+            b if b >= 0x20 && b != 0x7f => {
+                if !first_row {
+                    return Text::LaterRows;
+                }
+                text_seen = true;
+            }
             _ => {}
         }
         i += 1;
     }
-    (false, goes_back)
+    if text_seen {
+        // `text CR LF` does not come back to the row.
+        let row = &bytes[..i.min(bytes.len())];
+        let end = row
+            .iter()
+            .rposition(|&b| b != b'\r')
+            .map_or(0, |last| last + 1);
+        let goes_back = goes_back && row[..end].iter().any(|b| matches!(b, b'\r' | 0x08));
+        Text::CursorRow { goes_back }
+    } else {
+        Text::None
+    }
+}
+
+impl OpenLink {
+    fn at_cursor(backend: &dyn VtBackend, scrolled: i64, uri: String) -> Self {
+        let CursorPos { row, col } = backend.get_cursor();
+        let line = scrolled + row as i64;
+        if may_wrap(backend) {
+            Self {
+                uri,
+                line: line + 1,
+                col: 0,
+                last_cell_was_empty: false,
+                uncertain: true,
+            }
+        } else {
+            Self {
+                uri,
+                line,
+                col,
+                last_cell_was_empty: !last_cell_filled(backend, row),
+                uncertain: false,
+            }
+        }
+    }
 }
 
 impl Links {
@@ -94,8 +159,24 @@ impl Links {
 
     pub fn start(&mut self, backend: &dyn VtBackend, scrolled: i64, uri: String) {
         self.finish(backend, scrolled);
-        let (line, col) = write_position(backend, scrolled);
-        self.open = Some(OpenLink { uri, line, col });
+        self.open = Some(OpenLink::at_cursor(backend, scrolled, uri));
+    }
+
+    /// Forget the open link without keeping its text.
+    pub fn cancel(&mut self) {
+        self.open = None;
+    }
+
+    /// End the text of the open link before a control character moves the
+    /// cursor. Returns the URI to go on with afterwards.
+    pub fn suspend(&mut self, backend: &dyn VtBackend, scrolled: i64) -> Option<String> {
+        let uri = self.open.as_ref()?.uri.clone();
+        self.finish(backend, scrolled);
+        Some(uri)
+    }
+
+    pub fn has_open_link(&self) -> bool {
+        self.open.is_some()
     }
 
     /// End the open link and keep the text written since it started.
@@ -104,11 +185,15 @@ impl Links {
             return;
         };
         let cols = backend.get_cols();
-        let (mut end_line, mut end_col) = write_position(backend, scrolled);
-        if end_col == 0 && end_line > link.line {
-            end_line -= 1;
-            end_col = cols;
+        let cursor = backend.get_cursor();
+        let end_line = scrolled + cursor.row as i64;
+        if link.uncertain && end_line < link.line {
+            return;
         }
+        // Include the last cell only when this link certainly filled it.
+        let filled_last_cell =
+            end_line == link.line && link.last_cell_was_empty && may_wrap(backend);
+        let end_col = if filled_last_cell { cols } else { cursor.col };
         // Rows that already left the screen can no longer be read.
         for line in link.line.max(scrolled)..=end_line {
             let row = line - scrolled;
@@ -116,7 +201,17 @@ impl Links {
                 break;
             }
             let from = if line == link.line { link.col } else { 0 };
-            let to = if line == end_line { end_col } else { cols };
+            let to = if line == end_line {
+                end_col
+            } else if row + 1 < backend.get_rows() as i64
+                && backend.get_screen_cell(row as u16 + 1, 0).width > 1
+            {
+                // A wide character that does not fit goes to the next row and
+                // can leave old text in the last cell.
+                cols - 1
+            } else {
+                cols
+            };
             let text: String = backend
                 .get_screen_line(row as u16)
                 .iter()
@@ -143,8 +238,8 @@ impl Links {
 
     /// The cursor moved inside an open link: only the text after that counts.
     pub fn cursor_moved(&mut self, backend: &dyn VtBackend, scrolled: i64) {
-        if let Some(link) = &mut self.open {
-            (link.line, link.col) = write_position(backend, scrolled);
+        if let Some(link) = self.open.take() {
+            self.open = Some(OpenLink::at_cursor(backend, scrolled, link.uri));
         }
     }
 
@@ -155,10 +250,17 @@ impl Links {
 
     /// Drop the spans that BYTES, about to be written, can overwrite.
     pub fn before_write(&mut self, backend: &dyn VtBackend, scrolled: i64, bytes: &[u8]) {
-        let (has_text, goes_back) = scan_text(bytes);
-        if has_text {
-            let (line, col) = write_position(backend, scrolled);
-            self.drop_after(line, if goes_back { 0 } else { col });
+        let cursor = backend.get_cursor();
+        let line = scrolled + cursor.row as i64;
+        match scan_text(bytes) {
+            Text::None => {}
+            Text::CursorRow { goes_back: true } => self.drop_after(line, 0),
+            // With a pending wrap this also drops a link in the last cell,
+            // because the text might go there after all.
+            Text::CursorRow { goes_back: false } => {
+                self.drop_after(line, cursor.col.min(backend.get_cols().saturating_sub(1)))
+            }
+            Text::LaterRows => self.drop_after(line, u16::MAX),
         }
     }
 

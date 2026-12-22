@@ -10358,5 +10358,80 @@ BODY calls (feed STRING) to write input and render."
       (vtermrs--redraw-final))
     (should (equal (vtermrs-ref--links) '(("last" . "http://a"))))))
 
+(ert-deftest vtermrs-ref-osc8-no-stale-url-corner-cases ()
+  "Ref test: text not written as part of a link is never linked."
+  (let ((l1 (vtermrs-ref--osc8 "http://1" "open"))
+        (l2 (vtermrs-ref--osc8 "http://2" "open")))
+    (vtermrs-ref--link-cases
+     (dolist (case
+              `(;; A link ends and a new one starts in the same write.
+                ("same write" (,l1 ,(concat "\e[H\e[J" l2) "\e[H\e[Jopen") nil)
+                ("stray end" (,(concat "\e]8;;\e\\" l1) "\e[Hopen") nil)
+                ;; Carriage return after other text, charset and SGR sequences.
+                ("late cr" (,l1 " x\ropen") nil)
+                ("sgr0 cr" (,l1 "\e(B\e[m\ropen") nil)
+                ;; Untouched old text next to a link that moves the cursor.
+                ("newline" ("abc zzzz" ,(concat "\e[H" (vtermrs-ref--osc8 "http://1" "abc\r\nq")))
+                 (("abc" . "http://1") ("q" . "http://1")))
+                ("tab" ("abc zzzz" ,(concat "\e[H" (vtermrs-ref--osc8 "http://1" "abc\tq")))
+                 (("abc" . "http://1") ("q" . "http://1")))
+                ("decaln" (,(vtermrs-ref--osc8 "http://1" "EEEE") "\e#8") nil)
+                ("rep" (,(vtermrs-ref--osc8 "http://1" "aaaa") "\e[Ha\e[3b") nil)
+                ("alt end" ("\e]8;;http://1\e\\" "\e[?1049h\e]8;;\e\\\e[?1049l" "plain" "\e]8;;\e\\")
+                 nil)))
+       (pcase-let ((`(,name ,writes ,want) case))
+         (vtermrs-ref--with-link-term 6 method
+           (dolist (w writes) (feed w))
+           (should (equal (list backend method name (vtermrs-ref--links))
+                          (list backend method name want))))))
+     ;; The last column was already filled when a link stops one cell before it.
+     (vtermrs-ref--with-link-term 6 method
+       (feed (make-string 40 ?z))
+       (feed (concat "\e[1;36H" (vtermrs-ref--osc8 "http://1" "open")))
+       (should-not (get-text-property (+ (point-min) 39) 'vtermrs-hyperlink)))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (concat (make-string 36 ?.) (vtermrs-ref--osc8 "http://1" "open")))
+       (feed "\e[1;40Hn")
+       (should-not (get-text-property (+ (point-min) 39) 'vtermrs-hyperlink))))))
+
+(ert-deftest vtermrs-ref-scrollback-keeps-row-colors ()
+  "Ref test: colors of a row stay the same after it scrolls into history."
+  (let ((color (lambda (pos)
+                 (let ((face (get-char-property pos 'face)))
+                   (and (consp face) (plist-get face :foreground))))))
+    (vtermrs-ref--link-cases
+     (vtermrs-ref--with-link-term 4 method
+       (feed "\e[31mred\e[32mgreen\e[0mplain")
+       (let ((shown (mapcar color '(1 4 9))))
+         (dotimes (i 8) (feed (format "\r\nl%d" i)))
+         (goto-char (point-min))
+         (should (search-forward "redgreen" nil t))
+         (let ((start (match-beginning 0)))
+           (should (equal (list backend method shown)
+                          (list backend method
+                                (mapcar (lambda (o) (funcall color (+ start o)))
+                                        '(0 3 8)))))))))))
+
+(ert-deftest vtermrs-ref-osc8-wide-characters-at-the-last-column ()
+  "Ref test: links next to a wide character at the row end cover only their text."
+  (vtermrs-ref--link-cases
+   ;; The previous link ends with a wide character in the last two cells.
+   (vtermrs-ref--with-link-term 6 method
+     (feed (concat (make-string 36 ?.) (vtermrs-ref--osc8 "http://1" "한글")))
+     (feed (vtermrs-ref--osc8 "http://2" "open"))
+     (dolist (link (vtermrs-ref--links))
+       (should (member (cons (list backend method) link)
+                       `(((,backend ,method) "한글" . "http://1")
+                         ((,backend ,method) "한" . "http://1")
+                         ((,backend ,method) "open" . "http://2"))))))
+   ;; A wide character that does not fit leaves old text in the last cell.
+   (vtermrs-ref--with-link-term 6 method
+     (feed (make-string 40 ?z))
+     (feed (concat "\e[1;38H" (vtermrs-ref--osc8 "http://1" "한글")))
+     (let ((last-cell (save-excursion
+                        (goto-char (point-min)) (move-to-column 39) (point))))
+       (when (eq (char-after last-cell) ?z)
+         (should-not (get-text-property last-cell 'vtermrs-hyperlink)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
