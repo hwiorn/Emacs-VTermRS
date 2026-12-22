@@ -10070,6 +10070,24 @@ PRESERVE is the preserveAspectRatio flag."
       (should (equal (alist-get 'on_exit sent) (cadr case)))
       (should (equal (alist-get 'review_secs sent) 7)))))
 
+(ert-deftest vtermrs-ref-server-reopening-kept-session-shows-it ()
+  "Ref test: attaching again to a session kept in its buffer does not end it."
+  (let* ((buf (get-buffer-create "*vtermrs-server:kept*"))
+         (proc (make-pipe-process :name "vtermrs-kept" :noquery t)))
+    (unwind-protect
+        (save-window-excursion
+          (with-current-buffer buf
+            (setq-local vtermrs--server-ended-process proc)
+            (insert "last screen"))
+          (cl-letf (((symbol-function 'vtermrs--server-connect)
+                     (lambda (_) (error "Connected again"))))
+            (should (eq (vtermrs--server-mode-create "kept") buf)))
+          (should (process-live-p proc))
+          (should (eq (window-buffer) buf))
+          (should (equal (with-current-buffer buf (buffer-string)) "last screen")))
+      (when (process-live-p proc) (delete-process proc))
+      (kill-buffer buf))))
+
 (ert-deftest vtermrs-ref-server-exit-keeps-connection-until-detach ()
   "Ref test: `keep-until-detach' holds the connection until the buffer goes away."
   (dolist (policy '(keep-until-detach keep-for-review))
@@ -10642,6 +10660,18 @@ BODY calls (feed STRING) to write input and render."
      (feed "\nsame\r\n")
      (should (equal (list backend method (vtermrs-ref--links))
                     `(,backend ,method nil))))))
+
+(ert-deftest vtermrs-ref-osc8-link-written-in-insert-mode ()
+  "Ref test: old text shifted into the last column is not part of the link."
+  (vtermrs-ref--link-cases
+   (dolist (split '(nil t))
+     (vtermrs-ref--with-link-term 5 method
+       (let ((insert (concat "\b\b\e[4h"))
+             (link (concat (vtermrs-ref--osc8 "u:1" "aa") "\e[4l")))
+         (feed (make-string 39 ?a))
+         (if split (progn (feed insert) (feed link)) (feed (concat insert link))))
+       (goto-char (point-min))
+       (should-not (get-text-property (1- (line-end-position)) 'vtermrs-hyperlink))))))
 
 (ert-deftest vtermrs-ref-osc8-index-and-next-line-in-link ()
   "Ref test: ESC E and ESC D inside a link do not link the cells they skip."

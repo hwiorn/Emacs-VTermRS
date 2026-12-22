@@ -48,6 +48,8 @@ pub struct Links {
     spans: Vec<LinkSpan>,
     /// The last `collect` returned spans, so their properties may need removal.
     shown: bool,
+    /// Text may push older text into the last cell.
+    insert_mode: bool,
 }
 
 /// Whether the last cell of ROW holds a character or the second half of one.
@@ -156,6 +158,10 @@ impl Links {
         self.open = Some(OpenLink::at_cursor(backend, scrolled, uri));
     }
 
+    pub fn set_insert_mode(&mut self, insert_mode: bool) {
+        self.insert_mode = insert_mode;
+    }
+
     /// Forget the open link without keeping its text.
     pub fn cancel(&mut self) {
         self.open = None;
@@ -178,6 +184,7 @@ impl Links {
         let Some(link) = self.open.take() else {
             return;
         };
+        let last_cell_was_empty = link.last_cell_was_empty && !self.insert_mode;
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
         let end_line = scrolled + cursor.row as i64;
@@ -186,7 +193,7 @@ impl Links {
         }
         // Include the last cell only when this link certainly filled it.
         let filled_last_cell =
-            end_line == link.line && link.last_cell_was_empty && may_wrap(backend);
+            end_line == link.line && last_cell_was_empty && may_wrap(backend);
         let end_col = if filled_last_cell { cols } else { cursor.col };
         // Rows that already left the screen can no longer be read.
         for line in link.line.max(scrolled)..=end_line {
@@ -203,7 +210,7 @@ impl Links {
                 // A wide character that does not fit goes to the next row and
                 // can leave old text in the last cell.
                 let filled = line == link.line
-                    && link.last_cell_was_empty
+                    && last_cell_was_empty
                     && last_cell_filled(backend, row as u16);
                 cols - u16::from(!filled)
             } else {

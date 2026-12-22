@@ -3320,15 +3320,17 @@ In Server mode, VT parsing happens on the server, so we don't need
 a local Rust term handle. The buffer receives pre-rendered Frame data."
   (let* ((buf-name (format "*vtermrs-server:%s*" session-id))
          (buf (get-buffer-create buf-name)))
-    (with-current-buffer buf
-      (vtermrs--cleanup-existing-server-connection)
-      (let ((vtermrs--entering-server-mode t))
-        (vtermrs-mode))
-      (setq vtermrs--server-mode t)
-      (setq vtermrs--session-id session-id)
-      ;; Server mode doesn't need a local term handle - VT parsing is on server
-      (setq vtermrs--term nil)
-      (vtermrs--server-connect session-id))
+    ;; A session kept until detach ends with its connection, so leave it alone.
+    (unless (process-live-p (buffer-local-value 'vtermrs--server-ended-process buf))
+      (with-current-buffer buf
+        (vtermrs--cleanup-existing-server-connection)
+        (let ((vtermrs--entering-server-mode t))
+          (vtermrs-mode))
+        (setq vtermrs--server-mode t)
+        (setq vtermrs--session-id session-id)
+        ;; Server mode doesn't need a local term handle - VT parsing is on server
+        (setq vtermrs--term nil)
+        (vtermrs--server-connect session-id)))
     (switch-to-buffer buf)
     buf))
 

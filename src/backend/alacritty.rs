@@ -440,6 +440,27 @@ mod imp {
             }
         }
 
+        /// ED 1, or ED 2 if ALL. Alacritty moves the screen to the history on
+        /// ED 2, so programs that redraw in a loop would push the real history
+        /// out, and its ED 1 forgets the first row when the cursor is on the second.
+        fn erase_screen(&mut self, all: bool) -> Result<()> {
+            let buffering = self.parser.lock().sync_timeout().sync_timeout().is_some();
+            if buffering && all {
+                // The cursor row is unknown until the synchronized update ends.
+                self.process_plain_input(b"\x1b7\x1b[A\x1b[2K\x1b8")?;
+            } else if !buffering {
+                let mut term = self.term.write();
+                if term.grid().cursor.point.line == Line(1) {
+                    term.grid_mut().reset_region(..Line(1));
+                }
+            }
+            self.process_plain_input(b"\x1b[1J")?;
+            if all {
+                self.process_plain_input(b"\x1b[J")?;
+            }
+            Ok(())
+        }
+
         fn process_plain_input(&mut self, data: &[u8]) -> Result<()> {
             let term_arc = self.term.clone();
             let mut term = term_arc.write();
@@ -759,14 +780,17 @@ mod imp {
         }
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
-            // Alacritty moves the screen to the history on ED 2, so programs that
-            // redraw in a loop would push the real history out. Erase both halves.
-            const ERASE_SCREEN: &[u8] = b"\x1b[2J";
             let mut data = data;
-            while let Some(pos) = memchr::memmem::find(data, ERASE_SCREEN) {
+            while let Some((pos, all)) = memchr::memmem::find_iter(data, b"\x1b[")
+                .find_map(|pos| match data.get(pos + 2..pos + 4) {
+                    Some(b"1J") => Some((pos, false)),
+                    Some(b"2J") => Some((pos, true)),
+                    _ => None,
+                })
+            {
                 self.process_plain_input(&data[..pos])?;
-                self.process_plain_input(b"\x1b[1J\x1b[J")?;
-                data = &data[pos + ERASE_SCREEN.len()..];
+                self.erase_screen(all)?;
+                data = &data[pos + 4..];
             }
             self.process_plain_input(data)
         }

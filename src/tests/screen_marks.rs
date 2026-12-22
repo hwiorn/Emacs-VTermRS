@@ -177,6 +177,19 @@ mod tests {
         }
         assert_eq!(screen(&term), ["one", "two", "", ""]);
         assert!(pushed_lines(&term).is_empty());
+
+        for screen_mode in ["", "\x1b[?1049h", "\x1b[?2026h"] {
+            for row in 1..=4 {
+                let fill = "\x1b[Haaaaaaaa\r\nb\r\nc\r\nd";
+                let erase = |seq| format!("{screen_mode}{fill}\x1b[{row};3H{seq}x\x1b[?2026l");
+                term.write_input(erase("\x1b[2J").as_bytes()).unwrap();
+                let mut want = [""; 4];
+                want[row - 1] = "  x";
+                assert_eq!(screen(&term), want, "{screen_mode:?} row {row}");
+            }
+        }
+        term.write_input(b"\x1b[?1049l\x1b[2J\x1b[Haaaaaaaa\r\nbbbb\r\nc\x1b[2;2H\x1b[1J").unwrap();
+        assert_eq!(screen(&term), ["", "  bb", "c", ""]);
     }
 
     fn run_no_half_characters<B: BackendExt + Send + Sync + 'static>(backend: B) {

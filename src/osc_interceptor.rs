@@ -806,6 +806,10 @@ pub struct OscInterceptor {
     scroll_region: ScrollRegion,
     /// DECLRMM (mode 69): `CSI s` sets left and right margins.
     left_right_margins: bool,
+    /// IRM (`CSI 4 h`): text shifts the rest of the row to the right.
+    insert_mode: bool,
+    /// It was on at some time since `take_insert_mode_used`.
+    insert_mode_used: bool,
     /// Rows and columns, to keep cursor moves and margins on the screen.
     screen_size: (u32, u32),
     /// Kitty keyboard flags and stack of the screen that is not active.
@@ -869,6 +873,8 @@ impl OscInterceptor {
             alt_screen: false,
             scroll_region: ScrollRegion::default(),
             left_right_margins: false,
+            insert_mode: false,
+            insert_mode_used: false,
             screen_size: (MAX_CSI_COUNT, MAX_CSI_COUNT),
             other_screen_keyboard: Default::default(),
             program_statuses: Vec::new(),
@@ -1373,6 +1379,12 @@ impl OscInterceptor {
                 self.mark_for_links(ScreenMark::CursorMoved);
                 true
             }
+            // IRM - insert mode
+            (b'h' | b'l', b"") if self.csi_params.contains(&4) => {
+                self.insert_mode = final_byte == b'h';
+                self.insert_mode_used |= self.insert_mode;
+                false
+            }
             // DECSLRM - left and right margins, only in mode 69
             (b's', b"") if self.left_right_margins && !self.csi_params.is_empty() => {
                 let param = |i: usize| self.csi_params.get(i).copied().unwrap_or(0);
@@ -1481,6 +1493,10 @@ impl OscInterceptor {
         }
     }
 
+    pub fn take_insert_mode_used(&mut self) -> bool {
+        std::mem::replace(&mut self.insert_mode_used, self.insert_mode)
+    }
+
     pub fn set_screen_size(&mut self, rows: u16, cols: u16) {
         self.screen_size = (rows.max(1).into(), cols.max(1).into());
     }
@@ -1558,6 +1574,7 @@ impl OscInterceptor {
         self.other_screen_keyboard = Default::default();
         self.scroll_region = ScrollRegion::default();
         self.left_right_margins = false;
+        self.insert_mode = false;
         if self.kitty_keyboard_flags.to_bits() != 0 || !self.kitty_keyboard_stack.is_empty() {
             self.kitty_keyboard_flags = KittyKeyboardFlags::default();
             self.kitty_keyboard_stack.clear();
