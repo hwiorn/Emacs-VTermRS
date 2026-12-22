@@ -379,7 +379,9 @@ If REMOTE is non-nil, search on the remote host via TRAMP."
                            (expand-file-name (concat ".local/bin/" binary-name) "~")
                            (expand-file-name (concat ".config/bin/" binary-name) "~")
                            (expand-file-name (concat "bin/" binary-name) "~"))))
-        (or (cl-find-if #'file-exists-p search-paths)
+        (or (and (not (equal vtermrs-session-server-path "vtermrs"))
+                 (executable-find vtermrs-session-server-path))
+            (cl-find-if #'file-exists-p search-paths)
             (executable-find "vtermrs"))))))
 
 (defun vtermrs--remote-system-info ()
@@ -787,7 +789,8 @@ Possible values:
   :group 'vtermrs)
 
 (defcustom vtermrs-session-server-path "vtermrs"
-  "Path to vtermrs server executable."
+  "Local vtermrs server executable, as a path or a command name.
+The default searches the installation directories first, then variable `exec-path'."
   :type 'string
   :group 'vtermrs)
 
@@ -1138,7 +1141,10 @@ Returns non-nil if successful."
                (vec (vtermrs--get-scrollback-slice vtermrs--term start want))
                (lines (append vec nil)))
           (when lines
-            (let ((old-max (point-max)))
+            (let* ((old-max (point-max))
+                   (win (get-buffer-window (current-buffer)))
+                   (old-start (and win (window-start win)))
+                   (old-point (and win (window-point win))))
               (save-excursion
                 (let ((inhibit-read-only t)
                       (inhibit-modification-hooks t))
@@ -1160,7 +1166,13 @@ Returns non-nil if successful."
                             (put-text-property p-start p-end 'face face))))))))
               (when (integerp vtermrs--last-cursor-point)
                 (setq vtermrs--last-cursor-point
-                      (+ vtermrs--last-cursor-point (- (point-max) old-max)))))
+                      (+ vtermrs--last-cursor-point (- (point-max) old-max))))
+              ;; Keep the same text in view.  A window that starts at the very
+              ;; top would otherwise show the new lines and trigger the next load.
+              (when (and win (not vtermrs--scroll-to-bottom-pending))
+                (let ((added (- (point-max) old-max)))
+                  (set-window-start win (+ old-start added) t)
+                  (set-window-point win (+ old-point added)))))
             (setq vtermrs--sb-window-start start)
             (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
             (when (and vtermrs-enable-virtual-scrollback
@@ -1171,15 +1183,7 @@ Returns non-nil if successful."
                vtermrs--term
                vtermrs--sb-window-limit
                vtermrs--sb-window-start
-               vtermrs--sb-window-limit))
-            ;; Keep viewport anchored at newly prepended lines only when user
-            ;; is actually browsing the top of scrollback (never jump on input).
-            (let ((win (get-buffer-window (current-buffer))))
-              (when (and win
-                         (not vtermrs--scroll-to-bottom-pending)
-                         (<= (line-number-at-pos (window-start win)) vtermrs--sb-scroll-guard))
-                (set-window-start win (point-min))
-                (set-window-point win (point-min))))))))))
+               vtermrs--sb-window-limit))))))))
 
 
 
@@ -1892,6 +1896,9 @@ Returns a list like: ((\"m\" shift meta ctrl))."
             (define-key esc-map key #'vtermrs--self-insert-meta)))))
     (define-key map "\e" esc-map)))
 
+(defvar vtermrs--excepted-bindings nil
+  "Alist of (KEY . COMMAND) removed from `vtermrs-mode-map' by an exception.")
+
 (defun vtermrs--set-keymap-exceptions (symbol value)
   "Set SYMBOL to VALUE and update the bindings of an existing `vtermrs-mode-map'.
 Only keys that were added or removed change; prefix keymaps are left alone."
@@ -1899,15 +1906,20 @@ Only keys that were added or removed change; prefix keymaps are left alone."
     (set-default symbol value)
     (when (boundp 'vtermrs-mode-map)
       (dolist (key (append old value))
-        (let ((excepted (member key value))
-              (keys (kbd key)))
-          (unless (or (and excepted (member key old))
-                      (keymapp (lookup-key vtermrs-mode-map keys)))
+        (let* ((keys (kbd key))
+               (binding (lookup-key vtermrs-mode-map keys)))
+          (cond
+           ((keymapp binding))
+           ((member key value)
+            (unless (member key old)
+              (setf (alist-get key vtermrs--excepted-bindings nil nil #'equal) binding)
+              (define-key vtermrs-mode-map keys nil)))
+           ((null binding)
             (define-key vtermrs-mode-map keys
-              (cond (excepted nil)
-                    ((and (string-prefix-p "M-" key) (integerp (aref keys 0)))
-                     #'vtermrs--self-insert-meta)
-                    (t #'vtermrs--self-insert)))))))))
+              (or (alist-get key vtermrs--excepted-bindings nil nil #'equal)
+                  (if (and (string-prefix-p "M-" key) (integerp (aref keys 0)))
+                      #'vtermrs--self-insert-meta
+                    #'vtermrs--self-insert))))))))))
 
 (defun vtermrs--bind-modified-special-keys (map exceptions)
   "Bind special keys with Shift, Control and Meta in MAP, excluding EXCEPTIONS.

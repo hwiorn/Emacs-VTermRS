@@ -51,6 +51,16 @@ mod tests {
         assert_eq!(screen(&term), ["", "  c", "", ""]);
     }
 
+    fn run_move_screen_with_margins<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[2;2H\x1b[22J").unwrap();
+        assert_eq!(screen(&term), ["", "", "", ""]);
+        assert_eq!(pushed_lines(&term), ["a", "b", "c", "d"]);
+        // The region is still active: a line feed on its last row scrolls it only.
+        term.write_input(b"\x1b[1;1Htop\x1b[2;1Htwo\x1b[3;1Hthree\n").unwrap();
+        assert_eq!(screen(&term), ["top", "three", "", ""]);
+    }
+
     fn run_move_screen_alt<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         term.write_input(b"\x1b[?1049h\x1b[Hvim\x1b[22J").unwrap();
@@ -78,6 +88,10 @@ mod tests {
                 #[test]
                 fn move_screen_keeps_cursor() {
                     run_move_screen_keeps_cursor(new());
+                }
+                #[test]
+                fn move_screen_with_margins() {
+                    run_move_screen_with_margins(new());
                 }
                 #[test]
                 fn move_screen_alt() {

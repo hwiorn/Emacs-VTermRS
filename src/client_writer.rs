@@ -27,6 +27,9 @@ const STALL_LIMIT: Duration = Duration::from_secs(5);
 const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 /// Wake-up interval of a blocked socket write, to notice `abort`.
 const WRITE_TICK: Duration = Duration::from_millis(200);
+/// Largest single write. A blocking write returns only when all of it is
+/// accepted, so this bounds how long progress goes unnoticed.
+const WRITE_CHUNK: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Frames {
@@ -210,7 +213,8 @@ fn run(shared: &Shared, mut output: &IpcStream, request_snapshot: impl Fn()) {
         };
         let mut written = 0;
         while written < bytes.len() {
-            let result = output.write(&bytes[written..]);
+            let end = bytes.len().min(written + WRITE_CHUNK);
+            let result = output.write(&bytes[written..end]);
             let mut state = shared.lock();
             match result {
                 Ok(0) => return,
@@ -295,6 +299,30 @@ mod tests {
         }
         drop(writer);
         assert_eq!(reader.join().unwrap(), 30 * 100 * 1024);
+    }
+
+    #[test]
+    fn slow_but_reading_client_is_not_disconnected() {
+        let (writer, mut client, _rx) = pair();
+        let reader = std::thread::spawn(move || {
+            // About 8 seconds for the first message.
+            let mut chunk = [0u8; 4096];
+            let mut total = 0;
+            while total < 900_000 {
+                match client.read(&mut chunk) {
+                    Ok(n) if n > 0 => total += n,
+                    other => panic!("disconnected after {total} bytes: {other:?}"),
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).unwrap();
+            total + rest.len()
+        });
+        writer.send(vec![b'x'; 900_000]).unwrap();
+        writer.send(vec![b'y'; 200_000]).unwrap();
+        drop(writer);
+        assert_eq!(reader.join().unwrap(), 1_100_000);
     }
 
     #[test]

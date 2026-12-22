@@ -647,6 +647,25 @@ fn test_stalled_client_stays_connected_and_catches_up() {
 }
 
 #[test]
+fn test_stalled_client_gets_final_screen_before_exit() {
+    let server = TestServer::start();
+    let (mut client, session_id) = attach_shell(&server);
+    write_input(&mut client, &session_id, "seq 1 20000; echo LAST''_LINE; exit\n");
+    thread::sleep(Duration::from_millis(2500));
+    let mut screen = HashMap::new();
+    loop {
+        let mut line = String::new();
+        assert!(client.reader.read_line(&mut line).unwrap() > 0, "closed without SessionExit");
+        match serde_json::from_str(&line).unwrap() {
+            ServerMessage::Frame { frame, .. } => apply_frame(&mut screen, &frame),
+            ServerMessage::SessionExit { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(screen.values().any(|row| row.contains("LAST_LINE")), "{screen:?}");
+}
+
+#[test]
 fn test_stalled_client_does_not_block_others() {
     let server = TestServer::start();
     let (mut stalled, session_id) = attach_shell(&server);

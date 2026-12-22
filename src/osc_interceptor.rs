@@ -720,12 +720,19 @@ const MAX_DCS_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
 const SHRINK_THRESHOLD_BYTES: usize = 64 * 1024;
 const SHRINK_TARGET_BYTES: usize = 4096;
 
+/// Scroll margins (DECSTBM, 1-based; bottom 0 is the last row) and origin mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrollRegion {
+    pub margins: Option<(u32, u32)>,
+    pub origin_mode: bool,
+}
+
 /// A screen operation that needs backend state (size, cursor, contents) and so
 /// cannot be expressed as bytes by the interceptor alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScreenMark {
     /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
-    MoveScreenToScrollback,
+    MoveScreenToScrollback { region: ScrollRegion },
     /// OSC 8 with a URI: the text that follows is linked.
     HyperlinkStart(Hyperlink),
     /// OSC 8 without a URI.
@@ -773,6 +780,7 @@ pub struct OscInterceptor {
     /// Marks with their byte offset in the output of the current `process` call.
     screen_marks: Vec<(usize, ScreenMark)>,
     alt_screen: bool,
+    scroll_region: ScrollRegion,
     /// Kitty keyboard flags and stack of the screen that is not active.
     other_screen_keyboard: (KittyKeyboardFlags, Vec<KittyKeyboardFlags>),
     /// Active OSC 7501 Program Status reports in oldest-to-newest update order
@@ -831,6 +839,7 @@ impl OscInterceptor {
             clear_scrollback_seen: false,
             screen_marks: Vec::new(),
             alt_screen: false,
+            scroll_region: ScrollRegion::default(),
             other_screen_keyboard: Default::default(),
             program_statuses: Vec::new(),
             kitty_chunk_discarding_id: None,
@@ -1306,6 +1315,14 @@ impl OscInterceptor {
                 }
                 false
             }
+            // DECSTBM - remember the margins; CSI 22 J has to lift them
+            (b'r', b"") => {
+                let param = |i: usize| self.csi_params.get(i).copied().unwrap_or(0);
+                let (top, bottom) = (param(0), param(1));
+                self.scroll_region.margins =
+                    (top > 1 || bottom > 0).then_some((top.max(1), bottom));
+                false
+            }
             // CSI 22 J - Move screen to scrollback (kitty extension)
             (b'J', b"") if self.csi_params.first() == Some(&22) => {
                 self.handle_move_screen_to_scrollback();
@@ -1392,7 +1409,12 @@ impl OscInterceptor {
 
     fn handle_move_screen_to_scrollback(&mut self) {
         self.screen_marks
-            .push((self.passthrough.len(), ScreenMark::MoveScreenToScrollback));
+            .push((
+                self.passthrough.len(),
+                ScreenMark::MoveScreenToScrollback {
+                    region: self.scroll_region,
+                },
+            ));
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::MoveScreenToScrollback);
         }
@@ -1456,6 +1478,7 @@ impl OscInterceptor {
         self.kitty_chunk_discarding_id = None;
         self.sync_output = false;
         self.other_screen_keyboard = Default::default();
+        self.scroll_region = ScrollRegion::default();
         if self.kitty_keyboard_flags.to_bits() != 0 || !self.kitty_keyboard_stack.is_empty() {
             self.kitty_keyboard_flags = KittyKeyboardFlags::default();
             self.kitty_keyboard_stack.clear();
@@ -1511,6 +1534,7 @@ impl OscInterceptor {
 
     fn handle_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
+            6 => self.scroll_region.origin_mode = enable,
             1000 => self.mouse_mode.basic = enable,
             1002 => self.mouse_mode.button_event = enable,
             1003 => self.mouse_mode.any_event = enable,
@@ -4801,6 +4825,11 @@ impl OscInterceptor {
         self.kitty_chunk_discarding_id = None;
         self.application_cursor_keys = false;
         self.clear_scrollback_seen = false;
+    }
+
+    /// Backends drop the scroll margins when the screen is resized.
+    pub fn forget_margins(&mut self) {
+        self.scroll_region.margins = None;
     }
 
     /// Marks recorded by the last `process` call, in stream order.

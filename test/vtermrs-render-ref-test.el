@@ -10052,7 +10052,6 @@ PRESERVE is the preserveAspectRatio flag."
         (let* ((keys (kbd (car case)))
                (cmd (lookup-key vtermrs-mode-map keys))
                (last-command-event (aref keys (1- (length keys)))))
-          (should (list (car case) (commandp cmd)))
           (should (commandp cmd))
           (call-interactively cmd)
           (should (equal (cons (car case) sent) (list (car case) (cdr case)))))))
@@ -10118,7 +10117,13 @@ PRESERVE is the preserveAspectRatio flag."
           (should-not (lookup-key vtermrs-mode-map (kbd "M-z")))
           (should (eq (lookup-key vtermrs-mode-map (kbd "C-x")) 'vtermrs--self-insert))
           (should (eq (lookup-key vtermrs-mode-map (kbd "M-x")) 'vtermrs--self-insert-meta))
-          (should (keymapp (lookup-key vtermrs-mode-map (kbd "C-c")))))
+          (should (keymapp (lookup-key vtermrs-mode-map (kbd "C-c"))))
+          ;; Keys with their own command get it back.
+          (customize-set-variable 'vtermrs-keymap-exceptions (append old '("C-l" "TAB")))
+          (should-not (lookup-key vtermrs-mode-map (kbd "C-l")))
+          (customize-set-variable 'vtermrs-keymap-exceptions old)
+          (should (eq (lookup-key vtermrs-mode-map (kbd "C-l")) 'vtermrs-clear))
+          (should (eq (lookup-key vtermrs-mode-map (kbd "TAB")) 'vtermrs-send-tab)))
       (customize-set-variable 'vtermrs-keymap-exceptions old))))
 
 ;;; Audit 23: OSC 8 links cover exactly their own text
@@ -10205,6 +10210,47 @@ BODY calls (feed STRING) to write input and render."
   (vtermrs-ref--with-link-term 4 'row-diff
     (feed (concat (make-string 36 ?.) (vtermrs-ref--osc8 "http://a" "abcd")))
     (should (equal (vtermrs-ref--links) '(("abcd" . "http://a"))))))
+
+(ert-deftest vtermrs-ref-virtual-scrollback-load-keeps-view ()
+  "Ref test: loading older lines at the top keeps the text in view and loads once."
+  (let ((buf (generate-new-buffer " *vtermrs-ref-vsb*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (setq-local vtermrs--term t)
+          (setq-local vtermrs--sb-window-start 900)
+          (setq-local vtermrs--sb-window-limit 100)
+          (let ((inhibit-read-only t) (win (selected-window)))
+            (dotimes (i 100) (insert (format "L%d\n" (+ 900 i))))
+            (set-window-start win (point-min))
+            (set-window-point win (point-min))
+            (cl-letf (((symbol-function 'vtermrs--get-scrollback-len) (lambda (_) 1000))
+                      ((symbol-function 'vtermrs--get-scrollback-slice)
+                       (lambda (_term start count)
+                         (mapcar (lambda (i) (vector (format "L%d" (+ start i)) []))
+                                 (number-sequence 0 (1- count)))))
+                      ((symbol-function 'vtermrs--sync-scrollback-window) #'ignore)
+                      ((symbol-function 'vtermrs--is-alt-screen) #'ignore)
+                      ((symbol-function 'vtermrs--schedule-virtual-scroll) #'ignore))
+              (vtermrs--load-scrollback-chunk vtermrs--sb-chunk-size)
+              (should (= vtermrs--sb-window-start (- 900 vtermrs--sb-chunk-size)))
+              (goto-char (window-start win))
+              (should (looking-at-p "L900$"))
+              (setq vtermrs--sb-pending-op nil vtermrs--render-pending nil)
+              (vtermrs--maybe-trigger-virtual-scroll)
+              (should-not vtermrs--sb-pending-op))))
+      (kill-buffer buf))))
+
+(ert-deftest vtermrs-ref-session-server-path-is-used ()
+  "Ref test: `vtermrs-session-server-path' selects the local server binary."
+  (let ((bin (make-temp-file "vtermrs-server-")))
+    (unwind-protect
+        (progn
+          (set-file-modes bin #o755)
+          (let ((vtermrs-session-server-path bin))
+            (should (equal (vtermrs--find-server-binary) bin))))
+      (delete-file bin))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -240,7 +240,7 @@ pub fn apply_screen_mark(
     mark: &crate::osc_interceptor::ScreenMark,
 ) -> Result<()> {
     match mark {
-        crate::osc_interceptor::ScreenMark::MoveScreenToScrollback => {
+        crate::osc_interceptor::ScreenMark::MoveScreenToScrollback { region } => {
             if backend.is_alt_screen() {
                 // The alternate screen has no scrollback; only the erase applies.
                 return backend.process_input(b"\x1b[2J");
@@ -258,12 +258,30 @@ pub fn apply_screen_mark(
                 return Ok(());
             }
             let cursor = backend.get_cursor();
-            // Line feeds on the last row are what moves lines into scrollback.
-            let mut seq = format!("\x1b[{rows};1H").into_bytes();
+            // Line feeds on the last row move lines into scrollback, but only
+            // without margins. Setting margins or origin mode homes the cursor,
+            // so it is placed last, relative to the margin in origin mode.
+            let mut seq = Vec::new();
+            if region.origin_mode {
+                seq.extend_from_slice(b"\x1b[?6l");
+            }
+            if region.margins.is_some() {
+                seq.extend_from_slice(b"\x1b[r");
+            }
+            seq.extend_from_slice(format!("\x1b[{rows};1H").as_bytes());
             seq.resize(seq.len() + used, b'\n');
-            seq.extend_from_slice(
-                format!("\x1b[{};{}H", cursor.row + 1, cursor.col + 1).as_bytes(),
-            );
+            let mut row = cursor.row as u32 + 1;
+            if let Some((top, bottom)) = region.margins {
+                let bottom = if bottom == 0 { rows as u32 } else { bottom };
+                seq.extend_from_slice(format!("\x1b[{top};{bottom}r").as_bytes());
+                if region.origin_mode {
+                    row = row.saturating_sub(top - 1).max(1);
+                }
+            }
+            if region.origin_mode {
+                seq.extend_from_slice(b"\x1b[?6h");
+            }
+            seq.extend_from_slice(format!("\x1b[{row};{}H", cursor.col + 1).as_bytes());
             backend.process_input(&seq)
         }
         // Links do not change the screen; `Term` records where they are.

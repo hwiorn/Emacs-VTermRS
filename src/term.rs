@@ -85,6 +85,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.backend.write().resize(rows, cols)?;
+        self.interceptor.lock().forget_margins();
         self.width = cols;
         self.height = rows;
         Ok(())

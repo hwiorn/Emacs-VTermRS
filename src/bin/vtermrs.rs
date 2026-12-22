@@ -1398,6 +1398,7 @@ impl Session {
 
         if let Some(ref backend) = self.backend {
             backend.write().resize(rows, cols)?;
+            self.interceptor.lock().forget_margins();
         }
         self.rows = rows;
         self.cols = cols;
@@ -2815,6 +2816,9 @@ impl Server {
                             if let Some(bm) = final_bfmsg {
                                 broadcast_binary_frame(&sessions, &session_id, &bm);
                             }
+                            // Nothing follows SessionExit, so clients that skip frames
+                            // must get the last screen now instead of when they catch up.
+                            snapshot_skipping_clients(&sessions, &session_id);
                         }
                         // Mark reaping=true before taking child so is_alive() does not
                         // falsely report dead with exit_code=None during lock-free wait (H-04).
@@ -4638,7 +4642,32 @@ fn resync_client(sessions: &Sessions, writer: &Arc<ClientWriter>) {
     });
     if let Some((session_id, mode, publish_lock)) = target {
         let _publish_guard = publish_lock.lock();
-        send_session_snapshot(sessions, &session_id, writer, mode);
+        // The client may have moved to another session while this waited; its
+        // attach already sent it a snapshot then.
+        let still_attached = sessions.read().get(&session_id).is_some_and(|s| {
+            s.attached_clients
+                .iter()
+                .any(|c| Arc::ptr_eq(&c.writer, writer))
+        });
+        if still_attached {
+            send_session_snapshot(sessions, &session_id, writer, mode);
+        }
+    }
+}
+
+/// Send the current screen to the clients of SESSION_ID that are skipping
+/// frames. The caller must hold the session's publish lock.
+fn snapshot_skipping_clients(sessions: &Sessions, session_id: &str) {
+    let behind: Vec<_> = sessions
+        .read()
+        .get(session_id)
+        .into_iter()
+        .flat_map(|s| s.attached_clients.iter())
+        .filter(|c| c.writer.skips_frames())
+        .map(|c| (Arc::clone(&c.writer), c.mode))
+        .collect();
+    for (writer, mode) in behind {
+        send_session_snapshot(sessions, session_id, &writer, mode);
     }
 }
 
@@ -5196,7 +5225,8 @@ fn leave_inner_terminal_modes() {
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(
         b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
-          \x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?1047l\x1b[0 q\x1b[?25h",
+          \x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?1047l\x1b[0 q\x1b[?25h\
+          \x1b7\x1b[?6l\x1b[r\x1b8\x1b[?6l\x1b[?7h",
     );
     let _ = stdout.flush();
 }
@@ -5522,6 +5552,7 @@ fn process_cli_server_bytes(
                             let _ = stderr.flush();
                         }
                         ServerMessage::SessionExit { .. } => {
+                            leave_inner_terminal_modes();
                             let mut stdout = std::io::stdout();
                             let _ = stdout.write_all(b"\r\n[vtermrs] Session exited.\r\n");
                             let _ = stdout.flush();
