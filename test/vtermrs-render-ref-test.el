@@ -10658,9 +10658,7 @@ BODY calls (feed STRING) to write input and render."
                  ,(concat "%" (make-string 39 ?\s) "\r \r$ "))
                 ;; the link ends in the last column
                 (,edge "more") (,edge "한글")
-                ;; libvterm-rs forgets the pending wrap on SGR and overwrites
-                ;; the last cell, so there the link is really gone.
-                ,@(unless (eq backend 'libvtermrs) `((,edge "\e[1mmore"))) (,edge "\r\nmore")
+                (,edge "\e[1mmore") (,edge "\r\nmore")
                 (,edge "한")
                 (,(concat edge "more"))))
        (vtermrs-ref--with-link-term 6 method

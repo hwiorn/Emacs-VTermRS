@@ -224,6 +224,20 @@ mod tests {
         assert_eq!(screen(&term)[0], "aXcd");
     }
 
+    fn run_status_line_keeps_history<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"\x1b[4;1Hstatus\x1b[1;3r\x1b[Ha\r\nb\r\nc\r\nd\r\ne")
+            .unwrap();
+        assert_eq!(screen(&term), ["c", "d", "e", "status"]);
+        assert_eq!(pushed_lines(&term), ["a", "b"]);
+    }
+
+    fn run_color_change_after_full_row<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"01234567890123456789\x1b[31mX\x1b[m").unwrap();
+        assert_eq!(screen(&term), ["01234567890123456789", "X", "", ""]);
+    }
+
     fn run_alt_screen_modes<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         term.write_input(b"main").unwrap();
@@ -316,6 +330,14 @@ mod tests {
                 #[test]
                 fn soft_reset_ends_insert_mode() {
                     run_soft_reset_ends_insert_mode(new());
+                }
+                #[test]
+                fn status_line_keeps_history() {
+                    run_status_line_keeps_history(new());
+                }
+                #[test]
+                fn color_change_after_full_row() {
+                    run_color_change_after_full_row(new());
                 }
                 #[test]
                 fn alt_screen_modes() {
