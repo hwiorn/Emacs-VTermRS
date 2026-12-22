@@ -722,10 +722,14 @@ const SHRINK_TARGET_BYTES: usize = 4096;
 
 /// A screen operation that needs backend state (size, cursor, contents) and so
 /// cannot be expressed as bytes by the interceptor alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScreenMark {
     /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
     MoveScreenToScrollback,
+    /// OSC 8 with a URI: the text that follows is linked.
+    HyperlinkStart(Hyperlink),
+    /// OSC 8 without a URI.
+    HyperlinkEnd,
 }
 
 pub struct OscInterceptor {
@@ -3132,16 +3136,13 @@ impl OscInterceptor {
             .split(':')
             .find_map(|p| p.strip_prefix("id=").map(|s| s.to_string()));
 
-        if let Some(ref sender) = self.event_sender {
-            if uri.is_empty() {
-                sender.send(TermEvent::HyperlinkEnd);
-            } else {
-                sender.send(TermEvent::HyperlinkStart(Hyperlink { id, uri }));
-            }
-            true
+        let mark = if uri.is_empty() {
+            ScreenMark::HyperlinkEnd
         } else {
-            false
-        }
+            ScreenMark::HyperlinkStart(Hyperlink { id, uri })
+        };
+        self.screen_marks.push((self.passthrough.len(), mark));
+        true
     }
 
     fn parse_osc51_tokens(input: &str) -> Vec<String> {
@@ -5078,14 +5079,14 @@ mod tests {
 
     #[test]
     fn test_osc_8_hyperlink() {
-        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
         let input = b"\x1b]8;id=link1;https://example.com\x07";
         let output = interceptor.process(input);
 
         assert!(output.is_empty());
-        let event = rx.try_recv().unwrap();
+        let (_, event) = interceptor.take_screen_marks().remove(0);
         match event {
-            TermEvent::HyperlinkStart(link) => {
+            ScreenMark::HyperlinkStart(link) => {
                 assert_eq!(link.id, Some("link1".to_string()));
                 assert_eq!(link.uri, "https://example.com");
             }
@@ -5095,13 +5096,13 @@ mod tests {
 
     #[test]
     fn test_osc_8_hyperlink_end() {
-        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
         let input = b"\x1b]8;;\x07";
         let output = interceptor.process(input);
 
         assert!(output.is_empty());
-        let event = rx.try_recv().unwrap();
-        assert!(matches!(event, TermEvent::HyperlinkEnd));
+        let (_, event) = interceptor.take_screen_marks().remove(0);
+        assert!(matches!(event, ScreenMark::HyperlinkEnd));
     }
 
     #[test]
@@ -6060,14 +6061,14 @@ mod tests {
 
     #[test]
     fn test_osc_8_hyperlink_with_params() {
-        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
         let input = b"\x1b]8;id=link1;https://example.com\x07";
         let output = interceptor.process(input);
 
         assert!(output.is_empty());
-        let event = rx.try_recv().unwrap();
+        let (_, event) = interceptor.take_screen_marks().remove(0);
         match event {
-            TermEvent::HyperlinkStart(link) => {
+            ScreenMark::HyperlinkStart(link) => {
                 assert_eq!(link.id, Some("link1".to_string()));
                 assert_eq!(link.uri, "https://example.com");
             }

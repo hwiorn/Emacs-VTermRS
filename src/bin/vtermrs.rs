@@ -1630,7 +1630,7 @@ impl Session {
                 for (offset, mark) in marks {
                     backend.process_input(&filtered[start..offset])?;
                     start = offset;
-                    emacs_vtermrs::backend::apply_screen_mark(&mut **backend, mark)?;
+                    emacs_vtermrs::backend::apply_screen_mark(&mut **backend, &mark)?;
                 }
                 backend.process_input(&filtered[start..])?;
                 let mut reply_buf = [0u8; 4096];

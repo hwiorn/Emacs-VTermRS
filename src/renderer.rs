@@ -416,6 +416,11 @@ impl BatchRenderer {
         self.last_cursor_hidden || backend.get_cursor() != self.last_cursor
     }
 
+    /// Buffer line (1-based) of the first screen row.
+    pub fn screen_start_line(&self) -> i64 {
+        self.sb_current + 1
+    }
+
     pub fn sync_cursor_only(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
         let cursor = backend.get_cursor();
         let win = Self::preferred_buffer_window(env)?;

@@ -13,11 +13,21 @@ use crate::scrollback::ScrollbackLine;
 pub use crate::image_storage::{ImageFormat, ImageLimits, ImageSource};
 pub use crate::osc_interceptor::{
     AudioData, ClipboardSelection, ColorSpec, ColorTarget, Context, ContextExitStatus,
-    ContextMetadata, ContextType, CursorShape, DesktopNotification, FileTransfer, Hyperlink,
-    ImageDimension, InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
+    ContextMetadata, ContextType, CursorShape, DesktopNotification, FileTransfer, ImageDimension, InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
     KittyKeyboardFlags, KittyTransmission, MouseButton, MouseEvent, MouseEventType, MouseMode,
     NotificationUrgency, ProgramStatus, ProgressState, ShellIntegrationMark, SixelImage,
 };
+
+/// Linked text on one screen row. `line` counts from the first line the
+/// terminal ever showed, so it stays valid while the screen scrolls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyperlinkSpan {
+    pub uri: String,
+    pub line: i64,
+    pub col: u16,
+    pub text: String,
+    pub alt_screen: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum TermEvent {
@@ -45,8 +55,8 @@ pub enum TermEvent {
         data: String,
     },
     ClipboardQuery(ClipboardSelection),
-    HyperlinkStart(Hyperlink),
-    HyperlinkEnd,
+    /// One row of finished OSC 8 link text.
+    HyperlinkSpan(HyperlinkSpan),
     MouseModeChanged {
         mode: u16,
         enabled: bool,
@@ -178,6 +188,8 @@ pub struct EventChannel {
     receiver: Receiver<TermEvent>,
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
+    /// Lines that have left the top of the screen so far.
+    scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
     scrollback_ring:
@@ -194,6 +206,7 @@ impl EventChannel {
             receiver,
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
+            scrolled_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
             scrollback_ring: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
@@ -223,6 +236,7 @@ impl EventChannel {
             sender: self.sender.clone(),
             signal_pending: Arc::clone(&self.signal_pending),
             damage_pending: Arc::clone(&self.damage_pending),
+            scrolled_lines: Arc::clone(&self.scrolled_lines),
             resync_needed: Arc::clone(&self.resync_needed),
             scrollback_clear_dropped: Arc::clone(&self.scrollback_clear_dropped),
             scrollback_ring: Arc::clone(&self.scrollback_ring),
@@ -343,9 +357,7 @@ impl TermEvent {
             | TermEvent::EmojiStyleChanged(s)
             | TermEvent::PointerShapeChanged(s)
             | TermEvent::PointerShapePush(s) => s.capacity(),
-            TermEvent::HyperlinkStart(h) => {
-                h.uri.capacity().saturating_add(opt_str_bytes(&h.id))
-            }
+            TermEvent::HyperlinkSpan(h) => h.uri.capacity().saturating_add(h.text.capacity()),
             TermEvent::Notification(n) => {
                 n.body.capacity().saturating_add(opt_str_bytes(&n.title))
             }
@@ -408,6 +420,8 @@ pub struct EventSender {
     sender: Sender<TermEvent>,
     signal_pending: Arc<AtomicBool>,
     damage_pending: Arc<AtomicBool>,
+    /// Lines that have left the top of the screen so far.
+    scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
     scrollback_ring:
@@ -417,7 +431,20 @@ pub struct EventSender {
 }
 
 impl EventSender {
+    pub fn scrolled_lines(&self) -> i64 {
+        self.scrolled_lines.load(Ordering::Acquire)
+    }
+
     pub fn send(&self, event: TermEvent) {
+        let scrolled = match &event {
+            TermEvent::ScrollbackPushBatch(lines) => lines.len() as i64,
+            TermEvent::ScrollbackPush(_) => 1,
+            TermEvent::ScrollbackPop => -1,
+            _ => 0,
+        };
+        if scrolled != 0 {
+            self.scrolled_lines.fetch_add(scrolled, Ordering::AcqRel);
+        }
         // Coalesce redundant Damage events per drain cycle: backends already
         // track exact damage bounds in get_damage(), so spamming 10+ Damage
         // events per line wastes CPU and crowds out scrollback events.
@@ -586,6 +613,7 @@ impl EventSender {
             sender,
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
+            scrolled_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
             scrollback_ring: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),

@@ -1638,6 +1638,25 @@ fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<
     (len as i64).into_lisp(env)
 }
 
+/// Return `(ORIGIN SCREEN-START . ALT-SCREEN)`: the buffer lines of terminal line
+/// 0 and of the first screen row, and whether the alternate screen is shown.
+#[defun]
+fn link_origin<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let handle_enum = verify_term_handle(term_handle)?;
+    let (origin, screen_start, alt_screen) = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => handle.read().link_origin(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().link_origin(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().link_origin(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().link_origin(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().link_origin(),
+    };
+    env.cons(origin, env.cons(screen_start, alt_screen)?)
+}
+
 #[defun]
 fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let handle_enum = verify_term_handle(term_handle)?;
@@ -1770,19 +1789,18 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     [env.intern("clipboard-query")?, sel_val],
                 )?);
             }
-            TermEvent::HyperlinkStart(link) => {
-                let id = link.id.clone().unwrap_or_default();
+            TermEvent::HyperlinkSpan(span) => {
                 result_events.push(env.call(
                     "list",
                     [
-                        env.intern("hyperlink-start")?,
-                        id.into_lisp(env)?,
-                        link.uri.clone().into_lisp(env)?,
+                        env.intern("hyperlink-span")?,
+                        span.uri.clone().into_lisp(env)?,
+                        span.line.into_lisp(env)?,
+                        (span.col as i64).into_lisp(env)?,
+                        span.text.clone().into_lisp(env)?,
+                        span.alt_screen.into_lisp(env)?,
                     ],
                 )?);
-            }
-            TermEvent::HyperlinkEnd => {
-                result_events.push(env.call("list", [env.intern("hyperlink-end")?])?);
             }
             TermEvent::MouseModeChanged { mode, enabled } => {
                 result_events.push(env.call(

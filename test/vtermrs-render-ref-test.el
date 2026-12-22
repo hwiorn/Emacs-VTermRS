@@ -8495,30 +8495,7 @@ with foreground color and curly underline style preserved."
       (vtermrs-open-hyperlink-at-point)
       (should (equal opened "https://example.org"))))
 
-  ;; 2. vtermrs--do-render keeps hyperlink-start before redraw and defers hyperlink-end after redraw
-  (with-temp-buffer
-    (let ((inhibit-read-only t)
-          (order nil))
-      (vtermrs-mode)
-      (let ((term (vtermrs--new 4 20 50 nil nil nil nil nil)))
-        (setq vtermrs--term term
-              vtermrs--render-pending t)
-        (cl-letf (((symbol-function 'vtermrs--poll-events)
-                   (lambda (_t)
-                     '((hyperlink-start "id1" "https://example.com")
-                       (hyperlink-end))))
-                  ((symbol-function 'vtermrs--handle-hyperlink-start)
-                   (lambda (_id _uri) (push 'hl-start order)))
-                  ((symbol-function 'vtermrs--redraw)
-                   (lambda (_t) (push 'redraw order) nil))
-                  ((symbol-function 'vtermrs--handle-hyperlink-end)
-                   (lambda () (push 'hl-end order))))
-          (let ((vtermrs-render-method 'normal))
-            (vtermrs--do-render))
-          (should (equal (nreverse order) '(hl-start redraw hl-end))))
-        (setq vtermrs--term nil))))
-
-  ;; 3. vtermrs-mouse-down with context-menu-mode opens menu ONLY on down-mouse-3 (not mouse-3 release)
+  ;; 2. vtermrs-mouse-down with context-menu-mode opens menu ONLY on down-mouse-3 (not mouse-3 release)
   (with-temp-buffer
     (let ((context-menu-mode t)
           (open-count 0))
@@ -9120,7 +9097,7 @@ with foreground color and curly underline style preserved."
                 (should (eq image-handled 'after-redraw)))))
         (when (buffer-live-p buf) (kill-buffer buf)))))
   ;; Copy-mode safety: OSC 11 reply still precedes DA1 while buffer-mutating
-  ;; pre-events (move-screen-to-scrollback, hyperlink-start) stay queued until redraw.
+  ;; pre-events (move-screen-to-scrollback, hyperlink-span) stay queued until redraw.
   (let ((buf (generate-new-buffer " *vtermrs-da1-copy-mode*"))
         (sent nil)
         (polled nil))
@@ -9145,7 +9122,7 @@ with foreground color and curly underline style preserved."
                            (setq polled t)
                            '((color-query background nil)
                              (move-screen-to-scrollback)
-                             (hyperlink-start "https://example.com" nil)))))
+                             (hyperlink-span "https://example.com" 0 0 "x" nil)))))
                       ((symbol-function 'vtermrs--update)
                        (lambda (_t _opt) (vtermrs--flush-output "\033[?1;2c")))
                       ((symbol-function 'vtermrs--schedule-render) (lambda () nil)))
@@ -10143,6 +10120,91 @@ PRESERVE is the preserveAspectRatio flag."
           (should (eq (lookup-key vtermrs-mode-map (kbd "M-x")) 'vtermrs--self-insert-meta))
           (should (keymapp (lookup-key vtermrs-mode-map (kbd "C-c")))))
       (customize-set-variable 'vtermrs-keymap-exceptions old))))
+
+;;; Audit 23: OSC 8 links cover exactly their own text
+(defun vtermrs-ref--links ()
+  "Return ((TEXT . URI) ...) for the linked spans of the current buffer."
+  (let ((pos (point-min)) found)
+    (while (< pos (point-max))
+      (let ((next (or (next-single-property-change pos 'vtermrs-hyperlink) (point-max)))
+            (uri (get-text-property pos 'vtermrs-hyperlink)))
+        (when uri
+          (push (cons (buffer-substring-no-properties pos next) uri) found))
+        (setq pos next)))
+    (nreverse found)))
+
+(defmacro vtermrs-ref--with-link-term (rows method &rest body)
+  "Run BODY in a terminal buffer with ROWS rows rendered by METHOD.
+BODY calls (feed STRING) to write input and render."
+  (declare (indent 2))
+  `(let ((vtermrs-backend 'libvtermrs)
+         (vtermrs-render-method ,method)
+         (buf (generate-new-buffer " *vtermrs-ref-links*")))
+     (unwind-protect
+         (save-window-excursion
+           (switch-to-buffer buf)
+           (vtermrs-mode)
+           (setq vtermrs--term (vtermrs--new ,rows 40 100 nil nil nil nil nil))
+           (setq-local vtermrs-render-method ,method)
+           (cl-flet ((feed (s)
+                       (vtermrs--write-input vtermrs--term s)
+                       (setq vtermrs--render-pending t)
+                       (vtermrs--do-render)))
+             ,@body))
+       (kill-buffer buf))))
+
+(defun vtermrs-ref--osc8 (uri text)
+  "Return TEXT linked to URI with OSC 8."
+  (format "\e]8;;%s\e\\%s\e]8;;\e\\" uri text))
+
+(ert-deftest vtermrs-ref-osc8-links-cover-own-text ()
+  "Ref test: several links in one chunk each cover only their own text."
+  (dolist (method '(normal row-diff char-diff))
+    (vtermrs-ref--with-link-term 6 method
+      (feed (concat "see " (vtermrs-ref--osc8 "http://a" "aaa") " mid "
+                    (vtermrs-ref--osc8 "http://b" "한글") " tail\r\n$ "))
+      (should (equal (cons method (vtermrs-ref--links))
+                     (list method '("aaa" . "http://a") '("한글" . "http://b"))))
+      ;; Later output on other rows keeps them.
+      (feed "ls\r\nmore")
+      (should (equal (length (vtermrs-ref--links)) 2)))))
+
+(ert-deftest vtermrs-ref-osc8-link-follows-scroll-and-split-chunks ()
+  "Ref test: a link split over chunks keeps its text after scrolling into history."
+  (dolist (method '(normal row-diff char-diff))
+    (vtermrs-ref--with-link-term 4 method
+      (feed "x\r\n\e]8;;http://a\e\\li")
+      (feed "nk\e]8;;\e\\ after\r\n")
+      (dotimes (i 10) (feed (format "line %d\r\n" i)))
+      (should (equal (cons method (vtermrs-ref--links))
+                     (list method '("link" . "http://a")))))
+    ;; Everything in one chunk that scrolls past the screen.
+    (vtermrs-ref--with-link-term 4 method
+      (feed (concat (mapconcat (lambda (i) (vtermrs-ref--osc8 (format "http://%d" i)
+                                                             (format "file%d" i)))
+                               (number-sequence 0 9) "\r\n")
+                    "\r\n$ "))
+      (should (equal (cons method (vtermrs-ref--links))
+                     (cons method (mapcar (lambda (i) (cons (format "file%d" i)
+                                                            (format "http://%d" i)))
+                                          (number-sequence 0 9))))))))
+
+(ert-deftest vtermrs-ref-osc8-overwritten-link-disappears ()
+  "Ref test: text that replaces a link is not linked."
+  (dolist (method '(normal row-diff char-diff))
+    (vtermrs-ref--with-link-term 4 method
+      (feed (vtermrs-ref--osc8 "http://a" "link"))
+      (feed "\e[H\e[2Jother text")
+      (should (equal (cons method (vtermrs-ref--links)) (list method))))))
+
+(ert-deftest vtermrs-ref-osc8-link-wraps-over-rows ()
+  "Ref test: a link that wraps is applied on both rows, up to the last column."
+  (vtermrs-ref--with-link-term 4 'row-diff
+    (feed (concat (make-string 36 ?.) (vtermrs-ref--osc8 "http://a" "abcdefgh") "!"))
+    (should (equal (vtermrs-ref--links) '(("abcd" . "http://a") ("efgh" . "http://a")))))
+  (vtermrs-ref--with-link-term 4 'row-diff
+    (feed (concat (make-string 36 ?.) (vtermrs-ref--osc8 "http://a" "abcd")))
+    (should (equal (vtermrs-ref--links) '(("abcd" . "http://a"))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

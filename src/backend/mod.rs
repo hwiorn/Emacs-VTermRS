@@ -237,7 +237,7 @@ pub struct Cell {
 /// Apply a screen operation found in the byte stream by the OSC interceptor.
 pub fn apply_screen_mark(
     backend: &mut dyn VtBackend,
-    mark: crate::osc_interceptor::ScreenMark,
+    mark: &crate::osc_interceptor::ScreenMark,
 ) -> Result<()> {
     match mark {
         crate::osc_interceptor::ScreenMark::MoveScreenToScrollback => {
@@ -266,6 +266,9 @@ pub fn apply_screen_mark(
             );
             backend.process_input(&seq)
         }
+        // Links do not change the screen; `Term` records where they are.
+        crate::osc_interceptor::ScreenMark::HyperlinkStart(_)
+        | crate::osc_interceptor::ScreenMark::HyperlinkEnd => Ok(()),
     }
 }
 
