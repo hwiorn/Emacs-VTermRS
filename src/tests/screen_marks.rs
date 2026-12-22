@@ -74,6 +74,17 @@ mod tests {
         assert_eq!(screen(&term), ["", "", "a", "b"]);
     }
 
+    /// Margins set before a resize must not stop CSI 22 J afterwards.
+    fn run_move_screen_after_resize<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"\x1b[2;3r\x1b[2;1Hab").unwrap();
+        term.resize(6, 20).unwrap();
+        let cursor = term.backend.read().get_cursor();
+        assert_eq!(cursor.col, 2);
+        term.write_input(b"\x1b[22J").unwrap();
+        assert!(screen(&term).iter().all(|row| row.is_empty()), "{:?}", screen(&term));
+    }
+
     macro_rules! suite {
         ($name:ident, $ty:ty) => {
             mod $name {
@@ -92,6 +103,10 @@ mod tests {
                 #[test]
                 fn move_screen_with_margins() {
                     run_move_screen_with_margins(new());
+                }
+                #[test]
+                fn move_screen_after_resize() {
+                    run_move_screen_after_resize(new());
                 }
                 #[test]
                 fn move_screen_alt() {

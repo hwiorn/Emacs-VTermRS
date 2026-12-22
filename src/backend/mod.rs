@@ -234,6 +234,15 @@ pub struct Cell {
     pub underline_color: Option<Color>,
 }
 
+/// Lift scroll margins set before a resize. Some backends keep them and some
+/// drop them, so set the same state everywhere without moving the cursor.
+pub fn reset_margins(backend: &mut dyn VtBackend) -> Result<()> {
+    let cursor = backend.get_cursor();
+    backend.process_input(
+        format!("\x1b[r\x1b[{};{}H", cursor.row + 1, cursor.col + 1).as_bytes(),
+    )
+}
+
 /// Apply a screen operation found in the byte stream by the OSC interceptor.
 pub fn apply_screen_mark(
     backend: &mut dyn VtBackend,
@@ -284,9 +293,8 @@ pub fn apply_screen_mark(
             seq.extend_from_slice(format!("\x1b[{row};{}H", cursor.col + 1).as_bytes());
             backend.process_input(&seq)
         }
-        // Links do not change the screen; `Term` records where they are.
-        crate::osc_interceptor::ScreenMark::HyperlinkStart(_)
-        | crate::osc_interceptor::ScreenMark::HyperlinkEnd => Ok(()),
+        // The other marks only concern links and do not change the screen.
+        _ => Ok(()),
     }
 }
 

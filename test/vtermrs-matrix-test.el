@@ -464,13 +464,7 @@ out-of-bounds dimensions, disabled flags, and malformed base64 without error."
       (vtermrs--handle-sixel-image -5 10 "AAAA")
       (vtermrs--handle-sixel-image 5000 10 "AAAA")
       (vtermrs--handle-sixel-image 10 10 nil)
-      (vtermrs--handle-sixel-image 10 10 "!!!invalid!!!"))
-    ;; OSC 8 link spans are kept newest first and bounded
-    (dotimes (i (+ 10 vtermrs--max-hyperlink-spans))
-      (vtermrs--handle-hyperlink-span (list "https://example.com" i 0 "x" nil)))
-    (should (= (length vtermrs--hyperlink-spans) vtermrs--max-hyperlink-spans))
-    (should (= (nth 1 (car vtermrs--hyperlink-spans))
-               (+ 9 vtermrs--max-hyperlink-spans)))))
+      (vtermrs--handle-sixel-image 10 10 "!!!invalid!!!"))))
 
 ;;; ============================================================
 ;;; Matrix 12: Lifecycle Cleanup Idempotency & Malformed Event Tuples

@@ -18,17 +18,6 @@ pub use crate::osc_interceptor::{
     NotificationUrgency, ProgramStatus, ProgressState, ShellIntegrationMark, SixelImage,
 };
 
-/// Linked text on one screen row. `line` counts from the first line the
-/// terminal ever showed, so it stays valid while the screen scrolls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HyperlinkSpan {
-    pub uri: String,
-    pub line: i64,
-    pub col: u16,
-    pub text: String,
-    pub alt_screen: bool,
-}
-
 #[derive(Debug, Clone)]
 pub enum TermEvent {
     Damage {
@@ -55,8 +44,6 @@ pub enum TermEvent {
         data: String,
     },
     ClipboardQuery(ClipboardSelection),
-    /// One row of finished OSC 8 link text.
-    HyperlinkSpan(HyperlinkSpan),
     MouseModeChanged {
         mode: u16,
         enabled: bool,
@@ -357,7 +344,6 @@ impl TermEvent {
             | TermEvent::EmojiStyleChanged(s)
             | TermEvent::PointerShapeChanged(s)
             | TermEvent::PointerShapePush(s) => s.capacity(),
-            TermEvent::HyperlinkSpan(h) => h.uri.capacity().saturating_add(h.text.capacity()),
             TermEvent::Notification(n) => {
                 n.body.capacity().saturating_add(opt_str_bytes(&n.title))
             }

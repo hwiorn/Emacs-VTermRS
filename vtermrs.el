@@ -556,7 +556,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--get-prerendered-frame "vtermrs-module")
 (declare-function vtermrs--get-scrollback-slice "vtermrs-module")
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
-(declare-function vtermrs--link-origin "vtermrs-module")
+(declare-function vtermrs--visible-links "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event-px "vtermrs-module")
@@ -4820,10 +4820,7 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
                 (setq vtermrs--pending-deferred-events
                       (nconc vtermrs--pending-deferred-events (nreverse deferred-events)))))
             (when (and (buffer-live-p buf) vtermrs--term)
-              (ignore-errors
-                (if (fboundp 'vtermrs--redraw-force)
-                    (vtermrs--redraw-force vtermrs--term)
-                  (vtermrs--redraw vtermrs--term))))
+              (ignore-errors (vtermrs--redraw-final)))
             (when (and (buffer-live-p buf) vtermrs--pending-deferred-events)
               (let ((deferred vtermrs--pending-deferred-events))
                 (setq vtermrs--pending-deferred-events nil)
@@ -5162,8 +5159,6 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
            (vtermrs--handle-clipboard-set (nth 1 event) (nth 2 event)))
           ('clipboard-query
            (vtermrs--handle-clipboard-query (nth 1 event)))
-          ('hyperlink-span
-           (vtermrs--handle-hyperlink-span (cdr event)))
           ('mouse-mode-changed
            (vtermrs--handle-mouse-mode-changed (nth 1 event) (nth 2 event)))
           ('cursor-visibility
@@ -5516,13 +5511,6 @@ Sends the clipboard content back to the terminal."
       (when response
         (process-send-string vtermrs--process response)))))
 
-(defconst vtermrs--max-hyperlink-spans 512
-  "Number of recent OSC 8 link spans kept for redrawing.")
-
-(defvar-local vtermrs--hyperlink-spans nil
-  "Recent OSC 8 link spans, newest first, as (URI LINE COL TEXT ALT-SCREEN).
-LINE counts from the first line the terminal ever showed.")
-
 (defun vtermrs-open-hyperlink-at-point (&optional event)
   "Open the OSC 8 hyperlink at point or mouse EVENT via `browse-url'."
   (interactive (list last-nonmenu-event))
@@ -5543,71 +5531,63 @@ LINE counts from the first line the terminal ever showed.")
     map)
   "Keymap active on OSC 8 hyperlink spans.")
 
-(defun vtermrs--handle-hyperlink-span (span)
-  "Remember the OSC 8 link SPAN; `vtermrs--apply-hyperlinks' shows it."
-  (push span vtermrs--hyperlink-spans)
-  (when-let* ((extra (nthcdr (1- vtermrs--max-hyperlink-spans) vtermrs--hyperlink-spans)))
-    (setcdr extra nil)))
+(defun vtermrs--apply-hyperlink (col text uri)
+  "Link TEXT at column COL of the line at point to URI.
+Return `new', `old' if it already had that link, or nil if the text differs."
+  (when (= (move-to-column col) col)
+    (let ((end (+ (point) (length text))))
+      (cond
+       ((or (> end (line-end-position))
+            (not (string= text (buffer-substring-no-properties (point) end))))
+        nil)
+       ((get-text-property (point) 'vtermrs-hyperlink) 'old)
+       (t
+        (add-text-properties
+         (point) end
+         (list 'vtermrs-hyperlink uri
+               'help-echo uri
+               'mouse-face 'highlight
+               'follow-link t
+               'keymap vtermrs-hyperlink-map))
+        'new)))))
 
-(defun vtermrs--apply-hyperlink-span (span)
-  "Make the text of SPAN clickable on the line at point.
-Return `new' if it was linked now, `old' if it already was, and nil when the
-text is gone or belongs to a newer link."
-  (pcase-let ((`(,uri ,_ ,col ,text ,_) span))
-    (when (= (move-to-column col) col)
-      (let ((end (+ (point) (length text)))
-            (linked (get-text-property (point) 'vtermrs-hyperlink)))
-        (cond
-         ((or (> end (line-end-position))
-              (not (string= text (buffer-substring-no-properties (point) end))))
-          nil)
-         (linked (and (equal linked uri) 'old))
-         (t
-          (add-text-properties
-           (point) end
-           (list 'vtermrs-hyperlink uri
-                 'help-echo uri
-                 'mouse-face 'highlight
-                 'follow-link t
-                 'keymap vtermrs-hyperlink-map))
-          'new))))))
-
-(defun vtermrs--apply-hyperlinks ()
-  "Add link properties after a redraw, which inserts plain text.
-Spans whose text was overwritten or left the buffer are dropped.  Spans of the
-main screen wait while the alternate screen is shown.
-Scrollback text is only rewritten as a whole, so once a scrollback span is
-found intact the older ones are too and need no visit."
-  (when vtermrs--hyperlink-spans
-    (pcase-let* ((`(,origin ,screen-start . ,alt-screen)
-                  (vtermrs--link-origin vtermrs--term))
-                 (inhibit-read-only t)
-                 (inhibit-modification-hooks t)
-                 (modified (buffer-modified-p))
-                 (current 1)
-                 (settled nil)
-                 (kept nil))
+(defun vtermrs--apply-hyperlinks (&optional all)
+  "Make the OSC 8 links of the terminal clickable after a redraw.
+Links on the screen are set afresh every time, because an unchanged row is not
+redrawn even if its link changed.  Scrollback links stay in place; if they are
+gone, the scrollback was rebuilt and ALL of them are set again."
+  (when-let* ((links (and (user-ptrp vtermrs--term)
+                          (vtermrs--visible-links vtermrs--term all))))
+    (let ((screen-start (pop links))
+          (inhibit-read-only t)
+          (inhibit-modification-hooks t)
+          (modified (buffer-modified-p))
+          (rebuilt nil)
+          current)
       (save-excursion
         (goto-char (point-min))
-        (dolist (span vtermrs--hyperlink-spans)
-          (let ((line (+ origin (nth 1 span)))
-                (alt-span (nth 4 span)))
-            (cond
-             ((not (eq (and alt-span t) (and alt-screen t)))
-              (unless alt-span (push span kept)))
-             ((< line 1))
-             ((and settled (< line screen-start)) (push span kept))
-             (t
-              (beginning-of-line)
-              (setq current (+ current (- line current)
-                               (- (forward-line (- line current)))))
-              (when-let* ((state (and (= current line)
-                                      (vtermrs--apply-hyperlink-span span))))
-                (push span kept)
-                (when (and (eq state 'old) (< line screen-start))
-                  (setq settled t))))))))
-      (setq vtermrs--hyperlink-spans (nreverse kept))
-      (restore-buffer-modified-p modified))))
+        (forward-line (1- screen-start))
+        (setq current screen-start)
+        (remove-text-properties
+         (point) (point-max)
+         '(vtermrs-hyperlink nil help-echo nil mouse-face nil follow-link nil keymap nil))
+        (pcase-dolist (`(,line ,col ,text ,uri ,settled) links)
+          (beginning-of-line)
+          (when (zerop (forward-line (- line current)))
+            (when (and (eq (vtermrs--apply-hyperlink col text uri) 'new)
+                       settled)
+              (setq rebuilt t)))
+          (setq current line)))
+      (restore-buffer-modified-p modified)
+      (when (and rebuilt (not all))
+        (vtermrs--apply-hyperlinks t)))))
+
+(defun vtermrs--redraw-final ()
+  "Redraw everything once more when the process has ended."
+  (if (fboundp 'vtermrs--redraw-force)
+      (vtermrs--redraw-force vtermrs--term)
+    (vtermrs--redraw vtermrs--term))
+  (vtermrs--apply-hyperlinks))
 
 (defun vtermrs--handle-mouse-mode-changed (_mode _enabled)
   "Handle mouse mode change event by refreshing cached mouse state."

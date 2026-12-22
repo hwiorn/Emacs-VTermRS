@@ -9097,7 +9097,7 @@ with foreground color and curly underline style preserved."
                 (should (eq image-handled 'after-redraw)))))
         (when (buffer-live-p buf) (kill-buffer buf)))))
   ;; Copy-mode safety: OSC 11 reply still precedes DA1 while buffer-mutating
-  ;; pre-events (move-screen-to-scrollback, hyperlink-span) stay queued until redraw.
+  ;; pre-events (move-screen-to-scrollback, notification) stay queued until redraw.
   (let ((buf (generate-new-buffer " *vtermrs-da1-copy-mode*"))
         (sent nil)
         (polled nil))
@@ -9122,7 +9122,7 @@ with foreground color and curly underline style preserved."
                            (setq polled t)
                            '((color-query background nil)
                              (move-screen-to-scrollback)
-                             (hyperlink-span "https://example.com" 0 0 "x" nil)))))
+                             (notification "" "x")))))
                       ((symbol-function 'vtermrs--update)
                        (lambda (_t _opt) (vtermrs--flush-output "\033[?1;2c")))
                       ((symbol-function 'vtermrs--schedule-render) (lambda () nil)))
@@ -10138,18 +10138,20 @@ PRESERVE is the preserveAspectRatio flag."
         (setq pos next)))
     (nreverse found)))
 
+(defvar vtermrs-ref--link-scrollback 100
+  "Scrollback size of the terminals made by `vtermrs-ref--with-link-term'.")
+
 (defmacro vtermrs-ref--with-link-term (rows method &rest body)
   "Run BODY in a terminal buffer with ROWS rows rendered by METHOD.
 BODY calls (feed STRING) to write input and render."
   (declare (indent 2))
-  `(let ((vtermrs-backend 'libvtermrs)
-         (vtermrs-render-method ,method)
+  `(let ((vtermrs-render-method ,method)
          (buf (generate-new-buffer " *vtermrs-ref-links*")))
      (unwind-protect
          (save-window-excursion
            (switch-to-buffer buf)
            (vtermrs-mode)
-           (setq vtermrs--term (vtermrs--new ,rows 40 100 nil nil nil nil nil))
+           (setq vtermrs--term (vtermrs--new ,rows 40 vtermrs-ref--link-scrollback nil nil nil nil nil))
            (setq-local vtermrs-render-method ,method)
            (cl-flet ((feed (s)
                        (vtermrs--write-input vtermrs--term s)
@@ -10251,6 +10253,110 @@ BODY calls (feed STRING) to write input and render."
           (let ((vtermrs-session-server-path bin))
             (should (equal (vtermrs--find-server-binary) bin))))
       (delete-file bin))))
+
+(defmacro vtermrs-ref--link-cases (&rest body)
+  "Run BODY for every backend and render method, bound to BACKEND and METHOD."
+  `(dolist (backend '(libvtermrs wezterm ghostty alacritty))
+     (dolist (method '(normal row-diff char-diff))
+       (let ((vtermrs-backend backend))
+         ,@body))))
+
+(ert-deftest vtermrs-ref-osc8-relinked-label-opens-new-url ()
+  "Ref test: the same label written again never keeps the old URL."
+  (vtermrs-ref--link-cases
+   ;; Relinked in place.
+   (vtermrs-ref--with-link-term 6 method
+     (feed (vtermrs-ref--osc8 "http://old" "[open]"))
+     (feed (concat "\r" (vtermrs-ref--osc8 "http://new" "[open]")))
+     (should (equal (list backend method (vtermrs-ref--links))
+                    (list backend method '(("[open]" . "http://new"))))))
+   ;; Rewritten as plain text: by carriage return, and by cursor addressing.
+   (dolist (rewrite '("\r[open]" "\e[H[open]" "\e[6D[open]"))
+     (vtermrs-ref--with-link-term 6 method
+       (feed (vtermrs-ref--osc8 "http://old" "[open]"))
+       (feed rewrite)
+       (should (equal (list backend method rewrite (vtermrs-ref--links))
+                      (list backend method rewrite nil)))))
+   ;; Clear and a new listing in one chunk (alacritty keeps the old one in history).
+   (vtermrs-ref--with-link-term 6 method
+     (feed (concat (vtermrs-ref--osc8 "file:///a/x" "x") "\r\n$ "))
+     (feed (concat "\e[H\e[2J" (vtermrs-ref--osc8 "file:///b/x" "x") "\r\n$ "))
+     (should (equal (list backend method (car (last (vtermrs-ref--links))))
+                    (list backend method '("x" . "file:///b/x")))))))
+
+(ert-deftest vtermrs-ref-osc8-moved-rows-never-open-wrong-url ()
+  "Ref test: with equal labels, moved rows show the right URL or no link."
+  (let* ((label (lambda (i) (vtermrs-ref--osc8 (format "http://%d" i) "open")))
+         (list-of (lambda (from to) (mapconcat label (number-sequence from to) "\r\n")))
+         (check
+          (lambda (what want)
+            ;; WANT holds the true URL of each row, top to bottom.
+            (dolist (row (number-sequence 0 (1- (length want))))
+              (goto-char (point-min))
+              (forward-line row)
+              (let ((got (get-text-property (point) 'vtermrs-hyperlink)))
+                (should (equal (list what row (if got (nth row want)))
+                               (list what row got))))))))
+    (vtermrs-ref--link-cases
+     (let ((vtermrs-ref--link-scrollback 0))
+       (vtermrs-ref--with-link-term 3 method
+         (feed (funcall list-of 1 3))
+         (feed (concat "\r\n" (funcall label 4)))
+         (funcall check (list backend method 'no-scrollback) '("http://2" "http://3" "http://4"))))
+     (vtermrs-ref--with-link-term 4 method
+       (feed (concat "\e[?1049h\e[H" (funcall list-of 1 4)))
+       (feed (concat "\r\n" (funcall label 5)))
+       (funcall check (list backend method 'alt)
+                '("http://2" "http://3" "http://4" "http://5")))
+     (vtermrs-ref--with-link-term 5 method
+       (feed (concat (funcall list-of 1 3) "\e[1;3r\e[3;1H\n"))
+       (funcall check (list backend method 'region) '("http://2" "http://3" nil)))
+     (dolist (move '("\e[1;1H\e[L" "\e[1;1H\e[M" "\e[S" "\e[T" "\e[H\eM"))
+       (vtermrs-ref--with-link-term 5 method
+         (feed (funcall list-of 1 3))
+         (feed move)
+         (funcall check (list backend method move)
+                  (cond ((member move '("\e[1;1H\e[L" "\e[T" "\e[H\eM"))
+                         '(nil "http://1" "http://2" "http://3"))
+                        ;; Some backends keep the removed top row in the scrollback.
+                        ((> (line-number-at-pos (point-max)) 5)
+                         '("http://1" "http://2" "http://3"))
+                        (t '("http://2" "http://3" nil)))))))))
+
+(ert-deftest vtermrs-ref-osc8-links-survive-normal-use ()
+  "Ref test: prompt redraws, erasures to the right and full screen programs keep links."
+  (vtermrs-ref--link-cases
+   (vtermrs-ref--with-link-term 6 method
+     (feed (concat (vtermrs-ref--osc8 "http://a" "aaa") "\e[K\r\n"
+                   (vtermrs-ref--osc8 "http://b" "bbb") "\r\n$ "))
+     (feed "\r\e[K$ ls\e[A\e[B\e[J")
+     (should (equal (list backend method (length (vtermrs-ref--links)))
+                    (list backend method 2)))
+     (feed "\e[?1049h\e[H\e[2Jvim")
+     (should (equal (list backend method (vtermrs-ref--links)) (list backend method nil)))
+     (feed "\e[?1049l")
+     (should (equal (list backend method (vtermrs-ref--links))
+                    (list backend method
+                          '(("aaa" . "http://a") ("bbb" . "http://b"))))))))
+
+(ert-deftest vtermrs-ref-osc8-link-survives-idle-cursor-moves ()
+  "Ref test: a link survives cursor moves that write nothing, then scrolling out."
+  (vtermrs-ref--link-cases
+   (vtermrs-ref--with-link-term 6 method
+     (feed (concat "\e[4;1H" (vtermrs-ref--osc8 "http://x" "xxx")))
+     (feed (concat "\e[2;1H" "\e[2;1H"))
+     (feed (concat "\e[6;1H" (make-string 4 ?\n)))
+     (feed (make-string 6 ?\n))
+     (should (equal (list backend method (vtermrs-ref--links))
+                    (list backend method '(("xxx" . "http://x"))))))))
+
+(ert-deftest vtermrs-ref-osc8-links-in-final-output ()
+  "Ref test: a link in the last output before the process ends is clickable."
+  (vtermrs-ref--with-link-term 6 'row-diff
+    (vtermrs--write-input vtermrs--term (vtermrs-ref--osc8 "http://a" "last"))
+    (let ((inhibit-read-only t))
+      (vtermrs--redraw-final))
+    (should (equal (vtermrs-ref--links) '(("last" . "http://a"))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

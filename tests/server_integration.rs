@@ -742,4 +742,17 @@ fn test_cli_detach_restores_host_terminal_modes() {
         let at = after.find(reset).unwrap_or_else(|| panic!("no {reset:?} in {after:?}"));
         assert!(at < message, "{reset:?} must precede the detach message");
     }
+
+    // Replayed on a terminal, the resets must not move the cursor: the message
+    // belongs below the text that was on screen, not over its first row.
+    use emacs_vtermrs::backend::{wezterm::WeztermBackend, VtBackend};
+    let resets = &after[after.find("\x1b[?1000l").unwrap()..];
+    let mut screen = WeztermBackend::new(24, 80).unwrap();
+    screen.process_input(b"a\r\nb\r\nc").unwrap();
+    screen.process_input(resets.as_bytes()).unwrap();
+    let row = |r: u16| -> String {
+        screen.get_screen_line(r).iter().map(|c| c.char()).collect()
+    };
+    assert!(row(0).starts_with('a') && row(2).starts_with('c'), "{:?}", row(0));
+    assert!(row(3).starts_with("[vtermrs] Detached"), "{:?}", row(3));
 }

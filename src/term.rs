@@ -5,8 +5,9 @@ use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::backend::{CursorPos, VtBackend};
-use crate::event::{create_event_channel, HyperlinkSpan, SharedEventChannel, TermEvent};
+use crate::backend::VtBackend;
+use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
+use crate::links::{LinkSpan, Links};
 use crate::osc_interceptor::{OscInterceptor, ScreenMark};
 use crate::renderer::BatchRenderer;
 use crate::scrollback::{RingScrollback, ScrollbackLine};
@@ -17,22 +18,6 @@ pub trait BackendExt: VtBackend {
     fn clear_invalidated(&mut self);
 }
 
-/// An OSC 8 link whose text is still being written.
-struct OpenLink {
-    uri: String,
-    line: i64,
-    col: u16,
-}
-
-/// Whether the cursor waits to wrap: the last column is written and the next
-/// character goes to the following row. Backends report the last column then.
-fn past_last_column(backend: &dyn VtBackend, cursor: CursorPos) -> bool {
-    let cols = backend.get_cols();
-    cursor.col >= cols
-        || (cursor.col + 1 == cols
-            && !matches!(backend.get_screen_cell(cursor.row, cursor.col).char(), ' ' | '\0'))
-}
-
 pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub backend: Arc<RwLock<B>>,
     pub scrollback: Arc<RwLock<RingScrollback>>,
@@ -41,7 +26,7 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pending_protocol_events: Mutex<Vec<TermEvent>>,
     pub renderer: Mutex<BatchRenderer>,
     pub interceptor: Mutex<OscInterceptor>,
-    open_link: Mutex<Option<OpenLink>>,
+    links: Mutex<Links>,
     pub width: u16,
     pub height: u16,
 }
@@ -77,7 +62,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             pending_protocol_events: Mutex::new(Vec::new()),
             renderer: Mutex::new(BatchRenderer::new()),
             interceptor: Mutex::new(interceptor),
-            open_link: Mutex::new(None),
+            links: Mutex::new(Links::default()),
             width: cols,
             height: rows,
         })
@@ -85,7 +70,13 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.backend.write().resize(rows, cols)?;
-        self.interceptor.lock().forget_margins();
+        let mut interceptor = self.interceptor.lock();
+        if interceptor.scroll_region().margins.is_some() {
+            crate::backend::reset_margins(&mut *self.backend.write())?;
+            interceptor.forget_margins();
+        }
+        drop(interceptor);
+        self.links.lock().clear();
         self.width = cols;
         self.height = rows;
         Ok(())
@@ -278,14 +269,8 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         for (offset, mark) in marks {
             self.feed_backend(&filtered[start..offset])?;
             start = offset;
-            match mark {
-                ScreenMark::HyperlinkStart(link) => {
-                    self.finish_link();
-                    *self.open_link.lock() = Some(self.start_link(link.uri));
-                }
-                ScreenMark::HyperlinkEnd => self.finish_link(),
-                mark => crate::backend::apply_screen_mark(&mut *self.backend.write(), &mark)?,
-            }
+            crate::backend::apply_screen_mark(&mut *self.backend.write(), &mark)?;
+            self.track_link_mark(mark);
         }
         self.feed_backend(&filtered[start..])?;
         if osc_cleared {
@@ -294,74 +279,64 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         Ok(())
     }
 
-    fn start_link(&self, uri: String) -> OpenLink {
+    /// Update the links for MARK, which was just reached in the stream.
+    fn track_link_mark(&self, mark: ScreenMark) {
         let backend = self.backend.read();
-        let cursor = backend.get_cursor();
-        let mut line = self.event_channel.sender().scrolled_lines() + cursor.row as i64;
-        let mut col = cursor.col;
-        if past_last_column(&*backend, cursor) {
-            line += 1;
-            col = 0;
-        }
-        OpenLink { uri, line, col }
-    }
-
-    /// Emit the text written since the open link started, one span per row.
-    fn finish_link(&self) {
-        let Some(link) = self.open_link.lock().take() else {
+        let scrolled = self.event_channel.sender().scrolled_lines();
+        let mut links = self.links.lock();
+        if backend.is_alt_screen() {
+            // Main screen links wait. Full screen programs move rows in ways
+            // that cannot be followed, so their links are not shown.
             return;
-        };
-        let backend = self.backend.read();
-        let sender = self.event_channel.sender();
-        let scrolled = sender.scrolled_lines();
-        let cursor = backend.get_cursor();
-        let cols = backend.get_cols();
-        let end_line = scrolled + cursor.row as i64;
-        let end_col = if past_last_column(&*backend, cursor) {
-            cols
-        } else {
-            cursor.col
-        };
-        // Rows that already left the screen can no longer be read.
-        for line in link.line.max(scrolled)..=end_line {
-            let from = if line == link.line { link.col } else { 0 };
-            let to = if line == end_line { end_col } else { cols };
-            let cells = backend.get_screen_line((line - scrolled) as u16);
-            let text: String = cells
-                .iter()
-                .take(to as usize)
-                .skip(from as usize)
-                .flat_map(|cell| &cell.chars[..(cell.char_count as usize).min(cell.chars.len())])
-                .filter(|&&c| c != '\0')
-                .collect();
-            let text = text.trim_end();
-            if !text.is_empty() {
-                sender.send(TermEvent::HyperlinkSpan(HyperlinkSpan {
-                    uri: link.uri.clone(),
-                    line,
-                    col: from,
-                    text: text.to_string(),
-                    alt_screen: backend.is_alt_screen(),
-                }));
+        }
+        match mark {
+            ScreenMark::HyperlinkStart(link) => {
+                // Without scrollback or with margins, scrolling is not reported.
+                let followed = self.scrollback.read().capacity() > 0
+                    && self.interceptor.lock().scroll_region().margins.is_none();
+                if followed {
+                    links.start(&*backend, scrolled, link.uri);
+                }
             }
+            ScreenMark::HyperlinkEnd => links.finish(&*backend, scrolled),
+            ScreenMark::CursorMoved => links.cursor_moved(&*backend, scrolled),
+            ScreenMark::RowTailChanged => links.row_tail_changed(&*backend, scrolled),
+            ScreenMark::RowErased => links.row_erased(&*backend, scrolled),
+            ScreenMark::ScreenTailErased => links.screen_tail_erased(&*backend, scrolled),
+            ScreenMark::RowsMoved => links.rows_moved(&*backend, scrolled),
+            ScreenMark::MoveScreenToScrollback { .. } => {}
+        }
+        if links.idle(scrolled) {
+            self.interceptor.lock().stop_tracking_links();
         }
     }
 
-    /// Buffer line (1-based) where line 0 of `HyperlinkSpan` would be, the
-    /// first screen line, and whether the alternate screen is shown.
-    pub fn link_origin(&self) -> (i64, i64, bool) {
+    /// The buffer line (1-based) of the first screen row and the links to show
+    /// after a redraw as (buffer line, span, shown in the scrollback before). `None` when nothing changes.
+    pub fn visible_links(&self, all: bool) -> Option<(i64, Vec<(i64, LinkSpan, bool)>)> {
+        if self.backend.read().is_alt_screen() {
+            return None;
+        }
         let screen_start = self.renderer.lock().screen_start_line();
-        (
-            screen_start - self.event_channel.sender().scrolled_lines(),
-            screen_start,
-            self.backend.read().is_alt_screen(),
-        )
+        let scrolled = self.event_channel.sender().scrolled_lines();
+        let origin = screen_start - scrolled;
+        let spans = self.links.lock().collect(scrolled, 1 - origin, all)?;
+        let spans = spans.into_iter().map(|(s, settled)| (origin + s.line, s, settled)).collect();
+        Some((screen_start, spans))
     }
 
     /// Feed intercepted output to the backend, NFC-normalizing its text.
     fn feed_backend(&self, filtered: &[u8]) -> Result<()> {
         if filtered.is_empty() {
             return Ok(());
+        }
+        {
+            let backend = self.backend.read();
+            let scrolled = self.event_channel.sender().scrolled_lines();
+            let mut links = self.links.lock();
+            if !links.idle(scrolled) && !backend.is_alt_screen() {
+                links.before_write(&*backend, scrolled, filtered);
+            }
         }
 
         // Fast-path: pure ASCII / escape sequences need no NFC normalization or allocation.

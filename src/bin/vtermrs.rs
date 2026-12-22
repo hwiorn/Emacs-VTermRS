@@ -1397,8 +1397,13 @@ impl Session {
         }
 
         if let Some(ref backend) = self.backend {
-            backend.write().resize(rows, cols)?;
-            self.interceptor.lock().forget_margins();
+            let mut backend = backend.write();
+            backend.resize(rows, cols)?;
+            let mut interceptor = self.interceptor.lock();
+            if interceptor.scroll_region().margins.is_some() {
+                emacs_vtermrs::backend::reset_margins(&mut **backend)?;
+                interceptor.forget_margins();
+            }
         }
         self.rows = rows;
         self.cols = cols;
@@ -2768,57 +2773,7 @@ impl Server {
                         // serialized under publish_lock so it cannot race with Detach/Attach (R15-H02).
                         {
                             let _publish_guard = publish_lock.lock();
-                            let (final_fmsg, final_bfmsg) = {
-                                let sl = sessions.read();
-                                if let Some(s) = sl.get(&session_id) {
-                                    let has_f = s
-                                        .attached_clients
-                                        .iter()
-                                        .any(|c| c.mode == ClientMode::Frame);
-                                    let has_b = s
-                                        .attached_clients
-                                        .iter()
-                                        .any(|c| c.mode == ClientMode::FrameBinary);
-                                    let raw_ev = if has_f || has_b {
-                                        s.drain_raw_events()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    let fm = if has_f {
-                                        Some(ServerMessage::Frame {
-                                            frame: s.get_frame(true),
-                                            events: Session::map_serializable_events(&raw_ev),
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    let bfm = if has_b {
-                                        Some(s.get_binary_frame_with_events(
-                                            true,
-                                            Session::map_binary_events(&raw_ev),
-                                        ))
-                                    } else {
-                                        None
-                                    };
-                                    (fm, bfm)
-                                } else {
-                                    (None, None)
-                                }
-                            };
-                            if let Some(m) = final_fmsg {
-                                broadcast_to_session(
-                                    &sessions,
-                                    &session_id,
-                                    &m,
-                                    Some(ClientMode::Frame),
-                                );
-                            }
-                            if let Some(bm) = final_bfmsg {
-                                broadcast_binary_frame(&sessions, &session_id, &bm);
-                            }
-                            // Nothing follows SessionExit, so clients that skip frames
-                            // must get the last screen now instead of when they catch up.
-                            snapshot_skipping_clients(&sessions, &session_id);
+                            publish_final_frame(&sessions, &session_id);
                         }
                         // Mark reaping=true before taking child so is_alive() does not
                         // falsely report dead with exit_code=None during lock-free wait (H-04).
@@ -3251,54 +3206,7 @@ impl Server {
                         }
                         {
                             let _publish_guard = publish_lock.lock();
-                            let (final_fmsg, final_bfmsg) = {
-                                let sl = sessions.read();
-                                if let Some(s) = sl.get(&session_id) {
-                                    let has_f = s
-                                        .attached_clients
-                                        .iter()
-                                        .any(|c| c.mode == ClientMode::Frame);
-                                    let has_b = s
-                                        .attached_clients
-                                        .iter()
-                                        .any(|c| c.mode == ClientMode::FrameBinary);
-                                    let raw_ev = if has_f || has_b {
-                                        s.drain_raw_events()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    let fm = if has_f {
-                                        Some(ServerMessage::Frame {
-                                            frame: s.get_frame(true),
-                                            events: Session::map_serializable_events(&raw_ev),
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    let bfm = if has_b {
-                                        Some(s.get_binary_frame_with_events(
-                                            true,
-                                            Session::map_binary_events(&raw_ev),
-                                        ))
-                                    } else {
-                                        None
-                                    };
-                                    (fm, bfm)
-                                } else {
-                                    (None, None)
-                                }
-                            };
-                            if let Some(m) = final_fmsg {
-                                broadcast_to_session(
-                                    &sessions,
-                                    &session_id,
-                                    &m,
-                                    Some(ClientMode::Frame),
-                                );
-                            }
-                            if let Some(bm) = final_bfmsg {
-                                broadcast_binary_frame(&sessions, &session_id, &bm);
-                            }
+                            publish_final_frame(&sessions, &session_id);
                         }
                         reaping_flag.store(true, Ordering::Release);
                         let (mut child_opt, existing_code) = {
@@ -4655,6 +4563,62 @@ fn resync_client(sessions: &Sessions, writer: &Arc<ClientWriter>) {
     }
 }
 
+/// Publish the last screen, ignoring sync_output, before SessionExit. The caller
+/// must hold the session's publish lock.
+fn publish_final_frame(sessions: &Sessions, session_id: &str) {
+    let (final_fmsg, final_bfmsg) = {
+        let sl = sessions.read();
+        if let Some(s) = sl.get(session_id) {
+            let has_f = s
+                .attached_clients
+                .iter()
+                .any(|c| c.mode == ClientMode::Frame);
+            let has_b = s
+                .attached_clients
+                .iter()
+                .any(|c| c.mode == ClientMode::FrameBinary);
+            let raw_ev = if has_f || has_b {
+                s.drain_raw_events()
+            } else {
+                Vec::new()
+            };
+            let fm = if has_f {
+                Some(ServerMessage::Frame {
+                    frame: s.get_frame(true),
+                    events: Session::map_serializable_events(&raw_ev),
+                })
+            } else {
+                None
+            };
+            let bfm = if has_b {
+                Some(s.get_binary_frame_with_events(
+                    true,
+                    Session::map_binary_events(&raw_ev),
+                ))
+            } else {
+                None
+            };
+            (fm, bfm)
+        } else {
+            (None, None)
+        }
+    };
+    if let Some(m) = final_fmsg {
+        broadcast_to_session(
+            sessions,
+            session_id,
+            &m,
+            Some(ClientMode::Frame),
+        );
+    }
+    if let Some(bm) = final_bfmsg {
+        broadcast_binary_frame(sessions, session_id, &bm);
+    }
+    // Nothing follows SessionExit, so clients that skip frames
+    // must get the last screen now instead of when they catch up.
+    snapshot_skipping_clients(sessions, session_id);
+}
+
 /// Send the current screen to the clients of SESSION_ID that are skipping
 /// frames. The caller must hold the session's publish lock.
 fn snapshot_skipping_clients(sessions: &Sessions, session_id: &str) {
@@ -5226,7 +5190,7 @@ fn leave_inner_terminal_modes() {
     let _ = stdout.write_all(
         b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
           \x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?1047l\x1b[0 q\x1b[?25h\
-          \x1b7\x1b[?6l\x1b[r\x1b8\x1b[?6l\x1b[?7h",
+          \x1b7\x1b[?6l\x1b[r\x1b8\x1b[?7h",
     );
     let _ = stdout.flush();
 }

@@ -737,6 +737,17 @@ pub enum ScreenMark {
     HyperlinkStart(Hyperlink),
     /// OSC 8 without a URI.
     HyperlinkEnd,
+    /// The cursor jumped; text now goes elsewhere. Like the marks below, only
+    /// recorded while links are tracked.
+    CursorMoved,
+    /// Cells from the cursor to the end of its row were erased or shifted.
+    RowTailChanged,
+    /// The whole cursor row was erased.
+    RowErased,
+    /// Cells from the cursor to the end of the screen were erased.
+    ScreenTailErased,
+    /// Rows were erased or moved in some other way.
+    RowsMoved,
 }
 
 pub struct OscInterceptor {
@@ -779,6 +790,8 @@ pub struct OscInterceptor {
     clear_scrollback_seen: bool,
     /// Marks with their byte offset in the output of the current `process` call.
     screen_marks: Vec<(usize, ScreenMark)>,
+    /// Record the marks that can invalidate links.
+    track_links: bool,
     alt_screen: bool,
     scroll_region: ScrollRegion,
     /// Kitty keyboard flags and stack of the screen that is not active.
@@ -838,6 +851,7 @@ impl OscInterceptor {
             application_cursor_keys: false,
             clear_scrollback_seen: false,
             screen_marks: Vec::new(),
+            track_links: false,
             alt_screen: false,
             scroll_region: ScrollRegion::default(),
             other_screen_keyboard: Default::default(),
@@ -1045,6 +1059,7 @@ impl OscInterceptor {
                 self.alt_screen = false;
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
+                self.mark_for_links(ScreenMark::RowsMoved);
                 self.state = ParserState::Ground;
             }
             0x1B => {
@@ -1060,6 +1075,11 @@ impl OscInterceptor {
             _ => {
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
+                match byte {
+                    b'8' => self.mark_for_links(ScreenMark::CursorMoved),
+                    b'M' => self.mark_for_links(ScreenMark::RowsMoved),
+                    _ => {}
+                }
                 self.state = ParserState::Ground;
             }
         }
@@ -1527,6 +1547,7 @@ impl OscInterceptor {
         // take lines back out of the scrollback.
         self.passthrough
             .extend_from_slice(format!("\x1b[{}T", lines.min(4096)).as_bytes());
+        self.mark_for_links(ScreenMark::RowsMoved);
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::Unscroll(lines));
         }
@@ -1729,6 +1750,20 @@ impl OscInterceptor {
         self.passthrough.push(b'[');
         self.passthrough.extend_from_slice(&self.csi_raw);
         self.passthrough.push(final_byte);
+        if self.track_links {
+            let param = self.csi_params.first().copied().unwrap_or(0);
+            let mark = match final_byte {
+                b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'I' | b'Z' | b'`'
+                | b'a' | b'd' | b'e' | b'f' | b's' | b'u' | b'h' | b'l' => ScreenMark::CursorMoved,
+                b'K' if param == 0 => ScreenMark::RowTailChanged,
+                b'X' | b'@' | b'P' => ScreenMark::RowTailChanged,
+                b'K' => ScreenMark::RowErased,
+                b'J' if param == 0 => ScreenMark::ScreenTailErased,
+                b'J' | b'L' | b'M' | b'S' | b'T' | b'r' => ScreenMark::RowsMoved,
+                _ => return,
+            };
+            self.mark_for_links(mark);
+        }
     }
 
     fn handle_osc_start(&mut self, byte: u8) {
@@ -3163,6 +3198,7 @@ impl OscInterceptor {
         let mark = if uri.is_empty() {
             ScreenMark::HyperlinkEnd
         } else {
+            self.track_links = true;
             ScreenMark::HyperlinkStart(Hyperlink { id, uri })
         };
         self.screen_marks.push((self.passthrough.len(), mark));
@@ -4825,6 +4861,21 @@ impl OscInterceptor {
         self.kitty_chunk_discarding_id = None;
         self.application_cursor_keys = false;
         self.clear_scrollback_seen = false;
+    }
+
+    /// Stop recording link marks until the next link starts.
+    pub fn stop_tracking_links(&mut self) {
+        self.track_links = false;
+    }
+
+    pub fn scroll_region(&self) -> ScrollRegion {
+        self.scroll_region
+    }
+
+    fn mark_for_links(&mut self, mark: ScreenMark) {
+        if self.track_links {
+            self.screen_marks.push((self.passthrough.len(), mark));
+        }
     }
 
     /// Backends drop the scroll margins when the screen is resized.

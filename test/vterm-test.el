@@ -1425,7 +1425,7 @@ This tests the elisp logic, not actual redisplay behavior."
   (should (fboundp 'vtermrs--handle-events))
   (should (fboundp 'vtermrs--handle-clipboard-set))
   (should (fboundp 'vtermrs--handle-clipboard-query))
-  (should (fboundp 'vtermrs--handle-hyperlink-span))
+  (should (fboundp 'vtermrs--apply-hyperlinks))
   (should (fboundp 'vtermrs--handle-mouse-mode-changed))
   (should (fboundp 'vtermrs--handle-notification))
   (should (fboundp 'vtermrs--handle-directory-changed))

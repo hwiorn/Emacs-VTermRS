@@ -12,6 +12,7 @@ pub mod event;
 pub mod frame_protocol;
 pub mod image_storage;
 mod io;
+mod links;
 pub mod osc_interceptor;
 mod renderer;
 pub mod scrollback;
@@ -1638,23 +1639,42 @@ fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<
     (len as i64).into_lisp(env)
 }
 
-/// Return `(ORIGIN SCREEN-START . ALT-SCREEN)`: the buffer lines of terminal line
-/// 0 and of the first screen row, and whether the alternate screen is shown.
+/// Return the OSC 8 links to show after a redraw, or nil when there are none:
+/// `(SCREEN-START (LINE COL TEXT URI SETTLED) ...)`, newest first, with 1-based
+/// buffer lines. SETTLED means the link was already returned as part of the
+/// scrollback. With ALL, include scrollback links that were returned before.
 #[defun]
-fn link_origin<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let handle_enum = verify_term_handle(term_handle)?;
-    let (origin, screen_start, alt_screen) = match handle_enum {
-        TermHandleEnum::Libvterm(handle) => handle.read().link_origin(),
+fn visible_links<'a>(env: &'a Env, term_handle: Value<'a>, all: Value<'a>) -> Result<Value<'a>> {
+    let all = all.is_not_nil();
+    let links = match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => handle.read().visible_links(all),
         #[cfg(feature = "backend-ghostty")]
-        TermHandleEnum::Ghostty(handle) => handle.read().link_origin(),
+        TermHandleEnum::Ghostty(handle) => handle.read().visible_links(all),
         #[cfg(feature = "backend-wezterm")]
-        TermHandleEnum::Wezterm(handle) => handle.read().link_origin(),
+        TermHandleEnum::Wezterm(handle) => handle.read().visible_links(all),
         #[cfg(feature = "backend-libvtermrs")]
-        TermHandleEnum::Libvtermrs(handle) => handle.read().link_origin(),
+        TermHandleEnum::Libvtermrs(handle) => handle.read().visible_links(all),
         #[cfg(feature = "backend-alacritty")]
-        TermHandleEnum::Alacritty(handle) => handle.read().link_origin(),
+        TermHandleEnum::Alacritty(handle) => handle.read().visible_links(all),
     };
-    env.cons(origin, env.cons(screen_start, alt_screen)?)
+    let Some((screen_start, spans)) = links else {
+        return ().into_lisp(env);
+    };
+    let mut list = Vec::with_capacity(spans.len() + 1);
+    list.push(screen_start.into_lisp(env)?);
+    for (line, span, settled) in spans {
+        list.push(env.call(
+            "list",
+            [
+                line.into_lisp(env)?,
+                (span.col as i64).into_lisp(env)?,
+                span.text.into_lisp(env)?,
+                span.uri.into_lisp(env)?,
+                settled.into_lisp(env)?,
+            ],
+        )?);
+    }
+    env.call("list", list.as_slice())
 }
 
 #[defun]
@@ -1787,19 +1807,6 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 result_events.push(env.call(
                     "list",
                     [env.intern("clipboard-query")?, sel_val],
-                )?);
-            }
-            TermEvent::HyperlinkSpan(span) => {
-                result_events.push(env.call(
-                    "list",
-                    [
-                        env.intern("hyperlink-span")?,
-                        span.uri.clone().into_lisp(env)?,
-                        span.line.into_lisp(env)?,
-                        (span.col as i64).into_lisp(env)?,
-                        span.text.clone().into_lisp(env)?,
-                        span.alt_screen.into_lisp(env)?,
-                    ],
                 )?);
             }
             TermEvent::MouseModeChanged { mode, enabled } => {
