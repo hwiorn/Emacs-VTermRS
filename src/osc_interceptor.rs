@@ -711,6 +711,16 @@ enum ParserState {
 // Interceptor
 // =============================================================================
 
+/// Largest repeat, scroll or edit count passed on to a backend.
+const MAX_CSI_COUNT: u32 = 4096;
+
+/// Whether margins START to END (1-based, 0 for the default) hold at least two
+/// of SIZE rows or columns.
+fn margins_valid(start: u32, end: u32, size: u32) -> bool {
+    let end = if end == 0 { size } else { end.min(size) };
+    start.max(1) < end
+}
+
 /// Hard upper caps on in-flight escape sequence buffers to prevent unbounded
 /// memory growth / OOM on malformed or unterminated sequences.
 const MAX_CSI_RAW_LEN: usize = 4096;
@@ -794,6 +804,10 @@ pub struct OscInterceptor {
     track_links: bool,
     alt_screen: bool,
     scroll_region: ScrollRegion,
+    /// DECLRMM (mode 69): `CSI s` sets left and right margins.
+    left_right_margins: bool,
+    /// Rows and columns, to keep cursor moves and margins on the screen.
+    screen_size: (u32, u32),
     /// Kitty keyboard flags and stack of the screen that is not active.
     other_screen_keyboard: (KittyKeyboardFlags, Vec<KittyKeyboardFlags>),
     /// Active OSC 7501 Program Status reports in oldest-to-newest update order
@@ -854,6 +868,8 @@ impl OscInterceptor {
             track_links: false,
             alt_screen: false,
             scroll_region: ScrollRegion::default(),
+            left_right_margins: false,
+            screen_size: (MAX_CSI_COUNT, MAX_CSI_COUNT),
             other_screen_keyboard: Default::default(),
             program_statuses: Vec::new(),
             kitty_chunk_discarding_id: None,
@@ -1345,9 +1361,22 @@ impl OscInterceptor {
             (b'r', b"") => {
                 let param = |i: usize| self.csi_params.get(i).copied().unwrap_or(0);
                 let (top, bottom) = (param(0), param(1));
+                // Terminals ignore an empty region; libvterm-rs aborts on it.
+                if !margins_valid(top, bottom, self.screen_size.0) {
+                    return true;
+                }
                 self.scroll_region.margins =
                     (top > 1 || bottom > 0).then_some((top.max(1), bottom));
-                false
+                self.pass_through_csi(b'r');
+                // Not every backend moves the cursor home outside origin mode.
+                self.passthrough.extend_from_slice(b"\x1b[H");
+                self.mark_for_links(ScreenMark::CursorMoved);
+                true
+            }
+            // DECSLRM - left and right margins, only in mode 69
+            (b's', b"") if self.left_right_margins && !self.csi_params.is_empty() => {
+                let param = |i: usize| self.csi_params.get(i).copied().unwrap_or(0);
+                !margins_valid(param(0), param(1), self.screen_size.1)
             }
             // CSI 22 J - Move screen to scrollback (kitty extension)
             (b'J', b"") if self.csi_params.first() == Some(&22) => {
@@ -1413,17 +1442,25 @@ impl OscInterceptor {
                 self.handle_unscroll();
                 true
             }
-            // Clamp huge repeat/scroll/edit counts (> 4096) before forwarding to backends
-            // to prevent multi-second CPU freezes (e.g., wezterm spinning 14s on CSI 999999999 b).
-            (b'b' | b'S' | b'T' | b'L' | b'M' | b'I' | b'Z' | b'X' | b'@' | b'P', b"")
-                if self.csi_params.iter().any(|&p| p > 4096) =>
+            // Clamp huge counts and positions before forwarding to backends to prevent
+            // multi-second CPU freezes (e.g., wezterm spinning 14s on CSI 999999999 b),
+            // overflows, and a cursor beyond the last column.
+            (
+                b'b' | b'S' | b'T' | b'L' | b'M' | b'I' | b'Z' | b'X' | b'@' | b'P' | b'A' | b'B'
+                | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'`' | b'a' | b'd' | b'e' | b'f',
+                b"",
+            ) if self
+                .csi_params
+                .iter()
+                .enumerate()
+                .any(|(idx, &p)| p > self.max_csi_param(final_byte, idx)) =>
             {
                 let mut clamped = Vec::with_capacity(16);
                 for (idx, &p) in self.csi_params.iter().enumerate() {
                     if idx > 0 {
                         clamped.push(b';');
                     }
-                    let v = p.min(4096);
+                    let v = p.min(self.max_csi_param(final_byte, idx));
                     clamped.extend_from_slice(v.to_string().as_bytes());
                 }
                 self.csi_raw = clamped;
@@ -1431,6 +1468,21 @@ impl OscInterceptor {
             }
             _ => false,
         }
+    }
+
+    /// The largest useful value of parameter IDX of the CSI ending in FINAL_BYTE.
+    fn max_csi_param(&self, final_byte: u8, idx: usize) -> u32 {
+        let (rows, cols) = self.screen_size;
+        match final_byte {
+            b'A' | b'B' | b'E' | b'F' | b'd' | b'e' => rows,
+            b'H' | b'f' if idx == 0 => rows,
+            b'C' | b'D' | b'G' | b'`' | b'a' | b'H' | b'f' => cols,
+            _ => MAX_CSI_COUNT,
+        }
+    }
+
+    pub fn set_screen_size(&mut self, rows: u16, cols: u16) {
+        self.screen_size = (rows.max(1).into(), cols.max(1).into());
     }
 
     fn handle_move_screen_to_scrollback(&mut self) {
@@ -1505,6 +1557,7 @@ impl OscInterceptor {
         self.sync_output = false;
         self.other_screen_keyboard = Default::default();
         self.scroll_region = ScrollRegion::default();
+        self.left_right_margins = false;
         if self.kitty_keyboard_flags.to_bits() != 0 || !self.kitty_keyboard_stack.is_empty() {
             self.kitty_keyboard_flags = KittyKeyboardFlags::default();
             self.kitty_keyboard_stack.clear();
@@ -1562,6 +1615,7 @@ impl OscInterceptor {
     fn handle_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
             6 => self.scroll_region.origin_mode = enable,
+            69 => self.left_right_margins = enable,
             1000 => self.mouse_mode.basic = enable,
             1002 => self.mouse_mode.button_event = enable,
             1003 => self.mouse_mode.any_event = enable,

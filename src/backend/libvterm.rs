@@ -213,7 +213,7 @@ unsafe extern "C" fn sb_popline_callback(
     if let Some(line) = guard.scrollback.pop() {
         line.to_vterm_cells(cells, cols as usize);
         if let Some(ref tx) = *ctx.event_tx.read() {
-            let _ = tx.send(TermEvent::ScrollbackPop);
+            let _ = tx.send(TermEvent::ScrollbackPop(1));
         }
         1
     } else {

@@ -257,6 +257,8 @@ mod imp {
         is_invalidated: bool,
         event_tx: Option<EventSender>,
         prev_scrollback_len: usize,
+        /// Columns of the lines counted by `prev_scrollback_len`.
+        captured_cols: u16,
         prev_alt_screen: bool,
         pending_clear_scrollback_on_primary: bool,
         resized_in_alt_screen: bool,
@@ -473,6 +475,13 @@ mod imp {
             // primary-screen capture so it cannot linger and misclassify a later
             // RIS (`\x1bc`) clear as a resize pop.
             let had_alt_resize = std::mem::take(&mut self.resized_in_alt_screen);
+            // A new width reflows the history: replace the lines sent before.
+            if std::mem::replace(&mut self.captured_cols, self.cols) != self.cols {
+                let sent = std::mem::take(&mut self.prev_scrollback_len);
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(TermEvent::ScrollbackPop(sent));
+                }
+            }
 
             let current_scrollback = terminal.screen().scrollback_rows();
             let visible_rows = terminal.get_size().rows;
@@ -544,9 +553,7 @@ mod imp {
                     // Expanding the window pulls lines back from history; emit Pop
                     // instead of Clear so shared RingScrollback history is preserved.
                     if let Some(ref tx) = self.event_tx {
-                        for _ in 0..delta {
-                            let _ = tx.send(TermEvent::ScrollbackPop);
-                        }
+                        let _ = tx.send(TermEvent::ScrollbackPop(delta));
                     }
                 } else if actual_scrollback == 0 && delta > 0 {
                     if let Some(ref tx) = self.event_tx {
@@ -659,6 +666,7 @@ mod imp {
                 is_invalidated: true,
                 event_tx: None,
                 prev_scrollback_len: 0,
+                captured_cols: safe_cols,
                 prev_alt_screen: false,
                 pending_clear_scrollback_on_primary: false,
                 resized_in_alt_screen: false,

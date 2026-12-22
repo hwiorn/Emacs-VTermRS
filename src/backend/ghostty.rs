@@ -44,6 +44,8 @@ mod imp {
         cached_rows: Vec<Vec<Cell>>,
         cache_valid: bool,
         last_sb_ref: Option<TrackedGridRef>,
+        /// Columns of the lines counted by `prev_sb_len`.
+        captured_cols: u16,
         prev_sb_len: usize,
         resized_in_alt_screen: bool,
         max_scrollback: usize,
@@ -316,6 +318,14 @@ mod imp {
             let sb_len = self.terminal.scrollback_rows().unwrap_or(0);
             let was_resized_in_alt = self.resized_in_alt_screen;
             self.resized_in_alt_screen = false;
+            // A new width reflows the history: replace the lines sent before.
+            if std::mem::replace(&mut self.captured_cols, self.cols) != self.cols {
+                let sent = std::mem::take(&mut self.prev_sb_len);
+                self.last_sb_ref = None;
+                if let (Some(tx), true) = (&self.event_tx, self.max_scrollback > 0) {
+                    let _ = tx.send(TermEvent::ScrollbackPop(sent));
+                }
+            }
             if sb_len == 0 {
                 let pinned_moved_to_active = self
                     .last_sb_ref
@@ -329,9 +339,7 @@ mod imp {
                 }
                 if (was_resized_in_alt || pinned_moved_to_active) && prev > 0 {
                     if let Some(ref tx) = self.event_tx {
-                        for _ in 0..prev {
-                            let _ = tx.send(TermEvent::ScrollbackPop);
-                        }
+                        let _ = tx.send(TermEvent::ScrollbackPop(prev));
                     }
                 } else if had_ref {
                     if let Some(ref tx) = self.event_tx {
@@ -360,9 +368,7 @@ mod imp {
             if (was_resized_in_alt || pinned_moved_to_active) && sb_len < self.prev_sb_len {
                 let popped = self.prev_sb_len - sb_len;
                 if let Some(ref tx) = self.event_tx {
-                    for _ in 0..popped {
-                        let _ = tx.send(TermEvent::ScrollbackPop);
-                    }
+                    let _ = tx.send(TermEvent::ScrollbackPop(popped));
                 }
                 self.prev_sb_len = sb_len;
                 self.last_sb_ref = self
@@ -526,6 +532,7 @@ mod imp {
                     cached_rows: Vec::new(),
                     cache_valid: false,
                     last_sb_ref: None,
+                    captured_cols: safe_cols,
                     prev_sb_len: 0,
                     resized_in_alt_screen: false,
                     max_scrollback: 1000,
@@ -841,12 +848,10 @@ mod imp {
                 inner.resized_in_alt_screen = true;
             } else {
                 let sb_after = inner.terminal.scrollback_rows().unwrap_or(0);
-                if sb_before > sb_after {
+                if inner.captured_cols == safe_cols && sb_before > sb_after {
                     if inner.max_scrollback > 0 {
                         if let Some(ref tx) = inner.event_tx {
-                            for _ in 0..(sb_before - sb_after) {
-                                let _ = tx.send(TermEvent::ScrollbackPop);
-                            }
+                            let _ = tx.send(TermEvent::ScrollbackPop((sb_before - sb_after)));
                         }
                     }
                 } else {
@@ -965,11 +970,19 @@ mod imp {
                 DamageRegion {
                     start_row: first,
                     end_row: (last + 1).min(inner.rows),
-                    is_full_redraw: first == 0 && (last + 1) >= inner.rows,
+                    is_full_redraw: inner.dirty_rows.len() >= inner.rows as usize,
                 }
             } else {
                 DamageRegion::default()
             }
+        }
+
+        fn get_damaged_regions(&self) -> Vec<DamageRegion> {
+            let damage = self.get_damage();
+            if damage.is_full_redraw {
+                return vec![damage];
+            }
+            DamageRegion::from_rows(self.inner.lock().dirty_rows.iter().copied())
         }
 
         fn clear_damage(&mut self) {
@@ -1186,7 +1199,7 @@ mod tests {
         let events = ch.drain();
         let pop_count = events
             .iter()
-            .filter(|e| matches!(e, TermEvent::ScrollbackPop))
+            .filter(|e| matches!(e, TermEvent::ScrollbackPop(_)))
             .count();
         let clear_count = events
             .iter()
@@ -1234,7 +1247,7 @@ mod tests {
         backend.resize(10, 20).unwrap();
         let events = ch.drain();
         assert!(
-            !events.iter().any(|e| matches!(e, TermEvent::ScrollbackPop)),
+            !events.iter().any(|e| matches!(e, TermEvent::ScrollbackPop(_))),
             "max_scrollback == 0 resize must not emit spurious ScrollbackPop, got: {:?}",
             events
         );

@@ -819,15 +819,23 @@ impl BatchRenderer {
         win: Value<'_>,
         user_scrolled_up: bool,
     ) -> Result<()> {
-        let is_full =
-            damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
+        let regions = if damage.is_full_redraw {
+            vec![damage.clone()]
+        } else {
+            backend.get_damaged_regions()
+        };
+        let is_full = regions
+            .iter()
+            .any(|r| r.is_full_redraw || (r.start_row == 0 && r.end_row >= height as u16));
 
         if self.alt_screen {
             if is_full || self.needs_full_rebuild {
                 self.apply_prerendered_frame(env, backend)?;
                 self.needs_full_rebuild = false;
             } else {
-                self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
+                for region in &regions {
+                    self.refresh_damaged_rows_text_property(env, backend, region, cols)?;
+                }
             }
         } else if self.needs_full_rebuild
             || self.is_buffer_scrollback_desynced(env, height)?
@@ -838,16 +846,18 @@ impl BatchRenderer {
         } else {
             // Normal screen update: update damaged visible rows in-place without erasing buffer
             // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
-            let effective_damage = if is_full {
-                DamageRegion {
+            let effective_regions = if is_full {
+                vec![DamageRegion {
                     start_row: 0,
                     end_row: height as u16,
                     is_full_redraw: true,
-                }
+                }]
             } else {
-                damage.clone()
+                regions
             };
-            self.refresh_damaged_rows_text_property(env, backend, &effective_damage, cols)?;
+            for region in &effective_regions {
+                self.refresh_damaged_rows_text_property(env, backend, region, cols)?;
+            }
 
             // Keep window-start pinned to the live screen top when not browsing scrollback,
             // preventing Emacs from recentering/drifting during inline TUI redraws (claude/codex/agy).

@@ -375,7 +375,7 @@ unsafe extern "C" fn sb_popline_callback(
     if let Some(line) = guard.scrollback.pop_back() {
         drop(guard);
         if let Some(ref tx) = *ctx.event_tx.read() {
-            let _ = tx.send(TermEvent::ScrollbackPop);
+            let _ = tx.send(TermEvent::ScrollbackPop(1));
         }
         let out_slice = std::slice::from_raw_parts_mut(cells, cols as usize);
         scrollback_line_to_libvtermrs_cells(&line, out_slice);
@@ -604,6 +604,23 @@ impl VtBackend for LibvtermrsBackend {
         let safe_rows = rows.max(1);
         let safe_cols = cols.max(1);
         let _guard = self.lock.lock();
+        let (cursor, alt_screen) = {
+            let st = self.ctx().state.read();
+            (st.cursor, st.alt_screen)
+        };
+        let lost_rows = (cursor.row + 1).saturating_sub(safe_rows);
+        if lost_rows > 0 && !alt_screen {
+            // libvterm-rs cuts off the bottom rows: scroll the top ones into the
+            // scrollback first, so that the cursor row stays on the screen.
+            let scroll = format!(
+                "\x1b[r\x1b[{};1H{}\x1b[{};{}H",
+                self.rows,
+                "\n".repeat(lost_rows as usize),
+                safe_rows,
+                cursor.col + 1,
+            );
+            vterm_input_write(self.vt, scroll.as_ptr() as *const c_char, scroll.len());
+        }
         self.rows = safe_rows;
         self.cols = safe_cols;
         vterm_set_size(self.vt, safe_rows as c_int, safe_cols as c_int);

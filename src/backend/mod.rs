@@ -156,6 +156,11 @@ pub trait VtBackend: Send + Sync {
     fn get_title(&self) -> Option<String>;
     fn get_directory(&self) -> Option<String>;
     fn get_damage(&self) -> DamageRegion;
+    /// The damaged rows as separate regions. The rows between two of them may
+    /// be unchanged, unlike in `get_damage`, which spans them all.
+    fn get_damaged_regions(&self) -> Vec<DamageRegion> {
+        vec![self.get_damage()]
+    }
     fn clear_damage(&mut self);
     fn is_alt_screen(&self) -> bool {
         false
@@ -390,6 +395,24 @@ pub struct DamageRegion {
     pub start_row: u16,
     pub end_row: u16,
     pub is_full_redraw: bool,
+}
+
+impl DamageRegion {
+    /// Group ROWS, in ascending order, into regions of adjacent rows.
+    pub fn from_rows(rows: impl IntoIterator<Item = u16>) -> Vec<Self> {
+        let mut regions: Vec<Self> = Vec::new();
+        for row in rows {
+            match regions.last_mut() {
+                Some(last) if last.end_row == row => last.end_row = row + 1,
+                _ => regions.push(Self {
+                    start_row: row,
+                    end_row: row + 1,
+                    is_full_redraw: false,
+                }),
+            }
+        }
+        regions
+    }
 }
 
 impl Default for DamageRegion {

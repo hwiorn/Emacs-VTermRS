@@ -1077,6 +1077,7 @@ impl Session {
 
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
+        interceptor.set_screen_size(rows, cols);
 
         let mut child = pty_pair
             .slave
@@ -1429,6 +1430,7 @@ impl Session {
             let mut backend = backend.write();
             backend.resize(rows, cols)?;
             let mut interceptor = self.interceptor.lock();
+            interceptor.set_screen_size(rows, cols);
             if interceptor.scroll_region().margins.is_some() {
                 emacs_vtermrs::backend::reset_margins(&mut **backend)?;
                 interceptor.forget_margins();
@@ -1972,8 +1974,11 @@ impl Session {
                             sb.push(line.clone());
                         }
                     }
-                    TermEvent::ScrollbackPop => {
-                        let _ = sb_opt.get_or_insert_with(|| self.scrollback.lock()).pop();
+                    TermEvent::ScrollbackPop(count) => {
+                        let sb = sb_opt.get_or_insert_with(|| self.scrollback.lock());
+                        for _ in 0..*count {
+                            sb.pop();
+                        }
                     }
                     TermEvent::ScrollbackClear => {
                         sb_opt.get_or_insert_with(|| self.scrollback.lock()).clear();

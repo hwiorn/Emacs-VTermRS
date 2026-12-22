@@ -1395,8 +1395,12 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
-            crate::event::TermEvent::ScrollbackPop => {
-                if term.scrollback.write().pop_newest().is_some() {
+            crate::event::TermEvent::ScrollbackPop(count) => {
+                let mut scrollback = term.scrollback.write();
+                for _ in 0..count {
+                    if scrollback.pop_newest().is_none() {
+                        break;
+                    }
                     if scrollback_count > 0 {
                         scrollback_count -= 1;
                     } else {
@@ -1484,7 +1488,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             renderer.add_scrollback_pending(scrollback_count);
         }
 
-        if force_redraw && !backend.is_invalidated() {
+        if force_redraw {
             damage.start_row = 0;
             damage.end_row = height as u16;
             damage.is_full_redraw = true;
@@ -2774,8 +2778,12 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
-            crate::event::TermEvent::ScrollbackPop => {
-                if term.scrollback.write().pop_newest().is_some() {
+            crate::event::TermEvent::ScrollbackPop(count) => {
+                let mut scrollback = term.scrollback.write();
+                for _ in 0..count {
+                    if scrollback.pop_newest().is_none() {
+                        break;
+                    }
                     if scrollback_count > 0 {
                         scrollback_count -= 1;
                     } else {
@@ -2935,8 +2943,12 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
-            crate::event::TermEvent::ScrollbackPop => {
-                if term.scrollback.write().pop_newest().is_some() {
+            crate::event::TermEvent::ScrollbackPop(count) => {
+                let mut scrollback = term.scrollback.write();
+                for _ in 0..count {
+                    if scrollback.pop_newest().is_none() {
+                        break;
+                    }
                     if scrollback_count > 0 {
                         scrollback_count -= 1;
                     } else {

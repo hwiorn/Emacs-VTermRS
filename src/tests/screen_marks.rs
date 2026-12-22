@@ -5,6 +5,7 @@
 mod tests {
     use crate::backend::VtBackend;
     use crate::event::TermEvent;
+    use crate::scrollback::ScrollbackLine;
     use crate::term::{BackendExt, Term};
 
     fn screen<B: BackendExt + Send + Sync + 'static>(term: &Term<B>) -> Vec<String> {
@@ -85,6 +86,113 @@ mod tests {
         assert!(screen(&term).iter().all(|row| row.is_empty()), "{:?}", screen(&term));
     }
 
+    /// The scrollback as the renderer keeps it, updated by the events of TERM.
+    fn follow_scrollback<B: BackendExt + Send + Sync + 'static>(
+        term: &Term<B>,
+        ring: &mut Vec<String>,
+    ) {
+        let push = |l: ScrollbackLine, ring: &mut Vec<String>| {
+            let s: String = l.cells.iter().map(|c| c.char()).collect();
+            ring.push(s.replace('\0', " ").trim_end().to_string());
+        };
+        for ev in term.drain_render_events() {
+            match ev {
+                TermEvent::ScrollbackPush(l) => push(l, ring),
+                TermEvent::ScrollbackPushBatch(v) => v.into_iter().for_each(|l| push(l, ring)),
+                TermEvent::ScrollbackPop(count) => ring.truncate(ring.len().saturating_sub(count)),
+                TermEvent::ScrollbackClear => ring.clear(),
+                _ => {}
+            }
+        }
+    }
+
+    fn run_invalid_margins<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        for seq in [
+            "\x1b[10r\x1b[S",
+            "\x1b[10r\x1b[4;1H\n\n",
+            "\x1b[3;2r\n\x1b[T",
+            "\x1b[4;9r\n\x1b[S",
+            "\x1b[?69h\x1b[30;40s\x1b[S\n\n\n\n\n\x1b[?69l",
+            "\x1b[?69h\x1b[9;3s\x1b[S\n\n\n\n\n\x1b[?69l",
+        ] {
+            term.write_input(seq.as_bytes()).unwrap();
+            term.write_input(b"\x1b[r\x1b[H\x1b[2Ja\x1b[4;1Hb\n").unwrap();
+            assert_eq!(screen(&term), ["", "", "b", ""], "{seq:?}");
+        }
+    }
+
+    fn run_margins_home_cursor<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"\x1b[3;3H\x1b[2;4rX\x1b[?6h\x1b[2;3rY").unwrap();
+        assert_eq!(screen(&term), ["X", "Y", "", ""]);
+    }
+
+    fn run_huge_cursor_moves<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        let huge = "\x1b[2147483647";
+        term.write_input(format!("abc{huge}D{huge}A{huge}C{huge}B{huge}D!").as_bytes())
+            .unwrap();
+        term.write_input(b"\x1b[999G\x1bH\x1b[2;30Hq").unwrap();
+        assert_eq!(screen(&term), ["abc", &format!("{:>20}", "q"), "", "!"]);
+    }
+
+    fn run_shrink_keeps_newest_lines<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"a\r\nb\r\nc\r\n\x1b[41md").unwrap();
+        term.resize(2, 20).unwrap();
+        assert_eq!(screen(&term), ["c", "d"]);
+        assert_eq!(pushed_lines(&term), ["a", "b"]);
+        term.write_input(b"\r\ne").unwrap();
+        assert_eq!(screen(&term), ["d", "e"]);
+    }
+
+    fn run_shrink_drops_blank_rows_first<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(b"a\r\n$ ").unwrap();
+        term.resize(2, 20).unwrap();
+        term.write_input(b"x").unwrap();
+        assert_eq!(screen(&term), ["a", "$ x"]);
+        assert!(pushed_lines(&term).is_empty());
+    }
+
+    fn run_width_change_keeps_history<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        let mut ring = Vec::new();
+        let lines: Vec<String> = (0..12).map(|i| format!("row{i:02}-abcdefghijklmnopqr")).collect();
+        term.write_input(lines.join("\r\n").as_bytes()).unwrap();
+        follow_scrollback(&term, &mut ring);
+        for cols in [20, 8, 30, 11, 20] {
+            term.resize(4, cols).unwrap();
+            follow_scrollback(&term, &mut ring);
+            let text = ring.concat() + &screen(&term).concat();
+            assert_eq!(text, lines.concat(), "{cols} columns");
+        }
+    }
+
+    fn run_redraw_adds_no_history<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        for _ in 0..5 {
+            term.write_input(b"\x1b[H\x1b[2Jone\r\ntwo").unwrap();
+        }
+        assert_eq!(screen(&term), ["one", "two", "", ""]);
+        assert!(pushed_lines(&term).is_empty());
+    }
+
+    fn run_no_half_characters<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        for seq in ["\x1b[P", "\x1b[@", "\x1b[X", "x"] {
+            term.write_input(format!("\x1b[H\x1b[2J한글ab\x1b[1;2H{seq}").as_bytes())
+                .unwrap();
+            let backend = term.backend.read();
+            for row in [backend.get_screen_line(0), backend.get_screen_rows_batch(0, 1).remove(0)] {
+                assert_eq!(row.len(), 20);
+                let broken = row.windows(2).any(|w| w[0].width > 1 && w[1].width != 0);
+                assert!(!broken, "{seq:?}: {row:?}");
+            }
+        }
+    }
+
     macro_rules! suite {
         ($name:ident, $ty:ty) => {
             mod $name {
@@ -116,6 +224,34 @@ mod tests {
                 fn unscroll() {
                     run_unscroll(new());
                 }
+                #[test]
+                fn invalid_margins() {
+                    run_invalid_margins(new());
+                }
+                #[test]
+                fn margins_home_cursor() {
+                    run_margins_home_cursor(new());
+                }
+                #[test]
+                fn huge_cursor_moves() {
+                    run_huge_cursor_moves(new());
+                }
+                #[test]
+                fn shrink_keeps_newest_lines() {
+                    run_shrink_keeps_newest_lines(new());
+                }
+                #[test]
+                fn shrink_drops_blank_rows_first() {
+                    run_shrink_drops_blank_rows_first(new());
+                }
+                #[test]
+                fn redraw_adds_no_history() {
+                    run_redraw_adds_no_history(new());
+                }
+                #[test]
+                fn no_half_characters() {
+                    run_no_half_characters(new());
+                }
             }
         };
     }
@@ -128,4 +264,21 @@ mod tests {
     suite!(ghostty, crate::backend::ghostty::GhosttyBackend);
     #[cfg(feature = "backend-alacritty")]
     suite!(alacritty, crate::backend::alacritty::AlacrittyBackend);
+
+    // libvterm-rs cuts rows on narrowing instead of wrapping them.
+    #[cfg(feature = "backend-wezterm")]
+    #[test]
+    fn wezterm_width_change_keeps_history() {
+        run_width_change_keeps_history(crate::backend::wezterm::WeztermBackend::new(4, 20).unwrap());
+    }
+    #[cfg(feature = "backend-ghostty")]
+    #[test]
+    fn ghostty_width_change_keeps_history() {
+        run_width_change_keeps_history(crate::backend::ghostty::GhosttyBackend::new(4, 20).unwrap());
+    }
+    #[cfg(feature = "backend-alacritty")]
+    #[test]
+    fn alacritty_width_change_keeps_history() {
+        run_width_change_keeps_history(crate::backend::alacritty::AlacrittyBackend::new(4, 20).unwrap());
+    }
 }

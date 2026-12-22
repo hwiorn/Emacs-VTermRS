@@ -10653,5 +10653,50 @@ BODY calls (feed STRING) to write input and render."
        (should (equal (list backend method case (vtermrs-ref--links))
                       `(,backend ,method ,case (("new" . "u:1")))))))))
 
+(ert-deftest vtermrs-ref-normal-redraw-rewrites-only-changed-rows ()
+  "Ref test: rows between the old and the new cursor row are not rewritten."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend) (inserted 0))
+      (vtermrs-ref--with-link-term 20 'normal
+        (feed (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 20) "\r\n"))
+        (feed "\e[1;1H")
+        (add-hook 'after-change-functions
+                  (lambda (beg end _) (cl-incf inserted (- end beg))) nil t)
+        (vtermrs--write-input vtermrs--term "\e[20;30HZ")
+        ;; `vtermrs--do-render' would inhibit the hook.
+        (let ((inhibit-read-only t)) (vtermrs--redraw vtermrs--term))
+        (should (equal (list backend (buffer-substring (- (point-max) 1) (point-max)))
+                       (list backend "Z")))
+        (should (< inserted (* 3 40)))))))
+
+(ert-deftest vtermrs-ref-force-redraw-repaints-every-row ()
+  "Ref test: a forced redraw is complete even when some rows are damaged."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 4 'normal
+        (feed "one\r\ntwo\r\nthree")
+        (let ((inhibit-read-only t))
+          (goto-char (point-min))
+          (delete-char 3)
+          (insert "XXX")
+          (vtermrs--write-input vtermrs--term "!")
+          (vtermrs--redraw-force vtermrs--term))
+        (should (equal (list backend (string-prefix-p "one" (buffer-string)))
+                       (list backend t)))))))
+
+(ert-deftest vtermrs-ref-width-change-keeps-long-history ()
+  "Ref test: a new width right after a long output keeps the whole scrollback."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend) (vtermrs-ref--link-scrollback 5000))
+      (vtermrs-ref--with-link-term 10 'normal
+        (feed (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 5200) "\r\n"))
+        (dolist (cols '(39 38 37))
+          (vtermrs--set-size vtermrs--term 10 cols)
+          (feed "")
+          (should (equal (list backend cols (vtermrs--get-scrollback-len vtermrs--term))
+                         (list backend cols 5000))))
+        (should (string-match-p "\\`line 191\nline 192\n" (buffer-string)))
+        (should (string-match-p "line 5199\nline 5200" (buffer-string)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

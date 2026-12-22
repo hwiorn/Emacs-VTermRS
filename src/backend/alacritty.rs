@@ -29,6 +29,20 @@ mod imp {
     /// Internal history clear threshold (5120 + 4096 max chunk < 10,000 `scrolling_history`).
     const HISTORY_FLUSH_THRESHOLD: usize = 5120;
 
+    /// Alacritty can leave one half of a wide character behind when the other
+    /// half is deleted or shifted. Show a blank there, as other terminals do.
+    fn blank_half_characters(cells: &mut [Cell]) {
+        for i in 0..cells.len() {
+            let lost_right = cells[i].width > 1 && cells.get(i + 1).map_or(true, |c| c.width != 0);
+            let lost_left = cells[i].width == 0 && (i == 0 || cells[i - 1].width < 2);
+            if lost_right || lost_left {
+                let mut blank = Cell::new(' ');
+                blank.bg = cells[i].bg.clone();
+                cells[i] = blank;
+            }
+        }
+    }
+
     struct TermSize {
         cols: usize,
         lines: usize,
@@ -221,9 +235,13 @@ mod imp {
         title: Arc<RwLock<Option<String>>>,
         event_tx: Arc<RwLock<Option<EventSender>>>,
         damage: DamageRegion,
+        /// The rows that `damage` spans, unless it is a full redraw.
+        damaged_rows: std::collections::BTreeSet<u16>,
         is_invalidated: bool,
         sync_flushed_pending: std::sync::atomic::AtomicBool,
         prev_scrollback_len: std::sync::atomic::AtomicUsize,
+        /// Columns of the lines counted by `prev_scrollback_len`.
+        captured_cols: std::sync::atomic::AtomicU16,
         max_scrollback: usize,
         was_alt_screen: std::sync::atomic::AtomicBool,
         resized_in_alt_screen: std::sync::atomic::AtomicBool,
@@ -422,167 +440,7 @@ mod imp {
             }
         }
 
-        fn capture_scrollback_shared(
-            &self,
-            term: &mut Term<AlacrittyEventProxy>,
-            from_resize: bool,
-        ) -> bool {
-            let is_alt = term.mode().contains(TermMode::ALT_SCREEN);
-            let prev_alt = self
-                .was_alt_screen
-                .swap(is_alt, std::sync::atomic::Ordering::AcqRel);
-            let alt_changed = is_alt != prev_alt;
-            if alt_changed {
-                if let Some(ref tx) = *self.event_tx.read() {
-                    let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
-                }
-            }
-            if is_alt {
-                if from_resize {
-                    self.resized_in_alt_screen
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-                return alt_changed;
-            }
-            // Consume any alt-screen resize marker unconditionally on the first
-            // primary-screen capture so it cannot linger and misclassify a later
-            // RIS (`\x1bc`) clear as a resize pop.
-            let had_alt_resize = self
-                .resized_in_alt_screen
-                .swap(false, std::sync::atomic::Ordering::AcqRel);
-
-            let history_size = term.grid().history_size();
-            let prev_sb = self
-                .prev_scrollback_len
-                .load(std::sync::atomic::Ordering::Acquire);
-            if history_size > prev_sb {
-                if self.max_scrollback == 0 {
-                    term.grid_mut().clear_history();
-                    self.prev_scrollback_len
-                        .store(0, std::sync::atomic::Ordering::Release);
-                    return alt_changed;
-                }
-                let delta = history_size - prev_sb;
-                let tx_guard = self.event_tx.read();
-                if let Some(ref tx) = *tx_guard {
-                    let cols = self.cols as usize;
-                    let mut lines_to_send = Vec::with_capacity(delta);
-
-                    // Push oldest-first: Line(-delta) ..= Line(-1)
-                    for i in (0..delta).rev() {
-                        let line_idx = Line(-(i as i32 + 1));
-                        let row = &term.grid()[line_idx];
-                        let mut cells = Vec::with_capacity(cols);
-                        for col in 0..cols {
-                            cells.push(Self::cell_from_alacritty(&row[Column(col)]));
-                        }
-                        let wrapped =
-                            cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-                        lines_to_send.push(ScrollbackLine { cells, wrapped });
-                    }
-
-                    if lines_to_send.len() == 1 {
-                        let _ = tx.send(TermEvent::ScrollbackPush(
-                            lines_to_send.into_iter().next().unwrap(),
-                        ));
-                    } else if !lines_to_send.is_empty() {
-                        let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
-                    }
-                }
-                drop(tx_guard);
-
-                self.prev_scrollback_len
-                    .store(history_size, std::sync::atomic::Ordering::Release);
-
-                // Prevent hitting the internal scrolling_history cap (10,000) so scrollback never stops.
-                if history_size >= HISTORY_FLUSH_THRESHOLD {
-                    term.grid_mut().clear_history();
-                    self.prev_scrollback_len
-                        .store(0, std::sync::atomic::Ordering::Release);
-                }
-            } else if history_size < prev_sb {
-                let delta = prev_sb - history_size;
-                self.prev_scrollback_len
-                    .store(history_size, std::sync::atomic::Ordering::Release);
-                let effective_from_resize = from_resize || had_alt_resize;
-                if effective_from_resize {
-                    // Expanding the window pulls lines back from history; emit Pop
-                    // instead of Clear so shared RingScrollback history is preserved.
-                    if let Some(ref tx) = *self.event_tx.read() {
-                        for _ in 0..delta {
-                            let _ = tx.send(TermEvent::ScrollbackPop);
-                        }
-                    }
-                } else if history_size == 0 && delta > 0 {
-                    if let Some(ref tx) = *self.event_tx.read() {
-                        let _ = tx.send(TermEvent::ScrollbackClear);
-                    }
-                }
-            }
-            alt_changed
-        }
-
-        fn capture_scrollback_locked(
-            &mut self,
-            term: &mut Term<AlacrittyEventProxy>,
-            from_resize: bool,
-        ) {
-            if self.capture_scrollback_shared(term, from_resize) {
-                self.damage = DamageRegion {
-                    start_row: 0,
-                    end_row: self.rows,
-                    is_full_redraw: true,
-                };
-                self.is_invalidated = true;
-            }
-        }
-    }
-
-    impl VtBackend for AlacrittyBackend {
-        fn new(rows: u16, cols: u16) -> Result<Self> {
-            let safe_rows = rows.max(1);
-            // alacritty_terminal requires at least 2 columns for wide (CJK) characters
-            let safe_cols = cols.max(2);
-            let size = TermSize {
-                cols: safe_cols as usize,
-                lines: safe_rows as usize,
-            };
-            let config = Config::default();
-            let output_buffer = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(256)));
-            let title = Arc::new(RwLock::new(None));
-            let event_tx = Arc::new(RwLock::new(None));
-            let proxy = AlacrittyEventProxy {
-                output_buffer: output_buffer.clone(),
-                title: title.clone(),
-                event_tx: event_tx.clone(),
-            };
-            let term = Term::new(config, &size, proxy);
-
-            Ok(Self {
-                term: Arc::new(RwLock::new(term)),
-                parser: parking_lot::Mutex::new(Processor::new()),
-                rows: safe_rows,
-                cols: safe_cols,
-                output_buffer,
-                title,
-                event_tx,
-                damage: DamageRegion {
-                    start_row: 0,
-                    end_row: safe_rows,
-                    is_full_redraw: true,
-                },
-                is_invalidated: true,
-                sync_flushed_pending: std::sync::atomic::AtomicBool::new(false),
-                prev_scrollback_len: std::sync::atomic::AtomicUsize::new(0),
-                max_scrollback: 1000,
-                was_alt_screen: std::sync::atomic::AtomicBool::new(false),
-                resized_in_alt_screen: std::sync::atomic::AtomicBool::new(false),
-                pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool::new(false),
-                alt_exit_detector: AltExitCsiDetector::default(),
-            })
-        }
-
-        fn process_input(&mut self, data: &[u8]) -> Result<()> {
+        fn process_plain_input(&mut self, data: &[u8]) -> Result<()> {
             let term_arc = self.term.clone();
             let mut term = term_arc.write();
 
@@ -706,27 +564,18 @@ mod imp {
                     self.is_invalidated = true;
                 }
                 TermDamage::Partial(lines) => {
-                    let mut min_row = u16::MAX;
-                    let mut max_row = 0u16;
-                    let mut any = false;
-                    for bounds in lines {
-                        let r = (bounds.line as u16).min(self.rows.saturating_sub(1));
-                        min_row = min_row.min(r);
-                        max_row = max_row.max(r + 1);
-                        any = true;
-                    }
-                    if any {
-                        if !self.is_invalidated
-                            || (self.damage.start_row == 0 && self.damage.end_row == 0)
-                        {
-                            self.damage.start_row = min_row;
-                            self.damage.end_row = max_row.min(self.rows);
-                        } else if !self.damage.is_full_redraw {
-                            self.damage.start_row = self.damage.start_row.min(min_row);
-                            self.damage.end_row = self.damage.end_row.max(max_row).min(self.rows);
-                        }
-                        if self.damage.start_row == 0 && self.damage.end_row >= self.rows {
-                            self.damage.is_full_redraw = true;
+                    let last_row = self.rows.saturating_sub(1);
+                    self.damaged_rows
+                        .extend(lines.map(|bounds| (bounds.line as u16).min(last_row)));
+                    if let (Some(&first), Some(&last)) =
+                        (self.damaged_rows.first(), self.damaged_rows.last())
+                    {
+                        if !self.damage.is_full_redraw {
+                            self.damage = DamageRegion {
+                                start_row: first,
+                                end_row: last + 1,
+                                is_full_redraw: self.damaged_rows.len() >= self.rows as usize,
+                            };
                         }
                         self.is_invalidated = true;
                     }
@@ -734,6 +583,192 @@ mod imp {
             }
             term.reset_damage();
             Ok(())
+        }
+
+        fn capture_scrollback_shared(
+            &self,
+            term: &mut Term<AlacrittyEventProxy>,
+            from_resize: bool,
+        ) -> bool {
+            let is_alt = term.mode().contains(TermMode::ALT_SCREEN);
+            let prev_alt = self
+                .was_alt_screen
+                .swap(is_alt, std::sync::atomic::Ordering::AcqRel);
+            let alt_changed = is_alt != prev_alt;
+            if alt_changed {
+                if let Some(ref tx) = *self.event_tx.read() {
+                    let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
+                }
+            }
+            if is_alt {
+                if from_resize {
+                    self.resized_in_alt_screen
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                return alt_changed;
+            }
+            // Consume any alt-screen resize marker unconditionally on the first
+            // primary-screen capture so it cannot linger and misclassify a later
+            // RIS (`\x1bc`) clear as a resize pop.
+            let had_alt_resize = self
+                .resized_in_alt_screen
+                .swap(false, std::sync::atomic::Ordering::AcqRel);
+
+            // A new width reflows the history: replace the lines sent before.
+            let captured_cols = self
+                .captured_cols
+                .swap(self.cols, std::sync::atomic::Ordering::AcqRel);
+            if captured_cols != self.cols {
+                let sent = self
+                    .prev_scrollback_len
+                    .swap(0, std::sync::atomic::Ordering::AcqRel);
+                if let Some(ref tx) = *self.event_tx.read() {
+                    let _ = tx.send(TermEvent::ScrollbackPop(sent));
+                }
+            }
+
+            let history_size = term.grid().history_size();
+            let prev_sb = self
+                .prev_scrollback_len
+                .load(std::sync::atomic::Ordering::Acquire);
+            if history_size > prev_sb {
+                if self.max_scrollback == 0 {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len
+                        .store(0, std::sync::atomic::Ordering::Release);
+                    return alt_changed;
+                }
+                let delta = history_size - prev_sb;
+                let tx_guard = self.event_tx.read();
+                if let Some(ref tx) = *tx_guard {
+                    let cols = self.cols as usize;
+                    let mut lines_to_send = Vec::with_capacity(delta);
+
+                    // Push oldest-first: Line(-delta) ..= Line(-1)
+                    for i in (0..delta).rev() {
+                        let line_idx = Line(-(i as i32 + 1));
+                        let row = &term.grid()[line_idx];
+                        let mut cells = Vec::with_capacity(cols);
+                        for col in 0..cols {
+                            cells.push(Self::cell_from_alacritty(&row[Column(col)]));
+                        }
+                        let wrapped =
+                            cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                        lines_to_send.push(ScrollbackLine { cells, wrapped });
+                    }
+
+                    if lines_to_send.len() == 1 {
+                        let _ = tx.send(TermEvent::ScrollbackPush(
+                            lines_to_send.into_iter().next().unwrap(),
+                        ));
+                    } else if !lines_to_send.is_empty() {
+                        let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
+                    }
+                }
+                drop(tx_guard);
+
+                self.prev_scrollback_len
+                    .store(history_size, std::sync::atomic::Ordering::Release);
+
+                // Prevent hitting the internal scrolling_history cap (10,000) so scrollback never stops.
+                if history_size >= HISTORY_FLUSH_THRESHOLD {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
+            } else if history_size < prev_sb {
+                let delta = prev_sb - history_size;
+                self.prev_scrollback_len
+                    .store(history_size, std::sync::atomic::Ordering::Release);
+                let effective_from_resize = from_resize || had_alt_resize;
+                if effective_from_resize {
+                    // Expanding the window pulls lines back from history; emit Pop
+                    // instead of Clear so shared RingScrollback history is preserved.
+                    if let Some(ref tx) = *self.event_tx.read() {
+                        let _ = tx.send(TermEvent::ScrollbackPop(delta));
+                    }
+                } else if history_size == 0 && delta > 0 {
+                    if let Some(ref tx) = *self.event_tx.read() {
+                        let _ = tx.send(TermEvent::ScrollbackClear);
+                    }
+                }
+            }
+            alt_changed
+        }
+
+        fn capture_scrollback_locked(
+            &mut self,
+            term: &mut Term<AlacrittyEventProxy>,
+            from_resize: bool,
+        ) {
+            if self.capture_scrollback_shared(term, from_resize) {
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
+                self.is_invalidated = true;
+            }
+        }
+    }
+
+    impl VtBackend for AlacrittyBackend {
+        fn new(rows: u16, cols: u16) -> Result<Self> {
+            let safe_rows = rows.max(1);
+            // alacritty_terminal requires at least 2 columns for wide (CJK) characters
+            let safe_cols = cols.max(2);
+            let size = TermSize {
+                cols: safe_cols as usize,
+                lines: safe_rows as usize,
+            };
+            let config = Config::default();
+            let output_buffer = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(256)));
+            let title = Arc::new(RwLock::new(None));
+            let event_tx = Arc::new(RwLock::new(None));
+            let proxy = AlacrittyEventProxy {
+                output_buffer: output_buffer.clone(),
+                title: title.clone(),
+                event_tx: event_tx.clone(),
+            };
+            let term = Term::new(config, &size, proxy);
+
+            Ok(Self {
+                term: Arc::new(RwLock::new(term)),
+                parser: parking_lot::Mutex::new(Processor::new()),
+                rows: safe_rows,
+                cols: safe_cols,
+                output_buffer,
+                title,
+                event_tx,
+                damage: DamageRegion {
+                    start_row: 0,
+                    end_row: safe_rows,
+                    is_full_redraw: true,
+                },
+                damaged_rows: Default::default(),
+                is_invalidated: true,
+                sync_flushed_pending: std::sync::atomic::AtomicBool::new(false),
+                prev_scrollback_len: std::sync::atomic::AtomicUsize::new(0),
+                captured_cols: std::sync::atomic::AtomicU16::new(safe_cols),
+                max_scrollback: 1000,
+                was_alt_screen: std::sync::atomic::AtomicBool::new(false),
+                resized_in_alt_screen: std::sync::atomic::AtomicBool::new(false),
+                pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool::new(false),
+                alt_exit_detector: AltExitCsiDetector::default(),
+            })
+        }
+
+        fn process_input(&mut self, data: &[u8]) -> Result<()> {
+            // Alacritty moves the screen to the history on ED 2, so programs that
+            // redraw in a loop would push the real history out. Erase both halves.
+            const ERASE_SCREEN: &[u8] = b"\x1b[2J";
+            let mut data = data;
+            while let Some(pos) = memchr::memmem::find(data, ERASE_SCREEN) {
+                self.process_plain_input(&data[..pos])?;
+                self.process_plain_input(b"\x1b[1J\x1b[J")?;
+                data = &data[pos + ERASE_SCREEN.len()..];
+            }
+            self.process_plain_input(data)
         }
 
         fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
@@ -758,6 +793,7 @@ mod imp {
             for col in 0..cols {
                 cells.push(Self::cell_from_alacritty(&grid_row[Column(col)]));
             }
+            blank_half_characters(&mut cells);
             cells
         }
 
@@ -780,6 +816,7 @@ mod imp {
                     for col in 0..cols {
                         cells.push(Self::cell_from_alacritty(&grid_row[Column(col)]));
                     }
+                    blank_half_characters(&mut cells);
                     cells
                 })
                 .collect()
@@ -887,8 +924,17 @@ mod imp {
             }
         }
 
+        fn get_damaged_regions(&self) -> Vec<DamageRegion> {
+            let damage = self.get_damage();
+            if damage.is_full_redraw || !self.is_invalidated {
+                return vec![damage];
+            }
+            DamageRegion::from_rows(self.damaged_rows.iter().copied())
+        }
+
         fn clear_damage(&mut self) {
             self.damage = DamageRegion::default();
+            self.damaged_rows.clear();
             self.is_invalidated = false;
             self.sync_flushed_pending
                 .store(false, std::sync::atomic::Ordering::Release);

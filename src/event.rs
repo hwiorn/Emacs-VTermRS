@@ -33,7 +33,8 @@ pub enum TermEvent {
     Bell,
     ScrollbackPush(ScrollbackLine),
     ScrollbackPushBatch(Vec<ScrollbackLine>),
-    ScrollbackPop,
+    /// The newest lines, this many, went back to the screen or are replaced.
+    ScrollbackPop(usize),
     ScrollbackClear,
     ProcessExited(i32),
     CursorVisibilityChanged(bool),
@@ -421,11 +422,11 @@ impl EventSender {
         self.scrolled_lines.load(Ordering::Acquire)
     }
 
-    pub fn send(&self, event: TermEvent) {
+    pub fn send(&self, mut event: TermEvent) {
         let scrolled = match &event {
             TermEvent::ScrollbackPushBatch(lines) => lines.len() as i64,
             TermEvent::ScrollbackPush(_) => 1,
-            TermEvent::ScrollbackPop => -1,
+            TermEvent::ScrollbackPop(count) => -(*count as i64),
             _ => 0,
         };
         if scrolled != 0 {
@@ -491,10 +492,14 @@ impl EventSender {
                 }
                 return;
             }
-            TermEvent::ScrollbackPop => {
+            TermEvent::ScrollbackPop(ref mut count) => {
                 // Cancel the most recently buffered un-drained scrollback push first
                 // so a Pop arriving before drain() never inverts order with scrollback_ring.
-                if self.scrollback_ring.lock().pop_back().is_some() {
+                let mut ring = self.scrollback_ring.lock();
+                while *count > 0 && ring.pop_back().is_some() {
+                    *count -= 1;
+                }
+                if *count == 0 {
                     return;
                 }
             }

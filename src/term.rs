@@ -50,6 +50,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
+        interceptor.set_screen_size(rows, cols);
 
         let backend = Arc::new(RwLock::new(backend));
         let scrollback = Arc::new(RwLock::new(RingScrollback::new(max_scrollback)));
@@ -71,6 +72,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.backend.write().resize(rows, cols)?;
         let mut interceptor = self.interceptor.lock();
+        interceptor.set_screen_size(rows, cols);
         if interceptor.scroll_region().margins.is_some() {
             crate::backend::reset_margins(&mut *self.backend.write())?;
             interceptor.forget_margins();
@@ -584,24 +586,33 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                             e,
                             TermEvent::ScrollbackPush(_)
                                 | TermEvent::ScrollbackPushBatch(_)
-                                | TermEvent::ScrollbackPop
+                                | TermEvent::ScrollbackPop(_)
                                 | TermEvent::ScrollbackClear
                         )
                     });
                     queued_sb_lines = 0;
                     render_q.push(TermEvent::ScrollbackClear);
                 }
-                TermEvent::ScrollbackPop => {
-                    if pending_batch.pop().is_none() {
-                        if let Some(TermEvent::ScrollbackPushBatch(v)) = render_q.last_mut() {
-                            if v.pop().is_some() {
-                                queued_sb_lines = queued_sb_lines.saturating_sub(1);
-                                continue;
-                            }
+                TermEvent::ScrollbackPop(mut count) => {
+                    while count > 0 && pending_batch.pop().is_some() {
+                        count -= 1;
+                    }
+                    if let Some(TermEvent::ScrollbackPushBatch(v)) = render_q.last_mut() {
+                        while count > 0 && v.pop().is_some() {
+                            queued_sb_lines = queued_sb_lines.saturating_sub(1);
+                            count -= 1;
                         }
-                        if render_q.len() < MAX_PENDING_RENDER_EVENTS {
-                            render_q.push(TermEvent::ScrollbackPop);
+                        if v.is_empty() {
+                            render_q.pop();
                         }
+                    }
+                    if count == 0 {
+                        continue;
+                    }
+                    if let Some(TermEvent::ScrollbackPop(queued)) = render_q.last_mut() {
+                        *queued += count;
+                    } else if render_q.len() < MAX_PENDING_RENDER_EVENTS {
+                        render_q.push(TermEvent::ScrollbackPop(count));
                     }
                 }
                 TermEvent::AltScreenChanged(is_alt) => {
