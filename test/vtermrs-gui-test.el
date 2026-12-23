@@ -61,6 +61,11 @@
       (redisplay))
     value))
 
+(defun vtermrs-gui--tell (format &rest args)
+  "Write FORMAT with ARGS to the log and return nil, for a check that failed."
+  (apply #'message format args)
+  nil)
+
 (defun vtermrs-gui--shows (regexp &optional seconds)
   "Wait until the buffer has text that matches REGEXP, for SECONDS at most."
   (or (vtermrs-gui--wait (lambda () (string-match-p regexp (buffer-string))) seconds)
@@ -182,16 +187,25 @@
                                                     (line-number-at-pos))))))
          (should image)
          (should (> (car (image-size image t)) 1))
-         ;; The row below is lower than without an image.
-         (should (vtermrs-gui--wait
-                  (lambda ()
-                    (goto-char (point-min))
-                    (re-search-forward (concat "^below-" (car case)))
-                    (when-let* ((below (posn-at-point)))
-                      (>= (- (cdr (posn-x-y below))
-                             (* (1- (line-number-at-pos)) (default-line-height)))
-                          (cdr (image-size image t)))))
-                  5))
+         ;; The image makes room between the rows, whose first one stays in sight.
+         ;; There may be scrollback above it.
+         (cl-flet ((place (regexp)
+                     (goto-char (point-min))
+                     (re-search-forward regexp)
+                     (cons (line-number-at-pos) (cdr (posn-x-y (posn-at-point))))))
+           (let ((height (cdr (image-size image t))) rows)
+             (should
+              (or (vtermrs-gui--wait
+                   (lambda ()
+                     (setq rows (ignore-errors
+                                  (list (place "^top") (place (concat "^below-" (car case))))))
+                     (pcase rows
+                       (`((,line . ,y) (,below . ,below-y))
+                        (>= (- below-y y (* (- below line) (default-line-height))) height))))
+                   5)
+                  (vtermrs-gui--tell "Rows %S, image %S at %S of %S, window from %S, images %S, screen %S"
+                                     rows height (overlay-start overlay) (overlay-buffer overlay)
+                                     (window-start) vtermrs--images vtermrs--image-screen)))))
          (unless (equal (car case) "sixel")
            (let ((size (image-size image t)))
              (should (< (abs (- (car size) (* 10 (frame-char-width)))) (frame-char-width)))
