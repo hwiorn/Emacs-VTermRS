@@ -67,11 +67,15 @@ struct UriTable {
     uris: Vec<Arc<str>>,
     numbers: HashMap<Arc<str>, u16>,
     free: Vec<u16>,
+    /// How many new links get no number before `free_unused` is tried again.
+    skipped: usize,
 }
 
 impl UriTable {
     /// Browsers take no longer ones either.
     const MAX_URI_BYTES: usize = 2048;
+    /// `free_unused` looks at the whole screen, so only once for so many links.
+    const LINKS_PER_SCAN: usize = 256;
 
     fn uri(&self, link: u16) -> Option<&Arc<str>> {
         self.uris.get(usize::from(link).checked_sub(1)?)
@@ -87,7 +91,12 @@ impl UriTable {
             return number;
         }
         if self.free.is_empty() && self.uris.len() >= usize::from(MAX_LINK) {
+            if self.skipped > 0 {
+                self.skipped -= 1;
+                return 0;
+            }
             self.free_unused(backend);
+            self.skipped = Self::LINKS_PER_SCAN.saturating_sub(self.free.len());
         }
         let uri: Arc<str> = uri.into();
         let number = if let Some(number) = self.free.pop() {
@@ -496,5 +505,29 @@ impl Links {
             .collect();
         self.shown = !result.is_empty();
         Some(result)
+    }
+}
+
+#[cfg(all(test, feature = "backend-alacritty"))]
+mod uri_table_tests {
+    use super::*;
+    use crate::backend::alacritty::AlacrittyBackend;
+
+    #[test]
+    fn full_table_is_cheap_and_recovers() {
+        let mut backend = AlacrittyBackend::new(50, 60).unwrap();
+        let mut table = UriTable::default();
+        for i in 0..2500 {
+            let link = table.number(&format!("http://{i}"), &backend);
+            assert_eq!(link != 0, i < 2047, "{i}");
+            backend.set_link(link).unwrap();
+            backend.process_input(b"x").unwrap();
+        }
+        // Links that are there already still work.
+        assert_eq!(table.number("http://7", &backend), 8);
+        backend.process_input(b"\x1b[H\x1b[2J").unwrap();
+        let new = (0..600).map(|i| table.number(&format!("http://new{i}"), &backend));
+        let missing = new.filter(|&link| link == 0).count();
+        assert!(missing <= UriTable::LINKS_PER_SCAN, "{missing}");
     }
 }
