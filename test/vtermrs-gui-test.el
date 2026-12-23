@@ -129,28 +129,32 @@
 (ert-deftest vtermrs-gui-images ()
   "Images of each protocol are shown where they belong, in the size they ask for."
   (vtermrs-gui--with-terminal
-    (dolist (case `(("kitty" . ,(format "\\033_Ga=T,f=100,c=10,r=3;%s\\033\\\\" vtermrs-gui--png))
-                    ("iterm" . ,(format "\\033]1337;File=inline=1;width=10;height=3;preserveAspectRatio=0:%s\\007"
-                                        vtermrs-gui--png))
-                    ("sixel" . "\\033Pq#0;2;100;0;0#0!90~-!90~-!90~-!90~\\033\\\\")))
-      (vtermrs-send-string (format "clear; printf 'top\\n%s'; printf '\\n\\n\\n\\nbelow-%s\\n'\n"
-                                   (cdr case) (car case)))
-      (should (vtermrs-gui--shows (concat "^below-" (car case))))
-      (should (vtermrs-gui--wait (lambda () vtermrs--images) 5))
-      (redisplay t)
-      (let* ((overlay (caar (last vtermrs--images)))
-             (image (overlay-get overlay 'vtermrs-image-spec)))
-        (should (equal (list (car case) (line-number-at-pos (overlay-start overlay)))
-                       (list (car case) (1+ (progn (goto-char (point-min))
-                                                   (re-search-forward "^top")
-                                                   (line-number-at-pos))))))
-        (should image)
-        (should (> (car (image-size image t)) 1))
-        (unless (equal (car case) "sixel")
-          (let ((size (image-size image t)))
-            (should (< (abs (- (car size) (* 10 (frame-char-width)))) (frame-char-width)))
-            (should (< (abs (- (cdr size) (* 3 (frame-char-height)))) (frame-char-height))))))
-      (vtermrs-gui--picture (concat "image-" (car case))))))
+   (let (shown)
+     (dolist (case `(("kitty" . ,(format "\\033_Ga=T,f=100,c=10,r=3;%s\\033\\\\" vtermrs-gui--png))
+                     ("iterm" . ,(format "\\033]1337;File=inline=1;width=10;height=3;preserveAspectRatio=0:%s\\007"
+                                         vtermrs-gui--png))
+                     ("sixel" . "\\033Pq#0;2;100;0;0#0!90~-!90~-!90~-!90~\\033\\\\")))
+       (vtermrs-send-string (format "clear; printf 'top\\n%s'; printf '\\n\\n\\n\\nbelow-%s\\n'\n"
+                                    (cdr case) (car case)))
+       (should (vtermrs-gui--shows (concat "^below-" (car case))))
+       ;; Not the image of the case before.
+       (should (vtermrs-gui--wait
+                (lambda () (and vtermrs--images (not (eq (caar (last vtermrs--images)) shown)))) 5))
+       (setq shown (caar (last vtermrs--images)))
+       (redisplay t)
+       (let* ((overlay (caar (last vtermrs--images)))
+              (image (overlay-get overlay 'vtermrs-image-spec)))
+         (should (equal (list (car case) (line-number-at-pos (overlay-start overlay)))
+                        (list (car case) (1+ (progn (goto-char (point-min))
+                                                    (re-search-forward "^top")
+                                                    (line-number-at-pos))))))
+         (should image)
+         (should (> (car (image-size image t)) 1))
+         (unless (equal (car case) "sixel")
+           (let ((size (image-size image t)))
+             (should (< (abs (- (car size) (* 10 (frame-char-width)))) (frame-char-width)))
+             (should (< (abs (- (cdr size) (* 3 (frame-char-height)))) (frame-char-height))))))
+       (vtermrs-gui--picture (concat "image-" (car case)))))))
 
 (ert-deftest vtermrs-gui-mouse ()
   "Clicks reach the program with the cell that is under the mouse."
