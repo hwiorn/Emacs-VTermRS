@@ -8910,9 +8910,11 @@ or return its start."
             (match-end 0)
           (point)))))
 
-(defun vtermrs--suggestion-p (start end)
-  "Return non-nil if the text from START to END is a suggestion of the shell.
-Such text, of fish or zsh-autosuggestions, is gray and follows the cursor."
+(defvar-local vtermrs--suggestion-color nil
+  "Color of a suggestion that the shell took over when the cursor moved into it.")
+
+(defun vtermrs--text-color (start end)
+  "Return the color that all the text from START to END has, or nil."
   (let ((color nil) (same t) (pos start))
     (while (and same (< pos end))
       (unless (memq (char-after pos) '(?\s ?\n))
@@ -8923,14 +8925,35 @@ Such text, of fish or zsh-autosuggestions, is gray and follows the cursor."
             (setq color foreground
                   same (stringp foreground)))))
       (setq pos (1+ pos)))
-    (and same (stringp color) (string-match-p "\\`#[[:xdigit:]]\\{6\\}\\'" color)
-         (or (and (vectorp vtermrs--theme-palette) (> (length vtermrs--theme-palette) 8)
+    (and same color)))
+
+(defun vtermrs--suggestion-p (start end)
+  "Return non-nil if the text from START to END is a suggestion of the shell.
+Such text, of fish or zsh-autosuggestions, follows the cursor and is gray, or has
+the color `vtermrs--suggestion-color'."
+  (let ((color (vtermrs--text-color start end)))
+    (and color (string-match-p "\\`#[[:xdigit:]]\\{6\\}\\'" color)
+         (or (equal color vtermrs--suggestion-color)
+             (and (vectorp vtermrs--theme-palette) (> (length vtermrs--theme-palette) 8)
                   (equal (downcase color)
                          (downcase (or (aref vtermrs--theme-palette 8) ""))))
              (let ((rgb (mapcar (lambda (i) (string-to-number (substring color i (+ i 2)) 16))
                                 '(1 3 5))))
                (and (<= (- (apply #'max rgb) (apply #'min rgb)) 24)
                     (<= 48 (car rgb) 192)))))))
+
+(defun vtermrs--right-prompt-start (start end)
+  "Return the end of the text before a right prompt between START and END, or END.
+Such a prompt ends at the right edge of the terminal, after the longest gap."
+  (let ((width (cdr vtermrs--last-size)) (gap 1) (found end))
+    (when (and width (save-excursion (goto-char end) (>= (current-column) (- width 2))))
+      (save-excursion
+        (goto-char start)
+        (while (re-search-forward "  +" end t)
+          (when (> (- (match-end 0) (match-beginning 0)) gap)
+            (setq gap (- (match-end 0) (match-beginning 0))
+                  found (match-beginning 0))))))
+    found))
 
 (defun vtermrs--line-end (&optional pos)
   "Return the end of the text in the line of POS, or of point.
@@ -8945,6 +8968,8 @@ to the cursor of the terminal, and what the shell suggests after it does not."
             (end (line-end-position)))
         (goto-char end)
         (skip-chars-backward " " beg)
+        (when (and cursor (<= start cursor) (< cursor (point)))
+          (goto-char (vtermrs--right-prompt-start (max beg cursor) (point))))
         (cond ((null cursor) (point))
               ((<= (point) cursor end) cursor)
               ((and (<= start cursor) (< cursor (point))
@@ -9003,9 +9028,35 @@ nothing happens for PATIENCE seconds, by default one."
   (when (> count 0)
     (vtermrs--await-cursor nil 0.2)))
 
+(defun vtermrs--enters-suggestion-p (cursor target)
+  "Move from CURSOR to the next character, and return t if that is no real text.
+Do so only if the text up to TARGET has a color of its own, as a suggestion does.
+The shell takes a suggestion over then: let it undo that."
+  (let ((color (vtermrs--text-color cursor target))
+        (next (save-excursion
+                (goto-char cursor)
+                (forward-char 1)
+                (skip-chars-forward "\n")
+                (point))))
+    (when (and color (< next target))
+      (vtermrs-send-key "<right>")
+      (unless (vtermrs--await-cursor next)
+        (when (> (or (vtermrs--terminal-cursor) 0) next)
+          (setq vtermrs--suggestion-color color)
+          (vtermrs-send-string "\C-_")
+          (vtermrs--await-cursor cursor)
+          t)))))
+
 (defun vtermrs--send-keys-to-reach (target)
   "Send arrow keys until the cursor of the terminal is at TARGET.
 Shells differ in what is one character, so look where the cursor gets."
+  (let ((cursor (vtermrs--terminal-cursor)))
+    (unless (and cursor (< cursor target)
+                 (vtermrs--enters-suggestion-p cursor (max target (vtermrs--line-end cursor))))
+      (vtermrs--send-arrows-to-reach target))))
+
+(defun vtermrs--send-arrows-to-reach (target)
+  "Send arrow keys until the cursor of the terminal is at TARGET or stays."
   (let ((tries 5) cursor last)
     (while (and (> tries 0)
                 (setq cursor (vtermrs--terminal-cursor))
@@ -9031,12 +9082,13 @@ Return non-nil if that is possible."
 (defun vtermrs-delete-region (start end)
   "Delete the text from START to END in the command that is being edited.
 Return how many characters the shell deleted, one by one."
-  (let ((count (vtermrs--terminal-characters start end))
-        (sent 0) (tries 5) (last nil))
+  (let ((sent 0) (tries 5) (last nil) (count 0))
     ;; Backwards, as not every shell knows the key for the other direction.
     (when (vtermrs-goto-char end)
-      (setq last (vtermrs--terminal-cursor))
-      (while (> tries 0)
+      ;; The cursor stays before what is not in the command, like a right prompt.
+      (setq last (min end (or (vtermrs--terminal-cursor) start))
+            count (vtermrs--terminal-characters (min start last) last))
+      (while (and (> tries 0) (< start last))
         (dotimes (_ count)
           (vtermrs-send-key "<backspace>"))
         (setq sent (+ sent count)
@@ -9044,7 +9096,7 @@ Return how many characters the shell deleted, one by one."
         (let ((cursor (if (vtermrs--await-cursor start)
                           start
                         (vtermrs--terminal-cursor))))
-          (if (or (null cursor) (<= cursor start) (eql cursor last))
+          (if (or (null cursor) (<= cursor start) (>= cursor last))
               (setq tries 0)
             (setq last cursor
                   count (max 1 (vtermrs--terminal-characters start cursor)))))))

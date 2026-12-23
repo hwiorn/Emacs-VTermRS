@@ -96,8 +96,9 @@ Spaces after the text do not count, except before the cursor of the terminal."
         (cursor (vtermrs--terminal-cursor)))
     (goto-char end)
     (skip-chars-backward " " start)
-    (when (and cursor (<= (point) cursor end))
-      (goto-char cursor))
+    (let ((stop (vtermrs--line-end)))
+      (when (or (and cursor (<= (point) cursor end)) (<= start stop (point)))
+        (goto-char stop)))
     (unless (or (bolp) (evil-visual-state-p))
       (backward-char))))
 
@@ -148,6 +149,9 @@ Save it in REGISTER or the kill ring with YANK-HANDLER."
       ;; A command has one line, whose rows evil takes for lines.
       (setq beg (if (eq type 'line) start (max beg start))
             end (if (eq type 'line) stop (min end stop)))
+      ;; What the cursor cannot reach is not in the command, like a right prompt.
+      (when (and (< beg end) (vtermrs-goto-char end))
+        (setq end (min end (or (vtermrs--terminal-cursor) end))))
       (when (< beg end)
         (evil-yank beg end 'exclusive register yank-handler)
         (push (vtermrs-delete-region beg end) vtermrs-evil--undo-steps)))))

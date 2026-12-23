@@ -70,20 +70,70 @@
           (kill-ring nil) (interprogram-cut-function nil) (interprogram-paste-function nil)
           (backend (or (getenv "VTERMRS_TEST_BACKEND") "libvtermrs"))
           (vtermrs-backend (if (equal backend "server") 'libvtermrs (intern backend)))
-          (buffer (if (equal backend "server")
-                      (vtermrs--server-mode-create (vtermrs--server-create-session))
-                    (vtermrs-direct))))
+          ;; In batch mode the window has a few columns in some versions of Emacs.
+          (buffer (cl-letf (((symbol-function 'vtermrs--window-columns) (lambda (_) 79))
+                            ((symbol-function 'vtermrs--window-lines) (lambda (_) 22)))
+                    (if (equal backend "server")
+                        (vtermrs--server-mode-create (vtermrs--server-create-session))
+                      (vtermrs-direct)))))
      (unwind-protect
          (with-current-buffer buffer
            (switch-to-buffer buffer)
-           ;; In batch mode the window has a few columns in some versions of Emacs.
-           (cl-letf (((symbol-function 'vtermrs--window-columns) (lambda (_) 79))
-                     ((symbol-function 'vtermrs--window-lines) (lambda (_) 22)))
-             (vtermrs--resize-to-window))
            (vtermrs-send-string "PS1='$ '; clear\n")
            (vtermrs-evil-test--wait (lambda () (equal (vtermrs-evil-test--line) "$")))
            ,@body)
        (kill-buffer buffer))))
+
+(ert-deftest vtermrs-evil-right-prompt ()
+  "What the shell shows at the right of the command is not in it."
+  (skip-unless (executable-find "zsh"))
+  (vtermrs-evil-test--with-shell
+    (vtermrs-send-string "exec zsh -f\n")
+    (vtermrs-evil-test--wait (lambda () (string-match-p "%" (vtermrs-evil-test--line))))
+    (vtermrs-send-string "bindkey -e; PS1='$ '; RPROMPT='main 12:34'; clear\n")
+    (let ((command (lambda () (car (split-string (vtermrs-evil-test--line) "  +")))))
+      (pcase-dolist (`(,keys ,want)
+                     '(("b D" "$ echo one") ("b d w" "$ echo one") ("0 w w d $" "$ echo")
+                       ("0 w A X" "$ echo one twoX") ("$ x" "$ echo one tw")))
+        (evil-insert-state)
+        (vtermrs-send-string "\C-e\C-u")
+        (vtermrs-evil-test--wait (lambda () (string-match-p "\\`\\$ *main" (vtermrs-evil-test--line))))
+        (vtermrs-send-string "echo one two")
+        (vtermrs-evil-test--wait (lambda () (equal (funcall command) "$ echo one two")))
+        (vtermrs-goto-cursor)
+        (evil-normal-state)
+        (execute-kbd-macro (kbd keys))
+        (vtermrs-evil-test--wait (lambda () (equal (funcall command) want)))
+        (should (equal (list keys (funcall command)) (list keys want)))))))
+
+(ert-deftest vtermrs-evil-colored-suggestion ()
+  "What fish suggests is not in the command, whatever color a theme gives it."
+  (skip-unless (executable-find "fish"))
+  (vtermrs-evil-test--with-shell
+    (vtermrs-send-string "exec fish --no-config --private\n")
+    (vtermrs-evil-test--wait (lambda () (string-match-p ">" (vtermrs-evil-test--line))))
+    (vtermrs-send-string "function fish_prompt; echo -n '$ '; end; set -g fish_color_autosuggestion 6272a4; clear\n")
+    (vtermrs-evil-test--wait (lambda () (equal (vtermrs-evil-test--line) "$")))
+    (vtermrs-send-string "echo hello world\n")
+    (let ((row (lambda () (save-excursion
+                            (vtermrs-goto-cursor)
+                            (string-trim-right
+                             (buffer-substring-no-properties (line-beginning-position) (line-end-position)))))))
+      (vtermrs-evil-test--wait (lambda () (equal (funcall row) "$")))
+      (pcase-dolist (`(,keys ,want) '(("A X" "$ echo hX") ("a X" "$ echo hX") ("b D" "$ echo")))
+        (evil-insert-state)
+        (vtermrs-send-string "\C-a\C-k")
+        (vtermrs-evil-test--wait (lambda () (equal (funcall row) "$")))
+        (vtermrs-send-string "echo h")
+        (vtermrs-evil-test--wait (lambda () (equal (funcall row) "$ echo hello world")))
+        (should (equal (funcall row) "$ echo hello world"))
+        (vtermrs-goto-cursor)
+        (evil-normal-state)
+        ;; As in a new terminal, where the color is not known.
+        (setq vtermrs--suggestion-color nil)
+        (execute-kbd-macro (kbd keys))
+        (vtermrs-evil-test--wait (lambda () (equal (funcall row) want)))
+        (should (equal (list keys (funcall row)) (list keys want)))))))
 
 (ert-deftest vtermrs-evil-insert-state ()
   "Keys go to the shell in insert state."
