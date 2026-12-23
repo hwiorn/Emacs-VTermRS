@@ -52,10 +52,11 @@
   (split-string (buffer-string) "\n" t))
 
 (defmacro vterm-test-measure-time (&rest body)
-  "Measure execution time of BODY, return (time . result)."
-  `(let ((start (float-time))
+  "Measure the CPU time of BODY, return (time . result).
+It does not depend on what else the computer does."
+  `(let ((start (float-time (get-internal-run-time)))
          (result (progn ,@body)))
-     (cons (- (float-time) start) result)))
+     (cons (- (float-time (get-internal-run-time)) start) result)))
 
 ;;; Basic Tests
 
@@ -2049,7 +2050,7 @@ This tests the elisp logic, not actual redisplay behavior."
           (resize-calls 0)
           (redraw-calls 0))
       (cl-letf (((symbol-function 'window-body-height) (lambda (&optional _w) 24))
-                ((symbol-function 'window-body-width) (lambda (&optional _w) 80))
+                ((symbol-function 'window-max-chars-per-line) (lambda (&rest _) 80))
                 ((symbol-function 'process-live-p) (lambda (_p) t))
                 ((symbol-function 'set-process-window-size) (lambda (_p _h _w) nil))
                 ((symbol-function 'vtermrs--set-size)

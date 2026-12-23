@@ -4121,7 +4121,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 (ert-deftest vtermrs-ref-freeze-defense-char-diff-long-line-stall ()
   "Ref test: Repeated full rewrites of 500-col CJK/ASCII lines in char-diff stay fast and accurate."
   (let ((vtermrs-backend 'libvtermrs)
-        (t0 (float-time))
+        ;; CPU time does not depend on what else the computer does.
+        (t0 (float-time (get-internal-run-time)))
         (line1 (apply #'concat (make-list 250 "가a")))
         (line2 (apply #'concat (make-list 250 "나b"))))
     (with-temp-buffer
@@ -4132,7 +4133,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (vtermrs--redraw-char-diff term)
           (vtermrs--write-input term (concat "\033[1;1H" line2))
           (vtermrs--redraw-char-diff term))
-        (should (< (- (float-time) t0) 1.5))
+        (should (< (- (float-time (get-internal-run-time)) t0) 1.5))
         (should (string-prefix-p "나b나b나b" (buffer-string)))))))
 
 ;;; 208. Freeze Defense: Virtual Scrollback O(1) Fast-Path Does Not Force Redisplay
@@ -6925,7 +6926,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 
 ;;; 314. Split-Window Resize Deduplicates Same Buffer & Never Switches Selected Window
 (ert-deftest vtermrs-ref-window-size-change-dedups-split-windows-no-focus-bounce ()
-  "Ref test: vtermrs--window-size-change resizes a split vtermrs buffer once using selected-window."
+  "Ref test: vtermrs--window-size-change resizes a split vtermrs buffer once."
   (let ((buf (generate-new-buffer " *vtermrs-ref-split-resize*"))
         (calls nil))
     (unwind-protect
@@ -6938,15 +6939,71 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (set-window-buffer win2 buf)
             (select-window win1)
             (cl-letf (((symbol-function 'vtermrs--resize-to-window)
-                       (lambda (&optional w)
-                         (push (list w (selected-window)) calls))))
+                       (lambda () (push (selected-window) calls))))
               (vtermrs--window-size-change (selected-frame))
-              (should (= (length calls) 1))
-              (should (eq (nth 0 (car calls)) win1))
-              (should (eq (nth 1 (car calls)) win1))
+              (should (equal calls (list win1)))
               (should (eq (selected-window) win1)))))
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
+
+(ert-deftest vtermrs-ref-size-fits-every-window ()
+  "Ref test: the terminal fits in all windows that show it, whichever is selected."
+  (dolist (server '(nil t))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (unless server 'term) vtermrs--server-mode server
+            vtermrs--process 'proc vtermrs--server-attached t)
+      (let ((windows '((a 30 80) (b 10 99))) (sizes nil))
+        (cl-letf (((symbol-function 'get-buffer-window-list)
+                   (lambda (&rest _) (mapcar #'car windows)))
+                  ((symbol-function 'get-buffer-window) (lambda (&rest _) (caar windows)))
+                  ((symbol-function 'vtermrs--window-lines) (lambda (win) (nth 1 (assq win windows))))
+                  ((symbol-function 'window-max-chars-per-line) (lambda (win) (nth 2 (assq win windows))))
+                  ((symbol-function 'process-live-p) (lambda (_) t))
+                  ((symbol-function 'set-process-window-size) #'ignore)
+                  ((symbol-function 'vtermrs--do-render) #'ignore)
+                  ((symbol-function 'vtermrs--server-send-resize) (lambda (h w) (push (cons h w) sizes)))
+                  ((symbol-function 'vtermrs--set-size) (lambda (_ h w) (push (cons h w) sizes))))
+          (vtermrs--fit-to-windows)
+          (setq windows (reverse windows))
+          (vtermrs--fit-to-windows)
+          (should (equal sizes '((10 . 80))))
+          (setq windows (list (assq 'a windows)))
+          (vtermrs--fit-to-windows)
+          (should (equal (car sizes) '(30 . 80)))
+          (setq windows '((a 30 74)))
+          (run-hooks 'display-line-numbers-mode-hook)
+          (should (equal (car sizes) '(30 . 74)))
+          (when server
+            ;; The session may not have got the size while it was not connected.
+            (vtermrs--server-handle-message '((type . "Attached") (session_id . "s")))
+            (should (equal sizes '((30 . 74) (30 . 74) (30 . 80) (10 . 80))))))
+        (setq vtermrs--term nil vtermrs--process nil)))))
+
+(ert-deftest vtermrs-ref-resize-keeps-readers ()
+  "Ref test: a window that shows the scrollback stays there when all is redrawn."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-render-method method))
+      (vtermrs-ref--with-link-term 5 method
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer (current-buffer))
+          (feed (mapconcat #'number-to-string (number-sequence 1 60) "\r\n"))
+          (let ((reader (split-window-below)))
+            (cl-flet ((shown (pos) (save-excursion (goto-char pos) (vtermrs--line-text))))
+              (goto-char (point-min))
+              (forward-line 19)
+              (set-window-start reader (point))
+              (forward-line 2)
+              (set-window-point reader (point))
+              (goto-char (point-max))
+              (dolist (size '((4 . 40) (7 . 40) (7 . 30)))
+                (vtermrs--set-size vtermrs--term (car size) (cdr size))
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                (should (equal (list method size (shown (window-start reader))
+                                     (shown (window-point reader)))
+                               (list method size "20" "22")))))))))))
 
 ;;; 315. OSC 133;A (prompt-start) Clears Stale command-start-marker After Ctrl-C
 (ert-deftest vtermrs-ref-osc133-prompt-start-clears-stale-command-marker ()

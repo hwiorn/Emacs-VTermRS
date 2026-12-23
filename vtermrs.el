@@ -1278,7 +1278,8 @@ Returns non-nil if successful."
                                   (>= (window-end win t) (point-max)))))
       (or (and (integerp vtermrs--last-cursor-point)
                (= wpt vtermrs--last-cursor-point)
-               viewport-at-bottom)
+               ;; There may be more empty rows after the cursor than fit.
+               (or viewport-at-bottom (pos-visible-in-window-p wpt win)))
           (>= wpt last-line-beg)
           (and (not noninteractive)
                viewport-at-bottom)))))
@@ -1321,7 +1322,10 @@ is stale above the active screen), snaps to `(point-max)' and sets
           (unless (= (point) target)
             (goto-char target))
           (dolist (win (get-buffer-window-list (current-buffer) nil t))
-            (when (and (window-live-p win) (/= (window-point win) target))
+            (when (and (window-live-p win)
+                       (/= (window-point win) target)
+                       ;; Another window may be there to read the scrollback.
+                       (or (eq win sel) (vtermrs--window-at-bottom-p win)))
               (set-window-point win target))
             (when (and (eq win sel)
                        (window-live-p win)
@@ -1357,8 +1361,7 @@ is provided (moving only windows that were following the bottom or when
                 (with-selected-window win
                   (recenter -1)))))
         (when (and (or (not (windowp win)) (window-live-p win))
-                   (or force-bottom
-                       (not (windowp win))
+                   (or (not (windowp win))
                        (null at-bottom-wins)
                        (and (listp at-bottom-wins) (memq win at-bottom-wins))))
           (unless (and (window-live-p win) (= (window-point win) pt))
@@ -1440,6 +1443,47 @@ frame-coalesced screens are never mutated before redraw."
       (error
        (message "vtermrs: Event handler error: %s" (error-message-string err))))))
 
+(defun vtermrs--line-text ()
+  "Return the text of the line at point, without the spaces at its end."
+  (string-trim-right (buffer-substring-no-properties
+                      (line-beginning-position) (line-end-position))))
+
+(defun vtermrs--note-readers (selected following)
+  "Note what the windows show that are neither SELECTED nor FOLLOWING the output.
+Each element is (WINDOW MARKER TEXT LINES-ABOVE LINES-BELOW START-LINES), where
+all but START-LINES, the lines from the start of the window, tell where point is."
+  (cl-loop for win in (get-buffer-window-list (current-buffer) nil t)
+           unless (or (not (window-live-p win)) (eq win selected) (memq win following)
+                      (= (window-point win) (point-min)))
+           collect (save-excursion
+                     (goto-char (window-point win))
+                     (let ((line (line-beginning-position))
+                           (start (window-start win)))
+                       (list win (point-marker) (vtermrs--line-text)
+                             (count-lines (point-min) line)
+                             (count-lines line (point-max))
+                             ;; A new window has no start yet.
+                             (and (<= start line)
+                                  (<= (count-lines start line) (window-body-height win))
+                                  (count-lines start line)))))))
+
+(defun vtermrs--restore-readers (readers)
+  "Show again what READERS showed if a redraw replaced the whole buffer."
+  (pcase-dolist (`(,win ,marker ,text ,above ,below ,start-lines) readers)
+    (when (and (window-live-p win) (= marker (point-min)))
+      (save-excursion
+        ;; Lines may be gone at the start, or rows at the end.
+        (goto-char (point-min))
+        (forward-line above)
+        (unless (equal (vtermrs--line-text) text)
+          (goto-char (point-max))
+          (forward-line (- 1 below)))
+        (set-window-point win (point))
+        (when start-lines
+          (forward-line (- start-lines))
+          (set-window-start win (point) t))))
+    (set-marker marker nil)))
+
 (defun vtermrs--do-render ()
   "Execute pending render, also while the buffer is narrowed."
   (save-restriction
@@ -1465,6 +1509,7 @@ frame-coalesced screens are never mutated before redraw."
                                         (vtermrs--window-at-bottom-p selected-win)))
            (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
                                              (get-buffer-window-list (current-buffer) nil t)))
+           (readers nil)
            (render-result nil))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.).
       ;; Defer inline image events until AFTER redraw so text redraws never
@@ -1477,12 +1522,14 @@ frame-coalesced screens are never mutated before redraw."
                  vtermrs--term
                  (not (bound-and-true-p vtermrs-copy-mode)))
         ;; Render the terminal
-        (setq render-result
+        (setq readers (vtermrs--note-readers selected-win at-bottom-wins)
+              render-result
               (pcase vtermrs-render-method
                 ('normal (vtermrs--redraw vtermrs--term))
                 ('row-diff (vtermrs--redraw-diff vtermrs--term))
                 ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
                 (_ (vtermrs--redraw vtermrs--term))))
+        (vtermrs--restore-readers readers)
         ;; Place links and deferred inline images only after an actual redraw.
         ;; While DEC 2026 synchronized output returns 'sync-pending, keep them
         ;; queued so they anchor to the synchronized post-render buffer.
@@ -2309,6 +2356,8 @@ With prefix ARG, keep the region without copying."
   (setq-local scroll-conservatively 101)
   (setq-local filter-buffer-substring-function #'vtermrs--filter-buffer-substring)
   (add-hook 'window-buffer-change-functions #'vtermrs--render-when-shown nil t)
+  (add-hook 'display-line-numbers-mode-hook #'vtermrs--fit-to-windows nil t)
+  (add-hook 'text-scale-mode-hook #'vtermrs--fit-to-windows nil t)
   (setq-local scroll-margin 0)
   (setq-local hscroll-margin 0)
   (setq-local hscroll-step 1)
@@ -3636,8 +3685,9 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
          (when (and (stringp actual-id) (not (string-empty-p actual-id)))
            (setq vtermrs--session-id actual-id))
          (message "vtermrs: Attached to session %s" actual-id)
-         (when-let* ((win (get-buffer-window (current-buffer) t)))
-           (vtermrs--resize-to-window win))))
+         ;; An earlier size may not have reached the session.
+         (setq vtermrs--last-size nil)
+         (vtermrs--fit-to-windows)))
       ("Output"
        (let ((data (cdr (assoc 'data msg))))
          (when (and vtermrs--term data)
@@ -5881,12 +5931,12 @@ Passes ARG to `vtermrs'."
         (pop-to-buffer buf))
       buf)))
 
-(defun vtermrs--window-columns (window)
-  "Return how many terminal columns fit in WINDOW beside its line numbers."
-  (- (window-body-width window)
-     (if (buffer-local-value 'display-line-numbers (window-buffer window))
-         (+ 2 (with-selected-window window (line-number-display-width)))
-       0)))
+(defun vtermrs--window-lines (window)
+  "Return how many terminal rows fit in WINDOW."
+  (if (buffer-local-value 'face-remapping-alist (window-buffer window))
+      ;; The text may be scaled.
+      (with-selected-window window (floor (window-screen-lines)))
+    (window-body-height window)))
 
 (defun vtermrs-direct (&optional arg)
   "Create a new vtermrs terminal in Direct mode (local PTY).
@@ -5902,8 +5952,8 @@ This bypasses server detection and always uses the Rust module directly."
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
-    (let* ((width (min 1000 (max 2 (vtermrs--window-columns (selected-window)))))
-           (height (min 500 (max 1 (window-body-height))))
+    (let* ((width (min 1000 (max 2 (window-max-chars-per-line))))
+           (height (min 500 (max 1 (vtermrs--window-lines (selected-window)))))
            (is-remote (file-remote-p default-directory))
            ;; When running over TRAMP on a Unix remote host from Windows Emacs,
            ;; do not treat the remote target as Windows (avoid cmd.exe + pipe).
@@ -5968,15 +6018,17 @@ This bypasses server detection and always uses the Rust module directly."
             (set-process-window-size proc height width)))))
     buf))
 
-(defun vtermrs--resize-to-window (&optional window)
-  "Resize terminal to WINDOW (default selected window) if dimensions changed."
+(defun vtermrs--resize-to-window ()
+  "Make the terminal fit in every window that shows it.
+Without one, make it fit in the selected window."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
-    (let* ((win (or window (selected-window)))
+    (let* ((windows (or (get-buffer-window-list (current-buffer) 'nomini 'visible)
+                        (list (selected-window))))
            (server-p (bound-and-true-p vtermrs--server-mode))
            (max-h (if server-p 200 500))
            (max-w (if server-p 400 1000))
-           (height (min max-h (max (window-body-height win) 1)))
-           (width (min max-w (max (vtermrs--window-columns win) 2)))
+           (height (min max-h (max 1 (apply #'min (mapcar #'vtermrs--window-lines windows)))))
+           (width (min max-w (max 2 (apply #'min (mapcar #'window-max-chars-per-line windows)))))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
         (if server-p
@@ -5993,27 +6045,28 @@ This bypasses server detection and always uses the Rust module directly."
               (setq vtermrs--render-pending t)
               (vtermrs--do-render))))))))
 
-(defun vtermrs--window-size-change (frame)
-  "Handle window size changes in FRAME without changing selected window.
-When the same vtermrs buffer is displayed in multiple split windows,
-resizes once using the selected window's dimensions (or the first window)."
-  (let* ((sel (frame-selected-window frame))
-         (wins (window-list frame 'nomini))
-         (ordered (if (memq sel wins)
-                      (cons sel (delq sel (copy-sequence wins)))
-                    wins))
-         (seen-bufs nil))
-    (dolist (win ordered)
-      (when (window-live-p win)
-        (let ((buf (window-buffer win)))
-          (when (and (buffer-live-p buf)
-                     (not (memq buf seen-bufs)))
-            (push buf seen-bufs)
-            (with-current-buffer buf
-              (when (derived-mode-p 'vtermrs-mode)
-                (vtermrs--resize-to-window win)))))))))
+(defun vtermrs--fit-to-windows ()
+  "Resize the terminal of this buffer if a window shows it."
+  (when (and (derived-mode-p 'vtermrs-mode)
+             (get-buffer-window (current-buffer) 'visible))
+    (vtermrs--resize-to-window)))
+
+(defun vtermrs--window-size-change (&optional _frame)
+  "Resize each terminal that a window shows, after windows changed.
+The size does not depend on the selected window, so it is looked for once."
+  (let ((buffers nil))
+    (dolist (frame (visible-frame-list))
+      (dolist (win (window-list frame 'nomini))
+        (cl-pushnew (window-buffer win) buffers)))
+    (dolist (buf buffers)
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (vtermrs--fit-to-windows))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
+;; Another window may be the smallest one now.
+(add-hook 'window-buffer-change-functions #'vtermrs--window-size-change)
+(add-hook 'after-delete-frame-functions #'vtermrs--window-size-change)
 
 ;;; ============================================================
 ;;; Public API
