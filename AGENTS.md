@@ -425,6 +425,10 @@ Overlines (SGR 53) are not shown: `alacritty_terminal` does not know them.
 
 - wezterm and ghostty give an emoji of several characters, such as one with the color of its skin, two cells. Emacs counts the cells of each character, so clicks right of it in the same line are off. This also holds for sessions of the server with these backends.
 
+### evil-collection
+
+With `vtermrs-compat.el`, its operators edit the command line. In a command that wraps, `D` and `dd` change only one row of the screen, as evil-collection takes its range from the row.
+
 ### Performance Characteristics
 
 - **Resize**: Alacritty has significantly slower resize performance (2.2K ops/s vs 309K ops/s for wezterm, **140x slower**) due to its full grid reflow algorithm that recalculates line wrapping for all rows including history
