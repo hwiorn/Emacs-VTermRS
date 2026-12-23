@@ -4656,6 +4656,26 @@ GRAPHIC is a form that tells whether all frames are graphical."
         (setq pos next)))
     (nreverse widths)))
 
+(ert-deftest vtermrs-ref-copy-mode-leaves-other-buffers-alone ()
+  "Ref test: the commands of copy mode do not take the keys of other buffers."
+  (dolist (commands '((vtermrs-copy-mode) (vtermrs-copy-mode vtermrs-copy-mode)
+                      (vtermrs-copy-mode-done)))
+    (with-temp-buffer
+      (text-mode)
+      (insert "text")
+      (dolist (command commands)
+        (condition-case nil
+            (call-interactively command)
+          (user-error nil)))
+      (should-not vtermrs-copy-mode)
+      (should (eq (current-local-map) text-mode-map))
+      (should-not (local-variable-p 'cursor-type)))))
+
+(ert-deftest vtermrs-ref-mode-is-no-command ()
+  "Ref test: `vtermrs-mode' alone would only make a buffer read-only."
+  (skip-unless (>= emacs-major-version 28))
+  (should-not (commandp 'vtermrs-mode)))
+
 (ert-deftest vtermrs-ref-align-wide-characters ()
   "Ref test: words of wide characters get the width of their cells."
   (vtermrs-ref--with-narrow-hangul t

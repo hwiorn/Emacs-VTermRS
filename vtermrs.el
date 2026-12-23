@@ -2418,6 +2418,15 @@ this adds the chosen kill instead of replacing the last paste."
   "Toggle `vtermrs-copy-mode' to freeze terminal output for navigation and copying."
   :lighter " VTermRS-Copy"
   :keymap vtermrs-copy-mode-map
+  (cond
+   ((or vtermrs--term vtermrs--server-mode (derived-mode-p 'vtermrs-mode))
+    (vtermrs--set-copy-mode))
+   (vtermrs-copy-mode
+    (setq vtermrs-copy-mode nil)
+    (user-error "This buffer has no terminal"))))
+
+(defun vtermrs--set-copy-mode ()
+  "Freeze or release the terminal, as the variable `vtermrs-copy-mode' says."
   (vtermrs--sync-any-event-tracking)
   (if vtermrs-copy-mode
       (progn
@@ -2583,8 +2592,10 @@ With prefix ARG, keep the region without copying."
   "Dynamically bound non-nil when entering `vtermrs-mode' for pure-Elisp server/TRAMP mode.")
 
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
-  "Major mode for vtermrs terminal emulator."
+  "Major mode for vtermrs terminal emulator.
+This is no command, as it starts no shell: use `vtermrs'."
   :group 'vtermrs
+  :interactive nil
   (unless vtermrs--entering-server-mode
     (vtermrs--load-module))
   (vtermrs--sync-theme-palette)
