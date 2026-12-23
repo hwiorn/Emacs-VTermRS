@@ -194,7 +194,16 @@ mod imp {
     struct SharedWriterState {
         buf: std::collections::VecDeque<u8>,
         flush_gen: u64,
+        /// How many times `SYNC_MARK` has come.
+        synced: u64,
     }
+
+    /// The terminal writes from a thread of its own.  This, sent the same way as a
+    /// paste, comes after all replies so far.  It is never given to the program.
+    const SYNC_MARK: &str = "\0vtermrs-sync\0";
+
+    /// How long to wait for `SYNC_MARK`, which only takes this long on a very busy computer.
+    const SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
     /// Shared `io::Write` sink passed to `wezterm_term::Terminal` so all terminal
     /// query responses (DA1/DA2, DSR, CPR, OSC) and `key_down` outputs land in `output_buffer`.
@@ -203,7 +212,14 @@ mod imp {
     impl io::Write for SharedWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let mut state = self.0 .0.lock();
-            crate::backend::push_bounded_output_deque(&mut state.buf, buf);
+            let text = buf.strip_suffix(b"\x1b[201~").unwrap_or(buf);
+            let replies = if let Some(text) = text.strip_suffix(SYNC_MARK.as_bytes()) {
+                state.synced += 1;
+                text.strip_suffix(b"\x1b[200~").unwrap_or(text)
+            } else {
+                buf
+            };
+            crate::backend::push_bounded_output_deque(&mut state.buf, replies);
             self.0 .1.notify_all();
             Ok(buf.len())
         }
@@ -293,6 +309,8 @@ mod imp {
         cols: u16,
         output: Arc<(Mutex<SharedWriterState>, Condvar)>,
         pending_async_write: bool,
+        /// How many times `SYNC_MARK` was sent.
+        syncs: u64,
         query_scanner: WeztermQueryScanner,
         damage: DamageRegion,
         last_render_seqno: usize,
@@ -795,6 +813,7 @@ mod imp {
                 Mutex::new(SharedWriterState {
                     buf: std::collections::VecDeque::with_capacity(256),
                     flush_gen: 0,
+                    synced: 0,
                 }),
                 Condvar::new(),
             ));
@@ -812,6 +831,7 @@ mod imp {
                 cols: safe_cols,
                 output,
                 pending_async_write: false,
+                syncs: 0,
                 query_scanner: WeztermQueryScanner::default(),
                 damage: DamageRegion {
                     start_row: 0,
@@ -1265,15 +1285,17 @@ mod imp {
         }
 
         fn output_read(&mut self, buf: &mut [u8]) -> usize {
+            let pending = std::mem::take(&mut self.pending_async_write)
+                && self.terminal.lock().send_paste(SYNC_MARK).is_ok();
             let mut state = self.output.0.lock();
-            if state.buf.is_empty() && self.pending_async_write {
-                let deadline = std::time::Instant::now() + Duration::from_millis(50);
-                while state.buf.is_empty() {
+            if pending {
+                self.syncs += 1;
+                let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+                while state.synced < self.syncs {
                     if self.output.1.wait_until(&mut state, deadline).timed_out() {
                         break;
                     }
                 }
-                self.pending_async_write = false;
             }
             let len = state.buf.len().min(buf.len());
             if len > 0 {
@@ -1483,6 +1505,21 @@ mod tests {
             "expected >=1150 scrollback lines emitted without saturation, got {}",
             pushed
         );
+    }
+
+    #[test]
+    fn wezterm_replies_to_several_queries_come_together() {
+        let mut backend = WeztermBackend::new(24, 80).expect("backend");
+        let mut buf = [0u8; 256];
+        for bracketed in ["\x1b[?2004l", "\x1b[?2004h"] {
+            for _ in 0..200 {
+                let input = format!("{bracketed}\x1b[H\x1b[6n\x1b[5n\x1b[2;3H\x1b[6n");
+                backend.process_input(input.as_bytes()).expect("input");
+                let n = backend.output_read(&mut buf);
+                assert_eq!(String::from_utf8_lossy(&buf[..n]), "\x1b[1;1R\x1b[0n\x1b[2;3R");
+                assert_eq!(backend.output_read(&mut buf), 0);
+            }
+        }
     }
 
     #[test]
