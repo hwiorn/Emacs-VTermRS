@@ -834,9 +834,11 @@ enum ServerMessage {
         events: Vec<SerializableTermEvent>,
     },
     /// The lines of the scrollback from START on, and the row, column, text and URI
-    /// of their links. There are no lines if EPOCH is over.
+    /// of their links. There are no lines if EPOCH is over. ASKED is the START of
+    /// the request.
     History {
         epoch: u64,
+        asked: i64,
         start: i64,
         rows: Vec<Vec<SerializableCell>>,
         links: Vec<(u16, u16, String, String)>,
@@ -992,6 +994,9 @@ struct Session {
     color_stack: parking_lot::Mutex<Vec<ColorSnapshot>>,
     current_directory: parking_lot::Mutex<Option<String>>,
     current_title: parking_lot::Mutex<Option<String>>,
+    /// The last badge and icon name, for clients that attach later.
+    badge: parking_lot::Mutex<Option<String>>,
+    icon_name: parking_lot::Mutex<Option<String>>,
     json_palette_dirty: AtomicBool,
     binary_palette_dirty: AtomicBool,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -1492,6 +1497,8 @@ impl Session {
                 color_stack: parking_lot::Mutex::new(Vec::new()),
                 current_directory: parking_lot::Mutex::new(None),
                 current_title: parking_lot::Mutex::new(None),
+                badge: parking_lot::Mutex::new(None),
+                icon_name: parking_lot::Mutex::new(None),
                 json_palette_dirty: AtomicBool::new(false),
                 binary_palette_dirty: AtomicBool::new(false),
                 child: Some(child),
@@ -2148,6 +2155,12 @@ impl Session {
                             }
                         }
                     }
+                    TermEvent::BadgeChanged(badge) => {
+                        *self.badge.lock() = Some(badge.clone());
+                    }
+                    TermEvent::IconNameChanged(name) => {
+                        *self.icon_name.lock() = Some(name.clone());
+                    }
                     TermEvent::TerminalReply(reply) => {
                         replies.extend_from_slice(reply.as_bytes());
                     }
@@ -2198,8 +2211,13 @@ impl Session {
                     _ => 0,
                 }
             }
+            let colors_restored =
+                events.iter().any(|event| matches!(event, TermEvent::ColorStackPop(_)));
+            let restored = colors_restored.then(|| self.color_events()).into_iter().flatten();
+            // Nobody is there to follow a command or to look, and later it is too late.
+            let watched = self.attached_clients.iter().any(|c| c.mode != ClientMode::Raw);
             let mut pending = self.pending_events.lock();
-            for ev in events {
+            for ev in events.into_iter().chain(restored) {
                 let keep = matches!(
                     ev,
                     TermEvent::Bell
@@ -2226,7 +2244,12 @@ impl Session {
                         | TermEvent::BadgeChanged(_)
                 ) || matches!(&ev, TermEvent::ColorChanged { target, .. }
                     if screen_color_name(target).is_some());
-                if !keep {
+                let missed = !watched
+                    && matches!(
+                        ev,
+                        TermEvent::EmacsShellCommand { .. } | TermEvent::AttentionRequest(_)
+                    );
+                if !keep || missed {
                     ev.cleanup_owned_temp_file();
                     continue;
                 }
@@ -2352,11 +2375,14 @@ impl Session {
     }
 
     /// The scrollback from line START up to END, or as much as fits in a message.
-    fn get_history(&self, epoch: u64, start: i64, end: i64) -> ServerMessage {
+    fn get_history(&self, epoch: u64, asked: i64, end: i64) -> ServerMessage {
         const MAX_LINES: i64 = 1000;
+        const MAX_BYTES: usize = 256 * 1024;
+        /// About the size of a run in a message, without its text.
+        const RUN_BYTES: usize = 100;
         let (start, lines) = {
             let history = self.history.lock();
-            let start = start.max(history.first());
+            let start = asked.max(history.first());
             let end = end.min(history.end).min(start.saturating_add(MAX_LINES));
             if epoch != history.epoch || start >= end {
                 (start, Vec::new())
@@ -2365,14 +2391,20 @@ impl Session {
                 (start, history.lines.get_oldest_range(skip, (end - start) as usize))
             }
         };
-        let links = self.tracker.links_between(start..start.saturating_add(lines.len() as i64));
-        let rows = lines
+        let mut bytes = 0;
+        let rows: Vec<_> = lines
             .into_iter()
             .map(|line| {
                 cell_runs(line.cells.into_iter().map(|c| self.resolve_cell_palette(c).into()))
             })
+            .take_while(|row| {
+                let more = bytes < MAX_BYTES;
+                bytes += row.iter().map(|run| run.char.len() + RUN_BYTES).sum::<usize>();
+                more
+            })
             .collect();
-        ServerMessage::History { epoch, start, rows, links }
+        let links = self.tracker.links_between(start..start.saturating_add(rows.len() as i64));
+        ServerMessage::History { epoch, asked, start, rows, links }
     }
 
     fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
@@ -2484,6 +2516,31 @@ impl Session {
                 .then(|| (scrolled, alt_screen, self.tracker.screen_images(scrolled))),
             history: Some(self.history_range(alt_screen)),
         }
+    }
+
+    /// Events that give the colors of the screen to a client.
+    fn color_events(&self) -> impl Iterator<Item = TermEvent> {
+        use emacs_vtermrs::osc_interceptor::{ColorSpec, ColorTarget};
+        [
+            (ColorTarget::Foreground, *self.fg_color.lock()),
+            (ColorTarget::Background, *self.bg_color.lock()),
+            (ColorTarget::Cursor, *self.cursor_color.lock()),
+        ]
+        .into_iter()
+        .map(|(target, color)| TermEvent::ColorChanged {
+            target,
+            color: color.map(|(r, g, b)| ColorSpec { r, g, b }),
+        })
+    }
+
+    /// Events that give the state of the terminal to a client that did not see
+    /// it change.
+    fn state_events(&self) -> Vec<TermEvent> {
+        let mut events = self.interceptor.lock().snapshot_full_protocol_events();
+        events.extend(self.color_events());
+        events.extend(self.badge.lock().clone().map(TermEvent::BadgeChanged));
+        events.extend(self.icon_name.lock().clone().map(TermEvent::IconNameChanged));
+        events
     }
 
     fn drain_raw_events(&self) -> Vec<TermEvent> {
@@ -2810,6 +2867,7 @@ impl Session {
         self.shutdown_wake_tx = None;
         self.writer_wake_tx = None;
         self.child_killer = None;
+        self.history.lock().lines.compress_all();
         self.row_hashes.clear_all();
         self.binary_row_hashes.clear_all();
         let mut pending = self.pending_events.lock();
@@ -3800,10 +3858,7 @@ impl Server {
                                     !session.attached_clients.iter().any(|c| c.mode == client_mode);
                                 match client_mode {
                                     ClientMode::FrameBinary => {
-                                        let mut snap = session
-                                            .interceptor
-                                            .lock()
-                                            .snapshot_full_protocol_events();
+                                        let mut snap = session.state_events();
                                         if let Some(dir) = session.current_directory.lock().clone()
                                         {
                                             snap.push(TermEvent::DirectoryChanged(dir));
@@ -3820,10 +3875,7 @@ impl Server {
                                         (None, Some(bf))
                                     }
                                     ClientMode::Frame => {
-                                        let mut snap = session
-                                            .interceptor
-                                            .lock()
-                                            .snapshot_full_protocol_events();
+                                        let mut snap = session.state_events();
                                         if let Some(dir) = session.current_directory.lock().clone()
                                         {
                                             snap.push(TermEvent::DirectoryChanged(dir));
@@ -4597,7 +4649,13 @@ impl Server {
                 let lookup_id = self.find_session_id(&session_id).unwrap_or(session_id);
                 let sessions = self.sessions.read();
                 Ok(sessions.get(&lookup_id).map_or(
-                    ServerMessage::History { epoch, start, rows: Vec::new(), links: Vec::new() },
+                    ServerMessage::History {
+                        epoch,
+                        asked: start,
+                        start,
+                        rows: Vec::new(),
+                        links: Vec::new(),
+                    },
                     |session| session.get_history(epoch, start, end),
                 ))
             }
@@ -4861,7 +4919,7 @@ fn send_session_snapshot(
         };
         // Include complete protocol mode snapshot (both enabled and disabled
         // states) so it restores mouse/focus/bracketed-paste accurately (R13-H03).
-        let full_proto = session.interceptor.lock().snapshot_full_protocol_events();
+        let full_proto = session.state_events();
         match mode {
             ClientMode::Frame => encode_message(&ServerMessage::Frame {
                 frame: session.get_frame_snapshot(),
@@ -7331,6 +7389,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn later_clients_get_the_state_but_no_old_commands() {
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "state-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            4,
+            20,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let json = |events: &[TermEvent]| {
+            serde_json::to_string(&Session::map_serializable_events(events)).expect("events")
+        };
+        let color = |target: &str, color: &str| {
+            format!(r#"{{"event_type":"ColorChanged","target":"{target}","color":"{color}"}}"#)
+        };
+        // Nobody is attached.
+        session
+            .process_pty_output(
+                b"\x1b]51;Efind-file \"/tmp/old\"\x07\x1b]1337;RequestAttention=yes\x07\
+                  \x1b]11;#445566\x07\x1b]1;icon\x07\x1b]1337;SetBadgeFormat=aGk=\x07",
+            )
+            .expect("events");
+        let waiting = json(&session.drain_raw_events());
+        assert!(!waiting.contains("EmacsShellCommand"), "got: {waiting}");
+        assert!(!waiting.contains("AttentionRequest"), "got: {waiting}");
+        let state = json(&session.state_events());
+        for want in [
+            color("background", "#445566"),
+            color("foreground", ""),
+            r#"{"event_type":"BadgeChanged","badge":"hi"}"#.to_string(),
+            r#"{"event_type":"IconNameChanged","name":"icon"}"#.to_string(),
+        ] {
+            assert!(state.contains(&want), "want {want}, got: {state}");
+        }
+        // Clients learn the colors that a pop restores.
+        session
+            .process_pty_output(b"\x1b[#P\x1b]11;#000001\x07\x1b[#Q")
+            .expect("color stack");
+        let events = json(&session.drain_raw_events());
+        let last = events.rfind(r#""target":"background""#).expect("background");
+        assert!(events[last..].contains("#445566"), "got: {events}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn frames_tell_which_history_exists() {
         let (mut session, _pty_reader, _wake_rx) = Session::new(
             "history-1".to_string(),
@@ -7406,6 +7515,39 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn long_history_comes_in_parts() {
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "history-2".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            4,
+            400,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        // Every cell looks different, which makes messages large.
+        let row: String = (0..400).map(|i| format!("\x1b[38;2;{};{};1mx", i % 256, i / 2)).collect();
+        for _ in 0..100 {
+            session.process_pty_output(format!("{row}\r\n").as_bytes()).expect("row");
+        }
+        let (epoch, _, first, end, _) = session.get_frame(false).history.expect("history");
+        let mut start = first;
+        while start < end {
+            let message = session.get_history(epoch, start, end);
+            let size = encode_message(&message).expect("message").len();
+            assert!(size < 512 * 1024, "{size}");
+            let ServerMessage::History { rows, .. } = message else {
+                panic!("not a history reply")
+            };
+            assert!(!rows.is_empty());
+            start += rows.len() as i64;
+        }
+        assert_eq!(start, end);
+
         let mut history = History::new(3000);
         let line = emacs_vtermrs::scrollback::ScrollbackLine { cells: Vec::new(), wrapped: false };
         history.record(&vec![TermEvent::ScrollbackPush(line); 5000], 5000);

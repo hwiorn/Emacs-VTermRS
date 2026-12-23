@@ -622,6 +622,16 @@ to `vtermrs-max-scrollback' in lockstep with its line counter."
   :type 'boolean
   :group 'vtermrs)
 
+(defcustom vtermrs-kill-buffer-on-exit nil
+  "When non-nil, kill the buffer when its shell exits."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-environment nil
+  "Environment variables for the shell, as a list of \"NAME=VALUE\" strings."
+  :type '(repeat string)
+  :group 'vtermrs)
+
 (defcustom vtermrs-eval-cmds
   '(("find-file" find-file)
     ("message" message)
@@ -896,6 +906,10 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 
 (defvar-local vtermrs--last-render-time 0
   "Time of last render.")
+
+(defvar-local vtermrs--server-history-readers nil
+  "Windows that showed the scrollback before it was hidden.
+Each is (WINDOW START-LINE POINT-LINE).")
 
 (defvar-local vtermrs--scroll-to-bottom-pending nil
   "Non-nil when the next render must snap the selected window to the cursor.")
@@ -1277,6 +1291,8 @@ When scrolled up (including while cursor is hidden or `vtermrs--last-cursor-poin
 is stale above the active screen), snaps to `(point-max)' and sets
 `vtermrs--scroll-to-bottom-pending'."
   (unless (bound-and-true-p vtermrs-copy-mode)
+    (setq vtermrs--server-history-readers
+          (assq-delete-all (selected-window) vtermrs--server-history-readers))
     (let* ((sel (selected-window))
            (live-pt (and (integerp vtermrs--last-cursor-point)
                          (>= vtermrs--last-cursor-point (point-min))
@@ -2996,6 +3012,10 @@ Returns a list of plists with session information."
   "Return the environment to set in new server sessions."
   (let ((env (make-hash-table :test 'equal)))
     (puthash "TERM" vtermrs-term-environment-variable env)
+    (dolist (variable vtermrs-environment)
+      (when (string-match "=" variable)
+        (puthash (substring variable 0 (match-beginning 0))
+                 (substring variable (match-end 0)) env)))
     env))
 
 (defun vtermrs--server-create-session ()
@@ -3450,7 +3470,10 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                  #'vtermrs--server-filter
                  #'vtermrs--server-sentinel)))
       (set-process-query-on-exit-flag proc nil)
-      (setq vtermrs--server-process proc)
+      (setq vtermrs--server-process proc
+            vtermrs--server-history-range nil
+            vtermrs--server-history-requested nil
+            vtermrs--server-exit-message nil)
       (process-send-string proc
                            (concat (json-encode
                                     (append
@@ -3496,6 +3519,8 @@ The server keeps the session until this connection closes.")
   (when (and vtermrs--server-process
              (process-live-p vtermrs--server-process)
              vtermrs--session-id)
+    ;; The lost message may have been the answer.
+    (setq vtermrs--server-history-requested nil)
     (ignore-errors
       (process-send-string
        vtermrs--server-process
@@ -3613,43 +3638,13 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
        (vtermrs--server-render-frame (cdr (assoc 'frame msg))
                                      (cdr (assoc 'events msg))))
       ("SessionExit"
-       (let ((msg-sid (cdr (assoc 'session_id msg)))
-             (code (cdr (assoc 'exit_code msg))))
+       (let ((msg-sid (cdr (assoc 'session_id msg))))
          ;; Ignore stale SessionExit events belonging to a previously attached session (R14-H02)
-         (cond
-          ((not (or (null msg-sid)
-                    (null vtermrs--session-id)
-                    (equal msg-sid vtermrs--session-id))))
-          ;; The server still has lines to show.
-          ((and (vtermrs--server-history-missing-p)
-                (process-live-p vtermrs--server-process))
+         (when (or (null msg-sid)
+                   (null vtermrs--session-id)
+                   (equal msg-sid vtermrs--session-id))
            (setq vtermrs--server-exit-message msg)
-           (vtermrs--server-request-history))
-          (t
-           (if (integerp code)
-               (message "vtermrs: Session exited (exit %d)" code)
-             (message "vtermrs: Session exited"))
-           (setq vtermrs--server-ended "exited")
-           (when-let* ((proc vtermrs--server-process))
-             (setq vtermrs--server-process nil)
-             (ignore-errors (set-process-filter proc #'ignore))
-             (ignore-errors (set-process-sentinel proc #'ignore))
-             (if (eq vtermrs-session-on-shell-exit 'keep-until-detach)
-                 (setq vtermrs--server-ended-process proc)
-               (when (process-live-p proc)
-                 (ignore-errors (delete-process proc)))))
-           (vtermrs--server-clear-input-queues)
-           (unless vtermrs--server-ended-process
-             (vtermrs--tramp-stop-tunnel))
-           (when (fboundp 'vtermrs-detached-sync-server-sessions)
-             (ignore-errors (vtermrs-detached-sync-server-sessions)))
-           (vtermrs--cleanup-exit-status-and-cursor)
-           (when (buffer-live-p (current-buffer))
-             (run-hook-with-args 'vtermrs-exit-functions
-                                 (current-buffer)
-                                 (if (integerp code)
-                                     (format "exited with code %d" code)
-                                   "exited")))))))
+           (vtermrs--server-finish-exit))))
       ("History" (vtermrs--server-handle-history msg))
       ("InputAck"
        (let ((seq (cdr (assoc 'seq msg))))
@@ -4056,6 +4051,10 @@ Lines before KEPT are the same as in the epoch before.")
 (defvar-local vtermrs--server-history-stale nil
   "Non-nil if the buffer still shows a scrollback that new lines will replace.")
 
+(defvar-local vtermrs--server-history-parts nil
+  "The new lines that arrived while the old ones are shown, last part first.
+Each part is (ROWS LINKS).  They are shown together, when all are here.")
+
 (defvar-local vtermrs--server-history-requested nil
   "The `vtermrs--server-history-range' of the request that waits for an answer.")
 
@@ -4072,8 +4071,9 @@ Lines before KEPT are the same as in the epoch before.")
   "Return the number of scrollback lines in the buffer."
   (count-lines (point-min) (vtermrs--server-screen-top)))
 
-(defun vtermrs--server-change-history (function)
+(defun vtermrs--server-change-history (function &optional from-start)
   "Call FUNCTION, which edits the buffer before the screen.
+FROM-START means that it deletes the first lines.
 Positions on the screen, of point and windows too, stay on their text.  Those
 in the scrollback stay as many lines above the screen if their text goes."
   (let* ((top (vtermrs--server-screen-top))
@@ -4092,13 +4092,16 @@ in the scrollback stay as many lines above the screen if their text goes."
          (inhibit-read-only t)
          (inhibit-modification-hooks t))
     (with-silent-modifications
-      (save-excursion (funcall function)))
+      (save-restriction
+        (widen)
+        (save-excursion (funcall function))))
     (setq top (vtermrs--server-screen-top))
     (cl-flet ((position (place)
                 (pcase place
                   ((pred integerp) (+ top place))
                   (`(,marker . ,lines)
-                   (prog1 (if (< (point-min) marker top)
+                   (prog1 (if (and (< marker top)
+                                   (not (and from-start (= marker (point-min)))))
                               (marker-position marker)
                             (save-excursion
                               (goto-char top)
@@ -4123,10 +4126,40 @@ in the scrollback stay as many lines above the screen if their text goes."
   "Remove the scrollback from the buffer, so that it is asked for again."
   (when vtermrs--server-history
     (vtermrs--server-change-history
-     (lambda () (delete-region (point-min) (vtermrs--server-screen-top)))))
+     (lambda () (delete-region (point-min) (vtermrs--server-screen-top))) t))
+  (vtermrs--server-reset-history))
+
+(defun vtermrs--server-reset-history ()
+  "Forget what the buffer has of the scrollback, without a change to its text."
   (setq vtermrs--server-history nil
         vtermrs--server-history-hidden nil
-        vtermrs--server-history-stale nil))
+        vtermrs--server-history-stale nil
+        vtermrs--server-history-parts nil))
+
+(defun vtermrs--server-show-hidden-history ()
+  "Put the scrollback back that was hidden."
+  (when-let* ((text vtermrs--server-history-hidden))
+    (vtermrs--server-change-history
+     (lambda () (vtermrs--server-append-history text)))
+    (setq vtermrs--server-history-hidden nil)))
+
+(defun vtermrs--server-return-readers ()
+  "Show the lines again that windows showed before the scrollback was hidden.
+Return the windows."
+  (unless vtermrs--server-history-hidden
+    (cl-flet ((line (number)
+                (save-excursion
+                  (goto-char (point-min))
+                  (forward-line (1- number))
+                  (point))))
+      (cl-loop for (win start point) in (prog1 vtermrs--server-history-readers
+                                          (setq vtermrs--server-history-readers nil))
+               when (and (window-live-p win) (eq (window-buffer win) (current-buffer)))
+               do (set-window-start win (line start) t)
+               (set-window-point win (line point))
+               (when (eq win (selected-window))
+                 (goto-char (line point)))
+               and collect win))))
 
 (defun vtermrs--server-update-history ()
   "Remove the lines from the buffer that the scrollback of the server lacks.
@@ -4134,28 +4167,34 @@ Hide them all while the alternate screen is shown."
   (pcase-let ((`(,epoch ,kept ,first ,end ,alt) vtermrs--server-history-range))
     (cond
      ((and alt vtermrs--server-history (not vtermrs--server-history-hidden))
+      (setq vtermrs--server-history-readers
+            (cl-loop for win in (get-buffer-window-list (current-buffer) nil t)
+                     when (< (window-start win) (vtermrs--server-screen-top))
+                     collect (list win (line-number-at-pos (window-start win))
+                                   (line-number-at-pos (window-point win)))))
       (vtermrs--server-change-history
        (lambda ()
          (setq vtermrs--server-history-hidden
                (delete-and-extract-region (point-min) (vtermrs--server-screen-top))))))
      ((not alt)
-      (when-let* ((text vtermrs--server-history-hidden))
-        (vtermrs--server-change-history
-         (lambda () (vtermrs--server-append-history text)))
-        (setq vtermrs--server-history-hidden nil))
+      (vtermrs--server-show-hidden-history)
       (pcase-let* ((from (max first (- end vtermrs-max-scrollback)))
                    (`(,old-epoch ,old-start ,old-end) vtermrs--server-history)
                    (valid (cond ((eql old-epoch epoch) end)
                                 ((eql old-epoch (1- epoch)) (min end kept))))
                    (new-end (and valid (min old-end valid)))
                    (new-start (and valid (max old-start from))))
-        (if (not (and valid (< new-start new-end)))
-            (progn
-              (if (and (< from end) (< (point-min) (vtermrs--server-screen-top)))
-                  ;; Someone may read the old lines until the new ones are here.
-                  (setq vtermrs--server-history-stale t)
-                (vtermrs--server-forget-history))
-              (setq vtermrs--server-history (list epoch from from)))
+        (cond
+         ;; New lines arrive and need no change yet.
+         ((and vtermrs--server-history-stale (eql old-epoch epoch) (<= from old-end end)))
+         ((or vtermrs--server-history-stale (not (and valid (< new-start new-end))))
+          (if (and (< from end) (< (point-min) (vtermrs--server-screen-top)))
+              ;; Someone may read the old lines until the new ones are here.
+              (setq vtermrs--server-history-stale t
+                    vtermrs--server-history-parts nil)
+            (vtermrs--server-forget-history))
+          (setq vtermrs--server-history (list epoch from from)))
+         (t
           (when (or (> new-start old-start) (< new-end old-end))
             (vtermrs--server-change-history
              (lambda ()
@@ -4164,8 +4203,9 @@ Hide them all while the alternate screen is shown."
                (delete-region (point) (vtermrs--server-screen-top))
                (goto-char (point-min))
                (forward-line (- new-start old-start))
-               (delete-region (point-min) (point)))))
-          (setq vtermrs--server-history (list epoch new-start new-end))))))))
+               (delete-region (point-min) (point)))
+             (> new-start old-start)))
+          (setq vtermrs--server-history (list epoch new-start new-end)))))))))
 
 (defun vtermrs--server-history-missing-p ()
   "Return non-nil if the server has lines that the buffer lacks."
@@ -4182,7 +4222,8 @@ Hide them all while the alternate screen is shown."
              vtermrs--server-history
              (vtermrs--server-history-missing-p)
              (process-live-p vtermrs--server-process))
-    (setq vtermrs--server-history-requested vtermrs--server-history-range)
+    (setq vtermrs--server-history-requested
+          vtermrs--server-history-range)
     (process-send-string
      vtermrs--server-process
      (concat (json-encode `((type . "GetHistory")
@@ -4193,32 +4234,52 @@ Hide them all while the alternate screen is shown."
              "\n"))))
 
 (defun vtermrs--server-insert-history (start rows links)
-  "Append ROWS, the scrollback from line START on, with their LINKS."
-  (when (> start (nth 2 vtermrs--server-history))
-    ;; The server has no longer what comes before.
-    (setq vtermrs--server-history-stale t
-          vtermrs--server-history (list (car vtermrs--server-history-range) start start)))
-  (vtermrs--server-change-history
-   (lambda ()
-     (when vtermrs--server-history-stale
-       (setq vtermrs--server-history-stale nil)
-       (delete-region (point-min) (vtermrs--server-screen-top)))
-     (let ((beg (copy-marker (vtermrs--server-screen-top))))
-       (vtermrs--server-append-history
-        (mapconcat (lambda (row) (concat (vtermrs--server-render-row row) "\n"))
-                   rows ""))
-       (dolist (link links)
-         (pcase-let ((`(,row ,col ,text ,uri) (append link nil)))
-           (goto-char beg)
-           (forward-line row)
-           (vtermrs--apply-hyperlink col text uri)))
-       (set-marker beg nil))))
+  "Take ROWS, the scrollback from line START on, with their LINKS."
+  (pcase-let ((`(,epoch ,_ ,end) vtermrs--server-history))
+    (when (> start end)
+      ;; The server has no longer what comes before.
+      (setq vtermrs--server-history-stale t
+            vtermrs--server-history-parts nil
+            vtermrs--server-history (list epoch start start))))
+  (push (list rows links) vtermrs--server-history-parts)
   (cl-incf (nth 2 vtermrs--server-history) (length rows))
-  (vtermrs--server-update-history)
-  (vtermrs--server-note-image-screen))
+  (unless (and vtermrs--server-history-stale (vtermrs--server-history-missing-p))
+    (vtermrs--server-show-new-history)))
+
+(defun vtermrs--server-show-new-history ()
+  "Show the lines of `vtermrs--server-history-parts', in place of old ones."
+  (when vtermrs--server-history-parts
+    (let ((parts (nreverse vtermrs--server-history-parts))
+          (replace vtermrs--server-history-stale))
+      (setq vtermrs--server-history-parts nil
+            vtermrs--server-history-stale nil)
+      (vtermrs--server-change-history
+       (lambda ()
+         (when replace
+           (delete-region (point-min) (vtermrs--server-screen-top)))
+         (pcase-dolist (`(,rows ,links) parts)
+           (let ((beg (copy-marker (vtermrs--server-screen-top))))
+             (vtermrs--server-append-history
+              (mapconcat (lambda (row) (concat (vtermrs--server-render-row row) "\n"))
+                         rows ""))
+             (dolist (link links)
+               (pcase-let ((`(,row ,col ,text ,uri) (append link nil)))
+                 (goto-char beg)
+                 (forward-line row)
+                 (vtermrs--apply-hyperlink col text uri)))
+             (set-marker beg nil))))
+       replace))
+    (vtermrs--server-update-history)
+    (vtermrs--server-note-image-screen)))
 
 (defun vtermrs--server-handle-history (msg)
   "Show the lines of the scrollback in MSG, and ask for the next ones."
+  (save-restriction
+    (widen)
+    (vtermrs--server-handle-history-widened msg)))
+
+(defun vtermrs--server-handle-history-widened (msg)
+  "Handle the History message MSG in the whole buffer."
   (let ((rows (append (cdr (assoc 'rows msg)) nil))
         (start (cdr (assoc 'start msg)))
         (asked-for (prog1 vtermrs--server-history-requested
@@ -4228,7 +4289,8 @@ Hide them all while the alternate screen is shown."
       (when (and rows
                  (eql (cdr (assoc 'epoch msg)) (car vtermrs--server-history))
                  (not vtermrs--server-history-hidden)
-                 (>= start (nth 2 vtermrs--server-history)))
+                 ;; The buffer may have changed since.
+                 (eql (cdr (assoc 'asked msg)) (nth 2 vtermrs--server-history)))
         (vtermrs--server-insert-history start rows (append (cdr (assoc 'links msg)) nil))
         (when vtermrs--images
           (vtermrs--server-sync-images)))
@@ -4237,15 +4299,57 @@ Hide them all while the alternate screen is shown."
              (vtermrs--server-request-history))
             ;; The session is gone.
             (vtermrs--server-exit-message
+             (vtermrs--server-show-new-history)
              (setq vtermrs--server-history-range nil)))
       (vtermrs--server-finish-exit))))
 
+(defun vtermrs--server-exit-waits-p ()
+  "Return non-nil if something is still to be shown before the exit is handled."
+  (or (and vtermrs-copy-mode vtermrs--server-deferred-frames)
+      (and (vtermrs--server-history-missing-p)
+           (process-live-p vtermrs--server-process))))
+
+(defun vtermrs--server-handle-exit (msg)
+  "Handle the SessionExit message MSG, after everything is shown."
+  (let ((code (cdr (assoc 'exit_code msg))))
+    (if (integerp code)
+        (message "vtermrs: Session exited (exit %d)" code)
+      (message "vtermrs: Session exited"))
+    (setq vtermrs--server-ended "exited")
+    (when-let* ((proc vtermrs--server-process))
+      (setq vtermrs--server-process nil)
+      (ignore-errors (set-process-filter proc #'ignore))
+      (ignore-errors (set-process-sentinel proc #'ignore))
+      (if (eq vtermrs-session-on-shell-exit 'keep-until-detach)
+          (setq vtermrs--server-ended-process proc)
+        (when (process-live-p proc)
+          (ignore-errors (delete-process proc)))))
+    (vtermrs--server-clear-input-queues)
+    (unless vtermrs--server-ended-process
+      (vtermrs--tramp-stop-tunnel))
+    (when (fboundp 'vtermrs-detached-sync-server-sessions)
+      (ignore-errors (vtermrs-detached-sync-server-sessions)))
+    (vtermrs--cleanup-exit-status-and-cursor)
+    (when (buffer-live-p (current-buffer))
+      (vtermrs--run-exit-functions
+       (if (integerp code)
+           (format "exited with code %d" code)
+         "exited")))))
+
 (defun vtermrs--server-finish-exit ()
-  "Handle the exit of the session if it waited for lines that are here now."
-  (when (and vtermrs--server-exit-message (not (vtermrs--server-history-missing-p)))
-    (vtermrs--server-handle-message
-     (prog1 vtermrs--server-exit-message
-       (setq vtermrs--server-exit-message nil)))))
+  "Handle the exit of the session, or ask for the lines it has to wait for."
+  (when vtermrs--server-exit-message
+    ;; The alternate screen ended with its program.
+    (when (and (nth 4 vtermrs--server-history-range) (not vtermrs-copy-mode))
+      (setq vtermrs--server-history-range
+            (append (cl-subseq vtermrs--server-history-range 0 4) '(nil)))
+      (save-restriction
+        (widen)
+        (vtermrs--server-update-history)))
+    (if (vtermrs--server-exit-waits-p)
+        (vtermrs--server-request-history)
+      (vtermrs--server-handle-exit (prog1 vtermrs--server-exit-message
+                                     (setq vtermrs--server-exit-message nil))))))
 
 (defvar-local vtermrs--server-image-screen nil
   "The line of the first screen row and whether the alternate screen is shown.")
@@ -4344,6 +4448,13 @@ Hide them all while the alternate screen is shown."
             (set-window-start win top t)))))))
 
 (defun vtermrs--server-render-frame (frame events &optional replay)
+  "Render FRAME and handle EVENTS, also while the buffer is narrowed.
+REPLAY is as in `vtermrs--server-render-frame-widened'."
+  (save-restriction
+    (widen)
+    (vtermrs--server-render-frame-widened frame events replay)))
+
+(defun vtermrs--server-render-frame-widened (frame events replay)
   "Render FRAME data and process EVENTS from server.
 Supports diff-based updates: only changed rows are sent.
 When `vtermrs-copy-mode' is active, freezes the buffer and queues FRAME
@@ -4402,11 +4513,14 @@ already fired when FRAME first arrived."
                  (inhibit-modification-hooks t)
                  saved-pt reading)
             (when (= (point-min) (point-max))
-              (setq vtermrs--server-history nil
-                    vtermrs--server-history-hidden nil
-                    vtermrs--server-history-stale nil))
+              (vtermrs--server-reset-history))
             (when vtermrs--server-history-range
               (vtermrs--server-update-history))
+            (dolist (win (vtermrs--server-return-readers))
+              (setq at-bottom-wins (delq win at-bottom-wins))
+              (when (eq win selected-win)
+                (setq selected-was-at-bottom nil
+                      show-screen nil)))
             ;; Someone who reads the scrollback stays there.
             (setq saved-pt (point)
                   reading (and selected-win (not show-screen)
@@ -5569,6 +5683,14 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
 (defvar-local vtermrs--exit-event nil
   "Sentinel event of a process that exited during `vtermrs-copy-mode'.")
 
+(defun vtermrs--run-exit-functions (event)
+  "Run `vtermrs-exit-functions' for EVENT, and kill the buffer if wanted."
+  (let ((buf (current-buffer)))
+    (run-hook-with-args 'vtermrs-exit-functions buf event)
+    (when (and vtermrs-kill-buffer-on-exit (buffer-live-p buf))
+      (let ((kill-buffer-query-functions nil))
+        (kill-buffer buf)))))
+
 (defun vtermrs--finish-exit (event)
   "Show the last output and EVENT, and run `vtermrs-exit-functions'."
   (widen)
@@ -5591,7 +5713,7 @@ Ignores stop/continue job-control transitions; handles exit/signal events."
     (when (buffer-live-p buf)
       (goto-char (point-max))
       (insert (format "\n\nProcess %s\n" (string-trim-right event)))
-      (run-hook-with-args 'vtermrs-exit-functions (current-buffer) event))))
+      (vtermrs--run-exit-functions event))))
 
 ;;;###autoload
 (defun vtermrs-switch-backend (backend)
@@ -5775,7 +5897,8 @@ This bypasses server detection and always uses the Rust module directly."
         (when (vtermrs--setup-async-channel)
           (message "vtermrs: Using async channel for event notification"))
         (let* ((process-environment
-                (append (list (format "TERM=%s" vtermrs-term-environment-variable)
+                (append vtermrs-environment
+                        (list (format "TERM=%s" vtermrs-term-environment-variable)
                               "COLORTERM=truecolor"
                               "INSIDE_EMACS=vterm"
                               (format "LINES=%d" height)
@@ -6754,8 +6877,9 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
            ((and vtermrs--server-mode vtermrs-server-use-theme-palette)
             (when (hash-table-p vtermrs--server-row-cache)
               (clrhash vtermrs--server-row-cache))
-            (unless vtermrs-copy-mode
-              (vtermrs--server-forget-history))
+            (when vtermrs--server-history
+              ;; The next frame asks for the lines in their new colors.
+              (setcar vtermrs--server-history -1))
             (vtermrs--server-request-resync))))))))
 
 (when (boundp 'enable-theme-functions)

@@ -1532,6 +1532,17 @@ impl OscInterceptor {
                 }
                 true
             }
+            // CSI # P / CSI # Q - save and restore the colors
+            (b'P' | b'Q', b"#") => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(if final_byte == b'P' {
+                        TermEvent::ColorStackPush(Vec::new())
+                    } else {
+                        TermEvent::ColorStackPop(None)
+                    });
+                }
+                true
+            }
             // CSI n + T - Unscroll (restore lines from scrollback)
             (b'T', b"+") => {
                 self.handle_unscroll();

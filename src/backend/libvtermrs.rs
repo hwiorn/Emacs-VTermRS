@@ -224,7 +224,8 @@ impl LibvtermrsBackend {
             bg: Self::convert_color(&cell.bg),
             attrs,
             underline_style,
-            underline_color: None,
+            underline_color: (!cell.underline_color.is_default_fg())
+                .then(|| Self::convert_color(&cell.underline_color)),
         }
     }
 
@@ -811,7 +812,7 @@ impl VtBackend for LibvtermrsBackend {
         // The other keys here got a CSI u sequence without a program asking for that.
         let ctrl = mods.contains(Modifiers::CTRL);
         let is_plain = match c {
-            '/' => ctrl && !mods.contains(Modifiers::SHIFT),
+            '/' | 'i' | 'm' | '[' | '?' => ctrl,
             ' ' | '@' => true,
             '\r' | '\t' | '\x1b' => !ctrl,
             // It keeps only one byte of these after Alt.

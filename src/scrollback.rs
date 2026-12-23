@@ -519,24 +519,7 @@ impl RingScrollback {
 
         // Spill oldest COLD_BLOCK_SIZE lines from hot tier to zstd-compressed cold tier.
         if self.capacity > HOT_TIER_LINES && self.hot.len() >= HOT_TIER_LINES + COLD_BLOCK_SIZE {
-            let chunk: Vec<ScrollbackLine> = self.hot.drain(..COLD_BLOCK_SIZE).collect();
-            let raw = encode_lines(&chunk);
-            if let Ok(compressed) = zstd::bulk::compress(&raw, ZSTD_COMPRESSION_LEVEL) {
-                let id = self.next_block_id;
-                self.next_block_id = self.next_block_id.wrapping_add(1);
-                self.cold_blocks.push_back(CompressedBlock {
-                    id,
-                    data: compressed,
-                    line_count: chunk.len(),
-                    uncompressed_bytes: raw.len(),
-                });
-                self.cold_line_count += chunk.len();
-            } else {
-                // Compression failed (should not happen); restore lines to front of hot tier.
-                for l in chunk.into_iter().rev() {
-                    self.hot.push_front(l);
-                }
-            }
+            self.compress_oldest(COLD_BLOCK_SIZE);
         }
 
         // Enforce capacity in amortized O(1) via cold_head_offset.
@@ -547,6 +530,38 @@ impl RingScrollback {
                 self.hot.pop_front();
             }
         }
+    }
+
+    /// Move the oldest COUNT lines of the hot tier to the cold one.
+    fn compress_oldest(&mut self, count: usize) -> bool {
+        let chunk: Vec<ScrollbackLine> = self.hot.drain(..count).collect();
+        let raw = encode_lines(&chunk);
+        let Ok(mut compressed) = zstd::bulk::compress(&raw, ZSTD_COMPRESSION_LEVEL) else {
+            // Should not happen; restore lines to front of hot tier.
+            for l in chunk.into_iter().rev() {
+                self.hot.push_front(l);
+            }
+            return false;
+        };
+        // It has room for data that cannot be compressed.
+        compressed.shrink_to_fit();
+        let id = self.next_block_id;
+        self.next_block_id = self.next_block_id.wrapping_add(1);
+        self.cold_blocks.push_back(CompressedBlock {
+            id,
+            data: compressed,
+            line_count: chunk.len(),
+            uncompressed_bytes: raw.len(),
+        });
+        self.cold_line_count += chunk.len();
+        true
+    }
+
+    /// Compress all lines, when no more are expected.
+    pub fn compress_all(&mut self) {
+        while !self.hot.is_empty() && self.compress_oldest(self.hot.len().min(COLD_BLOCK_SIZE)) {}
+        self.hot.shrink_to_fit();
+        *self.decoded_cache.lock() = None;
     }
 
     fn evict_oldest_cold_line(&mut self) {
@@ -787,6 +802,32 @@ impl RingScrollback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compress_all_keeps_the_lines() {
+        let line = |i: usize| {
+            let mut cell = Cell::unwritten();
+            cell.chars[0] = char::from_u32(0xac00 + i as u32).expect("char");
+            cell.char_count = 1;
+            ScrollbackLine { cells: vec![cell; 100], wrapped: i % 3 == 0 }
+        };
+        let mut ring = RingScrollback::new(2000);
+        for i in 0..2500 {
+            ring.push(line(i));
+        }
+        ring.compress_all();
+        assert_eq!((ring.len(), ring.hot.capacity()), (2000, 0));
+        assert!(ring.compressed_bytes() < 200_000, "{}", ring.compressed_bytes());
+        let reserved: usize = ring.cold_blocks.iter().map(|b| b.data.capacity()).sum();
+        assert!(reserved < 200_000, "{reserved}");
+        ring.push(line(2500));
+        let lines = ring.get_oldest_range(0, 5000);
+        assert_eq!(lines.len(), 2000);
+        for (i, got) in lines.iter().enumerate() {
+            assert_eq!(got.cells[99].chars[0], line(501 + i).cells[0].chars[0]);
+            assert_eq!(got.wrapped, (501 + i) % 3 == 0);
+        }
+    }
 
     #[test]
     fn test_ring_buffer_push_pop() {

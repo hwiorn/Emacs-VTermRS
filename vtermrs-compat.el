@@ -71,7 +71,7 @@ If ARG is a string, use it as the buffer name."
       (if (memq old '(vterm-mode-hook vterm-exit-functions))
           (dolist (function (if (functionp value) (list value) value))
             (add-hook new function))
-        (set new value)))
+        (funcall (or (get new 'custom-set) #'set) new value)))
     (makunbound old))
   (defvaralias old new))
 
@@ -81,7 +81,15 @@ If ARG is a string, use it as the buffer name."
   (vtermrs-compat--alias-variable 'vterm-mode-hook 'vtermrs-mode-hook)
   (vtermrs-compat--alias-variable 'vterm-exit-functions 'vtermrs-exit-functions)
   (vtermrs-compat--alias-variable 'vterm-shell 'vtermrs-shell)
-  (vtermrs-compat--alias-variable 'vterm-max-scrollback 'vtermrs-max-scrollback))
+  (vtermrs-compat--alias-variable 'vterm-max-scrollback 'vtermrs-max-scrollback)
+  (vtermrs-compat--alias-variable 'vterm-buffer-name 'vtermrs-buffer-name-format)
+  (vtermrs-compat--alias-variable 'vterm-kill-buffer-on-exit 'vtermrs-kill-buffer-on-exit)
+  (vtermrs-compat--alias-variable 'vterm-environment 'vtermrs-environment)
+  (vtermrs-compat--alias-variable 'vterm-eval-cmds 'vtermrs-eval-cmds)
+  (vtermrs-compat--alias-variable 'vterm-keymap-exceptions 'vtermrs-keymap-exceptions)
+  ;; Since Emacs 30, for (derived-mode-p 'vterm-mode).
+  (when (fboundp 'derived-mode-add-parents)
+    (derived-mode-add-parents 'vtermrs-mode '(vterm-mode))))
 
 ;; Compatibility bindings for vterm--* helpers (used in benchmarks/tests)
 (unless (fboundp 'vterm--new)
@@ -142,7 +150,15 @@ If ARG is a string, use it as the buffer name."
  (vterm-send-left "<left>") (vterm-send-right "<right>")
  (vterm-send-prior "<prior>") (vterm-send-next "<next>")
  (vterm-send-C-c "c" nil nil t) (vterm-send-C-d "d" nil nil t)
- (vterm-send-C-g "g" nil nil t) (vterm-send-C-l "l" nil nil t))
+ (vterm-send-C-g "g" nil nil t) (vterm-send-C-l "l" nil nil t)
+ (vterm-undo "_" nil nil t) (vterm-send-start "q" nil nil t) (vterm-send-stop "s" nil nil t))
+
+(unless (fboundp 'vterm-send-next-key)
+  (defun vterm-send-next-key ()
+    "Read a key and send it to the terminal, whatever it is bound to."
+    (interactive)
+    (dolist (key (vtermrs--translate-event-to-args (read-event)))
+      (apply #'vtermrs-send-key key))))
 
 ;; Packages that require vterm get this layer instead.
 (unless (featurep 'vterm)

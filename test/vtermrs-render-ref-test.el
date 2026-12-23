@@ -11473,7 +11473,8 @@ before the number that is its first row, and (answer) answers the last request."
                        (start (max (or gone 0) (alist-get 'start request))))
                   (should (equal (alist-get 'type request) "GetHistory"))
                   (vtermrs--server-handle-message
-                   `((type . "History") (epoch . ,(alist-get 'epoch request)) (start . ,start)
+                   `((type . "History") (epoch . ,(alist-get 'epoch request))
+                     (asked . ,(alist-get 'start request)) (start . ,start)
                      (rows . ,(vconcat
                                (cl-loop for n from start below (alist-get 'end request)
                                         collect `[((c . ,(format "%s %d" label n)))])))
@@ -11542,6 +11543,148 @@ before the number that is its first row, and (answer) answers the last request."
       (should (equal (lines) '("x" "y" "z")))
       (should-not requests))))
 
+(ert-deftest vtermrs-ref-server-history-narrowed ()
+  "Ref test: frames and lines go to their places while the buffer is narrowed."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 3 '("a" "b" "c"))
+    (answer)
+    (dolist (region '((1 . 8) (1 . 1)))
+      (narrow-to-region (car region) (cdr region))
+      (show 7 0 0 4 '("b" "c" "d"))
+      (when requests (answer))
+      (show 7 0 0 5 '("c" "d" "e"))
+      (when requests (answer))
+      (should (buffer-narrowed-p))
+      (widen)
+      (should (equal (lines) '("line 0" "line 1" "line 2" "line 3" "line 4" "c" "d" "e"))))))
+
+(ert-deftest vtermrs-ref-server-history-readers ()
+  "Ref test: windows that show the scrollback keep their lines."
+  (vtermrs-ref--with-server-history
+    (save-window-excursion
+      (switch-to-buffer (current-buffer))
+      (let ((reader (split-window)))
+        (cl-flet ((read-line (number)
+                    (with-selected-window reader
+                      (goto-char (point-min))
+                      (forward-line number)
+                      (set-window-start reader (point))
+                      (set-window-point reader (point))))
+                  (shown ()
+                    (list (line-number-at-pos (window-start reader))
+                          (line-number-at-pos (window-point reader)))))
+          (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p)
+                     (lambda (win) (not (eq win reader)))))
+            (show 7 0 0 50 '("a" "b" "c"))
+            (answer)
+            ;; Also at the very top.
+            (dolist (line '(0 20))
+              (read-line line)
+              (show 7 0 0 (+ 51 line) '("b" "c" "d"))
+              (answer)
+              (should (equal (shown) (list (1+ line) (1+ line)))))
+            ;; Behind the alternate screen.
+            (show 7 0 0 71 '("vim" "" "") t)
+            (show 7 0 0 71 '("vim" "x" "") t)
+            (show 7 0 0 71 '("b" "c" "d"))
+            (should (equal (shown) '(21 21)))
+            (should (= (window-point) (vtermrs--server-screen-top)))))))))
+
+(ert-deftest vtermrs-ref-server-history-theme-change ()
+  "Ref test: new colors do not lose lines, whatever answer is on its way."
+  (vtermrs-ref--with-server-history
+    (setq vtermrs-server-use-theme-palette t)
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer (current-buffer))
+          (show 7 0 0 10 '("a" "b"))
+          (answer)
+          (show 7 0 0 12 '("b" "c"))
+          (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) #'ignore))
+            (goto-char (point-min))
+            (forward-line 4)
+            (let ((late (pop requests)))
+              (vtermrs--on-theme-change)
+              (pop requests)
+              (setq label "new")
+              (show 7 0 0 12 '("b" "c"))
+              (push late requests))
+            (answer)
+            (should (= (length (lines)) 12))
+            (answer)
+            (should (equal (lines) (append (cl-loop for i below 12 collect (format "new %d" i))
+                                           '("b" "c"))))
+            (should (looking-at-p "new 6$"))))
+      (setq vtermrs-server-use-theme-palette nil))))
+
+(ert-deftest vtermrs-ref-server-history-in-parts ()
+  "Ref test: lines that come in several answers replace the old ones together."
+  (vtermrs-ref--with-server-history
+    (save-window-excursion
+      (switch-to-buffer (current-buffer))
+      (show 7 0 0 9 '("a" "b"))
+      (answer)
+      (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) #'ignore))
+        (goto-char (point-min))
+        (forward-line 7)
+        (setq label "new")
+        (show 9 0 0 9 '("a" "b"))
+        (setf (alist-get 'end (car requests)) 4)
+        (answer)
+        (should (looking-at-p "line 7$"))
+        (show 9 0 0 10 '("b" "c"))
+        (answer)
+        (should (looking-at-p "line 7$"))
+        (answer)
+        (should (looking-at-p "new 8$"))
+        (should (equal (lines) (append (cl-loop for i below 10 collect (format "new %d" i))
+                                       '("b" "c"))))))))
+
+(ert-deftest vtermrs-ref-server-history-at-the-end ()
+  "Ref test: the exit shows a hidden scrollback, and a lost answer is asked for again."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 2 '("a" "b"))
+    (answer)
+    (show 7 0 0 3 '("b" "c"))
+    (pop requests)
+    (cl-letf (((symbol-function 'process-buffer) (lambda (_) (current-buffer))))
+      (vtermrs--server-filter 'server "{broken\n"))
+    (should (equal (alist-get 'type (pop requests)) "Resync"))
+    (show 7 0 0 3 '("b" "c"))
+    (answer)
+    (show 7 0 0 3 '("vim" "") t)
+    (should (equal (lines) '("vim" "")))
+    (vtermrs--server-handle-message
+     '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+    (should (equal (seq-take (lines) 5) '("line 0" "line 1" "line 2" "vim" "")))
+    ;; It may have lines that were never asked for.
+    (setq vtermrs--server-process 'server vtermrs--server-ended nil)
+    (show 9 0 0 4 '("vim" "") t)
+    (should-not requests)
+    (vtermrs--server-handle-message
+     '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+    (should-not vtermrs--server-ended)
+    (answer)
+    (should (equal vtermrs--server-ended "exited"))
+    (should (equal (seq-take (lines) 5) '("line 0" "line 1" "line 2" "line 3" "vim")))))
+
+(ert-deftest vtermrs-ref-underline-color-on-every-backend ()
+  "Ref test: SGR 58 colors the underline, and SGR 59 ends that."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 5 'normal
+        (feed "\e[4;58;2;255;0;9mA\e[59mB")
+        (cl-flet ((color-at (pos)
+                    (let ((faces (cl-loop for ov in (overlays-at pos)
+                                          collect (overlay-get ov 'face))))
+                      (push (get-text-property pos 'face) faces)
+                      (cl-loop for face in faces
+                               for underline = (and (consp face) (keywordp (car face))
+                                                    (plist-get face :underline))
+                               when (consp underline) return (plist-get underline :color)))))
+          (should (equal (list backend (color-at 1) (color-at 2))
+                         (list backend "#FF0009" nil))))))))
+
 (ert-deftest vtermrs-ref-server-history-of-old-epoch ()
   "Ref test: an answer that comes after the scrollback changed is not shown."
   (vtermrs-ref--with-server-history
@@ -11585,7 +11728,17 @@ before the number that is its first row, and (answer) answers the last request."
       (should-not ended)
       (answer)
       (should (equal (seq-take ended 6) '("line 0" "line 1" "line 2" "line 3" "c" "d")))
-      (should (equal vtermrs--server-ended "exited")))))
+      (should (equal vtermrs--server-ended "exited"))
+      ;; No line is missing, but the last screen is, and the server goes away.
+      (setq vtermrs--server-process 'server ended nil)
+      (vtermrs-copy-mode 1)
+      (show 7 0 0 4 '("c" "last"))
+      (vtermrs--server-handle-message
+       '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+      (should-not ended)
+      (setq vtermrs--server-process nil)
+      (vtermrs-copy-mode -1)
+      (should (member "last" ended)))))
 
 (ert-deftest vtermrs-ref-server-history-reading ()
   "Ref test: a window that shows the scrollback stays, one at the end follows."
@@ -11726,7 +11879,14 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (should (equal (cons backend (vtermrs-ref--keys-sent
                                       (list (kbd "M-RET") (kbd "ESC TAB") (kbd "ESC ESC")
                                             (kbd "C-@") [?\S-\s] (kbd "M-é") (kbd "M-ㅎ"))))
-                       (list backend "\e\r" "\e\t" "\e\e" "\0" " " "\eé" "\eㅎ")))))))
+                       (list backend "\e\r" "\e\t" "\e\e" "\0" " " "\eé" "\eㅎ")))
+        ;; Characters that are control characters with Ctrl.
+        (let ((sent nil))
+          (cl-letf (((symbol-function 'vtermrs--flush-output) (lambda (s) (push s sent))))
+            (pcase-dolist (`(,key . ,shift) '(("i") ("m") ("[") ("?") ("/") ("/" . t)))
+              (vtermrs--update vtermrs--term key shift nil t)))
+          (should (equal (cons backend (nreverse sent))
+                         (list backend "\t" "\r" "\e" "\177" "\037" "\037"))))))))
 
 (ert-deftest vtermrs-ref-server-passes-shell-events ()
   "Ref test: events that direct mode handles reach the same handlers in server mode."
@@ -11774,8 +11934,39 @@ Each input is a string to write or a new size (ROWS . COLS)."
   (should (require 'vterm nil t))
   (dolist (command '(vterm-insert vterm-send-escape vterm-send-tab vterm-send-space
                      vterm-send-backspace vterm-send-up vterm-send-down vterm-send-left
-                     vterm-send-right vterm-send-C-c vterm-send-C-d))
-    (should (fboundp command))))
+                     vterm-send-right vterm-send-C-c vterm-send-C-d vterm-undo
+                     vterm-send-start vterm-send-stop vterm-send-next-key))
+    (should (fboundp command)))
+  (dolist (variable '(vterm-buffer-name vterm-kill-buffer-on-exit vterm-environment
+                      vterm-eval-cmds vterm-keymap-exceptions))
+    (should (boundp variable)))
+  (with-temp-buffer
+    (vtermrs-mode)
+    (when (fboundp 'derived-mode-add-parents)
+      (should (derived-mode-p 'vterm-mode)))
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'vtermrs-send-key) (lambda (&rest args) (push args sent)))
+                ((symbol-function 'read-event) (lambda (&rest _) ?\C-c)))
+        (call-interactively #'vterm-send-next-key)
+        (call-interactively #'vterm-undo))
+      (should (equal (mapcar #'car sent) '("_" "c"))))))
+
+(ert-deftest vtermrs-ref-kill-buffer-on-exit-and-environment ()
+  "Ref test: the shell gets the environment, and its buffer goes when it exits."
+  (let* ((vtermrs-shell "/bin/sh") (text nil) (vtermrs-environment '("VTERMRS_PROBE=a=b"))
+         (vtermrs-exit-functions (list (lambda (buf _) (setq text (with-current-buffer buf
+                                                                    (buffer-string)))))))
+    (dolist (vtermrs-kill-buffer-on-exit '(t nil))
+      (let ((buf (save-window-excursion (vtermrs-direct))))
+        (setq text nil)
+        (with-current-buffer buf
+          (vtermrs-send-string "echo \"<$VTERMRS_PROBE>\"; exit\n"))
+        (with-timeout (20) (while (not text) (accept-process-output nil 0.05)))
+        (should (string-match-p "<a=b>" text))
+        (should (eq (buffer-live-p buf) (not vtermrs-kill-buffer-on-exit)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))
+    (should (equal (gethash "VTERMRS_PROBE" (vtermrs--server-session-env)) "a=b"))))
 
 (ert-deftest vtermrs-ref-events-stay-in-their-buffer ()
   "Ref test: an event that switches or kills the buffer leaves other buffers alone."
