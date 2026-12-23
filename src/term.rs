@@ -312,10 +312,15 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     /// The buffer line (1-based) of the first screen row and the links to show
     /// after a redraw as (buffer line, span, shown in the scrollback before). `None` when nothing changes.
     pub fn visible_links(&self, all: bool) -> Option<(i64, Vec<(i64, LinkSpan, bool)>)> {
-        if self.backend.read().is_alt_screen() {
-            return None;
-        }
         let screen_start = self.renderer.lock().screen_start_line();
+        {
+            let backend = self.backend.read();
+            if backend.is_alt_screen() {
+                let spans = self.tracker.links.lock().collect_on_alt_screen(&*backend)?;
+                let spans = spans.into_iter().map(|s| (screen_start + s.line, s, false)).collect();
+                return Some((screen_start, spans));
+            }
+        }
         let scrolled = self.event_channel.sender().scrolled_lines();
         let origin = screen_start - scrolled;
         let spans = self.tracker.links.lock().collect(scrolled, 1 - origin, all)?;

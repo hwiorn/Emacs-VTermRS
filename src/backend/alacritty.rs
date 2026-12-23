@@ -1006,6 +1006,17 @@ mod imp {
             }
         }
 
+        fn row_links(&self, row: u16) -> Vec<Option<String>> {
+            if row >= self.rows {
+                return Vec::new();
+            }
+            let term = self.term.read();
+            let cells = &term.grid()[Line(row as i32)];
+            (0..self.cols as usize)
+                .map(|col| cells[Column(col)].hyperlink().map(|link| link.uri().to_string()))
+                .collect()
+        }
+
         fn is_row_wrapped(&self, row: u16) -> bool {
             if row + 1 >= self.rows || self.cols == 0 {
                 return false;

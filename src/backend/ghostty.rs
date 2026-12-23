@@ -699,6 +699,21 @@ mod imp {
             inner.terminal.vt_write(sequence.as_bytes());
         }
 
+        fn row_links(&self, row: u16) -> Vec<Option<String>> {
+            // Longer ones are not links that anyone opens.
+            const MAX_URI_BYTES: usize = 8192;
+            let inner = self.inner.lock();
+            let mut uri = vec![0; MAX_URI_BYTES];
+            (0..inner.cols)
+                .map(|x| {
+                    let point = Point::Active(PointCoordinate { x, y: row as u32 });
+                    let cell = inner.terminal.grid_ref(point).ok()?;
+                    let len = cell.hyperlink_uri(&mut uri).ok().filter(|&len| len > 0)?;
+                    String::from_utf8(uri[..len].to_vec()).ok()
+                })
+                .collect()
+        }
+
         fn is_row_wrapped(&self, row: u16) -> bool {
             let inner = self.inner.lock();
             if row + 1 >= inner.rows {

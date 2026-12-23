@@ -174,6 +174,16 @@ pub trait VtBackend: Send + Sync {
         false
     }
 
+    /// Link the text that is written from now on to URI, or to nothing.
+    fn set_link(&mut self, uri: Option<&str>) -> Result<()> {
+        self.process_input(format!("\x1b]8;;{}\x1b\\", uri.unwrap_or_default()).as_bytes())
+    }
+    /// The URI that each cell of ROW is linked to. The second half of a wide
+    /// character can lack that of the first.
+    fn row_links(&self, _row: u16) -> Vec<Option<String>> {
+        Vec::new()
+    }
+
     /// Called before a sequence that can show the other screen.
     fn screen_switching(&mut self) {}
     /// Called after such a sequence. If the width changed behind the alternate

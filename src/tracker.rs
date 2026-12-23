@@ -73,6 +73,12 @@ impl Tracker {
         self.shown.lock().places(scrolled)
     }
 
+    /// The same as `links_between` for the alternate screen, which BACKEND shows.
+    pub fn alt_screen_links(&self, backend: &dyn VtBackend) -> Vec<(u16, u16, String, String)> {
+        let spans = self.links.lock().on_alt_screen(backend);
+        spans.into_iter().map(|span| (span.line as u16, span.col, span.text, span.uri)).collect()
+    }
+
     /// The row, column, text and URI of each link in LINES, with rows counted
     /// from the first of them.
     pub fn links_between(&self, lines: std::ops::Range<i64>) -> Vec<(u16, u16, String, String)> {
@@ -168,6 +174,7 @@ impl<B: AsBackend> Feeder<'_, B> {
                 continue;
             }
             self.track_image_mark(&mark);
+            self.link_on_alt_screen(&mark)?;
             self.track_link_mark(mark);
         }
         self.feed_text(&text[start..end])?;
@@ -373,6 +380,25 @@ impl<B: AsBackend> Feeder<'_, B> {
         });
     }
 
+    /// Let the backend link the text on the alternate screen, as MARK says.
+    fn link_on_alt_screen(&self, mark: &ScreenMark) -> Result<()> {
+        let alt = self.read().is_alt_screen();
+        let uri = match mark {
+            ScreenMark::HyperlinkStart(link) if alt => Some(link.uri.as_str()),
+            ScreenMark::HyperlinkEnd | ScreenMark::ScreenSwitching => None,
+            ScreenMark::ScreenSwitched if !alt => {
+                self.tracker.links.lock().left_alt_screen();
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        if uri.is_some() || self.tracker.links.lock().open_on_alt_screen() {
+            self.write_lock().set_link(uri)?;
+            self.tracker.links.lock().set_on_alt_screen(uri.is_some());
+        }
+        Ok(())
+    }
+
     /// Update the links for MARK, which was just reached in the stream.
     fn track_link_mark(&self, mark: ScreenMark) {
         let backend = self.read();
@@ -380,7 +406,7 @@ impl<B: AsBackend> Feeder<'_, B> {
         let mut links = self.tracker.links.lock();
         if backend.is_alt_screen() {
             // Main screen links wait. Full screen programs move rows in ways
-            // that cannot be followed, so their links are not shown.
+            // that cannot be followed, so the backend keeps their links.
             links.cancel();
             return;
         }

@@ -10813,6 +10813,26 @@ BODY calls (feed STRING) to write input and render."
              ,@body))
        (kill-buffer buf))))
 
+(ert-deftest vtermrs-ref-links-on-the-alternate-screen ()
+  "Ref test: links of full screen programs are shown, and go with them."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (dolist (method '(normal row-diff char-diff))
+        (vtermrs-ref--with-link-term 5 method
+          (cl-flet ((check (&rest links)
+                      (should (equal (list backend method (vtermrs-ref--links))
+                                     (list backend method links)))))
+            (feed (concat "1\r\n2\r\n3\r\n4\r\n5\r\n" (vtermrs-ref--osc8 "http://m" "main") "\r\n"))
+            (check '("main" . "http://m"))
+            (feed (concat "\e[?1049h\e[H\e[2Jsee " (vtermrs-ref--osc8 "http://a" "한글 page")))
+            (check '("한글 page" . "http://a"))
+            (feed "\e[H\e[L")
+            (check '("한글 page" . "http://a"))
+            (feed "\e[2J")
+            (check)
+            (feed "\e[?1049l")
+            (check '("main" . "http://m"))))))))
+
 (defun vtermrs-ref--osc8 (uri text)
   "Return TEXT linked to URI with OSC 8."
   (format "\e]8;;%s\e\\%s\e]8;;\e\\" uri text))

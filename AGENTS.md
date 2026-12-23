@@ -106,7 +106,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | OSC 0/1/2 | ✅ | Window title, icon name |
 | OSC 4/10-12 | ✅ | Color palette |
 | OSC 7 | ✅ | Directory change, also with OSC 51;A of vterm's shell files |
-| OSC 8 | ✅ | Hyperlinks |
+| OSC 8 | ✅ | Hyperlinks, also on the alternate screen |
 | OSC 52 | ✅ | Clipboard |
 | OSC 133 | ✅ | Shell integration; `C-c C-p` and `C-c C-n` move between prompts |
 | OSC 1337 | ✅ | iTerm2 images/files |

@@ -2479,7 +2479,7 @@ impl Session {
             .map_or(0, |channel| channel.sender().scrolled_lines());
         // Links of the main screen wait while the alternate one is shown.
         let links = if alt_screen {
-            Vec::new()
+            self.tracker.alt_screen_links(&**backend)
         } else {
             self.tracker.links_between(scrolled..i64::MAX)
         };

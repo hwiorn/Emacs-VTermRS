@@ -338,6 +338,38 @@ mod tests {
         assert!(screen(&term)[0].starts_with("ok"));
     }
 
+    fn run_links_on_the_alternate_screen<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+        let links = |term: &Term<B>| -> Vec<(i64, u16, u16, String, String)> {
+            let (start, spans) = term.visible_links(false).unwrap_or_default();
+            spans.into_iter().map(|(line, s, _)| (line - start, s.col, s.end_col, s.text, s.uri)).collect()
+        };
+        let span = |row, col, end, text: &str, uri: &str| (row, col, end, text.to_string(), uri.to_string());
+        term.write_input(format!("{}\r\n", link("http://main", "main")).as_bytes()).unwrap();
+        term.write_input(format!("\x1b[?1049h\x1b[H.{}{}", link("http://a", "one \x1b[31mtwo\x1b[m"), link("http://b", "한글")).as_bytes())
+            .unwrap();
+        term.write_input(b" x\r\n\x1b[KZ").unwrap();
+        assert_eq!(links(&term), [span(0, 1, 8, "one two", "http://a"), span(0, 8, 12, "한글", "http://b")]);
+        // Rows that move take them along, and other text ends them.
+        term.write_input(b"\x1b[H\x1b[2L\x1b[3;5HX\x1b[3;9H\x1b[K").unwrap();
+        assert_eq!(links(&term), [span(2, 1, 4, "one", "http://a"), span(2, 5, 8, "two", "http://a")]);
+        // One that stays open does not reach the main screen, nor the next program.
+        term.write_input(b"\x1b[2J\x1b[H\x1b]8;;http://c\x1b\\open").unwrap();
+        assert_eq!(links(&term), [span(0, 0, 4, "open", "http://c")]);
+        term.write_input(b"\x1b[?1049lplain").unwrap();
+        assert_eq!(links(&term), [span(0, 0, 4, "main", "http://main")]);
+        term.write_input(b"\x1b[?1049h\x1b[2J\x1b[Hplain").unwrap();
+        assert_eq!(links(&term), []);
+        // More links than a backend can count.
+        for i in 0..3000 {
+            term.write_input(format!("\x1b[H{}", link(&format!("http://{i}"), "n")).as_bytes()).unwrap();
+        }
+        assert_eq!(links(&term), [span(0, 0, 1, "n", "http://2999")]);
+        term.resize(4, 30).unwrap();
+        term.write_input(b"\x1b[?1049l").unwrap();
+    }
+
     macro_rules! suite {
         ($name:ident, $ty:ty) => {
             mod $name {
@@ -436,6 +468,11 @@ mod tests {
                 #[test]
                 fn many_parameters() {
                     run_many_parameters(new());
+                }
+
+                #[test]
+                fn links_on_the_alternate_screen() {
+                    run_links_on_the_alternate_screen(new());
                 }
             }
         };

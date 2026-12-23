@@ -1,6 +1,7 @@
-//! OSC 8 links as text spans on the main screen and in the scrollback.
+//! OSC 8 links as text spans on the main screen and in the scrollback. Those on the
+//! alternate screen are in the cells of the backends, see `screen_links`.
 //!
-//! Backends do not store links per cell, so a span is dropped as soon as its
+//! Backends do not report the links of rows that scroll away, so a span is dropped as soon as its
 //! cells may have been overwritten, erased or moved in a way that cannot be
 //! followed. A missing link is harmless; a wrong URL is not.
 
@@ -50,6 +51,59 @@ pub struct Links {
     shown: bool,
     /// Text may push older text into the last cell.
     insert_mode: bool,
+    /// Text on the alternate screen was linked since it is shown.
+    on_alt_screen: bool,
+    /// The backend links what is written there now.
+    open_on_alt_screen: bool,
+}
+
+/// The links of the screen of BACKEND, with rows as lines.
+pub fn screen_links(backend: &dyn VtBackend) -> Vec<LinkSpan> {
+    let mut spans: Vec<LinkSpan> = Vec::new();
+    for row in 0..backend.get_rows() {
+        let links = backend.row_links(row);
+        if links.iter().all(Option::is_none) {
+            continue;
+        }
+        let mut open = false;
+        for ((col, uri), cell) in (0..).zip(links).zip(backend.get_screen_line(row)) {
+            if cell.width == 0 && col > 0 {
+                // The second half of a wide character.
+                if let Some(span) = spans.last_mut().filter(|_| open) {
+                    span.end_col = col + 1;
+                }
+                continue;
+            }
+            let Some(uri) = uri else {
+                open = false;
+                continue;
+            };
+            if !open || spans.last().is_none_or(|span| span.uri != uri) {
+                spans.push(LinkSpan {
+                    uri,
+                    line: row.into(),
+                    col,
+                    end_col: col,
+                    text: String::new(),
+                    settled: false,
+                });
+                open = true;
+            }
+            if let Some(span) = spans.last_mut() {
+                span.end_col = col + 1;
+                let chars = &cell.chars[..(cell.char_count as usize).min(cell.chars.len())];
+                match chars.iter().all(|&c| c == '\0') {
+                    true => span.text.push(' '),
+                    false => span.text.extend(chars.iter().filter(|&&c| c != '\0')),
+                }
+            }
+        }
+    }
+    spans.retain_mut(|span| {
+        span.text.truncate(span.text.trim_end().len());
+        !span.text.is_empty()
+    });
+    spans
 }
 
 /// Whether the last cell of ROW holds a character or the second half of one.
@@ -144,7 +198,7 @@ impl OpenLink {
 impl Links {
     /// Whether nothing on the screen can be invalidated.
     pub fn idle(&self, scrolled: i64) -> bool {
-        self.open.is_none() && self.spans.iter().all(|s| s.line < scrolled)
+        self.open.is_none() && !self.open_on_alt_screen && self.spans.iter().all(|s| s.line < scrolled)
     }
 
     /// Forget everything, e.g. because a resize reflows the text.
@@ -160,6 +214,35 @@ impl Links {
 
     pub fn set_insert_mode(&mut self, insert_mode: bool) {
         self.insert_mode = insert_mode;
+    }
+
+    /// Note whether the backend links what is written on the alternate screen now.
+    pub fn set_on_alt_screen(&mut self, open: bool) {
+        self.on_alt_screen |= open;
+        self.open_on_alt_screen = open;
+    }
+
+    pub fn open_on_alt_screen(&self) -> bool {
+        self.open_on_alt_screen
+    }
+
+    pub fn left_alt_screen(&mut self) {
+        self.on_alt_screen = false;
+    }
+
+    /// The links on the alternate screen, which BACKEND shows.
+    pub fn on_alt_screen(&self, backend: &dyn VtBackend) -> Vec<LinkSpan> {
+        match self.on_alt_screen {
+            true => screen_links(backend),
+            false => Vec::new(),
+        }
+    }
+
+    /// The same after a redraw, or `None` when there is nothing to do.
+    pub fn collect_on_alt_screen(&mut self, backend: &dyn VtBackend) -> Option<Vec<LinkSpan>> {
+        let spans = self.on_alt_screen(backend);
+        let had_some = std::mem::replace(&mut self.shown, !spans.is_empty());
+        (had_some || self.shown).then_some(spans)
     }
 
     /// Forget the open link without keeping its text.
