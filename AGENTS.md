@@ -61,6 +61,7 @@ emacs-vtermrs/
 │   └── ghostty_vt_sys/        # Raw Zig bindings
 ├── vtermrs.el                 # Main Emacs package
 ├── vtermrs-compat.el          # vterm.el compatibility layer
+├── vtermrs-evil.el            # Bindings for evil, loaded once evil is there
 ├── benches/backend_bench.rs   # Performance benchmarks
 ├── test/vterm-test.el         # ERT tests (188 cases)
 └── src/bin/vtermrs.rs         # Session server binary
@@ -442,7 +443,7 @@ Overlines (SGR 53) are not shown: `alacritty_terminal` does not know them.
 
 ### evil-collection
 
-With `vtermrs-compat.el`, its operators edit the command line. In a command that wraps, `D` and `dd` change only one row of the screen, as evil-collection takes its range from the row.
+`vtermrs-evil.el` binds the commands of normal state after evil-collection does, as those of evil-collection take a row of the screen for the line. In insert state the keys of evil-collection count. Motions by words stop where a row wraps, also within a word.
 
 ### Performance Characteristics
 

@@ -8854,12 +8854,147 @@ Emacs mouse window-focus, drag selection, or context menu."
 ;; Register global exit hook for session management
 (add-hook 'kill-emacs-query-functions #'vtermrs--query-kill-emacs)
 
-;; As evil does it for `term-mode' and `eshell-mode': keys go to the program.
+;;; ============================================================
+;;; Editing the Command Line
+;;; ============================================================
+
+(defun vtermrs--terminal-cursor ()
+  "Return the position of the cursor of the terminal, or nil."
+  (let ((cursor (or (and vtermrs--server-mode vtermrs--server-cursor-point)
+                    (and vtermrs--term
+                         (save-excursion
+                           (save-restriction
+                             (widen)
+                             (with-silent-modifications
+                               ;; An older module does nothing here.
+                               (and (vtermrs--reset-point vtermrs--term) (point))))))
+                    vtermrs--last-cursor-point)))
+    (and cursor (<= (point-min) cursor (point-max)) cursor)))
+
+(defun vtermrs-goto-cursor ()
+  "Move point to the cursor of the terminal."
+  (interactive)
+  (let ((cursor (vtermrs--terminal-cursor)))
+    (when cursor
+      (goto-char cursor))))
+
+(defun vtermrs--row-wrapped-p ()
+  "Return non-nil if the terminal wrapped the row of point into the next one."
+  (let ((line (line-number-at-pos nil t)))
+    (assq line
+          (cond (vtermrs--server-mode
+                 (vtermrs--server-wrapped-lines (line-beginning-position)
+                                                (min (point-max) (1+ (line-end-position)))))
+                ((and (user-ptrp vtermrs--term) (fboundp 'vtermrs--wrapped-lines))
+                 (vtermrs--wrapped-lines vtermrs--term line (1+ line)))))))
+
+(defun vtermrs--line-start (&optional pos)
+  "Return the start of the line of POS, or of point.
+All rows of a line that the terminal wrapped belong to it."
+  (save-excursion
+    (when pos (goto-char pos))
+    (forward-line 0)
+    (while (and (not (bobp))
+                (save-excursion (forward-line -1) (vtermrs--row-wrapped-p)))
+      (forward-line -1))
+    (point)))
+
+(defun vtermrs--command-start ()
+  "Return the end of the last prompt before point.
+If the shell marks no prompts, look for what is like one in the line of point,
+or return its start."
+  (or (car (last (cl-remove-if (lambda (pos) (> pos (point))) (vtermrs--prompt-positions))))
+      (save-excursion
+        (goto-char (vtermrs--line-start))
+        (if (looking-at "\\(?:([[:alnum:]-]+)\\|[^#$%>❯➜λ\n]*[#$%>❯➜λ]+\\) ")
+            (match-end 0)
+          (point)))))
+
+(defun vtermrs--line-end (&optional pos)
+  "Return the end of the text in the line of POS, or of point.
+All rows of a line that the terminal wrapped belong to it.  Spaces count only up
+to the cursor of the terminal."
+  (save-excursion
+    (when pos (goto-char pos))
+    (while (and (vtermrs--row-wrapped-p) (zerop (forward-line 1))))
+    (let ((beg (line-beginning-position))
+          (end (line-end-position))
+          (cursor (vtermrs--terminal-cursor)))
+      (goto-char end)
+      (skip-chars-backward " " beg)
+      (if (and cursor (<= (point) cursor end))
+          cursor
+        (point)))))
+
+(defun vtermrs--in-command-p (&optional pos)
+  "Return non-nil if POS, or point, is in the command that is being edited."
+  (save-excursion
+    (let ((pos (or pos (point))))
+      (vtermrs-goto-cursor)
+      (<= (vtermrs--command-start) pos))))
+
+(defun vtermrs--terminal-characters (start end)
+  "Return how many characters the terminal has between START and END.
+The ends of rows do not count, but the spaces that a wrapped row ends with do."
+  (let ((text (filter-buffer-substring start end)))
+    (- (length text) (cl-count ?\n text))))
+
+(defun vtermrs--send-keys-and-show (key count)
+  "Send KEY to the terminal COUNT times and show what that does."
+  (dotimes (_ count)
+    (vtermrs-send-key key))
+  (when (> count 0)
+    (cond
+     (vtermrs--server-mode
+      ;; What comes next depends on the cursor, which comes with a frame.
+      (let ((before vtermrs--server-cursor-point)
+            (end (+ (float-time) 0.2)))
+        (while (and (eql before vtermrs--server-cursor-point)
+                    (process-live-p vtermrs--server-process)
+                    (< (float-time) end))
+          (accept-process-output vtermrs--server-process 0.02))))
+     ((and vtermrs--process (process-live-p vtermrs--process))
+      (accept-process-output vtermrs--process 0.1)
+      (setq vtermrs--render-pending t)
+      (vtermrs--do-render)))))
+
+(defun vtermrs-goto-char (pos)
+  "Move the cursor of the terminal to POS in the command that is being edited.
+Return non-nil if that is possible."
+  (when (vtermrs--in-command-p pos)
+    (vtermrs-goto-cursor)
+    (let ((cursor (point)))
+      (if (< pos cursor)
+          (vtermrs--send-keys-and-show "<left>" (vtermrs--terminal-characters pos cursor))
+        (vtermrs--send-keys-and-show "<right>" (vtermrs--terminal-characters cursor pos))))
+    t))
+
+(defun vtermrs-delete-region (start end)
+  "Delete the text from START to END in the command that is being edited."
+  (let ((count (vtermrs--terminal-characters start end)))
+    (when (vtermrs-goto-char start)
+      (vtermrs--send-keys-and-show "<delete>" count))))
+
+;;; ============================================================
+;;; Evil
+;;; ============================================================
+
+(defcustom vtermrs-evil-bindings t
+  "Non-nil means to load `vtermrs-evil' if evil is there.
+It has bindings for terminals in the states of evil.  Set this before loading."
+  :type 'boolean
+  :group 'vtermrs)
+
+(provide 'vtermrs)
+
+;; `vtermrs-evil' requires this file, and evil may be there already.
 (declare-function evil-initial-state "evil-core")
 (declare-function evil-set-initial-state "evil-core")
 (with-eval-after-load 'evil
+  ;; As evil does it for `term-mode' and `eshell-mode': keys go to the program.
   (unless (evil-initial-state 'vtermrs-mode)
-    (evil-set-initial-state 'vtermrs-mode 'insert)))
+    (evil-set-initial-state 'vtermrs-mode 'insert))
+  (when vtermrs-evil-bindings
+    (require 'vtermrs-evil nil t)))
 
-(provide 'vtermrs)
 ;;; vtermrs.el ends here

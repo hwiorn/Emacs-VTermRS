@@ -61,6 +61,33 @@ jobs:
         run: |
           chmod +x target/debug/vtermrs
           ./run_test.sh
+      - name: Get evil and evil-collection
+        if: ${{ !cancelled() }}
+        run: |
+          get() {
+            for try in 1 2 3; do
+              timeout 60 git clone -q --depth 1 -b "$2" "https://github.com/$1" "evil-src/${1#*/}" && return
+              rm -rf "evil-src/${1#*/}"
+            done
+            return 1
+          }
+          get emacs-evil/evil 1.14.2
+          get emacs-evil/evil-collection 3.0.3
+          get noctuid/annalist.el 1.0.1
+      - name: Test with evil
+        if: ${{ !cancelled() }}
+        env:
+          LANG: C.UTF-8
+        run: |
+          # Alone, with the layer for vterm, and with evil-collection.
+          status=0
+          for setup in '' compat collection; do
+            VTERMRS_EVIL_SETUP=$setup timeout 120 emacs -Q -L . -L evil-src/evil \
+              -L evil-src/evil-collection -L evil-src/annalist.el --batch \
+              --eval "(progn (module-load \"$PWD/target/debug/libemacs_vtermrs.so\") (setq vtermrs--module-loaded t))" \
+              -l test/vtermrs-evil-test.el -f ert-run-tests-batch-and-exit || status=1
+          done
+          exit $status
       - name: Test with a session server
         if: ${{ !cancelled() }}
         env:

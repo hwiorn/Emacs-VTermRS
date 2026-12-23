@@ -202,6 +202,23 @@ Measured via `vtermrs--redraw` across 500 full frames (all 24 rows updated with 
   claude-code.el and claude-code-ide.el, get the output and the size of the terminals.
   Load `vtermrs-compat` before the first terminal for that.
 
+### Evil
+
+With [evil](https://github.com/emacs-evil/evil), `vtermrs-evil.el` is loaded by itself. It needs
+neither evil-collection nor `vtermrs-compat`, and works with both.
+
+| State | Keys | |
+|---|---|---|
+| insert | `C-a` `C-e` `C-r` `C-w` `C-d` … | Go to the shell |
+| insert | `ESC` | Normal state; after `C-c C-z` it goes to the program, for vim in this terminal |
+| normal | `i` `a` `I` `A` `x` `X` `d` `D` `c` `C` `s` `S` `r` `p` `P` `u` | Change the command line, also one that wraps, with counts, registers and motions |
+| normal | `[[` `]]` `gk` `gj` | Previous and next prompt |
+| normal | `G` | Cursor of the terminal |
+| copy mode | `RET` / `q` `i` `a` | Copy and leave / leave |
+
+In the lists of sessions, `K` is for `k` and `gr` for `g`. Set `vtermrs-evil-bindings` to nil
+before loading to have none of this.
+
 ### Several Terminals
 
 | Key | Command | |

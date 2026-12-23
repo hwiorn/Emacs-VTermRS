@@ -291,82 +291,26 @@ Prefix ARG reverses that option."
       (apply #'vtermrs-send-key key))))
 
 ;; What evil-collection and similar packages use to edit the command line.
+(defalias 'vtermrs-compat--cursor 'vtermrs--terminal-cursor)
+(defalias 'vterm-reset-cursor-point 'vtermrs-goto-cursor)
+(defalias 'vtermrs-compat--wrapped-p 'vtermrs--row-wrapped-p)
+(defalias 'vterm--get-beginning-of-line 'vtermrs--line-start)
+(defalias 'vterm-get-prompt-point 'vtermrs--command-start)
+(defalias 'vterm--get-end-of-line 'vtermrs--line-end)
+(defalias 'vterm-cursor-in-command-buffer-p 'vtermrs--in-command-p)
+(defalias 'vtermrs-compat--characters 'vtermrs--terminal-characters)
+(defalias 'vtermrs-compat--send-keys 'vtermrs--send-keys-and-show)
+(defalias 'vterm-goto-char 'vtermrs-goto-char)
+(defalias 'vterm-delete-region 'vtermrs-delete-region)
+
 (unless (fboundp 'vterm--self-insert)
   (defalias 'vterm--self-insert 'vtermrs--self-insert))
-
-(defun vtermrs-compat--cursor ()
-  "Return the position of the cursor of the terminal, or nil."
-  (let ((cursor (or (and vtermrs--server-mode vtermrs--server-cursor-point)
-                    (and vtermrs--term
-                         (save-excursion
-                           (save-restriction
-                             (widen)
-                             (with-silent-modifications
-                               ;; An older module does nothing here.
-                               (and (vtermrs--reset-point vtermrs--term) (point))))))
-                    vtermrs--last-cursor-point)))
-    (and cursor (<= (point-min) cursor (point-max)) cursor)))
-
-(defun vterm-reset-cursor-point ()
-  "Move point to the cursor of the terminal."
-  (interactive)
-  (let ((cursor (vtermrs-compat--cursor)))
-    (when cursor
-      (goto-char cursor))))
 
 (unless (featurep 'vterm)
   (defvaralias 'vterm--process 'vtermrs--process)
   (defvaralias 'vterm--term 'vtermrs--term))
 
-(defun vtermrs-compat--wrapped-p ()
-  "Return non-nil if the terminal wrapped the row of point into the next one."
-  (let ((line (line-number-at-pos nil t)))
-    (assq line
-          (cond (vtermrs--server-mode
-                 (vtermrs--server-wrapped-lines (line-beginning-position)
-                                                (min (point-max) (1+ (line-end-position)))))
-                ((and (user-ptrp vtermrs--term) (fboundp 'vtermrs--wrapped-lines))
-                 (vtermrs--wrapped-lines vtermrs--term line (1+ line)))))))
-
-(defun vterm-get-prompt-point ()
-  "Return the end of the last prompt before point.
-If the shell marks no prompts, look for what is like one in the line of point,
-or return its start."
-  (or (car (last (cl-remove-if (lambda (pos) (> pos (point))) (vtermrs--prompt-positions))))
-      (save-excursion
-        (goto-char (vterm--get-beginning-of-line))
-        (if (looking-at "\\(?:([[:alnum:]-]+)\\|[^#$%>❯➜λ\n]*[#$%>❯➜λ]+\\) ")
-            (match-end 0)
-          (point)))))
-
 (defalias 'vterm--get-prompt-point 'vterm-get-prompt-point)
-
-(defun vterm--get-beginning-of-line (&optional pos)
-  "Return the start of the line of POS, or of point.
-All rows of a line that the terminal wrapped belong to it."
-  (save-excursion
-    (when pos (goto-char pos))
-    (forward-line 0)
-    (while (and (not (bobp))
-                (save-excursion (forward-line -1) (vtermrs-compat--wrapped-p)))
-      (forward-line -1))
-    (point)))
-
-(defun vterm--get-end-of-line (&optional pos)
-  "Return the end of the text in the line of POS, or of point.
-All rows of a line that the terminal wrapped belong to it.  Spaces count only up
-to the cursor of the terminal."
-  (save-excursion
-    (when pos (goto-char pos))
-    (while (and (vtermrs-compat--wrapped-p) (zerop (forward-line 1))))
-    (let ((beg (line-beginning-position))
-          (end (line-end-position))
-          (cursor (vtermrs-compat--cursor)))
-      (goto-char end)
-      (skip-chars-backward " " beg)
-      (if (and cursor (<= (point) cursor end))
-          cursor
-        (point)))))
 
 (defun vterm-check-proc (&optional buffer)
   "Return non-nil if the shell of BUFFER, or of the current buffer, runs."
@@ -398,28 +342,6 @@ to the cursor of the terminal."
   (interactive "^")
   (goto-char (vterm--get-end-of-line)))
 
-(defun vterm-cursor-in-command-buffer-p (&optional pos)
-  "Return non-nil if POS, or point, is in the command that is being edited."
-  (save-excursion
-    (let ((pos (or pos (point))))
-      (vterm-reset-cursor-point)
-      (<= (vterm-get-prompt-point) pos))))
-
-(defun vtermrs-compat--characters (start end)
-  "Return how many characters the terminal has between START and END.
-The ends of rows do not count, but the spaces that a wrapped row ends with do."
-  (let ((text (filter-buffer-substring start end)))
-    (- (length text) (cl-count ?\n text))))
-
-(defun vtermrs-compat--send-keys (key count)
-  "Send KEY to the terminal COUNT times and show what that does."
-  (dotimes (_ count)
-    (vtermrs-send-key key))
-  (when (and (> count 0) vtermrs--process (process-live-p vtermrs--process))
-    (accept-process-output vtermrs--process 0.1)
-    (setq vtermrs--render-pending t)
-    (vtermrs--do-render)))
-
 (defun vterm--get-cursor-point ()
   "Return the position of the cursor of the terminal."
   (vtermrs-compat--cursor))
@@ -438,23 +360,6 @@ The ends of rows do not count, but the spaces that a wrapped row ends with do."
 (defun vterm--backward-char ()
   "Move the cursor of the terminal left, and return non-nil if it moved."
   (vtermrs-compat--move-cursor "<left>"))
-
-(defun vterm-goto-char (pos)
-  "Move the cursor of the terminal to POS in the command that is being edited.
-Return non-nil if that is possible."
-  (when (vterm-cursor-in-command-buffer-p pos)
-    (vterm-reset-cursor-point)
-    (let ((cursor (point)))
-      (if (< pos cursor)
-          (vtermrs-compat--send-keys "<left>" (vtermrs-compat--characters pos cursor))
-        (vtermrs-compat--send-keys "<right>" (vtermrs-compat--characters cursor pos))))
-    t))
-
-(defun vterm-delete-region (start end)
-  "Delete the text from START to END in the command that is being edited."
-  (let ((count (vtermrs-compat--characters start end)))
-    (when (vterm-goto-char start)
-      (vtermrs-compat--send-keys "<delete>" count))))
 
 ;; Packages advise these two, to see or delay the output and to keep the size.
 ;; So terminals have to call them by these names.
