@@ -152,13 +152,33 @@
     (vtermrs-send-string "clear; printf 'one\\ntwo 한글 three\\n'; printf '\\033[?1000h\\033[?1006h'; cat -v\n")
     (should (vtermrs-gui--shows "three"))
     (should (vtermrs-gui--wait (lambda () (vtermrs-mouse-enabled-p)) 5))
-    (redisplay t)
+    (cl-flet ((click (text dx)
+                ;; Click DX pixels right of the start of the last character of TEXT.
+                (redisplay t)
+                (goto-char (point-min))
+                (search-forward text)
+                (let* ((xy (posn-x-y (posn-at-point (1- (point))))))
+                  (vtermrs--posn-terminal-cell (posn-at-x-y (+ dx (car xy)) (+ 2 (cdr xy)))))))
+      (dolist (scale '(0 3))
+        (text-scale-set scale)
+        (vtermrs-gui--wait (lambda () nil) 0.5)
+        (let* ((font (window-font-width)) (row (cdr (click "two" 1)))
+               (hangul (progn (goto-char (point-min)) (search-forward "한")
+                              (car (window-text-pixel-size nil (1- (point)) (point))))))
+          (should (equal (list scale (click "two 한" 1)) (list scale (cons 4 row))))
+          (should (equal (list scale (click "two 한" (- hangul 2))) (list scale (cons 5 row))))
+          (should (equal (list scale (click "thr" 2)) (list scale (cons 11 row))))
+          ;; Two columns after the end of the line.
+          (should (equal (list scale (click "three" (+ font (* 2 font) 2)))
+                         (list scale (cons 16 row))))))
+      (text-scale-set 0)
+      (vtermrs-gui--wait (lambda () nil) 0.5)
+      (redisplay t))
     (goto-char (point-min))
     (search-forward "thr")
     (let* ((xy (posn-x-y (posn-at-point (1- (point)))))
            (posn (posn-at-x-y (+ 2 (car xy)) (+ 2 (cdr xy))))
-           (row (line-number-at-pos (point))))
-      (setq row (- row (1- (line-number-at-pos (window-start)))))
+           (row (1+ (cdr (vtermrs--posn-terminal-cell posn)))))
       (vtermrs-mouse-down (list 'down-mouse-1 posn 1))
       ;; Its line is only sent to cat with a line end.
       (vtermrs-send-string "\n")
@@ -187,10 +207,15 @@
   "Terminals on another host, with and without a session server there."
   (skip-unless (getenv "VTERMRS_SSH_TEST"))
   (require 'tramp)
-  (let ((default-directory "/ssh:localhost:/tmp/")
-        (vtermrs-confirm-kill-processes nil) (kill-buffer-query-functions nil))
+  (with-temp-buffer
+    (setq default-directory "/ssh:localhost:/tmp/")
+    (vtermrs-gui--ssh (current-buffer))))
+
+(defun vtermrs-gui--ssh (remote)
+  "Test terminals that are started from the buffer REMOTE."
+  (let ((vtermrs-confirm-kill-processes nil) (kill-buffer-query-functions nil))
     ;; Direct mode: the shell runs on the other host.
-    (let* ((vtermrs-shell "/bin/sh") (buf (vtermrs-direct)))
+    (let* ((vtermrs-shell "/bin/sh") (buf (with-current-buffer remote (vtermrs-direct))))
       (unwind-protect
           (with-current-buffer buf
             (vtermrs-send-string "echo \"<$SSH_CONNECTION> $(pwd) $(stty size)\"\n")
@@ -198,9 +223,10 @@
             (vtermrs-gui--picture "ssh-direct"))
         (vtermrs-gui--kill buf)))
     ;; Server mode, through the tunnel.
-    (vtermrs-start-remote-server)
-    (should (vtermrs-gui--wait #'vtermrs--tramp-check-remote-server 15))
-    (let ((buf (vtermrs-remote)))
+    (with-current-buffer remote
+      (vtermrs-start-remote-server)
+      (should (vtermrs-gui--wait #'vtermrs--tramp-check-remote-server 15)))
+    (let ((buf (with-current-buffer remote (vtermrs-remote))))
       (setq buf (if (bufferp buf) buf (current-buffer)))
       (unwind-protect
           (with-current-buffer buf

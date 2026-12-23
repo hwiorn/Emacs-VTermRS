@@ -4552,6 +4552,19 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; Wave 28: Mouse Edge Cases, OSC 52 Guards & Scrollback Move Hook Safety (#226-#229)
 ;;; ============================================================
 
+;; The clicks themselves are tested on a graphical frame, in vtermrs-gui-test.el.
+(ert-deftest vtermrs-ref-cells-of-text-in-any-language-environment ()
+  "Ref test: the cells of text do not depend on the language environment."
+  (with-temp-buffer
+    (insert "│ 한글 → ab")
+    (let ((language current-language-environment))
+      (unwind-protect
+          (dolist (env '("UTF-8" "Korean" "Japanese"))
+            (set-language-environment env)
+            (should (equal (list env (vtermrs--cells-between (point-min) (point-max)))
+                           (list env 11))))
+        (set-language-environment language)))))
+
 ;;; 226. Mouse Resilience: Non-Text Area (Fringe/Mode-Line) & Nil Col-Row Never Error
 (ert-deftest vtermrs-ref-mouse-event-non-text-area-and-nil-coords-safe ()
   "Ref test: vtermrs--mouse-event-to-terminal safely ignores non-text area or nil col-row."

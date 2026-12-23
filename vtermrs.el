@@ -8118,10 +8118,47 @@ Negative while the window starts in the scrollback, nil if unknown."
                 (count-lines top start)
               (- (count-lines start top)))))))))
 
+;; The language environments of East Asia make boxes and arrows two columns wide.
+(defun vtermrs--cells-between (start end)
+  "Return how many terminal cells the text from START to END takes."
+  (let ((char-width-table char-width-table))
+    (while (char-table-parent char-width-table)
+      (setq char-width-table (char-table-parent char-width-table)))
+    (string-width (buffer-substring-no-properties start end))))
+
+(defun vtermrs--posn-text-cell (pos)
+  "Return the cell (COL . ROW) in the window of the text at mouse position POS.
+Unlike `posn-col-row' this does not need glyphs of exactly one or two columns.
+Return nil if there is no text of a terminal on a graphical frame at POS."
+  (let ((win (posn-window pos)) (point (posn-point pos)))
+    (when (and (window-live-p win) (display-graphic-p (window-frame win))
+               (integerp point) (not (posn-string pos)) (not (posn-image pos)))
+      (with-current-buffer (window-buffer win)
+        (when (derived-mode-p 'vtermrs-mode)
+          (save-excursion
+            (goto-char point)
+            (let* ((bol (line-beginning-position))
+                   (col (vtermrs--cells-between bol point))
+                   (font-width (max 1 (window-font-width win))))
+              (cons (if (eolp)
+                        ;; Beside the text.
+                        (let ((x (car (posn-x-y pos)))
+                              (end (car (posn-x-y (posn-at-point point win)))))
+                          (if (and x end)
+                              (+ col (max 0 (/ (- x end) font-width)))
+                            col))
+                      (let ((x (car (posn-object-x-y pos)))
+                            (width (car (posn-object-width-height pos))))
+                        (if (and x width (> (vtermrs--cells-between point (1+ point)) 1)
+                                 (>= (* 2 x) width))
+                            (1+ col)
+                          col)))
+                    (count-lines (min bol (window-start win)) bol)))))))))
+
 (defun vtermrs--posn-terminal-cell (pos)
   "Return the terminal cell (COL . ROW) at mouse position POS.
 Return nil if POS is in the scrollback."
-  (let ((cell (posn-col-row pos))
+  (let ((cell (or (vtermrs--posn-text-cell pos) (posn-col-row pos)))
         (offset (vtermrs--posn-screen-offset pos)))
     (if (not (and offset (consp cell) (integerp (car cell)) (integerp (cdr cell))))
         cell
