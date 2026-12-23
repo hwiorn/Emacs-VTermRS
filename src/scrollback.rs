@@ -15,7 +15,25 @@ pub struct ScrollbackLine {
     pub wrapped: bool,
 }
 
+/// Whether CELL looks the same as no cell at the end of a line.
+fn is_blank(cell: &Cell) -> bool {
+    cell.char_count == 0
+        && cell.width == 1
+        && cell.bg == Color::Default
+        && cell.attrs.is_empty()
+}
+
 impl ScrollbackLine {
+    /// Drop the unwritten cells at the end, which most lines have. A wrapped line
+    /// keeps them, because they tell how it goes on.
+    pub fn trim(&mut self) {
+        if !self.wrapped {
+            let used = self.cells.iter().rposition(|cell| !is_blank(cell));
+            self.cells.truncate(used.map_or(0, |i| i + 1));
+            self.cells.shrink_to_fit();
+        }
+    }
+
     pub fn new(cols: usize) -> Self {
         Self {
             cells: vec![Cell::new(' '); cols],
@@ -445,9 +463,6 @@ pub struct RingScrollback {
 
 /// Wrap LINES for COLS columns, joining those that were wrapped before.
 pub fn rewrap(lines: Vec<ScrollbackLine>, cols: usize) -> Vec<ScrollbackLine> {
-    let is_blank = |c: &Cell| {
-        c.char_count == 0 && c.width == 1 && c.bg == Color::Default && c.attrs.is_empty()
-    };
     let cols = cols.max(1);
     let mut out = Vec::with_capacity(lines.len());
     let mut text: Vec<Cell> = Vec::new();
@@ -462,8 +477,8 @@ pub fn rewrap(lines: Vec<ScrollbackLine>, cols: usize) -> Vec<ScrollbackLine> {
                 line.cells.pop();
             }
         } else {
-            let used = line.cells.iter().rposition(|c| !is_blank(c));
-            line.cells.truncate(used.map_or(0, |i| i + 1));
+            line.wrapped = false;
+            line.trim();
         }
         let ends_here = next.is_none();
         text.append(&mut line.cells);
@@ -511,10 +526,11 @@ impl RingScrollback {
         }
     }
 
-    pub fn push(&mut self, line: ScrollbackLine) {
+    pub fn push(&mut self, mut line: ScrollbackLine) {
         if self.capacity == 0 {
             return;
         }
+        line.trim();
         self.hot.push_back(line);
 
         // Spill oldest COLD_BLOCK_SIZE lines from hot tier to zstd-compressed cold tier.
@@ -802,6 +818,23 @@ impl RingScrollback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_are_kept_without_their_empty_end() {
+        let mut cells = vec![Cell::unwritten(); 200];
+        cells[1] = Cell::new('x');
+        let mut colored = cells.clone();
+        colored[9].bg = Color::Indexed(1);
+        let mut ring = RingScrollback::new(10);
+        for (cells, wrapped, kept) in
+            [(cells.clone(), false, 2), (colored, false, 10), (cells, true, 200)]
+        {
+            ring.push(ScrollbackLine { cells: cells.clone(), wrapped });
+            let line = ring.get(0).expect("line");
+            assert_eq!(line.cells, cells[..kept]);
+            assert_eq!(line.cells.capacity(), kept);
+        }
+    }
 
     #[test]
     fn compress_all_keeps_the_lines() {

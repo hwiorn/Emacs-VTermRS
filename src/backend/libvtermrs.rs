@@ -385,6 +385,7 @@ unsafe extern "C" fn sb_pushline_callback(
     // One column can be free before a wide character. More means that the row
     // was changed after it wrapped.
     line.wrapped = unwritten.count() <= 1 && row_continues(ctx.vt_state, 0);
+    line.trim();
     let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
     drop(tx_guard);
 
@@ -458,6 +459,9 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
         cell.width = src.width as std::os::raw::c_char;
         cell.fg = color_to_libvtermrs(&src.fg, true);
         cell.bg = color_to_libvtermrs(&src.bg, false);
+        if let Some(color) = &src.underline_color {
+            cell.underline_color = color_to_libvtermrs(color, true);
+        }
         let mut attrs = VTermScreenCellAttrs::default();
         attrs.set_bold(src.attrs.contains(CellAttrs::BOLD));
         attrs.set_small(src.attrs.contains(CellAttrs::DIM));

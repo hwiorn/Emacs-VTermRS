@@ -628,7 +628,8 @@ to `vtermrs-max-scrollback' in lockstep with its line counter."
   :group 'vtermrs)
 
 (defcustom vtermrs-environment nil
-  "Environment variables for the shell, as a list of \"NAME=VALUE\" strings."
+  "Environment variables for the shell, as a list of \"NAME=VALUE\" strings.
+The first one counts if a name is there twice."
   :type '(repeat string)
   :group 'vtermrs)
 
@@ -909,7 +910,7 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 
 (defvar-local vtermrs--server-history-readers nil
   "Windows that showed the scrollback before it was hidden.
-Each is (WINDOW START-LINE POINT-LINE).")
+Each is (WINDOW START-LINE POINT-LINE), as the server numbers lines, plus one.")
 
 (defvar-local vtermrs--scroll-to-bottom-pending nil
   "Non-nil when the next render must snap the selected window to the cursor.")
@@ -3012,7 +3013,7 @@ Returns a list of plists with session information."
   "Return the environment to set in new server sessions."
   (let ((env (make-hash-table :test 'equal)))
     (puthash "TERM" vtermrs-term-environment-variable env)
-    (dolist (variable vtermrs-environment)
+    (dolist (variable (reverse vtermrs-environment))
       (when (string-match "=" variable)
         (puthash (substring variable 0 (match-beginning 0))
                  (substring variable (match-end 0)) env)))
@@ -3403,14 +3404,10 @@ PROC is the network process, EVENT describes what happened."
       (with-current-buffer buf
         (when (eq proc vtermrs--server-process)
           (ignore-errors (set-process-filter proc nil))
-          (message "vtermrs: Remote server connection %s" (string-trim event))
-          (setq vtermrs--server-process nil
-                vtermrs--server-ended "disconnected")
-          (force-mode-line-update)
-          (vtermrs--server-clear-input-queues)
           ;; Clean up SSH tunnel
           (vtermrs--tramp-stop-tunnel)
-          (vtermrs--cleanup-exit-status-and-cursor))))))
+          (vtermrs--server-connection-lost
+           (format "Remote server connection %s" (string-trim event))))))))
 
 
 
@@ -3640,9 +3637,10 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
       ("SessionExit"
        (let ((msg-sid (cdr (assoc 'session_id msg))))
          ;; Ignore stale SessionExit events belonging to a previously attached session (R14-H02)
-         (when (or (null msg-sid)
-                   (null vtermrs--session-id)
-                   (equal msg-sid vtermrs--session-id))
+         (when (and (or (null msg-sid)
+                        (null vtermrs--session-id)
+                        (equal msg-sid vtermrs--session-id))
+                    (not (equal vtermrs--server-ended "exited")))
            (setq vtermrs--server-exit-message msg)
            (vtermrs--server-finish-exit))))
       ("History" (vtermrs--server-handle-history msg))
@@ -3672,6 +3670,8 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                (vtermrs--server-schedule-input-retry))
            (message "vtermrs: Server input rejected [%s]: %s" code message-str))))
       ("Error"
+       ;; The request for lines may be what the server rejects.
+       (setq vtermrs--server-history-requested nil)
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
                 (cdr (assoc 'message msg)))
@@ -4150,7 +4150,7 @@ Return the windows."
     (cl-flet ((line (number)
                 (save-excursion
                   (goto-char (point-min))
-                  (forward-line (1- number))
+                  (forward-line (- number (nth 1 vtermrs--server-history) 1))
                   (point))))
       (cl-loop for (win start point) in (prog1 vtermrs--server-history-readers
                                           (setq vtermrs--server-history-readers nil))
@@ -4170,8 +4170,11 @@ Hide them all while the alternate screen is shown."
       (setq vtermrs--server-history-readers
             (cl-loop for win in (get-buffer-window-list (current-buffer) nil t)
                      when (< (window-start win) (vtermrs--server-screen-top))
-                     collect (list win (line-number-at-pos (window-start win))
-                                   (line-number-at-pos (window-point win)))))
+                     collect (cons win (mapcar (lambda (pos)
+                                                 (+ (nth 1 vtermrs--server-history)
+                                                    (line-number-at-pos pos)))
+                                               (list (window-start win)
+                                                     (window-point win))))))
       (vtermrs--server-change-history
        (lambda ()
          (setq vtermrs--server-history-hidden
@@ -4219,7 +4222,8 @@ Hide them all while the alternate screen is shown."
   "Ask the server for the lines that the buffer lacks, unless it was asked."
   (when (and (not vtermrs--server-history-requested)
              (not vtermrs-copy-mode)
-             vtermrs--server-history
+             ;; After a change of the theme, the next frame comes first.
+             (eql (car vtermrs--server-history) (car vtermrs--server-history-range))
              (vtermrs--server-history-missing-p)
              (process-live-p vtermrs--server-process))
     (setq vtermrs--server-history-requested
@@ -4305,7 +4309,7 @@ Hide them all while the alternate screen is shown."
 
 (defun vtermrs--server-exit-waits-p ()
   "Return non-nil if something is still to be shown before the exit is handled."
-  (or (and vtermrs-copy-mode vtermrs--server-deferred-frames)
+  (or vtermrs-copy-mode
       (and (vtermrs--server-history-missing-p)
            (process-live-p vtermrs--server-process))))
 
@@ -4345,7 +4349,8 @@ Hide them all while the alternate screen is shown."
             (append (cl-subseq vtermrs--server-history-range 0 4) '(nil)))
       (save-restriction
         (widen)
-        (vtermrs--server-update-history)))
+        (vtermrs--server-update-history)
+        (vtermrs--server-return-readers)))
     (if (vtermrs--server-exit-waits-p)
         (vtermrs--server-request-history)
       (vtermrs--server-handle-exit (prog1 vtermrs--server-exit-message
@@ -4801,15 +4806,20 @@ PROC is the network process, EVENT describes what happened."
       (with-current-buffer buf
         (when (eq proc vtermrs--server-process)
           (ignore-errors (set-process-filter proc nil))
-          (setq vtermrs--server-process nil)
-          (if vtermrs--server-exit-message
-              (progn (setq vtermrs--server-history-range nil)
-                     (vtermrs--server-finish-exit))
-            (message "vtermrs: Server connection %s" (string-trim event))
-            (setq vtermrs--server-ended "disconnected")
-            (force-mode-line-update)
-            (vtermrs--server-clear-input-queues)
-            (vtermrs--cleanup-exit-status-and-cursor)))))))
+          (vtermrs--server-connection-lost
+           (format "Server connection %s" (string-trim event))))))))
+
+(defun vtermrs--server-connection-lost (message)
+  "Handle the end of the connection, which MESSAGE tells the user.
+An exit of the session that waits needs no connection."
+  (setq vtermrs--server-process nil)
+  (if vtermrs--server-exit-message
+      (vtermrs--server-finish-exit)
+    (message "vtermrs: %s" message)
+    (setq vtermrs--server-ended "disconnected")
+    (force-mode-line-update)
+    (vtermrs--server-clear-input-queues)
+    (vtermrs--cleanup-exit-status-and-cursor)))
 
 (defvar-local vtermrs--server-input-seq 0
   "Monotonic sequence counter for server-mode Input messages.")

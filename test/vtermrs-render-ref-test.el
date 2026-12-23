@@ -11588,6 +11588,15 @@ before the number that is its first row, and (answer) answers the last request."
             (show 7 0 0 71 '("vim" "x" "") t)
             (show 7 0 0 71 '("b" "c" "d"))
             (should (equal (shown) '(21 21)))
+            ;; Also when lines before them go at the same time, or at the exit.
+            (show 7 0 0 71 '("vim" "" "") t)
+            (show 7 0 5 76 '("b" "c" "d"))
+            (should (equal (shown) '(16 16)))
+            (answer)
+            (show 7 0 5 76 '("vim" "" "") t)
+            (vtermrs--server-handle-message
+             '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+            (should (equal (shown) '(16 16)))
             (should (= (window-point) (vtermrs--server-screen-top)))))))))
 
 (ert-deftest vtermrs-ref-server-history-theme-change ()
@@ -11616,6 +11625,58 @@ before the number that is its first row, and (answer) answers the last request."
                                            '("b" "c"))))
             (should (looking-at-p "new 6$"))))
       (setq vtermrs-server-use-theme-palette nil))))
+
+(ert-deftest vtermrs-ref-server-history-rejected-request ()
+  "Ref test: nothing is asked for before the frame after a theme change, or blocked."
+  (vtermrs-ref--with-server-history
+    (setq vtermrs-server-use-theme-palette t
+          vtermrs--server-attached t)
+    (unwind-protect
+        (progn
+          (show 7 0 0 3 '("a" "b"))
+          (answer)
+          (show 7 0 0 5 '("b" "c"))
+          (let ((late (pop requests)))
+            (vtermrs--on-theme-change)
+            (setq requests (list late)))
+          (answer)
+          (should-not requests)
+          (show 7 0 0 5 '("b" "c"))
+          (pop requests)
+          (vtermrs--server-handle-message
+           '((type . "Error") (code . "INVALID_MESSAGE") (message . "no")))
+          (show 7 0 0 5 '("b" "c"))
+          (answer)
+          (should (= (length (lines)) 7)))
+      (setq vtermrs-server-use-theme-palette nil))))
+
+(ert-deftest vtermrs-ref-server-exit-waits-for-copy-mode ()
+  "Ref test: a session killed from outside ends after copy mode, and only once."
+  (dolist (sentinel '(nil vtermrs--server-sentinel vtermrs--tramp-sentinel))
+    (vtermrs-ref--with-server-history
+      (let* ((ended 0)
+             (exit '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+             (vtermrs-exit-functions (list (lambda (&rest _) (cl-incf ended)))))
+        (show 7 0 0 2 '("a" "b"))
+        (answer)
+        (show 7 0 0 2 '("vim" "") t)
+        (vtermrs-copy-mode 1)
+        (vtermrs--server-handle-message exit)
+        (when sentinel
+          (cl-letf (((symbol-function 'process-buffer) (lambda (_) (current-buffer)))
+                    ((symbol-function 'process-status) (lambda (_) 'closed)))
+            (funcall sentinel 'server "closed")))
+        (should (= ended 0))
+        (vtermrs-copy-mode -1)
+        (should (equal (seq-take (lines) 3) '("line 0" "line 1" "vim")))
+        (vtermrs--server-handle-message exit)
+        (should (= ended 1))
+        (should (equal vtermrs--server-ended "exited"))))))
+
+(ert-deftest vtermrs-ref-server-session-environment ()
+  "Ref test: the first of two values counts, as in direct mode."
+  (let ((vtermrs-environment '("A=1" "A=2" "B")))
+    (should (equal (gethash "A" (vtermrs--server-session-env)) "1"))))
 
 (ert-deftest vtermrs-ref-server-history-in-parts ()
   "Ref test: lines that come in several answers replace the old ones together."
@@ -11730,7 +11791,7 @@ before the number that is its first row, and (answer) answers the last request."
       (should (equal (seq-take ended 6) '("line 0" "line 1" "line 2" "line 3" "c" "d")))
       (should (equal vtermrs--server-ended "exited"))
       ;; No line is missing, but the last screen is, and the server goes away.
-      (setq vtermrs--server-process 'server ended nil)
+      (setq vtermrs--server-process 'server vtermrs--server-ended nil ended nil)
       (vtermrs-copy-mode 1)
       (show 7 0 0 4 '("c" "last"))
       (vtermrs--server-handle-message
