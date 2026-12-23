@@ -59,38 +59,52 @@ It has one `%s', for the title that the shell or a program sets."
                         (buffer-name)
                       (format vterm-buffer-name-string title)))))))
 
-(defun vtermrs-compat--open (arg other-window)
-  "Return to or create the terminal for ARG, as `vterm' describes.
-OTHER-WINDOW non-nil means to show it in another window."
+(defvar-local vtermrs-compat--name nil
+  "The name that was asked for this terminal, which another buffer may have.")
+
+(defun vtermrs-compat--find (name)
+  "Return the terminal for NAME, or nil."
+  (let ((buffer (get-buffer name)))
+    (if (and buffer (with-current-buffer buffer (derived-mode-p 'vtermrs-mode)))
+        buffer
+      (and buffer
+           (cl-find-if (lambda (other)
+                         (equal (buffer-local-value 'vtermrs-compat--name other) name))
+                       (buffer-list))))))
+
+(defun vterm--internal (pop-to-buffer-function &optional arg)
+  "Go to the terminal for ARG, or create it, as `vterm' describes.
+POP-TO-BUFFER-FUNCTION shows its buffer, which this returns."
   (let* ((new (and arg (not (stringp arg)) (not (numberp arg))))
          (name (cond ((stringp arg) arg)
                      ((numberp arg) (format "%s<%d>" vterm-buffer-name arg))
                      (t vterm-buffer-name)))
-         (existing (and (not new) (get-buffer name)))
-         (state (and existing
-                     (with-current-buffer existing
-                       (cond ((not (derived-mode-p 'vtermrs-mode)) nil)
-                             (vtermrs--server-mode
-                              (if (equal vtermrs--server-ended "exited") 'ended 'usable))
-                             ((vtermrs--process-live-p) 'usable)
-                             (t 'ended))))))
-    (if (eq state 'usable)
-        (progn (if other-window
-                   (switch-to-buffer-other-window existing)
-                 (switch-to-buffer existing))
-               existing)
-      (when (eq state 'ended)
-        ;; Its output stays, but the name goes to the new terminal.
-        (with-current-buffer existing
+         (buffer (and (not new) (vtermrs-compat--find name))))
+    (when (and buffer
+               (with-current-buffer buffer
+                 (if vtermrs--server-mode
+                     (equal vtermrs--server-ended "exited")
+                   (not (vtermrs--process-live-p)))))
+      ;; It has ended.  Its output stays, but the name goes to the new terminal.
+      (with-current-buffer buffer
+        (setq vtermrs-compat--name nil)
+        (when (equal (buffer-name) name)
           (rename-buffer (generate-new-buffer-name name))))
+      (setq buffer nil))
+    (unless buffer
       ;; Only the plain command may go back to a session of the server: others
       ;; ask for a terminal of their own.
-      (let* ((vtermrs-auto-reattach (and (null arg) vtermrs-auto-reattach))
-             (buffer (if other-window (vtermrs-other-window) (vtermrs))))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer
-            (vtermrs-compat--name-buffer name)))
-        buffer))))
+      (let ((vtermrs-auto-reattach (and (null arg) vtermrs-auto-reattach)))
+        ;; `display-buffer-alist' may tell where to show it, by its name.
+        (setq buffer (save-window-excursion (vtermrs))))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (vtermrs-compat--name-buffer name)
+          (unless new
+            (setq vtermrs-compat--name name)))))
+    (when (buffer-live-p buffer)
+      (funcall pop-to-buffer-function buffer))
+    buffer))
 
 ;;;###autoload
 (defun vterm (&optional arg)
@@ -98,20 +112,13 @@ OTHER-WINDOW non-nil means to show it in another window."
 A number ARG means the terminal with that number, and a string the one with
 that name.  Any other prefix ARG creates a new terminal."
   (interactive "P")
-  (vtermrs-compat--open arg nil))
+  (vterm--internal #'pop-to-buffer-same-window arg))
 
 ;;;###autoload
 (defun vterm-other-window (&optional arg)
   "Go to a terminal, or create it, in another window.  ARG is as for `vterm'."
   (interactive "P")
-  (vtermrs-compat--open arg t))
-
-(defun vterm--internal (pop-to-buffer-function &optional arg)
-  "Open the terminal for ARG as `vterm' does, shown by POP-TO-BUFFER-FUNCTION."
-  (let ((buffer (save-window-excursion (vtermrs-compat--open arg nil))))
-    (when (buffer-live-p buffer)
-      (funcall pop-to-buffer-function buffer))
-    buffer))
+  (vterm--internal #'pop-to-buffer arg))
 
 (defun vterm-mode ()
   "Make the current buffer a terminal and start `vtermrs-shell' in it.
@@ -138,9 +145,15 @@ prefix ARG reverses that."
   (unless (use-region-p)
     (let* ((start (vterm--get-beginning-of-line))
            (end (vterm--get-end-of-line))
+           (cursor (vtermrs-compat--cursor))
            (prompt (and (if vterm-copy-exclude-prompt (not arg) arg)
-                        (save-excursion (goto-char end) (vterm-get-prompt-point)))))
-      (kill-ring-save (if prompt (min end (max start prompt)) start) end)))
+                        (if-let* ((marked (vtermrs--prompt-positions)))
+                            (cl-find-if (lambda (pos) (<= start pos end)) marked)
+                          ;; Without marks, a prompt can only be told from
+                          ;; output where the command is being edited.
+                          (and cursor (<= start cursor end)
+                               (save-excursion (goto-char end) (vterm-get-prompt-point)))))))
+      (kill-ring-save (or prompt start) end)))
   (vtermrs-copy-mode-done nil))
 
 ;; Variable compatibility aliases for `vterm.el' users and third-party packages
@@ -299,8 +312,9 @@ Prefix ARG reverses that option."
     (when cursor
       (goto-char cursor))))
 
-(defvaralias 'vterm--process 'vtermrs--process)
-(defvaralias 'vterm--term 'vtermrs--term)
+(unless (featurep 'vterm)
+  (defvaralias 'vterm--process 'vtermrs--process)
+  (defvaralias 'vterm--term 'vtermrs--term))
 
 (defun vtermrs-compat--wrapped-p ()
   "Return non-nil if the terminal wrapped the row of point into the next one."

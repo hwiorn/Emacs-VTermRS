@@ -13374,10 +13374,38 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (should-not (eq second first))
         (should (buffer-live-p first))
         (should (equal (buffer-name second) "*vt-test*")))
-      ;; Something else with that name is left alone.
-      (let ((text (get-buffer-create "*vt-test*<9>")))
-        (should-not (eq (vterm 9) text))
-        (should (buffer-live-p text))))))
+      ;; Something else with that name is left alone, and not in the way.
+      (let* ((text (get-buffer-create "*vt-test*<9>"))
+             (ninth (vterm 9)))
+        (should-not (eq ninth text))
+        (should (buffer-live-p text))
+        (should (eq (vterm 9) ninth))))))
+
+(ert-deftest vtermrs-ref-compat-vterm-is-shown-as-the-user-wants ()
+  "`display-buffer-alist' counts for new and for running terminals."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-shells
+    (dolist (command '(vterm vterm-other-window))
+      (dotimes (_ 2)
+        (let* (shown
+               (display-buffer-alist
+                `(("\\`\\*vt-shown\\*\\'"
+                   ,(lambda (buffer _) (setq shown buffer) (selected-window))))))
+          (should (eq (funcall command "*vt-shown*") shown)))))))
+
+(ert-deftest vtermrs-ref-compat-loads-after-vterm ()
+  "The layer loads although vterm.el is there, whose variables stay its own."
+  (let ((default-directory temporary-file-directory)
+        (compat (locate-library "vtermrs-compat.el")))
+    (with-temp-buffer
+      (should (equal (list 0 "ok\n")
+                     (list (call-process
+                            (expand-file-name invocation-name invocation-directory) nil '(t nil) nil
+                            "-Q" "--batch" "-L" (file-name-directory compat) "--eval"
+                            (concat "(progn (defvar-local vterm--process nil) (defvar-local vterm--term nil)"
+                                    " (provide 'vterm) (require 'vtermrs-compat)"
+                                    " (princ (if (fboundp 'vterm-delete-region) \"ok\\n\" \"no\\n\")))"))
+                           (buffer-string)))))))
 
 (ert-deftest vtermrs-ref-compat-names-follow-titles-only-if-wanted ()
   "`vterm-buffer-name-string' decides whether titles rename terminals."
@@ -13393,20 +13421,24 @@ Each input is a string to write or a new size (ROWS . COLS)."
 (ert-deftest vtermrs-ref-compat-copies-a-line-without-its-prompt ()
   "`vterm-copy-mode-done' takes the whole wrapped line, and leaves out the prompt."
   (require 'vtermrs-compat)
-  (with-temp-buffer
-    (vtermrs-mode)
-    (let ((vtermrs-backend 'libvtermrs) (inhibit-read-only t) (kill-ring nil)
-          (interprogram-cut-function nil))
-      (setq vtermrs--term (vtermrs--new 5 10 50 nil nil nil nil nil))
-      (vtermrs--write-input vtermrs--term "$ echo abcdefgh\r\nout")
-      (vtermrs--redraw vtermrs--term)
-      (dolist (case '((nil . "echo abcdefgh") ((4) . "$ echo abcdefgh")))
-        (setq vtermrs-copy-mode t)
-        (goto-char (point-min))
-        (vterm-copy-mode-done (car case))
-        (should (equal (substring-no-properties (car kill-ring)) (cdr case)))
-        (should-not vtermrs-copy-mode))
-      (should-error (vterm-copy-mode-done nil) :type 'user-error))))
+  (let ((long (concat "echo " (make-string 50 ?x))) (vtermrs-backend 'libvtermrs)
+        (kill-ring nil) (interprogram-cut-function nil))
+    ;; With and without marks for the prompt.  Output can look like one.
+    (pcase-dolist (`(,start ,end . ,cases)
+                   `(("\e]133;A\a" "\e]133;B\a" (1 nil ,long) (2 nil ,long) (1 (4) ,(concat "$ " long))
+                      (3 nil "cost $ 5 paid"))
+                     ("" "" (1 nil ,(concat "$ " long)) (3 nil "cost $ 5 paid") (3 (4) "cost $ 5 paid"))))
+      (vtermrs-ref--with-link-term 8 'normal
+        (feed (concat start "$ " end long "\r\ncost $ 5 paid\r\n" start "% " end "ls"))
+        (dolist (case (append cases '((4 nil "ls") (4 (4) "% ls"))))
+          (setq vtermrs-copy-mode t)
+          (goto-char (point-min))
+          (forward-line (1- (car case)))
+          (vterm-copy-mode-done (cadr case))
+          (should (equal (list start (car case) (substring-no-properties (car kill-ring)))
+                         (list start (car case) (caddr case))))
+          (should-not vtermrs-copy-mode))
+        (should-error (vterm-copy-mode-done nil) :type 'user-error)))))
 
 (ert-deftest vtermrs-ref-compat-send-and-clear ()
   "`vterm-send' takes what `kbd' does, and `vterm-clear' follows its option."
