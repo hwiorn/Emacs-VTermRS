@@ -6303,6 +6303,8 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
            (vtermrs--handle-terminal-reply (nth 1 event)))
           ('directory-changed
            (vtermrs--handle-directory-changed (nth 1 event) t))
+          ('host-directory-changed
+           (vtermrs--handle-host-directory-changed (nth 1 event) (nth 2 event)))
           ('title-changed
            (vtermrs--handle-title-changed (nth 1 event)))
           ('badge-changed
@@ -6826,6 +6828,14 @@ TRAMP remote prefix on `default-directory'.  A remote DIR is ignored."
       (when (or remote (file-directory-p normalized))
         (setq default-directory normalized)))))
 
+(defun vtermrs--handle-host-directory-changed (host dir)
+  "Handle that the shell went to DIR on HOST, which Emacs does not run on.
+That matters only if this buffer is on HOST too, through TRAMP."
+  (let ((here (file-remote-p default-directory 'host))
+        (short (lambda (name) (downcase (car (split-string name "\\."))))))
+    (when (and here (equal (funcall short here) (funcall short host)))
+      (vtermrs--handle-directory-changed dir t))))
+
 (defun vtermrs--handle-title-changed (title)
   "Handle OSC 0 title change to TITLE via the sanitized window-title handler."
   (vtermrs--handle-window-title-changed title))
@@ -6932,18 +6942,26 @@ The minibuffer does not count as leaving the window it was called from."
 
 (defun vtermrs--set-focus-events (enabled)
   "Report changes of the focus from now on if ENABLED is non-nil."
-  (setq vtermrs--focus-events-enabled enabled
-        vtermrs--focused (and enabled (vtermrs--focused-p))))
+  (if (and enabled vtermrs--focus-events-enabled)
+      ;; The server says it again when it is connected again.
+      (vtermrs--report-focus)
+    (setq vtermrs--focus-events-enabled enabled
+          vtermrs--focused (and enabled (vtermrs--focused-p)))))
+
+(defun vtermrs--report-focus ()
+  "Tell the program whether this terminal has the focus, unless it knows."
+  (unless (bound-and-true-p vtermrs--server-ended)
+    (let ((focused (vtermrs--focused-p)))
+      (unless (eq (null focused) (null vtermrs--focused))
+        (setq vtermrs--focused focused)
+        (vtermrs-send-focus-event focused)))))
 
 (defun vtermrs--on-focus-change (&optional _frame)
   "Tell the programs that asked for it whether their terminal has the focus now."
   (dolist (buf (buffer-list))
     (when (buffer-local-value 'vtermrs--focus-events-enabled buf)
       (with-current-buffer buf
-        (let ((focused (vtermrs--focused-p)))
-          (unless (eq (null focused) (null vtermrs--focused))
-            (setq vtermrs--focused focused)
-            (vtermrs-send-focus-event focused)))))))
+        (vtermrs--report-focus)))))
 
 (when (boundp 'after-focus-change-function)
   (add-function :after after-focus-change-function #'vtermrs--on-focus-change))

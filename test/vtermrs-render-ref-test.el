@@ -8353,6 +8353,16 @@ with foreground color and curly underline style preserved."
                 (should (equal (told) '((1))))
                 (select-window a)
                 (should (equal (told) '((0 . t))))
+                ;; What changes while the connection is lost is told afterwards.
+                (with-current-buffer (car bufs) (setq vtermrs--server-ended "disconnected"))
+                (select-window b)
+                (should-not (told))
+                (with-current-buffer (car bufs)
+                  (setq vtermrs--server-ended nil)
+                  (vtermrs--set-focus-events t))
+                (should (equal (told) '((0))))
+                (select-window a)
+                (should (equal (told) '((0 . t))))
                 (with-current-buffer (car bufs) (vtermrs--set-focus-events nil))
                 (select-window b)
                 (should-not (told))))))
@@ -8376,6 +8386,16 @@ with foreground color and curly underline style preserved."
             (should (vtermrs--foreign-file-p name))
             (vtermrs--handle-directory-changed name t))))
       (should (equal default-directory here)))))
+
+(ert-deftest vtermrs-ref-directory-on-the-host-of-the-buffer ()
+  "Ref test: the directory of a shell on another host counts if the buffer is there."
+  (with-temp-buffer
+    (pcase-dolist (`(,here ,host ,want) '(("/ssh:me@box.lan:/home/" "box" "/ssh:me@box.lan:/etc/")
+                                         ("/ssh:me@box:/home/" "other" "/ssh:me@box:/home/")
+                                         ("/tmp/" "box" "/tmp/")))
+      (setq default-directory here)
+      (vtermrs--handle-host-directory-changed host "/etc")
+      (should (equal default-directory want)))))
 
 (ert-deftest vtermrs-ref-shell-command-opens-no-foreign-file ()
   "Ref test: commands from the output get no names of files on other hosts."

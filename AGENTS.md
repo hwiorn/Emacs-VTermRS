@@ -419,6 +419,7 @@ Overlines (SGR 53) are not shown: `alacritty_terminal` does not know them.
 ### Wezterm Backend
 
 - A wide character is put into a single free last column instead of the next row.
+- On screens of a few short rows, a row of emoji or rare characters can lose the mark of its wrap, so that copied text has a newline there.
 
 ### Performance Characteristics
 

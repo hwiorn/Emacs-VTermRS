@@ -2062,6 +2062,16 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     [env.intern("terminal-reply")?, reply.clone().into_lisp(env)?],
                 )?);
             }
+            TermEvent::HostDirectoryChanged(host, dir) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("host-directory-changed")?,
+                        host.clone().into_lisp(env)?,
+                        dir.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
             TermEvent::DirectoryChanged(dir) => {
                 result_events.push(env.call(
                     "list",

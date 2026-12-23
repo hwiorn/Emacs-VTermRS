@@ -30,6 +30,8 @@ pub enum TermEvent {
     },
     TitleChanged(String),
     DirectoryChanged(String),
+    /// The directory of a shell on another host, as (host, directory).
+    HostDirectoryChanged(String, String),
     Bell,
     ScrollbackPush(ScrollbackLine),
     ScrollbackPushBatch(Vec<ScrollbackLine>),

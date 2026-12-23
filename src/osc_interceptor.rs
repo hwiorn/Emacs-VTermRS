@@ -3051,21 +3051,25 @@ impl OscInterceptor {
         // The shell files of emacs-libvterm send `51;Auser@host:/directory` at the
         // end of each prompt.
         if let Some(place) = payload.strip_prefix('A') {
-            // After a plain `ssh` the directory is one of another machine.
             let directory = place
                 .split_once(':')
-                .filter(|(user_host, directory)| {
-                    directory.starts_with('/')
-                        && is_this_host(user_host.rsplit('@').next().unwrap_or_default())
-                })
-                .map(|(_, directory)| directory.to_string());
+                .filter(|(_, directory)| directory.starts_with('/'))
+                .map(|(user_host, directory)| {
+                    let host = user_host.rsplit('@').next().unwrap_or_default();
+                    // After a plain `ssh` the directory is one of another machine.
+                    if is_this_host(host) {
+                        TermEvent::DirectoryChanged(directory.to_string())
+                    } else {
+                        TermEvent::HostDirectoryChanged(host.to_string(), directory.to_string())
+                    }
+                });
             self.mark_prompt(&ShellIntegrationMark::PromptStart);
             let Some(ref sender) = self.event_sender else {
                 return false;
             };
             sender.send(TermEvent::ShellIntegration(ShellIntegrationMark::PromptStart));
             if let Some(directory) = directory {
-                sender.send(TermEvent::DirectoryChanged(directory));
+                sender.send(directory);
             }
             return true;
         }
@@ -6429,7 +6433,12 @@ mod tests {
         interceptor.process(b"\x1b]51;Ame@elsewhere.invalid:/etc\x1b\\");
         interceptor.take_screen_marks();
         assert!(matches!(rx.try_recv(), Ok(TermEvent::ShellIntegration(_))));
-        assert!(rx.try_recv().is_err());
+        match rx.try_recv() {
+            Ok(TermEvent::HostDirectoryChanged(host, directory)) => {
+                assert_eq!((host.as_str(), directory.as_str()), ("elsewhere.invalid", "/etc"));
+            }
+            other => panic!("{other:?}"),
+        }
         interceptor.process(format!("\x1b]51;Ame@{}:/tmp/a b;c\x1b\\", host_name().unwrap()).as_bytes());
         assert_eq!(interceptor.take_screen_marks(), [(0, ScreenMark::PromptStart)]);
         assert!(matches!(
