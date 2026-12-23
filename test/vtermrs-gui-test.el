@@ -60,7 +60,6 @@
 (defun vtermrs-gui--size-is-right (what)
   "Check that the program knows the size of the window after WHAT."
   (redisplay t)
-  (run-hooks 'window-size-change-functions)
   (vtermrs-gui--wait (lambda () nil) 0.5)
   (vtermrs-send-string (format "clear; echo %s $(stty size)\n" what))
   (should (vtermrs-gui--shows (format "^%s [0-9]+ [0-9]+" what)))
@@ -149,7 +148,7 @@
   (vtermrs-gui--with-terminal
     (vtermrs-send-string "clear; printf 'one\\ntwo 한글 three\\n'; printf '\\033[?1000h\\033[?1006h'; cat -v\n")
     (should (vtermrs-gui--shows "three"))
-    (should (vtermrs-gui--wait (lambda () (vtermrs--mouse-enabled-p)) 5))
+    (should (vtermrs-gui--wait (lambda () (vtermrs-mouse-enabled-p)) 5))
     (redisplay t)
     (goto-char (point-min))
     (search-forward "thr")
@@ -217,7 +216,16 @@
 
 (defun vtermrs-gui-run ()
   "Run the tests, write a log, and exit with their result."
-  (let ((stats nil) (result 2))
+  (let ((stats nil) (result 2) (log (expand-file-name "log.txt" vtermrs-gui-out)))
+    ;; At once, so that it tells where a test hangs.
+    (advice-add 'message :after
+                (lambda (format &rest args)
+                  (when format
+                    (let ((inhibit-message t))
+                      (write-region (concat (apply #'format-message format args) "\n") nil log t 'quiet)))))
+    (add-hook 'minibuffer-setup-hook
+              (lambda ()
+                (write-region (format "Asked: %s\n" (minibuffer-prompt)) nil log t 'quiet)))
     (condition-case err
         (progn
           (unless (display-graphic-p)
@@ -227,8 +235,7 @@
           (setq stats (ert-run-tests-batch "vtermrs-gui")
                 result (if (zerop (ert-stats-completed-unexpected stats)) 0 1)))
       (error (message "Failed: %s" (error-message-string err))))
-    (with-current-buffer "*Messages*"
-      (write-region nil nil (expand-file-name "log.txt" vtermrs-gui-out) nil 'quiet))
-    (kill-emacs result)))
+    (let ((confirm-kill-processes nil) (kill-emacs-query-functions nil))
+      (kill-emacs result))))
 
 ;;; vtermrs-gui-test.el ends here

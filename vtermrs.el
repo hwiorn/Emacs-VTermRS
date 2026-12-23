@@ -2612,7 +2612,7 @@ With prefix ARG, keep the region without copying."
   (setq-local filter-buffer-substring-function #'vtermrs--filter-buffer-substring)
   (add-hook 'window-buffer-change-functions #'vtermrs--render-when-shown nil t)
   (add-hook 'display-line-numbers-mode-hook #'vtermrs--fit-to-windows nil t)
-  (add-hook 'text-scale-mode-hook #'vtermrs--fit-to-windows nil t)
+  (add-hook 'pre-redisplay-functions #'vtermrs--note-font nil t)
   (setq-local scroll-margin 0)
   (setq-local hscroll-margin 0)
   (setq-local hscroll-step 1)
@@ -6311,10 +6311,33 @@ Frames that something hides do not count."
 
 (defun vtermrs--window-lines (window)
   "Return how many terminal rows fit in WINDOW."
-  (if (buffer-local-value 'face-remapping-alist (window-buffer window))
-      ;; The text may be scaled.
+  (if (or (display-graphic-p (window-frame window))
+          (buffer-local-value 'face-remapping-alist (window-buffer window)))
+      ;; The text may be scaled, or have space between its lines.
       (with-selected-window window (floor (window-screen-lines)))
     (window-body-height window)))
+
+(defvar-local vtermrs--font nil
+  "What the size of the text depended on when it was last displayed.")
+
+(defun vtermrs--note-font (window)
+  "Fit the terminal to its windows again if WINDOW shows its text in another size.
+This is for `pre-redisplay-functions'.  There is no hook for all changes of the
+font, of faces and of `line-spacing'."
+  (when (windowp window)
+    (let* ((frame (window-frame window))
+           (font (list (frame-char-height frame) (frame-char-width frame)
+                       (or line-spacing (frame-parameter frame 'line-spacing))
+                       face-remapping-alist)))
+      (unless (equal font vtermrs--font)
+        (let ((first (null vtermrs--font)) (buf (current-buffer)))
+          (setq vtermrs--font font)
+          ;; Not now, in the middle of a redisplay.
+          (unless first
+            (run-at-time 0 nil (lambda ()
+                                 (when (buffer-live-p buf)
+                                   (with-current-buffer buf
+                                     (vtermrs--fit-to-windows)))))))))))
 
 (defun vtermrs-direct (&optional arg)
   "Create a new vtermrs terminal in Direct mode (local PTY).
