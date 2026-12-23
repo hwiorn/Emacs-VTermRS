@@ -2300,6 +2300,9 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-c C-p")             #'vtermrs-previous-prompt)
     (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
     (define-key map (kbd "C-c C-e")             #'vtermrs-send-composed-text)
+    (define-key map (kbd "C-c C-b")             #'vtermrs-switch-buffer)
+    (define-key map (kbd "C-c >")               #'vtermrs-next-buffer)
+    (define-key map (kbd "C-c <")               #'vtermrs-previous-buffer)
     (define-key map (kbd "C-l")                 #'vtermrs-clear)
     ;; Mouse events (single/double/triple click, drag, wheel, and S/C/M modifiers
     ;; for TUI frameworks such as ratatui, htop, btop, tmux, and vim)
@@ -2427,6 +2430,9 @@ this adds the chosen kill instead of replacing the last paste."
     (define-key map (kbd "C-c C-t") #'vtermrs-copy-mode)
     (define-key map (kbd "C-c C-n") #'vtermrs-next-prompt)
     (define-key map (kbd "C-c C-p") #'vtermrs-previous-prompt)
+    (define-key map (kbd "C-c C-b") #'vtermrs-switch-buffer)
+    (define-key map (kbd "C-c >") #'vtermrs-next-buffer)
+    (define-key map (kbd "C-c <") #'vtermrs-previous-buffer)
     (define-key map (kbd "RET") #'vtermrs-copy-mode-done)
     (define-key map [return] #'vtermrs-copy-mode-done)
     (define-key map (kbd "q") #'vtermrs-copy-mode)
@@ -6352,6 +6358,75 @@ Reattaches to existing active interactive session or creates new one based on `v
     (when session-id
       (vtermrs--server-mode-create session-id))))
 
+(defun vtermrs--buffers ()
+  "Return the buffers of all terminals, the last used first."
+  (cl-remove-if-not (lambda (buffer)
+                      (and (provided-mode-derived-p (buffer-local-value 'major-mode buffer)
+                                                    'vtermrs-mode)
+                           ;; Not those that Emacs hides.
+                           (not (string-prefix-p " " (buffer-name buffer)))))
+                    (buffer-list)))
+
+(defun vtermrs--buffer-annotation (name)
+  "Return what to show beside the terminal NAME: its directory and state."
+  (when-let* ((buffer (get-buffer name)))
+    (with-current-buffer buffer
+      (format "  %s%s%s"
+              (abbreviate-file-name default-directory)
+              (if vtermrs--server-mode "  (session server)" "")
+              (cond ((if vtermrs--server-mode vtermrs--server-ended
+                       (not (vtermrs--process-live-p)))
+                     "  (ended)")
+                    (vtermrs-copy-mode "  (copy mode)")
+                    (t ""))))))
+
+(defun vtermrs--read-buffer (buffers)
+  "Ask for one of BUFFERS, which are terminals, and return it."
+  (let ((names (mapcar #'buffer-name buffers)))
+    (get-buffer
+     (completing-read
+      (format "Terminal (default %s): " (car names))
+      (lambda (string predicate action)
+        (if (eq action 'metadata)
+            `(metadata (category . buffer)
+                       (annotation-function . vtermrs--buffer-annotation)
+                       (display-sort-function . identity)
+                       (cycle-sort-function . identity))
+          (complete-with-action action names string predicate)))
+      nil t nil 'buffer-name-history (car names)))))
+
+;;;###autoload
+(defun vtermrs-switch-buffer (buffer &optional other-window)
+  "Go to the terminal BUFFER, which is one of those that exist.
+Interactively, ask for it, the last used one being the default.
+Prefix argument OTHER-WINDOW shows it in another window."
+  (interactive
+   (list (vtermrs--read-buffer
+          (or (remq (current-buffer) (vtermrs--buffers))
+              (user-error "There is no other terminal")))
+         current-prefix-arg))
+  (if other-window
+      (pop-to-buffer buffer)
+    (pop-to-buffer-same-window buffer)))
+
+(defun vtermrs-next-buffer (&optional n)
+  "Go to the Nth next terminal, in the order of their names."
+  (interactive "p")
+  (let* ((buffers (sort (vtermrs--buffers)
+                        (lambda (a b) (string-version-lessp (buffer-name a) (buffer-name b)))))
+         (n (or n 1))
+         (here (cl-position (current-buffer) buffers)))
+    (cond ((null buffers) (user-error "There is no terminal"))
+          ((equal buffers (list (current-buffer))) (user-error "There is no other terminal")))
+    (pop-to-buffer-same-window
+     ;; From elsewhere, the first or the last one is next.
+     (nth (mod (+ n (or here (if (> n 0) -1 0))) (length buffers)) buffers))))
+
+(defun vtermrs-previous-buffer (&optional n)
+  "Go to the Nth previous terminal, in the order of their names."
+  (interactive "p")
+  (vtermrs-next-buffer (- (or n 1))))
+
 ;;;###autoload
 (defun vtermrs-other-window (&optional arg)
   "Create a new vtermrs terminal in another window.
@@ -6656,7 +6731,7 @@ On another host, `vtermrs-shell' stands for the shell of that host."
                       :name "vtermrs"
                       :buffer buf
                       :command proc-command
-                      :filter #'vtermrs--filter
+                      :filter vtermrs--process-filter
                       :sentinel #'vtermrs--sentinel
                       :connection-type conn-type
                       :file-handler t)))
@@ -6667,6 +6742,20 @@ On another host, `vtermrs-shell' stands for the shell of that host."
           (unless is-windows
             (set-process-window-size proc height width)))))))
 
+(defvar vtermrs--process-filter #'vtermrs--filter
+  "The process filter of new terminals in direct mode.")
+
+(defvar vtermrs--adjust-size-function nil
+  "Function that decides about the size of terminals in direct mode, or nil.
+It gets the process and the windows that show it, and returns the size as
+\(WIDTH . HEIGHT), or nil to leave the terminal as it is.")
+
+(defun vtermrs--size-for-windows (windows max-height max-width)
+  "Return the size (HEIGHT . WIDTH) that fits in all WINDOWS.
+It is at most MAX-HEIGHT and MAX-WIDTH."
+  (cons (min max-height (max 1 (apply #'min (mapcar #'vtermrs--window-lines windows))))
+        (min max-width (max 2 (apply #'min (mapcar #'vtermrs--window-columns windows))))))
+
 (defun vtermrs--resize-to-window ()
   "Make the terminal fit in every window that shows it.
 Without one, make it fit in the selected window."
@@ -6674,12 +6763,17 @@ Without one, make it fit in the selected window."
     (let* ((windows (or (vtermrs--shown-windows (current-buffer))
                         (list (selected-window))))
            (server-p (bound-and-true-p vtermrs--server-mode))
-           (max-h (if server-p 200 500))
-           (max-w (if server-p 400 1000))
-           (height (min max-h (max 1 (apply #'min (mapcar #'vtermrs--window-lines windows)))))
-           (width (min max-w (max 2 (apply #'min (mapcar #'vtermrs--window-columns windows)))))
-           (new-size (cons height width)))
-      (unless (equal new-size vtermrs--last-size)
+           (new-size
+            (cond
+             (server-p (vtermrs--size-for-windows windows 200 400))
+             (vtermrs--adjust-size-function
+              (pcase (funcall vtermrs--adjust-size-function vtermrs--process windows)
+                (`(,(and width (pred integerp)) . ,(and height (pred integerp)))
+                 (cons (max 1 height) (max 2 width)))))
+             (t (vtermrs--size-for-windows windows 500 1000))))
+           (height (car new-size))
+           (width (cdr new-size)))
+      (when (and new-size (not (equal new-size vtermrs--last-size)))
         (if server-p
             (progn
               (when vtermrs--term

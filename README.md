@@ -198,6 +198,19 @@ Measured via `vtermrs--redraw` across 500 full frames (all 24 rows updated with 
   `vterm-keymap-exceptions`, `vterm-copy-exclude-prompt` and
   `vterm-clear-scrollback-when-clearing`.
 - Terminals can be bookmarked (`C-x r m`).
+- Packages that advise `vterm--filter` or `vterm--window-adjust-process-window-size`, such as
+  claude-code.el and claude-code-ide.el, get the output and the size of the terminals.
+
+### Several Terminals
+
+| Key | Command | |
+|---|---|---|
+| `C-c C-b` | `vtermrs-switch-buffer` | Choose one of the open terminals; with `C-u` in another window |
+| `C-c >` / `C-c <` | `vtermrs-next-buffer` / `vtermrs-previous-buffer` | Go through them in the order of their names |
+
+These include the terminals of `vterm`, multi-vterm and the session server. From other
+buffers, use `M-x vtermrs-switch-buffer`. `M-x vtermrs-list-sessions` is for sessions of the
+server, tmux or Zellij, which need no buffer.
 
 ### Prebuilt Binary Commands
 

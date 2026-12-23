@@ -13483,6 +13483,98 @@ Each input is a string to write or a new size (ROWS . COLS)."
           (vterm-clear (cadr case)))
         (should (equal (cons case cleared) (cons case (caddr case))))))))
 
+(ert-deftest vtermrs-ref-compat-advice-on-the-filter-of-vterm ()
+  "Packages see the output, and can change it, with advice on `vterm--filter'."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-shells
+    (let* (seen
+           (advice (lambda (function process input)
+                     (push input seen)
+                     (funcall function process (replace-regexp-in-string "secret" "public" input)))))
+      (unwind-protect
+          (progn
+            (advice-add 'vterm--filter :around advice)
+            (with-current-buffer (vterm "*vt-filter*")
+              (vtermrs-send-string "echo sec''ret\n")
+              (let ((end (+ (float-time) 10)))
+                (while (and (< (float-time) end)
+                            (not (string-match-p "^public" (buffer-string))))
+                  (accept-process-output nil 0.05)
+                  (when vtermrs--render-pending (vtermrs--do-render))))
+              (should (string-match-p "^public" (buffer-string)))
+              (should (string-match-p "secret" (apply #'concat (reverse seen))))))
+        (advice-remove 'vterm--filter advice)))))
+
+(ert-deftest vtermrs-ref-compat-advice-on-the-size-of-vterm ()
+  "Packages can keep the size with `vterm--window-adjust-process-window-size'."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-shells
+    (with-current-buffer (vterm "*vt-size*")
+      (let* ((lines 20) (answer t) got
+             (advice (lambda (function &rest args)
+                       (setq got (apply function args))
+                       (if (eq answer t) got answer))))
+        (cl-letf (((symbol-function 'vtermrs--window-lines) (lambda (_) lines))
+                  ((symbol-function 'vtermrs--window-columns) (lambda (_) 70)))
+          (unwind-protect
+              (progn
+                (advice-add 'vterm--window-adjust-process-window-size :around advice)
+                (vtermrs--resize-to-window)
+                (should (equal got '(70 . 20)))
+                (should (equal vtermrs--last-size '(20 . 70)))
+                ;; Nil is for no change.
+                (setq lines 15 answer nil)
+                (vtermrs--resize-to-window)
+                (should (equal got '(70 . 15)))
+                (should (equal vtermrs--last-size '(20 . 70)))
+                (setq answer '(60 . 10))
+                (vtermrs--resize-to-window)
+                (should (equal vtermrs--last-size '(10 . 60))))
+            (advice-remove 'vterm--window-adjust-process-window-size advice)))))))
+
+(ert-deftest vtermrs-ref-compat-moves-the-cursor-by-characters ()
+  "`vterm--forward-char' and `vterm--backward-char' tell whether the cursor moved."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-shells
+    (with-current-buffer (vterm "*vt-move*")
+      ;; The terminal alone, with a program that moves the cursor up to a limit.
+      (let ((column 2))
+        (delete-process vtermrs--process)
+        (cl-labels ((feed () (vtermrs--write-input vtermrs--term
+                                                   (format "\e[2J\e[H$ ab\e[1;%dH" (1+ column)))
+                          (setq vtermrs--render-pending t)
+                          (vtermrs--do-render)))
+          (cl-letf (((symbol-function 'vtermrs-send-key)
+                     (lambda (key &rest _)
+                       (setq column (if (equal key "<left>") (max 2 (1- column))
+                                      (min 4 (1+ column))))
+                       (feed))))
+            (feed)
+            (should (= (vterm--get-cursor-point) (+ (point-min) 2)))
+            (should-not (vterm--backward-char))
+            (should (vterm--forward-char))
+            (should (= (vterm--get-cursor-point) (+ (point-min) 3)))
+            (should (vterm--forward-char))
+            (should-not (vterm--forward-char))
+            (should (vterm--backward-char))))))))
+
+(ert-deftest vtermrs-ref-compat-send-key-of-packages ()
+  "Control characters as keys, and the fifth argument of `vterm-send-key'."
+  (require 'vtermrs-compat)
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--term (vtermrs--new 5 20 50 nil nil nil nil nil)
+          vtermrs--process 'fake-proc)
+    (dolist (case '(("\C-[" "\e") ("\C-m" "\r") ("\C-l" "\f") ("\C-m" "\e\r" nil t)
+                    ("<up>" "\e[A" nil nil nil t)))
+      (let (sent)
+        (cl-letf (((symbol-function 'process-send-string) (lambda (_p s) (push s sent)))
+                  ((symbol-function 'process-live-p) (lambda (&rest _) t))
+                  ((symbol-function 'accept-process-output) #'ignore))
+          (apply #'vterm-send-key (car case) (cddr case)))
+        (should (equal (cons (car case) (apply #'concat (nreverse sent)))
+                       (cons (car case) (cadr case))))))))
+
 (ert-deftest vtermrs-ref-compat-kill-hook-of-multi-vterm ()
   "Hooks that look for `vterm-mode' in `major-mode' find the terminals."
   (require 'vtermrs-compat)
@@ -13492,6 +13584,50 @@ Each input is a string to write or a new size (ROWS . COLS)."
     (should (eq (vtermrs-compat--as-vterm-mode (lambda () major-mode)) 'vterm-mode))
     (should (eq major-mode 'vtermrs-mode))
     (should (derived-mode-p 'vterm-mode))))
+
+(ert-deftest vtermrs-ref-switch-between-terminals ()
+  "One can choose among the terminals that exist, or go through them."
+  (vtermrs-ref--with-shells
+    (let ((old (vtermrs--buffers)) (bufs nil) offered)
+      (cl-letf (((symbol-function 'vtermrs--buffers)
+                 (let ((all (symbol-function 'vtermrs--buffers)))
+                   (lambda () (cl-set-difference (funcall all) old)))))
+        (switch-to-buffer "*scratch*")
+        (should-error (call-interactively #'vtermrs-switch-buffer) :type 'user-error)
+        (should-error (vtermrs-next-buffer) :type 'user-error)
+        (dolist (name '("t<2>" "t<10>" "t<1>"))
+          (push (vtermrs-direct) bufs)
+          (rename-buffer name))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (_prompt table &rest args)
+                     (setq offered (all-completions "" table))
+                     (should (string-match-p (regexp-quote (abbreviate-file-name default-directory))
+                                             (vtermrs--buffer-annotation (car offered))))
+                     (nth 4 args))))
+          ;; Not the one that is current; the last used is the default.
+          (call-interactively #'vtermrs-switch-buffer)
+          (should (member "t<2>" offered))
+          (should-not (member "t<1>" offered))
+          (should (equal (buffer-name) (car offered)))
+          (let ((current-prefix-arg '(4)) (window (selected-window)))
+            (call-interactively #'vtermrs-switch-buffer)
+            (should-not (eq (selected-window) window))
+            (delete-other-windows)))
+        (switch-to-buffer "t<1>")
+        (should (equal (cl-loop repeat 4 do (vtermrs-next-buffer) collect (buffer-name))
+                       '("t<2>" "t<10>" "t<1>" "t<2>")))
+        (should (equal (cl-loop repeat 3 do (vtermrs-previous-buffer) collect (buffer-name))
+                       '("t<1>" "t<10>" "t<2>")))
+        (switch-to-buffer "*scratch*")
+        (vtermrs-next-buffer)
+        (should (equal (buffer-name) "t<1>"))
+        (switch-to-buffer "*scratch*")
+        (vtermrs-previous-buffer)
+        (should (equal (buffer-name) "t<10>"))
+        (delete-process vtermrs--process)
+        (should (string-match-p "ended" (vtermrs--buffer-annotation "t<10>")))))
+    (dolist (map (list vtermrs-mode-map vtermrs-copy-mode-map))
+      (should (eq (lookup-key map (kbd "C-c C-b")) 'vtermrs-switch-buffer)))))
 
 (ert-deftest vtermrs-ref-bookmarks ()
   "A bookmark returns to its terminal, or makes one in the same directory."

@@ -420,6 +420,25 @@ The ends of rows do not count, but the spaces that a wrapped row ends with do."
     (setq vtermrs--render-pending t)
     (vtermrs--do-render)))
 
+(defun vterm--get-cursor-point ()
+  "Return the position of the cursor of the terminal."
+  (vtermrs-compat--cursor))
+
+(defun vtermrs-compat--move-cursor (key)
+  "Send KEY, and return non-nil if that moved the cursor.  Point goes there."
+  (let ((before (vtermrs-compat--cursor)))
+    (vtermrs-compat--send-keys key 1)
+    (vterm-reset-cursor-point)
+    (not (eql before (vtermrs-compat--cursor)))))
+
+(defun vterm--forward-char ()
+  "Move the cursor of the terminal right, and return non-nil if it moved."
+  (vtermrs-compat--move-cursor "<right>"))
+
+(defun vterm--backward-char ()
+  "Move the cursor of the terminal left, and return non-nil if it moved."
+  (vtermrs-compat--move-cursor "<left>"))
+
 (defun vterm-goto-char (pos)
   "Move the cursor of the terminal to POS in the command that is being edited.
 Return non-nil if that is possible."
@@ -436,6 +455,21 @@ Return non-nil if that is possible."
   (let ((count (vtermrs-compat--characters start end)))
     (when (vterm-goto-char start)
       (vtermrs-compat--send-keys "<delete>" count))))
+
+;; Packages advise these two, to see or delay the output and to keep the size.
+;; So terminals have to call them by these names.
+(unless (featurep 'vterm)
+  (defun vterm--filter (process input)
+    "Handle the output INPUT of PROCESS."
+    (vtermrs--filter process input))
+
+  (defun vterm--window-adjust-process-window-size (_process windows)
+    "Return the size (WIDTH . HEIGHT) for a terminal shown in WINDOWS."
+    (let ((size (vtermrs--size-for-windows windows 500 1000)))
+      (cons (cdr size) (car size))))
+
+  (setq vtermrs--process-filter #'vterm--filter
+        vtermrs--adjust-size-function #'vterm--window-adjust-process-window-size))
 
 ;; Packages that require vterm get this layer instead.
 (unless (featurep 'vterm)
