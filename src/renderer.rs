@@ -141,18 +141,6 @@ pub struct CharDiff {
     pub overlay_ops: Vec<OverlayOp>,
 }
 
-/// How the wrapped row CELLS ends: whether its text reaches the last column, and
-/// how many spaces are the end of it. NEXT_IS_WIDE tells that the next row
-/// starts with a wide character, for which one column may have been left free.
-fn wrapped_end(cells: &[Cell], next_is_wide: bool) -> (bool, i64) {
-    let is_space = |cell: &&Cell| cell.width == 1 && matches!(cell.char(), ' ' | '\0');
-    let is_unwritten = |cell: &&Cell| cell.width == 1 && cell.char_count == 0;
-    let spaces = cells.iter().rev().take_while(is_space).count();
-    let unwritten = cells.iter().rev().take_while(is_unwritten).count();
-    let written = unwritten == 0 || (unwritten == 1 && next_is_wide);
-    (written, (spaces - unwritten) as i64)
-}
-
 pub struct BatchRenderer {
     last_cursor: CursorPos,
     linenum: i64,
@@ -436,7 +424,7 @@ impl BatchRenderer {
             if !backend.is_row_wrapped(row) {
                 return None;
             }
-            let (written, spaces) = wrapped_end(&backend.get_screen_line(row), is_wide(row + 1));
+            let (written, spaces) = crate::scrollback::wrapped_end(&backend.get_screen_line(row), is_wide(row + 1));
             // Otherwise the flag is left over from earlier text.
             written.then_some(spaces)
         }));
@@ -509,7 +497,7 @@ impl BatchRenderer {
                     let wide = next.map_or(self.wide_first_cell, |next| {
                         next.cells.first().is_some_and(|cell| cell.width > 1)
                     });
-                    lines.push((n, wrapped_end(&line.cells, wide).1));
+                    lines.push((n, crate::scrollback::wrapped_end(&line.cells, wide).1));
                 }
             }
         }

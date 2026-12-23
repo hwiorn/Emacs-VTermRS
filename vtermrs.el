@@ -2232,17 +2232,39 @@ this adds the chosen kill instead of replacing the last paste."
       (setq vtermrs--render-pending t)
       (vtermrs--do-render)))))
 
+(defun vtermrs--server-wrapped-lines (beg end)
+  "Return the lines from BEG to END that the terminal wrapped in server mode.
+Each is (LINE . SPACES), where SPACES of its last spaces belong to the text."
+  (save-restriction
+    (widen)
+    (let ((pos beg) (lines nil))
+      (while (setq pos (text-property-not-all pos end 'vtermrs-wrapped nil))
+        (push (cons (line-number-at-pos pos) (get-text-property pos 'vtermrs-wrapped)) lines)
+        (setq pos (1+ pos)))
+      (nreverse lines))))
+
+(defun vtermrs--server-mark-wrapped (start wraps)
+  "Mark the ends of the rows in WRAPS, counted from the line at START.
+Each element of WRAPS is (ROW SPACES)."
+  (dolist (wrap (append wraps nil))
+    (pcase-let ((`(,row ,spaces) (append wrap nil)))
+      (goto-char start)
+      (forward-line row)
+      (end-of-line)
+      (unless (eobp)
+        (put-text-property (point) (1+ (point)) 'vtermrs-wrapped spaces)))))
+
 (defun vtermrs--filter-buffer-substring (beg end &optional delete)
   "Return the text from BEG to END with lines that the terminal wrapped joined.
 DELETE is as in `buffer-substring--filter'."
   (let* ((min (min beg end))
          (max (max beg end))
          (line (line-number-at-pos min t))
-         (wrapped (and (not delete)
-                       (user-ptrp vtermrs--term)
-                       (fboundp 'vtermrs--wrapped-lines)
-                       (vtermrs--wrapped-lines vtermrs--term line
-                                               (line-number-at-pos max t))))
+         (wrapped (cond (delete nil)
+                        (vtermrs--server-mode (vtermrs--server-wrapped-lines min max))
+                        ((and (user-ptrp vtermrs--term) (fboundp 'vtermrs--wrapped-lines))
+                         (vtermrs--wrapped-lines vtermrs--term line
+                                                 (line-number-at-pos max t)))))
          (parts nil))
     (if (not wrapped)
         (buffer-substring--filter beg end delete)
@@ -3675,6 +3697,10 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
                 (cdr (assoc 'message msg)))
+       (when (and vtermrs--server-exit-message (not vtermrs-copy-mode))
+         ;; Nothing more will come.
+         (setq vtermrs--server-history-range nil)
+         (vtermrs--server-finish-exit))
        ;; The attach itself failed.  Without an earlier screen, nothing will
        ;; ever be shown here.
        (when-let* ((proc (and (or vtermrs--server-ended (not vtermrs--server-attached))
@@ -4053,7 +4079,7 @@ Lines before KEPT are the same as in the epoch before.")
 
 (defvar-local vtermrs--server-history-parts nil
   "The new lines that arrived while the old ones are shown, last part first.
-Each part is (ROWS LINKS).  They are shown together, when all are here.")
+Each part is (ROWS LINKS WRAPS).  They are shown together, when all are here.")
 
 (defvar-local vtermrs--server-history-requested nil
   "The `vtermrs--server-history-range' of the request that waits for an answer.")
@@ -4134,7 +4160,8 @@ in the scrollback stay as many lines above the screen if their text goes."
   (setq vtermrs--server-history nil
         vtermrs--server-history-hidden nil
         vtermrs--server-history-stale nil
-        vtermrs--server-history-parts nil))
+        vtermrs--server-history-parts nil
+        vtermrs--server-history-readers nil))
 
 (defun vtermrs--server-show-hidden-history ()
   "Put the scrollback back that was hidden."
@@ -4237,15 +4264,15 @@ Hide them all while the alternate screen is shown."
                             (end . ,(nth 3 vtermrs--server-history-range))))
              "\n"))))
 
-(defun vtermrs--server-insert-history (start rows links)
-  "Take ROWS, the scrollback from line START on, with their LINKS."
+(defun vtermrs--server-insert-history (start rows links wraps)
+  "Take ROWS, the scrollback from line START on, with their LINKS and WRAPS."
   (pcase-let ((`(,epoch ,_ ,end) vtermrs--server-history))
     (when (> start end)
       ;; The server has no longer what comes before.
       (setq vtermrs--server-history-stale t
             vtermrs--server-history-parts nil
             vtermrs--server-history (list epoch start start))))
-  (push (list rows links) vtermrs--server-history-parts)
+  (push (list rows links wraps) vtermrs--server-history-parts)
   (cl-incf (nth 2 vtermrs--server-history) (length rows))
   (unless (and vtermrs--server-history-stale (vtermrs--server-history-missing-p))
     (vtermrs--server-show-new-history)))
@@ -4261,7 +4288,7 @@ Hide them all while the alternate screen is shown."
        (lambda ()
          (when replace
            (delete-region (point-min) (vtermrs--server-screen-top)))
-         (pcase-dolist (`(,rows ,links) parts)
+         (pcase-dolist (`(,rows ,links ,wraps) parts)
            (let ((beg (copy-marker (vtermrs--server-screen-top))))
              (vtermrs--server-append-history
               (mapconcat (lambda (row) (concat (vtermrs--server-render-row row) "\n"))
@@ -4271,6 +4298,7 @@ Hide them all while the alternate screen is shown."
                  (goto-char beg)
                  (forward-line row)
                  (vtermrs--apply-hyperlink col text uri)))
+             (vtermrs--server-mark-wrapped beg wraps)
              (set-marker beg nil))))
        replace))
     (vtermrs--server-update-history)
@@ -4295,7 +4323,8 @@ Hide them all while the alternate screen is shown."
                  (not vtermrs--server-history-hidden)
                  ;; The buffer may have changed since.
                  (eql (cdr (assoc 'asked msg)) (nth 2 vtermrs--server-history)))
-        (vtermrs--server-insert-history start rows (append (cdr (assoc 'links msg)) nil))
+        (vtermrs--server-insert-history start rows (append (cdr (assoc 'links msg)) nil)
+                                       (cdr (assoc 'wraps msg)))
         (when vtermrs--images
           (vtermrs--server-sync-images)))
       ;; Without an answer, a newer frame says what to ask for.
@@ -4343,8 +4372,13 @@ Hide them all while the alternate screen is shown."
 (defun vtermrs--server-finish-exit ()
   "Handle the exit of the session, or ask for the lines it has to wait for."
   (when vtermrs--server-exit-message
-    ;; The alternate screen ended with its program.
-    (when (and (nth 4 vtermrs--server-history-range) (not vtermrs-copy-mode))
+    ;; The alternate screen ended with its program.  After a change of the theme
+    ;; there may be no frame any more.
+    (when (and vtermrs--server-history-range
+               (not vtermrs-copy-mode)
+               (or (nth 4 vtermrs--server-history-range)
+                   (not (eql (car vtermrs--server-history)
+                             (car vtermrs--server-history-range)))))
       (setq vtermrs--server-history-range
             (append (cl-subseq vtermrs--server-history-range 0 4) '(nil)))
       (save-restriction
@@ -4657,7 +4691,11 @@ already fired when FRAME first arrived."
             (vtermrs--server-show-screen
              (if show-screen (cl-adjoin selected-win at-bottom-wins) at-bottom-wins)))))))
   (when (and frame (buffer-live-p (current-buffer)) (not vtermrs-copy-mode))
-    (vtermrs--server-place-links frame))
+    (vtermrs--server-place-links frame)
+    (with-silent-modifications
+      (save-excursion
+        (remove-text-properties (vtermrs--server-screen-top) (point-max) '(vtermrs-wrapped nil))
+        (vtermrs--server-mark-wrapped (vtermrs--server-screen-top) (cdr (assoc 'w frame))))))
   (when (and frame (buffer-live-p (current-buffer)) (not replay))
     (vtermrs--server-note-images frame))
   (when (and frame (buffer-live-p (current-buffer)))

@@ -461,6 +461,18 @@ pub struct RingScrollback {
     decoded_cache: Mutex<Option<(u64, Vec<ScrollbackLine>)>>,
 }
 
+/// How the wrapped row CELLS ends: whether its text reaches the last column, and
+/// how many spaces are the end of it. NEXT_IS_WIDE tells that the next row
+/// starts with a wide character, for which one column may have been left free.
+pub fn wrapped_end(cells: &[Cell], next_is_wide: bool) -> (bool, i64) {
+    let is_space = |cell: &&Cell| cell.width == 1 && matches!(cell.char(), ' ' | '\0');
+    let is_unwritten = |cell: &&Cell| cell.width == 1 && cell.char_count == 0;
+    let spaces = cells.iter().rev().take_while(is_space).count();
+    let unwritten = cells.iter().rev().take_while(is_unwritten).count();
+    let written = unwritten == 0 || (unwritten == 1 && next_is_wide);
+    (written, (spaces - unwritten) as i64)
+}
+
 /// Wrap LINES for COLS columns, joining those that were wrapped before.
 pub fn rewrap(lines: Vec<ScrollbackLine>, cols: usize) -> Vec<ScrollbackLine> {
     let cols = cols.max(1);

@@ -11673,6 +11673,52 @@ before the number that is its first row, and (answer) answers the last request."
         (should (= ended 1))
         (should (equal vtermrs--server-ended "exited"))))))
 
+(ert-deftest vtermrs-ref-server-exit-after-theme-change ()
+  "Ref test: an exit that waits is handled when the theme changes meanwhile."
+  (dolist (case '(copy-mode request error))
+    (vtermrs-ref--with-server-history
+      (setq vtermrs-server-use-theme-palette t
+            vtermrs--server-attached t)
+      (unwind-protect
+          (let* ((ended 0)
+                 (vtermrs-exit-functions (list (lambda (&rest _) (cl-incf ended)))))
+            (show 7 0 0 2 '("a" "b"))
+            (answer)
+            (if (eq case 'copy-mode)
+                (vtermrs-copy-mode 1)
+              (show 7 0 0 3 '("b" "c")))
+            (vtermrs--server-handle-message
+             '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+            (vtermrs--on-theme-change)
+            (should (= ended 0))
+            (setq requests nil)
+            (when (eq case 'copy-mode)
+              (vtermrs-copy-mode -1))
+            ;; The session is gone.
+            (dolist (_ (if (eq case 'request) '(late new) '(new)))
+              (vtermrs--server-handle-message
+               (if (eq case 'error)
+                   '((type . "Error") (code . "SESSION_NOT_FOUND") (message . "gone"))
+                 '((type . "History") (epoch . 7) (asked . 0) (start . 0) (rows . []) (links . [])))))
+            (should (equal (list case ended) (list case 1))))
+        (setq vtermrs-server-use-theme-palette nil)))))
+
+(ert-deftest vtermrs-ref-server-history-reader-in-erased-buffer ()
+  "Ref test: a buffer that someone erased is filled again."
+  (vtermrs-ref--with-server-history
+    (save-window-excursion
+      (switch-to-buffer (current-buffer))
+      (show 7 0 0 2 '("a" "b"))
+      (answer)
+      (set-window-start nil (point-min))
+      (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) #'ignore))
+        (show 7 0 0 2 '("vim" "") t)
+        (let ((inhibit-read-only t)) (erase-buffer))
+        (show 7 0 0 2 '("vim" "") t)
+        (show 7 0 0 2 '("a" "b"))
+        (answer)
+        (should (equal (lines) '("line 0" "line 1" "a" "b")))))))
+
 (ert-deftest vtermrs-ref-server-session-environment ()
   "Ref test: the first of two values counts, as in direct mode."
   (let ((vtermrs-environment '("A=1" "A=2" "B")))
@@ -11745,6 +11791,25 @@ before the number that is its first row, and (answer) answers the last request."
                                when (consp underline) return (plist-get underline :color)))))
           (should (equal (list backend (color-at 1) (color-at 2))
                          (list backend "#FF0009" nil))))))))
+
+(ert-deftest vtermrs-ref-server-copy-joins-wrapped-lines ()
+  "Ref test: in server mode copied text has no newline where the terminal wrapped it."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 3 '("cd   " "efg" "x"))
+    (vtermrs--server-handle-message
+     '((type . "History") (epoch . 7) (asked . 0) (start . 0) (links . [])
+       (rows . [[((c . "one"))] [((c . "two"))] [((c . "ab"))]]) (wraps . [[2 0]])))
+    (vtermrs--server-render-frame
+     (append '((w . [[0 2]])) (vtermrs-ref--server-frame '("cd   " "efg" "x") '(h . [7 0 0 3 :json-false])))
+     nil)
+    (cl-flet ((copy (beg end) (vtermrs--filter-buffer-substring beg end)))
+      (should (equal (copy (point-min) (point-max)) "one\ntwo\nabcd  efg\nx"))
+      (narrow-to-region (- (point-max) 10) (point-max))
+      (should (equal (copy (point-min) (point-max)) "d  efg\nx"))
+      (widen)
+      ;; The next frame says something else.
+      (show 7 0 0 3 '("cd" "efg" "x"))
+      (should (equal (copy (point-min) (point-max)) "one\ntwo\nabcd\nefg\nx")))))
 
 (ert-deftest vtermrs-ref-server-history-of-old-epoch ()
   "Ref test: an answer that comes after the scrollback changed is not shown."

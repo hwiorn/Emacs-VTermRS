@@ -194,7 +194,20 @@
             (expect-numbers "New client" (number-sequence 1 320))
             (vtermrs-clear-scrollback)
             (vtermrs-send-string "clear; seq 321 325\n")
-            (expect-numbers "Cleared" (number-sequence 321 325)))
+            (expect-numbers "Cleared" (number-sequence 321 325))
+            ;; Lines that the terminal wrapped are copied whole
+            (vtermrs--server-send-resize 6 30)
+            (vtermrs-send-string "clear; echo $(seq -s+ 100 130); seq 7; echo $(seq -s- 200 215)\n")
+            (let ((want (list (mapconcat #'number-to-string (number-sequence 100 130) "+")
+                              (mapconcat #'number-to-string (number-sequence 200 215) "-")))
+                  (deadline (+ (float-time) 5.0)) copied)
+              (while (and (progn (setq copied (split-string (filter-buffer-substring
+                                                             (point-min) (point-max))))
+                                 (cl-set-difference want copied :test #'string-prefix-p))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05))
+              (when (cl-set-difference want copied :test #'string-prefix-p)
+                (error "Copy: want %S, got %S" want copied))))
           (message "[PASS] 6. Server mode shows the scrollback")
 
           (delete-process proc)))

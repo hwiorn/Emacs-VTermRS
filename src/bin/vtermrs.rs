@@ -39,7 +39,7 @@ use emacs_vtermrs::frame_protocol::{
 };
 use emacs_vtermrs::osc_interceptor::OscInterceptor;
 use emacs_vtermrs::event::{ImagePlace, ImageUpdate};
-use emacs_vtermrs::scrollback::RingScrollback;
+use emacs_vtermrs::scrollback::{wrapped_end, RingScrollback, ScrollbackLine};
 use emacs_vtermrs::tracker::{Feeder, Tracker};
 
 #[cfg(feature = "backend-alacritty")]
@@ -630,12 +630,17 @@ struct FrameData {
     images: Option<(i64, bool, Vec<ImagePlace>)>,
     #[serde(default, rename = "h", skip_serializing_if = "Option::is_none")]
     history: Option<HistoryRange>,
+    #[serde(default, rename = "w")]
+    wraps: Vec<Wrap>,
 }
 
 /// Which lines the scrollback has: its epoch, the line before which the last
 /// epoch's lines are still valid, the first line, the line after the last one, and
 /// whether the alternate screen is shown.
 type HistoryRange = (u64, i64, i64, i64, bool);
+
+/// A row that goes on in the next one, and how many spaces are the end of it.
+type Wrap = (u16, i64);
 
 /// The scrollback of a session. Its lines are numbered from the start of the
 /// session, and a line keeps its number and text during an epoch.
@@ -842,6 +847,7 @@ enum ServerMessage {
         start: i64,
         rows: Vec<Vec<SerializableCell>>,
         links: Vec<(u16, u16, String, String)>,
+        wraps: Vec<Wrap>,
     },
     SessionExit {
         session_id: String,
@@ -2380,17 +2386,35 @@ impl Session {
         const MAX_BYTES: usize = 256 * 1024;
         /// About the size of a run in a message, without its text.
         const RUN_BYTES: usize = 100;
-        let (start, lines) = {
+        let screen_is_wide = self
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.read().get_screen_cell(0, 0).width > 1);
+        let (start, mut lines, count) = {
             let history = self.history.lock();
             let start = asked.max(history.first());
             let end = end.min(history.end).min(start.saturating_add(MAX_LINES));
             if epoch != history.epoch || start >= end {
-                (start, Vec::new())
+                (start, Vec::new(), 0)
             } else {
                 let skip = (start - history.first()) as usize;
-                (start, history.lines.get_oldest_range(skip, (end - start) as usize))
+                let count = (end - start) as usize;
+                // The end of a line depends on the next one.
+                (start, history.lines.get_oldest_range(skip, count + 1), count)
             }
         };
+        let is_wide = |line: &ScrollbackLine| line.cells.first().is_some_and(|c| c.width > 1);
+        let mut wraps: Vec<Wrap> = lines
+            .iter()
+            .take(count)
+            .enumerate()
+            .filter(|(_, line)| line.wrapped)
+            .map(|(i, line)| {
+                let next_is_wide = lines.get(i + 1).map_or(screen_is_wide, is_wide);
+                (i as u16, wrapped_end(&line.cells, next_is_wide).1)
+            })
+            .collect();
+        lines.truncate(count);
         let mut bytes = 0;
         let rows: Vec<_> = lines
             .into_iter()
@@ -2404,7 +2428,8 @@ impl Session {
             })
             .collect();
         let links = self.tracker.links_between(start..start.saturating_add(rows.len() as i64));
-        ServerMessage::History { epoch, asked, start, rows, links }
+        wraps.retain(|(row, _)| usize::from(*row) < rows.len());
+        ServerMessage::History { epoch, asked, start, rows, links, wraps }
     }
 
     fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
@@ -2422,6 +2447,7 @@ impl Session {
                 links: None,
                 images: None,
                 history: None,
+                wraps: Vec::new(),
             });
             frame.history = frame.history.map(|(.., alt_screen)| self.history_range(alt_screen));
             return frame;
@@ -2515,6 +2541,15 @@ impl Session {
                 .tracks_images()
                 .then(|| (scrolled, alt_screen, self.tracker.screen_images(scrolled))),
             history: Some(self.history_range(alt_screen)),
+            wraps: (0..self.rows.saturating_sub(1))
+                .filter(|row| backend.is_row_wrapped(*row))
+                .filter_map(|row| {
+                    let next_is_wide = backend.get_screen_cell(row + 1, 0).width > 1;
+                    let (written, spaces) = wrapped_end(&backend.get_screen_line(row), next_is_wide);
+                    // Otherwise the flag is left over from earlier text.
+                    written.then_some((row, spaces))
+                })
+                .collect(),
         }
     }
 
@@ -4655,6 +4690,7 @@ impl Server {
                         start,
                         rows: Vec::new(),
                         links: Vec::new(),
+                        wraps: Vec::new(),
                     },
                     |session| session.get_history(epoch, start, end),
                 ))
@@ -7510,6 +7546,41 @@ mod tests {
         session.release_finished_resources();
         assert_eq!(range(&session), (epoch3, 1, 1, 3, false));
         assert_eq!(text(&session, epoch3, 0, 9), (1, lines(&["2 open", "빨강 3"]), vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frames_and_history_tell_which_rows_go_on() {
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "wraps-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            3,
+            5,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        // The first line ends with two spaces that belong to it.
+        session
+            .process_pty_output("abc  fgh\r\nabcde한글\r\n12345678".as_bytes())
+            .expect("lines");
+        let frame = session.get_frame(false);
+        assert_eq!(frame.wraps, [(1, 0)]);
+        let (epoch, _, first, end, _) = frame.history.expect("history");
+        assert_eq!((first, end), (0, 3));
+        let wraps = |start, end| match session.get_history(epoch, start, end) {
+            ServerMessage::History { wraps, .. } => wraps,
+            _ => panic!("not a history reply"),
+        };
+        assert_eq!(wraps(0, 3), [(0, 2), (2, 0)]);
+        // The row after the last one asked for counts too.
+        assert_eq!(wraps(2, 3), [(0, 0)]);
+        assert_eq!(wraps(1, 2), []);
     }
 
     #[cfg(unix)]
