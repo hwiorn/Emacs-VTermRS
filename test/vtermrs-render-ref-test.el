@@ -8982,7 +8982,7 @@ with foreground color and curly underline style preserved."
   (let ((existing (generate-new-buffer "*vterm*<71>")))
     (unwind-protect
         (save-window-excursion
-          (with-current-buffer existing (vtermrs-mode))
+          (with-current-buffer existing (vtermrs-mode) (setq vtermrs--process 'fake-proc))
           (should (eq (vterm 71) existing))
           (let ((vtermrs-buffer-name-format "100% vterm"))
             (should (equal (vtermrs--next-buffer-name) "100% vterm")))
@@ -13340,6 +13340,139 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (call-interactively #'vterm-send-next-key)
         (call-interactively #'vterm-undo))
       (should (equal (mapcar #'car sent) '("_" "c"))))))
+
+(defmacro vtermrs-ref--with-shells (&rest body)
+  "Run BODY, in which terminals are of direct mode, run sh and ask nothing."
+  (declare (indent 0))
+  `(let ((vtermrs-shell "/bin/sh") (vtermrs-confirm-kill-processes nil)
+         (vtermrs-enable-session-management nil) (vtermrs-kill-buffer-on-exit nil)
+         (before (buffer-list)))
+     (cl-letf (((symbol-function 'vtermrs--session-server-running-p) (lambda (&rest _) nil)))
+       (unwind-protect
+           (save-window-excursion ,@body)
+         (dolist (buf (buffer-list))
+           (unless (memq buf before) (kill-buffer buf)))))))
+
+(ert-deftest vtermrs-ref-compat-vterm-returns-to-its-terminal ()
+  "`vterm' goes back to the running terminal, and a prefix makes another one."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-shells
+    (let* ((vterm-buffer-name "*vt-test*")
+           (first (vterm))
+           (numbered (vterm 3)))
+      (should (equal (buffer-name first) "*vt-test*"))
+      (should (equal (buffer-name numbered) "*vt-test*<3>"))
+      (should (eq (vterm) first))
+      (should (eq (current-buffer) first))
+      (should (eq (vterm 3) numbered))
+      (let ((other (vterm '(4))))
+        (should-not (memq other (list first numbered)))
+        (should (eq (vterm) first)))
+      ;; The output of one that has ended stays, but it is not the terminal any more.
+      (delete-process (buffer-local-value 'vtermrs--process first))
+      (let ((second (vterm)))
+        (should-not (eq second first))
+        (should (buffer-live-p first))
+        (should (equal (buffer-name second) "*vt-test*")))
+      ;; Something else with that name is left alone.
+      (let ((text (get-buffer-create "*vt-test*<9>")))
+        (should-not (eq (vterm 9) text))
+        (should (buffer-live-p text))))))
+
+(ert-deftest vtermrs-ref-compat-names-follow-titles-only-if-wanted ()
+  "`vterm-buffer-name-string' decides whether titles rename terminals."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-shells
+    (dolist (case '((nil . "*vt-title*") ("vt %s" . "vt here")))
+      (let ((vterm-buffer-name-string (car case)))
+        (with-current-buffer (vterm "*vt-title*")
+          (vtermrs--handle-title-changed "here")
+          (should (equal (buffer-name) (cdr case)))
+          (kill-buffer))))))
+
+(ert-deftest vtermrs-ref-compat-copies-a-line-without-its-prompt ()
+  "`vterm-copy-mode-done' takes the whole wrapped line, and leaves out the prompt."
+  (require 'vtermrs-compat)
+  (with-temp-buffer
+    (vtermrs-mode)
+    (let ((vtermrs-backend 'libvtermrs) (inhibit-read-only t) (kill-ring nil)
+          (interprogram-cut-function nil))
+      (setq vtermrs--term (vtermrs--new 5 10 50 nil nil nil nil nil))
+      (vtermrs--write-input vtermrs--term "$ echo abcdefgh\r\nout")
+      (vtermrs--redraw vtermrs--term)
+      (dolist (case '((nil . "echo abcdefgh") ((4) . "$ echo abcdefgh")))
+        (setq vtermrs-copy-mode t)
+        (goto-char (point-min))
+        (vterm-copy-mode-done (car case))
+        (should (equal (substring-no-properties (car kill-ring)) (cdr case)))
+        (should-not vtermrs-copy-mode))
+      (should-error (vterm-copy-mode-done nil) :type 'user-error))))
+
+(ert-deftest vtermrs-ref-compat-send-and-clear ()
+  "`vterm-send' takes what `kbd' does, and `vterm-clear' follows its option."
+  (require 'vtermrs-compat)
+  (let (sent cleared)
+    (cl-letf (((symbol-function 'vtermrs-send-key)
+               (lambda (key &optional shift meta ctrl)
+                 (push (list key (and shift t) (and meta t) (and ctrl t)) sent)))
+              ((symbol-function 'vtermrs-clear-scrollback) (lambda () (setq cleared t))))
+      (vterm-send "C-c x M-b <up>")
+      (should (equal (nreverse sent) '(("c" nil nil t) ("x" nil nil nil) ("b" nil t nil)
+                                       ("<up>" nil nil nil))))
+      (dolist (case '((nil nil nil) (nil t t) (t nil t) (t t nil)))
+        (setq cleared nil)
+        (let ((vterm-clear-scrollback-when-clearing (car case)))
+          (vterm-clear (cadr case)))
+        (should (equal (cons case cleared) (cons case (caddr case))))))))
+
+(ert-deftest vtermrs-ref-compat-kill-hook-of-multi-vterm ()
+  "Hooks that look for `vterm-mode' in `major-mode' find the terminals."
+  (require 'vtermrs-compat)
+  (with-temp-buffer
+    (should (eq (vtermrs-compat--as-vterm-mode (lambda () major-mode)) 'fundamental-mode))
+    (vtermrs-mode)
+    (should (eq (vtermrs-compat--as-vterm-mode (lambda () major-mode)) 'vterm-mode))
+    (should (eq major-mode 'vtermrs-mode))
+    (should (derived-mode-p 'vterm-mode))))
+
+(ert-deftest vtermrs-ref-bookmarks ()
+  "A bookmark returns to its terminal, or makes one in the same directory."
+  (require 'bookmark)
+  (let ((dir (file-name-as-directory (file-truename (make-temp-file "vt" t)))) record)
+    (unwind-protect
+        (vtermrs-ref--with-shells
+          (let* ((default-directory dir) (buf (vtermrs-direct)))
+            (with-current-buffer buf
+              (rename-buffer "*vt-bookmark*")
+              (setq record (cons "x" (cdr (funcall bookmark-make-record-function)))))
+            (with-temp-buffer
+              (vtermrs-bookmark-handler record)
+              (should (eq (current-buffer) buf)))
+            (kill-buffer buf))
+          (with-temp-buffer
+            (vtermrs-bookmark-handler record)
+            (should (equal (buffer-name) "*vt-bookmark*"))
+            (should (derived-mode-p 'vtermrs-mode))
+            (should (equal default-directory dir))))
+      (delete-directory dir t))
+    (should-error (vtermrs-bookmark-handler record) :type 'user-error)))
+
+(ert-deftest vtermrs-ref-remote-shell ()
+  "The shell on another host is one that is there."
+  (let ((vtermrs-shell "/opt/homebrew/bin/fish") login there)
+    (cl-letf (((symbol-function 'vtermrs--remote-login-shell) (lambda () login))
+              ((symbol-function 'file-executable-p) (lambda (_) there)))
+      (dolist (case '(("/ssh:h:/" "/bin/zsh" nil "/bin/zsh") ("/ssh:h:/" nil nil "/bin/sh")
+                      ("/ssh:h:/" nil t "/opt/homebrew/bin/fish")
+                      ("/docker:c:/" "/bin/zsh" nil "/bin/sh")
+                      ("/sudo:h:/" "/bin/zsh" nil "/bin/sh")
+                      ("/sudo:h:/" nil t "/opt/homebrew/bin/fish")))
+        (setq login (nth 1 case) there (nth 2 case))
+        (let ((default-directory (car case)))
+          (should (equal (list case (vtermrs--remote-shell)) (list case (nth 3 case))))))
+      (setq login nil there nil)
+      (let ((default-directory "/ssh:h:/") (vtermrs-tramp-shells '((t login-shell "/bin/ash"))))
+        (should (equal (vtermrs--remote-shell) "/bin/ash"))))))
 
 (ert-deftest vtermrs-ref-kill-buffer-on-exit-and-environment ()
   "Ref test: the shell gets the environment, and its buffer goes when it exits."

@@ -687,6 +687,18 @@ This reduces CPU usage and improves responsiveness."
                  (const :tag "Character diff" char-diff))
   :group 'vtermrs)
 
+(defcustom vtermrs-tramp-shells
+  '(("ssh" login-shell) ("scp" login-shell) ("docker" "/bin/sh") ("podman" "/bin/sh"))
+  "The shells for other hosts, where `vtermrs-shell' may not exist.
+Each element is (METHOD SHELL FALLBACK), with a method of TRAMP or t for all
+others.  SHELL is a command, or `login-shell' for the one of the user there;
+FALLBACK, a command, is optional and used if that is not found.
+Without an element, this is `vtermrs-shell' if the host has it, or /bin/sh."
+  :type '(repeat (list (choice string (const t))
+                       (choice (const login-shell) string)
+                       (choice (const nil) string)))
+  :group 'vtermrs)
+
 (defcustom vtermrs-buffer-name-format "*vtermrs*<%d>"
   "Format for vtermrs buffer names."
   :type 'string
@@ -769,7 +781,7 @@ and should return a string for the buffer name."
   :group 'vtermrs)
 
 (defcustom vtermrs-confirm-kill-processes t
-  "Ask before killing running processes on Emacs exit.
+  "Ask before killing running processes, with their buffer or on Emacs exit.
 When non-nil, prompt user if processes are running.
 When nil with session management enabled, sessions are preserved.
 When nil without session management, processes are killed silently."
@@ -2612,6 +2624,7 @@ This is no command, as it starts no shell: use `vtermrs'."
   (setq buffer-read-only t)
   (setq-local scroll-conservatively 101)
   (setq-local filter-buffer-substring-function #'vtermrs--filter-buffer-substring)
+  (setq-local bookmark-make-record-function #'vtermrs--bookmark-make-record)
   (add-hook 'window-buffer-change-functions #'vtermrs--render-when-shown nil t)
   (add-hook 'display-line-numbers-mode-hook #'vtermrs--fit-to-windows nil t)
   (add-hook 'pre-redisplay-functions #'vtermrs--note-font nil t)
@@ -2668,6 +2681,32 @@ are not killed without confirmation."
                    (error t))))
       (_ (not (null vtermrs--command-start-marker))))))
 
+(declare-function bookmark-prop-get "bookmark" (bookmark-name-or-record prop))
+
+(defun vtermrs--bookmark-make-record ()
+  "Return a bookmark for this terminal: its directory and the name of the buffer."
+  `(nil (handler . vtermrs-bookmark-handler)
+        (thisdir . ,default-directory)
+        (buf-name . ,(buffer-name))
+        (defaults . nil)))
+
+;;;###autoload
+(defun vtermrs-bookmark-handler (bookmark)
+  "Go to the terminal of BOOKMARK, or create one in its directory."
+  (require 'bookmark)
+  (let* ((directory (bookmark-prop-get bookmark 'thisdir))
+         (name (bookmark-prop-get bookmark 'buf-name))
+         (buffer (get-buffer name)))
+    (if (and buffer (with-current-buffer buffer (derived-mode-p 'vtermrs-mode)))
+        (set-buffer buffer)
+      (unless (or (file-remote-p directory) (file-directory-p directory))
+        (user-error "There is no directory %s any more" directory))
+      (let* ((default-directory directory)
+             (vtermrs-auto-reattach nil)
+             (new (vtermrs)))
+        (set-buffer new)
+        (rename-buffer name t)))))
+
 (defun vtermrs--update-activity-time ()
   "Update last activity timestamp."
   (setq vtermrs--last-activity-time (float-time)))
@@ -2675,8 +2714,10 @@ are not killed without confirmation."
 (defun vtermrs--query-kill-buffer ()
   "Query user before killing buffer with running process.
 Returns t to proceed with kill, nil to abort."
-  (if (or (buffer-base-buffer) (not (vtermrs--process-running-p)))
-      t  ; No running process, safe to kill
+  (if (or (buffer-base-buffer)
+          (not vtermrs-confirm-kill-processes)
+          (not (vtermrs--process-running-p)))
+      t  ; No question wanted, or no running process
     (if (and vtermrs-enable-session-management
              (bound-and-true-p vtermrs--server-mode))
         ;; Server mode: closing buffer detaches while session keeps running
@@ -6516,8 +6557,40 @@ This bypasses server detection and always uses the Rust module directly."
     ;; A plain name with a percent sign.
     (error vtermrs-buffer-name-format)))
 
+(defun vtermrs--remote-login-shell ()
+  "Return the login shell of the user on the host of this buffer, or nil."
+  (with-temp-buffer
+    (when (eq 0 (condition-case nil
+                    (process-file
+                     "/bin/sh" nil '(t nil) nil "-c"
+                     (concat "s=$(getent passwd \"$(id -un)\" 2>/dev/null | cut -d: -f7);"
+                             " echo \"${s:-$SHELL}\""))
+                  (error nil)))
+      (let ((shell (string-trim (buffer-string))))
+        (and (string-match-p "\\`/[^ \n]+\\'" shell) shell)))))
+
+(defun vtermrs--remote-shell ()
+  "Return the shell for the host of this buffer, from `vtermrs-tramp-shells'."
+  (let* ((host (file-remote-p default-directory))
+         (spec (cdr (or (assoc (file-remote-p default-directory 'method) vtermrs-tramp-shells)
+                        (assq t vtermrs-tramp-shells))))
+         (shell (if (eq (car-safe (car spec)) 'quote) (cadr (car spec)) (car spec))))
+    (or (if (eq shell 'login-shell)
+            (or (vtermrs--remote-login-shell) (cadr spec))
+          shell)
+        (and (file-name-absolute-p vtermrs-shell)
+             (condition-case nil
+                 (file-executable-p
+                  (concat host (car (split-string-and-unquote vtermrs-shell))))
+               (error nil))
+             vtermrs-shell)
+        "/bin/sh")))
+
 (defun vtermrs--start-shell (shell)
-  "Run SHELL in a new terminal in the current buffer, in direct mode."
+  "Run SHELL in a new terminal in the current buffer, in direct mode.
+On another host, `vtermrs-shell' stands for the shell of that host."
+  (when (and (file-remote-p default-directory) (equal shell vtermrs-shell))
+    (setq shell (vtermrs--remote-shell)))
   (let ((buf (current-buffer)))
     (let* ((width (min 1000 (max 2 (vtermrs--window-columns (selected-window)))))
            (height (min 500 (max 1 (vtermrs--window-lines (selected-window)))))

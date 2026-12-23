@@ -20,47 +20,98 @@
 
 (require 'vtermrs)
 
-(defun vtermrs-compat--buffer-name (arg)
-  "Return the name of terminal ARG if that is a number, and ARG otherwise."
-  (if (numberp arg) (format "*vterm*<%d>" arg) arg))
+;; The names of vterm.el for what vtermrs has no option of its own.
+(defgroup vterm nil
+  "Settings of vterm.el that work with vtermrs."
+  :group 'vtermrs)
+
+(defcustom vterm-buffer-name "*vterm*"
+  "Name of the terminal that `vterm' opens and returns to.
+With a number, the terminal has this name followed by the number."
+  :type 'string
+  :group 'vterm)
+
+(defcustom vterm-buffer-name-string nil
+  "Format for the names of terminals that follow the title, or nil.
+It has one `%s', for the title that the shell or a program sets."
+  :type '(choice (const :tag "Keep the name" nil) string)
+  :group 'vterm)
+
+(defcustom vterm-copy-exclude-prompt t
+  "Non-nil means that `vterm-copy-mode-done' copies a line without its prompt."
+  :type 'boolean
+  :group 'vterm)
+
+(defcustom vterm-clear-scrollback-when-clearing nil
+  "Non-nil means that `vterm-clear' clears the scrollback too."
+  :type 'boolean
+  :group 'vterm)
+
+(defun vtermrs-compat--name-buffer (name)
+  "Give this terminal NAME, which titles change only with `vterm-buffer-name-string'."
+  (rename-buffer name t)
+  (if (not vterm-buffer-name-string)
+      (setq-local vtermrs--keep-buffer-name t)
+    (setq-local vtermrs-buffer-name-function
+                (lambda (info)
+                  (let ((title (plist-get info :title)))
+                    (if (member title '(nil ""))
+                        (buffer-name)
+                      (format vterm-buffer-name-string title)))))))
+
+(defun vtermrs-compat--open (arg other-window)
+  "Return to or create the terminal for ARG, as `vterm' describes.
+OTHER-WINDOW non-nil means to show it in another window."
+  (let* ((new (and arg (not (stringp arg)) (not (numberp arg))))
+         (name (cond ((stringp arg) arg)
+                     ((numberp arg) (format "%s<%d>" vterm-buffer-name arg))
+                     (t vterm-buffer-name)))
+         (existing (and (not new) (get-buffer name)))
+         (state (and existing
+                     (with-current-buffer existing
+                       (cond ((not (derived-mode-p 'vtermrs-mode)) nil)
+                             (vtermrs--server-mode
+                              (if (equal vtermrs--server-ended "exited") 'ended 'usable))
+                             ((vtermrs--process-live-p) 'usable)
+                             (t 'ended))))))
+    (if (eq state 'usable)
+        (progn (if other-window
+                   (switch-to-buffer-other-window existing)
+                 (switch-to-buffer existing))
+               existing)
+      (when (eq state 'ended)
+        ;; Its output stays, but the name goes to the new terminal.
+        (with-current-buffer existing
+          (rename-buffer (generate-new-buffer-name name))))
+      ;; Only the plain command may go back to a session of the server: others
+      ;; ask for a terminal of their own.
+      (let* ((vtermrs-auto-reattach (and (null arg) vtermrs-auto-reattach))
+             (buffer (if other-window (vtermrs-other-window) (vtermrs))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (vtermrs-compat--name-buffer name)))
+        buffer))))
 
 ;;;###autoload
 (defun vterm (&optional arg)
-  "Create a new terminal using vtermrs backend.
-If ARG is a string, switch to or create a vtermrs buffer with that name
-(matching `emacs-libvterm' semantics).  A number means the terminal with that
-number.  With another prefix ARG, prompt for shell."
+  "Go to the terminal named `vterm-buffer-name', or create it.
+A number ARG means the terminal with that number, and a string the one with
+that name.  Any other prefix ARG creates a new terminal."
   (interactive "P")
-  (setq arg (vtermrs-compat--buffer-name arg))
-  (if (stringp arg)
-      (let ((existing (get-buffer arg)))
-        (if (and existing (with-current-buffer existing (derived-mode-p 'vtermrs-mode)))
-            (progn (switch-to-buffer existing) existing)
-          (let ((buf (vtermrs)))
-            (when (buffer-live-p buf)
-              (with-current-buffer buf
-                (rename-buffer arg t)
-                (setq-local vtermrs--keep-buffer-name t)))
-            buf)))
-    (vtermrs arg)))
+  (vtermrs-compat--open arg nil))
 
 ;;;###autoload
 (defun vterm-other-window (&optional arg)
-  "Create or switch to a vtermrs terminal in another window.
-If ARG is a string, use it as the buffer name.  A number is as for `vterm'."
+  "Go to a terminal, or create it, in another window.  ARG is as for `vterm'."
   (interactive "P")
-  (setq arg (vtermrs-compat--buffer-name arg))
-  (if (stringp arg)
-      (let ((existing (get-buffer arg)))
-        (if (and existing (with-current-buffer existing (derived-mode-p 'vtermrs-mode)))
-            (progn (switch-to-buffer-other-window existing) existing)
-          (let ((buf (vtermrs-other-window)))
-            (when (buffer-live-p buf)
-              (with-current-buffer buf
-                (rename-buffer arg t)
-                (setq-local vtermrs--keep-buffer-name t)))
-            buf)))
-    (vtermrs-other-window arg)))
+  (vtermrs-compat--open arg t))
+
+(defun vterm--internal (pop-to-buffer-function &optional arg)
+  "Open the terminal for ARG as `vterm' does, shown by POP-TO-BUFFER-FUNCTION."
+  (let ((buffer (save-window-excursion (vtermrs-compat--open arg nil))))
+    (when (buffer-live-p buffer)
+      (funcall pop-to-buffer-function buffer))
+    buffer))
 
 (defun vterm-mode ()
   "Make the current buffer a terminal and start `vtermrs-shell' in it.
@@ -78,12 +129,19 @@ Packages like multi-vterm create their terminals with this."
 (defalias 'vterm-yank-pop 'vtermrs-yank-pop)
 
 (defun vterm-copy-mode-done (arg)
-  "Copy the region, or this line without one, and leave `vterm-copy-mode'.
-With prefix ARG, copy nothing."
+  "Copy the region, or the line of point without one, and leave `vterm-copy-mode'.
+Of a line, `vterm-copy-exclude-prompt' says whether the prompt is copied;
+prefix ARG reverses that."
   (interactive "P")
-  (unless (or arg (use-region-p))
-    (kill-ring-save (line-beginning-position) (line-end-position)))
-  (vtermrs-copy-mode-done arg))
+  (unless vtermrs-copy-mode
+    (user-error "This works only in vterm-copy-mode"))
+  (unless (use-region-p)
+    (let* ((start (vterm--get-beginning-of-line))
+           (end (vterm--get-end-of-line))
+           (prompt (and (if vterm-copy-exclude-prompt (not arg) arg)
+                        (save-excursion (goto-char end) (vterm-get-prompt-point)))))
+      (kill-ring-save (if prompt (min end (max start prompt)) start) end)))
+  (vtermrs-copy-mode-done nil))
 
 ;; Variable compatibility aliases for `vterm.el' users and third-party packages
 (defun vtermrs-compat--alias-variable (old new)
@@ -106,14 +164,29 @@ With prefix ARG, copy nothing."
   (vtermrs-compat--alias-variable 'vterm-exit-functions 'vtermrs-exit-functions)
   (vtermrs-compat--alias-variable 'vterm-shell 'vtermrs-shell)
   (vtermrs-compat--alias-variable 'vterm-max-scrollback 'vtermrs-max-scrollback)
-  (vtermrs-compat--alias-variable 'vterm-buffer-name 'vtermrs-buffer-name-format)
+  (vtermrs-compat--alias-variable 'vterm-tramp-shells 'vtermrs-tramp-shells)
+  (vtermrs-compat--alias-variable 'vterm-term-environment-variable
+                                  'vtermrs-term-environment-variable)
   (vtermrs-compat--alias-variable 'vterm-kill-buffer-on-exit 'vtermrs-kill-buffer-on-exit)
   (vtermrs-compat--alias-variable 'vterm-environment 'vtermrs-environment)
   (vtermrs-compat--alias-variable 'vterm-eval-cmds 'vtermrs-eval-cmds)
   (vtermrs-compat--alias-variable 'vterm-keymap-exceptions 'vtermrs-keymap-exceptions)
-  ;; Since Emacs 30, for (derived-mode-p 'vterm-mode).
-  (when (fboundp 'derived-mode-add-parents)
-    (derived-mode-add-parents 'vtermrs-mode '(vterm-mode))))
+  ;; For (derived-mode-p 'vterm-mode).
+  (if (fboundp 'derived-mode-add-parents)
+      (derived-mode-add-parents 'vtermrs-mode '(vterm-mode))
+    (put 'vtermrs-mode 'derived-mode-parent 'vterm-mode)))
+
+(defun vtermrs-compat--as-vterm-mode (function &rest args)
+  "Call FUNCTION with ARGS so that it takes this terminal for one of vterm."
+  (if (derived-mode-p 'vtermrs-mode)
+      (let ((major-mode 'vterm-mode))
+        (apply function args))
+    (apply function args)))
+
+;; multi-vterm forgets a killed terminal only if `major-mode' is `vterm-mode',
+;; and otherwise fails to switch to it later.
+(with-eval-after-load 'multi-vterm
+  (advice-add 'multi-vterm-kill-buffer-hook :around #'vtermrs-compat--as-vterm-mode))
 
 ;; Compatibility bindings for vterm--* helpers (used in benchmarks/tests)
 (unless (fboundp 'vterm--new)
@@ -141,7 +214,11 @@ With prefix ARG, copy nothing."
 (unless (fboundp 'vterm-yank)
   (defalias 'vterm-yank 'vtermrs-yank))
 (unless (fboundp 'vterm-clear)
-  (defalias 'vterm-clear 'vtermrs-clear))
+  (defun vterm-clear (&optional arg)
+    "Clear the screen, and with `vterm-clear-scrollback-when-clearing' all.
+Prefix ARG reverses that option."
+    (interactive "P")
+    (vtermrs-clear (if vterm-clear-scrollback-when-clearing (not arg) arg))))
 (unless (fboundp 'vterm-clear-scrollback)
   (defalias 'vterm-clear-scrollback 'vtermrs-clear-scrollback))
 
@@ -168,6 +245,8 @@ With prefix ARG, copy nothing."
 (vtermrs-compat--define-key-commands
  (vterm-send-escape "<escape>") (vterm-send-tab "<tab>") (vterm-send-space " ")
  (vterm-send-backspace "<backspace>") (vterm-send-meta-backspace "<backspace>" nil t) (vterm-send-delete "<delete>")
+ (vterm-send-ctrl-delete "<delete>" nil nil t)
+ (vterm-send-meta-dot "." nil t) (vterm-send-meta-comma "," nil t)
  (vterm-send-up "<up>") (vterm-send-down "<down>")
  (vterm-send-left "<left>") (vterm-send-right "<right>")
  (vterm-send-prior "<prior>") (vterm-send-next "<next>")
@@ -178,6 +257,16 @@ With prefix ARG, copy nothing."
 (unless (fboundp 'vterm-next-prompt)
   (defalias 'vterm-next-prompt 'vtermrs-next-prompt)
   (defalias 'vterm-previous-prompt 'vtermrs-previous-prompt))
+
+(unless (fboundp 'vterm-send)
+  (defun vterm-send (key)
+    "Send KEY, anything that `kbd' understands, to the terminal."
+    (dolist (event (listify-key-sequence (kbd key)))
+      (dolist (args (vtermrs--translate-event-to-args event))
+        (apply #'vtermrs-send-key args)))))
+
+(defalias 'vterm--translate-event-to-args 'vtermrs--translate-event-to-args)
+(defalias 'vterm--bookmark-handler 'vtermrs-bookmark-handler)
 
 (unless (fboundp 'vterm-send-next-key)
   (defun vterm-send-next-key ()

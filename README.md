@@ -188,6 +188,17 @@ Measured via `vtermrs--redraw` across 500 full frames (all 24 rows updated with 
 ;; Existing packages expecting `vterm-mode` / `vterm-send-string` work seamlessly.
 ```
 
+- `M-x vterm` goes to the terminal `*vterm*` or creates it. A number (`C-u 2 M-x vterm`)
+  means the terminal with that number, and a plain `C-u` always creates a new one.
+- [multi-vterm](https://github.com/suonlight/multi-vterm) works: load `vtermrs-compat`
+  before it. Its terminals always run in Direct mode.
+- Options of `vterm.el` that count: `vterm-shell`, `vterm-tramp-shells`, `vterm-buffer-name`,
+  `vterm-buffer-name-string`, `vterm-max-scrollback`, `vterm-kill-buffer-on-exit`,
+  `vterm-environment`, `vterm-term-environment-variable`, `vterm-eval-cmds`,
+  `vterm-keymap-exceptions`, `vterm-copy-exclude-prompt` and
+  `vterm-clear-scrollback-when-clearing`.
+- Terminals can be bookmarked (`C-x r m`).
+
 ### Prebuilt Binary Commands
 
 - `M-x vtermrs-download-module-and-server` — Download both prebuilt Emacs module and `vtermrs` server binary in one step
