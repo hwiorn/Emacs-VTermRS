@@ -75,6 +75,8 @@ mod imp {
         fn send_event(&self, event: AlacrittyEvent) {
             match event {
                 AlacrittyEvent::PtyWrite(text) => {
+                    // The attributes of alacritty leave out sixel, which the interceptor shows.
+                    let text = if text == "\x1b[?6c" { "\x1b[?6;4c".to_string() } else { text };
                     crate::backend::push_bounded_output_deque(
                         &mut self.output_buffer.lock(),
                         text.as_bytes(),

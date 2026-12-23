@@ -14,7 +14,7 @@ mod imp {
     use ghostty_vt::render::{CellIterator, Dirty, RenderState, RowIterator};
     use ghostty_vt::screen::{Cell as RawCell, CellContentTag, CellWide, Screen, TrackedGridRef};
     use ghostty_vt::style::{RgbColor, Style, StyleColor, Underline};
-    use ghostty_vt::terminal::{Event as GhosttyEvent, Mode, Options as TerminalOptions, Point, PointCoordinate, PointSpace, Terminal};
+    use ghostty_vt::terminal::{ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, Event as GhosttyEvent, Mode, Options as TerminalOptions, Point, PointCoordinate, PointSpace, PrimaryDeviceAttributes, Terminal};
     use parking_lot::Mutex;
     use std::collections::BTreeSet;
 
@@ -502,12 +502,20 @@ mod imp {
         fn new(rows: u16, cols: u16) -> Result<Self> {
             let safe_rows = rows.max(1);
             let safe_cols = cols.max(1);
-            let terminal = Terminal::new(TerminalOptions {
+            let mut terminal = Terminal::new(TerminalOptions {
                 cols: safe_cols,
                 rows: safe_rows,
                 max_scrollback: DEFAULT_MAX_SCROLLBACK_BYTES,
             })
             .map_err(|e| anyhow!("Failed to create ghostty-vt terminal: {:?}", e))?;
+            // Those of ghostty, and sixel, which the interceptor shows.
+            terminal.set_device_attributes(Some(DeviceAttributes {
+                primary: PrimaryDeviceAttributes::new(
+                    ConformanceLevel::LEVEL_2,
+                    &[DeviceAttributeFeature::SIXEL, DeviceAttributeFeature::ANSI_COLOR],
+                ),
+                ..DeviceAttributes::default()
+            }));
 
             let render_state = RenderState::new()
                 .map_err(|e| anyhow!("Failed to create ghostty-vt render state: {:?}", e))?;

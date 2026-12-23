@@ -107,7 +107,8 @@ pub enum TermEvent {
     },
     FontSizeChanged(i32),
     EmojiStyleChanged(String),
-    WindowSizeQuery,
+    /// CSI 14, 16 or 18 t: the size of the text area in pixels, of a cell, or in cells.
+    WindowSizeQuery(u16),
     // Kitty underline styles (CSI 4:Xm)
     UnderlineStyleChanged(crate::backend::UnderlineStyle),
     // Underline color (CSI 58:2:r:g:bm or CSI 58:5:indexm)

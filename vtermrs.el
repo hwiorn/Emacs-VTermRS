@@ -6799,7 +6799,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
            (let ((vtermrs--image-anchor (vtermrs--next-image-anchor)))
              (vtermrs--handle-sixel-image (nth 1 event) (nth 2 event) (nth 4 event))))
           ('window-size-query
-           (vtermrs--handle-window-size-query))
+           (vtermrs--handle-window-size-query (nth 1 event)))
           ('emacs-shell-command
            (vtermrs--handle-emacs-shell-command (nth 1 event) (nth 2 event)))
           ('progress
@@ -6838,17 +6838,28 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
         (dolist (ev remaining)
           (vtermrs--cleanup-unhandled-image-event ev))))))
 
-(defun vtermrs--handle-window-size-query ()
-  "Reply to CSI 14 t with window text area size in pixels."
+(defun vtermrs--cell-pixels ()
+  "Return the size of a cell of this terminal as (HEIGHT . WIDTH) in pixels.
+Without a graphical frame that shows it, this is a common size."
+  (let ((window (get-buffer-window (current-buffer) t)))
+    (if (and window (display-graphic-p (window-frame window)))
+        (with-selected-window window
+          (cons (max 1 (window-default-line-height)) (max 1 (default-font-width))))
+      '(16 . 8))))
+
+(defun vtermrs--handle-window-size-query (&optional kind)
+  "Reply to CSI KIND t, for 14, 16 or 18.
+These ask for the size of the text area in pixels, of a cell, or in cells."
   (when (vtermrs--process-live-p)
-    (let* ((win (or (get-buffer-window (current-buffer) t) (selected-window)))
-           (px-h (if (and (window-live-p win) (display-graphic-p))
-                     (max 1 (window-body-height win t))
-                   (* (max 1 (if (window-live-p win) (window-body-height win) 24)) 16)))
-           (px-w (if (and (window-live-p win) (display-graphic-p))
-                     (max 1 (window-body-width win t))
-                   (* (max 1 (if (window-live-p win) (window-body-width win) 80)) 8))))
-      (process-send-string vtermrs--process (format "\033[4;%d;%dt" px-h px-w)))))
+    (let ((cell (vtermrs--cell-pixels))
+          (rows (or (car vtermrs--last-size) 24))
+          (columns (or (cdr vtermrs--last-size) 80)))
+      (process-send-string
+       vtermrs--process
+       (pcase kind
+         (16 (format "\033[6;%d;%dt" (car cell) (cdr cell)))
+         (18 (format "\033[8;%d;%dt" rows columns))
+         (_ (format "\033[4;%d;%dt" (* rows (car cell)) (* columns (cdr cell)))))))))
 
 (defun vtermrs--handle-emacs-shell-command (command args)
   "Execute allowlisted Emacs COMMAND with ARGS from OSC 51;E.

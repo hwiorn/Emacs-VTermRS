@@ -1960,7 +1960,7 @@ impl Session {
                         // (after VT backend already processed `filtered`, keeping queries stripped).
                         filtered.extend_from_slice(format!("\x1b[={}u", flags.to_bits()).as_bytes());
                     }
-                    TermEvent::WindowSizeQuery => {
+                    TermEvent::WindowSizeQuery(kind) => {
                         let (rows, cols) = self
                             .backend
                             .as_ref()
@@ -1969,12 +1969,13 @@ impl Session {
                                 (g.get_rows(), g.get_cols())
                             })
                             .unwrap_or((self.rows, self.cols));
-                        // CSI 14 t queries pixel dimensions -> reply CSI 4 ; height_px ; width_px t
-                        let height_px = (rows as u32).saturating_mul(16);
-                        let width_px = (cols as u32).saturating_mul(8);
-                        replies.extend_from_slice(
-                            format!("\x1b[4;{};{}t", height_px, width_px).as_bytes(),
-                        );
+                        // The server does not know the font of its clients.
+                        let reply = match kind {
+                            16 => "\x1b[6;16;8t".to_string(),
+                            18 => format!("\x1b[8;{rows};{cols}t"),
+                            _ => format!("\x1b[4;{};{}t", u32::from(rows) * 16, u32::from(cols) * 8),
+                        };
+                        replies.extend_from_slice(reply.as_bytes());
                     }
                     TermEvent::ColorChanged { target, color } => {
                         use emacs_vtermrs::osc_interceptor::ColorTarget;

@@ -1570,10 +1570,11 @@ impl OscInterceptor {
                 self.passthrough.extend_from_slice(b"\x1b[4l");
                 true
             }
-            // CSI 14 t - XTWINOPS Report window text area size in pixels
-            (b't', b"") if self.csi_params.as_slice() == [14] => {
+            // CSI 14/16/18 t - XTWINOPS Report the size of the text area or of a cell.
+            // Backends do not know the pixels, and some do not answer at all.
+            (b't', b"") if matches!(self.csi_params.as_slice(), [14 | 16 | 18]) => {
                 if let Some(ref sender) = self.event_sender {
-                    sender.send(TermEvent::WindowSizeQuery);
+                    sender.send(TermEvent::WindowSizeQuery(self.csi_params[0] as u16));
                 }
                 true
             }
@@ -3325,7 +3326,7 @@ impl OscInterceptor {
 
     fn handle_osc_7777(&mut self) -> bool {
         if let Some(ref sender) = self.event_sender {
-            sender.send(TermEvent::WindowSizeQuery);
+            sender.send(TermEvent::WindowSizeQuery(14));
             true
         } else {
             false
@@ -7408,7 +7409,19 @@ mod tests {
 
         assert!(output.is_empty());
         let event = rx.try_recv().unwrap();
-        assert!(matches!(event, TermEvent::WindowSizeQuery));
+        assert!(matches!(event, TermEvent::WindowSizeQuery(14)));
+    }
+
+    #[test]
+    fn test_csi_size_queries() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        assert!(interceptor.process(b"\x1b[14t\x1b[16t\x1b[18t").is_empty());
+        for want in [14, 16, 18] {
+            assert!(matches!(rx.try_recv().unwrap(), TermEvent::WindowSizeQuery(kind) if kind == want));
+        }
+        // Other window operations are not questions about the size.
+        assert_eq!(interceptor.process(b"\x1b[22;0t"), b"\x1b[22;0t");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

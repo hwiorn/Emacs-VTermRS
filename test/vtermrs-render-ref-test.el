@@ -7613,6 +7613,32 @@ GRAPHIC is a form that tells whether all frames are graphical."
         (should (= dings 1))
         (should (cl-some (lambda (s) (string-match-p "\\`\033\\[4;[0-9]+;[0-9]+t\\'" s)) sent))))))
 
+(defun vtermrs-ref--reply (query)
+  "Return what the terminal of this buffer sends for QUERY."
+  (let (sent)
+    (cl-letf (((symbol-function 'process-send-string) (lambda (_p s) (push s sent)))
+              ((symbol-function 'process-live-p) (lambda (&rest _) t)))
+      (vtermrs--write-input vtermrs--term query)
+      (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+      (vtermrs--update vtermrs--term nil))
+    (apply #'concat (nreverse sent))))
+
+(ert-deftest vtermrs-ref-replies-about-size-modes-and-attributes ()
+  "Every backend answers for sizes that belong together, for modes and with sixel."
+  (dolist (vtermrs-backend '(libvtermrs ghostty wezterm alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 8 40 100 nil nil nil nil nil)
+            vtermrs--last-size '(8 . 40)
+            vtermrs--process 'fake-proc)
+      (dolist (case '(("\033[14t\033[16t\033[18t" . "\033[4;128;320t\033[6;16;8t\033[8;8;40t")
+                      ("\033[?7$p" . "\033[?7;1$y")
+                      ("\033[?9999$p" . "\033[?9999;0$y")
+                      ("\033[4h\033[4$p\033[4l" . "\033[4;1$y")))
+        (should (equal (list vtermrs-backend (vtermrs-ref--reply (car case)))
+                       (list vtermrs-backend (cdr case)))))
+      (should (string-match-p "\\`\033\\[\\?[0-9;]*;4[;c]" (vtermrs-ref--reply "\033[c"))))))
+
 ;;; 322. Extended Protocol: Sixel Image Emits Valid Base64 P6 PPM Payload
 (ert-deftest vtermrs-ref-ext-sixel-emits-valid-ppm-base64 ()
   "Ref test: Sixel DCS emits (sixel-image w h len ppm-b64) with a valid P6 PPM header."
