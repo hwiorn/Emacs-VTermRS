@@ -9047,6 +9047,7 @@ with foreground color and curly underline style preserved."
                        ("/scp:u@b#23:/x" nil "-p" "23" "u@b")
                        ("/ssh:a|ssh:u@b#23:/x" nil "-J" "a" "-p" "23" "u@b")
                        ("/ssh:v@a#24|sshx:c|ssh:b:/x" nil "-J" "v@a:24,c" "b")
+                       ("/ssh:u@[::1]#24|ssh:[::2]:/x" nil "-J" "u@[::1]:24" "::2")
                        ("/docker:b:/x" nil)
                        ("/ssh:a|sudo:root@a:/x" nil)
                        ("/docker:a|ssh:b:/x" nil)
