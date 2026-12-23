@@ -3202,7 +3202,6 @@ impl Server {
             let mut buf = [0u8; 8192];
             let mut coalesce_buf = Vec::with_capacity(32768);
             let mut last_frame_time = std::time::Instant::now();
-            const FRAME_INTERVAL: Duration = Duration::from_micros(6944); // ~144fps
 
             loop {
                 if shutdown_flag.load(Ordering::Acquire) {
@@ -3379,7 +3378,7 @@ impl Server {
                         read_until_frame_due(
                             &mut pty_reader,
                             &mut coalesce_buf,
-                            last_frame_time + FRAME_INTERVAL,
+                            frame_due(last_frame_time, std::time::Instant::now()),
                         );
                         if let Some(ref writer) = log_writer {
                             let data = &coalesce_buf[unlogged..];
@@ -4980,18 +4979,32 @@ impl Server {
     }
 }
 
+/// When to show the output that comes NOW, after the frame of LAST_FRAME. A
+/// program's screen comes in pieces: wait for the next one also after a pause,
+/// or the first piece is shown with the cursor in the middle of the screen.
+#[cfg(unix)]
+fn frame_due(last_frame: std::time::Instant, now: std::time::Instant) -> std::time::Instant {
+    const FRAME_INTERVAL: Duration = Duration::from_micros(6944); // ~144fps
+    const BURST_WAIT: Duration = Duration::from_millis(4);
+    (last_frame + FRAME_INTERVAL).max(now + BURST_WAIT)
+}
+
 /// Append PTY output to BUF until the next frame is DUE, so a burst becomes one
 /// frame per interval. EOF and errors are left for the caller's next read.
 #[cfg(unix)]
 fn read_until_frame_due(pty: &mut PtyReaderHandle, buf: &mut Vec<u8>, due: std::time::Instant) {
     use std::os::unix::io::AsRawFd;
+    const BURST_EXTENSION: Duration = Duration::from_millis(12);
     const MAX_BURST: usize = 256 * 1024;
     let mut chunk = [0u8; 8192];
+    let latest = due + BURST_EXTENSION;
     while buf.len() < MAX_BURST {
-        let left = due.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
+        let now = std::time::Instant::now();
+        if now >= latest {
             return;
         }
+        // Past DUE only what comes without a pause still belongs to the frame.
+        let left = due.saturating_duration_since(now);
         let mut fd = libc::pollfd {
             fd: pty.as_raw_fd(),
             events: libc::POLLIN,
@@ -7896,6 +7909,23 @@ mod tests {
         let line = emacs_vtermrs::scrollback::ScrollbackLine { cells: Vec::new(), wrapped: false };
         history.record(&vec![TermEvent::ScrollbackPush(line); 5000], 5000);
         assert_eq!((history.first(), history.end), (2000, 5000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_in_pieces_is_one_frame() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (mut program, pty) = UnixStream::pair().expect("pair");
+        let mut pty: PtyReaderHandle = std::os::fd::OwnedFd::from(pty).into();
+        let now = std::time::Instant::now();
+        let due = frame_due(now - Duration::from_secs(1), now);
+        assert!(due > now, "the first piece after a pause is not a frame");
+        program.write_all(&[b'x'; 8192]).expect("write");
+        let mut buf = vec![b'x'];
+        // Already late: what is there still belongs to the frame.
+        read_until_frame_due(&mut pty, &mut buf, std::time::Instant::now());
+        assert!(buf.len() == 8193, "got only {} bytes", buf.len());
     }
 
     #[test]

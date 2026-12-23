@@ -13749,5 +13749,35 @@ Each input is a string to write or a new size (ROWS . COLS)."
             (should-not (local-variable-p 'vtermrs--server-bracketed-paste))))
       (kill-buffer other))))
 
+(ert-deftest vtermrs-ref-a-burst-is-one-frame ()
+  "A screen that comes in pieces is not drawn before its last piece."
+  (let* ((places nil) (buf (generate-new-buffer "*burst*"))
+         (note (lambda (&rest _) (push (count-lines (point-min) (line-beginning-position)) places))))
+    (unwind-protect
+        (with-current-buffer buf
+          (vtermrs-mode)
+          (setq vtermrs--term (vtermrs--new 24 80 100 nil nil nil nil nil)
+                vtermrs--process
+                (make-process :name "burst" :buffer buf :noquery t :coding 'binary
+                              :connection-type 'pipe :filter #'vtermrs--filter :sentinel #'ignore
+                              :command (list "sh" "-c" "read x; i=0; while [ $i -lt 20 ]; do printf 'row\\r\\n'; i=$((i+1)); done; printf '> '; sleep 5")))
+          (advice-add 'vtermrs--do-render :after note)
+          ;; The first piece is there and the time to draw it has come.
+          (vtermrs--filter vtermrs--process "x\r\n")
+          (process-send-string vtermrs--process "go\n")
+          (sleep-for 0)
+          (let ((wait (symbol-function 'accept-process-output)))
+            (cl-letf* ((late nil)
+                       ((symbol-function 'accept-process-output)
+                        (lambda (&optional p s ms one)
+                          ;; However slow this computer is, the rest comes now.
+                          (if late (funcall wait p s ms one) (setq late t) (funcall wait p 3 ms one)))))
+              (vtermrs--read-rest-of-burst)
+              (vtermrs--do-render)))
+          (should (equal (delete-dups places) '(21))))
+      (advice-remove 'vtermrs--do-render note)
+      (with-current-buffer buf (when (process-live-p vtermrs--process) (delete-process vtermrs--process)))
+      (let ((kill-buffer-query-functions nil)) (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

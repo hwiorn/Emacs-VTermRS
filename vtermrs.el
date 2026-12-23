@@ -1764,7 +1764,22 @@ MOVED is as in `vtermrs--find-place'."
                            (lambda ()
                              (when (buffer-live-p buf)
                                (with-current-buffer buf
-                                 (vtermrs--do-render)))))))))))
+                                 (vtermrs--read-rest-of-burst)
+                                 (when (buffer-live-p buf)
+                                   (vtermrs--do-render))))))))))))
+
+(defconst vtermrs--burst-limit 0.012
+  "Seconds that a render waits at most for output that comes without a pause.")
+
+(defun vtermrs--read-rest-of-burst ()
+  "Read the output that is still coming, up to `vtermrs--burst-limit'.
+A program's screen comes in pieces; one drawn in between shows the cursor in the
+middle of the screen."
+  (when (process-live-p vtermrs--process)
+    (let ((process vtermrs--process)
+          (latest (+ (float-time) vtermrs--burst-limit)))
+      (while (and (accept-process-output process 0.001 nil t)
+                  (< (float-time) latest))))))
 
 
 (defun vtermrs--cancel-render-timer ()
