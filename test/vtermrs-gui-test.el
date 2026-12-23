@@ -279,6 +279,33 @@
                         (re-search-forward "한글 가나다")
                         (filter-buffer-substring (match-beginning 0) (match-end 0)))))))
 
+(ert-deftest vtermrs-gui-columns-after-changes-in-words ()
+  "Columns stay in line when a program changes or deletes a part of a word."
+  (skip-unless (>= emacs-major-version 30))
+  (vtermrs-gui--with-terminal
+    (cl-flet ((check (what)
+                (vtermrs-gui--wait (lambda () nil) 0.3)
+                (redisplay t)
+                (let ((ends (mapcar (lambda (line)
+                                      (goto-char (point-min))
+                                      (forward-line line)
+                                      (car (window-text-pixel-size
+                                            nil (point) (progn (search-forward "|" nil t 2) (point)))))
+                                    '(0 1))))
+                  (should (equal (cons what ends) (list what (cadr ends) (cadr ends)))))))
+      (vtermrs-send-string "clear; printf '|가나다라마|\n|abcdefghij|\n'\n")
+      (should (vtermrs-gui--shows "^|abcdefghij|"))
+      (check 'shown)
+      (vtermrs-send-string "printf '\033[1;4HXY\033[5;1H'\n")
+      (should (vtermrs-gui--shows "^|가XY다라마|"))
+      (check 'changed)
+      (vtermrs-send-string "printf '\033[1;8H\033[2P\033[2;8H\033[2P\033[5;1H'\n")
+      (should (vtermrs-gui--shows "^|가XY다마|"))
+      (check 'deleted)
+      (vtermrs-send-string "printf '\033[1;8H\033[2@사\033[2;8H\033[2@zz\033[5;1H'\n")
+      (should (vtermrs-gui--shows "^|가XY다사마|"))
+      (check 'inserted))))
+
 (ert-deftest vtermrs-gui-speed-of-hangul ()
   "A screen full of Hangul is displayed fast enough, also with aligned columns."
   (vtermrs-gui--with-terminal
@@ -317,6 +344,7 @@
 (vtermrs-gui--also-in-server sizes)
 (vtermrs-gui--also-in-server images)
 (vtermrs-gui--also-in-server mouse)
+(vtermrs-gui--also-in-server columns-after-changes-in-words)
 (vtermrs-gui--also-in-server colors-and-characters)
 
 (ert-deftest vtermrs-gui-ssh ()

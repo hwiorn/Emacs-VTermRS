@@ -6317,28 +6317,44 @@ Frames that something hides do not count."
 The latter are those with a glyph of that width.")
 
 (defun vtermrs--align-wide-text (start)
-  "Give the wide characters in the text at START the width of two cells.
+  "Give the wide characters in the rows at START the width of their cells.
 The fonts for Hangul, for example, are often narrower than two characters of the
 font for ASCII, so that what follows in the row would be too far left.  Emacs
 calls this through `fontification-functions' for text that it displays first."
-  (let ((end (min (point-max) (+ start 2000)))
-        (window (get-buffer-window (current-buffer) 'visible)))
-    (with-silent-modifications
-      (put-text-property start end 'fontified t)
-      (when (and window (display-graphic-p (window-frame window)))
-        (unless vtermrs--narrow-glyphs
-          (setq vtermrs--narrow-glyphs (make-hash-table)))
-        (save-excursion
-          (goto-char start)
-          (while (re-search-forward "[^\0-\u10ff]" end t)
-            (let* ((char (char-before))
-                   (pixels (or (gethash char vtermrs--narrow-glyphs)
-                               (puthash char (vtermrs--wide-glyph-pixels (1- (point)) window)
-                                        vtermrs--narrow-glyphs))))
-              (when (integerp pixels)
-                ;; Emacs takes characters with the same list as one text.
-                (put-text-property (1- (point)) (point)
-                                   'display `(min-width ((,pixels))))))))))))
+  (let ((window (get-buffer-window (current-buffer) 'visible)))
+    (save-excursion
+      (goto-char start)
+      ;; Whole rows: the new text may continue or cut a word that was there.
+      (let ((beg (line-beginning-position))
+            (end (min (point-max) (1+ (line-end-position 20)))))
+        (with-silent-modifications
+          (put-text-property beg end 'fontified t)
+          (when (and window (display-graphic-p (window-frame window)))
+            (remove-text-properties beg end '(display nil))
+            (unless vtermrs--narrow-glyphs
+              (setq vtermrs--narrow-glyphs (make-hash-table)))
+            (goto-char beg)
+            (while (re-search-forward "[^\0-\u10ff]+" end t)
+              (goto-char (match-beginning 0))
+              (let ((word-start (point)) (last (match-end 0)) (width 0))
+                ;; One width for each word, as each takes time in the display.
+                (while (< (point) last)
+                  (let* ((char (char-after))
+                         (pixels (or (gethash char vtermrs--narrow-glyphs)
+                                     (puthash char (vtermrs--wide-glyph-pixels (point) window)
+                                              vtermrs--narrow-glyphs))))
+                    (forward-char)
+                    (if (integerp pixels)
+                        (setq width (+ width pixels))
+                      (vtermrs--set-width word-start (1- (point)) width)
+                      (setq word-start (point) width 0))))
+                (vtermrs--set-width word-start last width)))))))))
+
+(defun vtermrs--set-width (start end pixels)
+  "Display the text from START to END with a width of PIXELS at least."
+  (when (< start end)
+    ;; Emacs takes characters with the same list as one text.
+    (put-text-property start end 'display `(min-width ((,pixels))))))
 
 (defun vtermrs--wide-glyph-pixels (pos window)
   "Return the pixels of two cells if the glyph at POS in WINDOW is narrower.
@@ -8182,10 +8198,14 @@ Return nil if there is no text of a terminal on a graphical frame at POS."
                    (font-width (max 1 (window-font-width win))))
               (cons (cond
                      ;; In what `vtermrs--align-wide-text' added to the last one.
-                     ((and (> point bol) (get-text-property (1- point) 'display)
-                           (let ((x (car (posn-x-y pos)))
-                                 (start (car (posn-x-y (posn-at-point (1- point) win)))))
-                             (and x start (< x (+ start (* 2 font-width))))))
+                     ((and (> point bol)
+                           (let* ((width (get-text-property (1- point) 'display))
+                                  (start (and (not (eq width (get-text-property point 'display)))
+                                              (eq (car-safe width) 'min-width)
+                                              (previous-single-property-change point 'display nil bol)))
+                                  (x (car (posn-x-y pos)))
+                                  (start-x (and start (car (posn-x-y (posn-at-point start win))))))
+                             (and x start-x (< x (+ start-x (caar (nth 1 width)))))))
                       (1- col))
                      ((eolp)
                       ;; Beside the text.
