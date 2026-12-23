@@ -29,6 +29,8 @@ mod imp {
     const INTERNAL_SCROLLBACK_BUFFER: usize = 16384;
     /// Split large bursts so at most this many newlines are fed before draining scrollback.
     const MAX_NEWLINES_PER_CHUNK: usize = 256;
+    /// The longest text of one character, with its marks.
+    const MAX_CHARACTER_BYTES: usize = 128;
 
     /// Stateful scanner that detects when a byte stream completes a terminal query
     /// sequence (DSR/CPR, DA1/DA2/DA3, DECRQM, XTWINOPS, Kitty keyboard query,
@@ -53,6 +55,11 @@ mod imp {
     }
 
     impl WeztermQueryScanner {
+        /// Whether what comes next is text, not the rest of a sequence.
+        pub(super) fn is_ground(&self) -> bool {
+            matches!(self.state, QueryScanState::Ground)
+        }
+
         #[inline]
         fn handle_esc_byte(&mut self, b: u8) -> bool {
             match b {
@@ -262,6 +269,52 @@ mod imp {
         }
     }
 
+    /// The start of TEXT that continues the character before it: marks without a
+    /// width, and what a joiner (ZWJ) joins. AFTER_JOINER tells that the character
+    /// before ends with one.
+    pub fn continuation(text: &str, after_joiner: bool) -> &str {
+        let mut joins = after_joiner;
+        let end = text.char_indices().find_map(|(i, c)| {
+            // wezterm drops what has no width by its own table, like some vowels
+            // of Hindi that other tables give a cell.
+            let continues = !c.is_control()
+                && !is_letter_without_width(c)
+                && (joins && c != ' '
+                    || wezterm_term::grapheme_column_width(c.encode_utf8(&mut [0; 4]), None) == 0);
+            joins = c == '\u{200d}';
+            (!continues).then_some(i)
+        });
+        &text[..end.unwrap_or(text.len())]
+    }
+
+    /// Whether C is a vowel or sign of Myanmar that other terminals, and Emacs, give
+    /// a cell; wezterm drops it, as it has no width in its table.
+    fn is_letter_without_width(c: char) -> bool {
+        matches!(c, '\u{102b}' | '\u{102c}' | '\u{1038}')
+    }
+
+    /// Where the first `is_letter_without_width' in BYTES is.
+    fn letter_without_width(bytes: &[u8]) -> Option<usize> {
+        memchr::memmem::find_iter(bytes, b"\xE1\x80")
+            .find(|&i| matches!(bytes.get(i + 2), Some(0xAB | 0xAC | 0xB8)))
+    }
+
+    /// How many of the last BYTES are the start of a character that is cut off.
+    fn cut_off(bytes: &[u8]) -> usize {
+        let tail = &bytes[bytes.len().saturating_sub(3)..];
+        let Some(back) = tail.iter().rev().position(|&b| b & 0xC0 != 0x80) else {
+            return 0;
+        };
+        let lead = tail[tail.len() - 1 - back];
+        let len = match lead {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 1,
+        };
+        if back + 1 < len { back + 1 } else { 0 }
+    }
+
     /// How many of BYTES to feed at once so that each row they wrap is still on a
     /// screen of ROWS rows afterwards. This breaks no character that is made of
     /// several code points, so a piece can be longer than that.
@@ -311,6 +364,8 @@ mod imp {
         pending_async_write: bool,
         /// How many times `SYNC_MARK` was sent.
         syncs: u64,
+        /// The start of a character at the end of the last input.
+        cut_off: Vec<u8>,
         query_scanner: WeztermQueryScanner,
         damage: DamageRegion,
         last_render_seqno: usize,
@@ -546,6 +601,61 @@ mod imp {
 
         fn cursor_row(terminal: &wezterm_term::Terminal) -> usize {
             terminal.screen().phys_row(terminal.cursor_pos().y)
+        }
+
+        /// The column, width, text and attributes of the character before the cursor.
+        fn character_before_cursor(
+            &self,
+            terminal: &mut wezterm_term::Terminal,
+        ) -> Option<(usize, usize, String, wezterm_term::CellAttributes)> {
+            let cursor = terminal.cursor_pos();
+            let row = Self::cursor_row(terminal);
+            let cols = self.cols as usize;
+            let ends_row = Self::last_character(terminal.screen_mut().line_mut(row))
+                .is_some_and(|(start, end)| end >= cols && cursor.x >= start);
+            let pending = ends_row && self.is_wrap_pending(terminal);
+            let line = terminal.screen_mut().line_mut(row);
+            let character = line
+                .visible_cells()
+                .find(|cell| {
+                    let end = cell.cell_index() + cell.width();
+                    if pending { end >= cols } else { end == cursor.x }
+                })
+                .map(|cell| (cell.cell_index(), cell.width(), cell.str().to_string(), cell.attrs().clone()));
+            character
+        }
+
+        /// Add the start of BYTES that continues the character before the cursor to
+        /// that, and return its length. wezterm knows such characters only within
+        /// one piece of text, and drops marks that come alone.
+        fn continue_character(&self, terminal: &mut wezterm_term::Terminal, bytes: &[u8]) -> usize {
+            // Nothing before U+0300 continues a character, but the joiner can come before any.
+            let valid = match std::str::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
+            };
+            let Some(first) = valid.chars().next().filter(|c| !c.is_control()) else {
+                return 0;
+            };
+            let cursor = terminal.cursor_pos();
+            let is_mark = !continuation(valid, false).is_empty();
+            if !is_mark && first.is_ascii() {
+                return 0;
+            }
+            let Some((column, width, text, attrs)) = self.character_before_cursor(terminal) else {
+                return if is_mark { continuation(valid, false).len() } else { 0 };
+            };
+            let added = continuation(valid, text.ends_with('\u{200d}'));
+            // A character with countless marks must not grow without a limit.
+            if !added.is_empty() && text.len() + added.len() <= MAX_CHARACTER_BYTES {
+                use unicode_normalization::UnicodeNormalization;
+                let joined: String = text.chars().chain(added.chars()).nfc().collect();
+                terminal.increment_seqno();
+                let seqno = terminal.current_seqno();
+                let y = cursor.y;
+                terminal.screen_mut().set_cell_grapheme(column, y, &joined, width, attrs, seqno);
+            }
+            added.len()
         }
 
         /// Whether the next character wraps. wezterm does not tell; but erasing the
@@ -832,6 +942,7 @@ mod imp {
                 output,
                 pending_async_write: false,
                 syncs: 0,
+                cut_off: Vec::new(),
                 query_scanner: WeztermQueryScanner::default(),
                 damage: DamageRegion {
                     start_row: 0,
@@ -853,9 +964,16 @@ mod imp {
         }
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
-            if self.query_scanner.feed(data) {
-                self.pending_async_write = true;
-            }
+            // A character that is cut off waits for its rest.
+            let mut whole = std::mem::take(&mut self.cut_off);
+            let data = if whole.is_empty() {
+                data
+            } else {
+                whole.extend_from_slice(data);
+                &whole
+            };
+            let (data, rest) = data.split_at(data.len() - cut_off(data));
+            self.cut_off = rest.to_vec();
             let term_arc = self.terminal.clone();
             let mut terminal = term_arc.lock();
 
@@ -875,6 +993,13 @@ mod imp {
             let has_wide = data.iter().any(|&byte| byte >= 0xE1);
             let mut offset = 0;
             while offset < data.len() {
+                // Only marks and what comes after a joiner start with these.
+                if data[offset] >= 0xCC && self.query_scanner.is_ground() {
+                    offset += self.continue_character(&mut terminal, &data[offset..]);
+                    if offset == data.len() {
+                        break;
+                    }
+                }
                 let max_end = (offset + max_chunk_bytes).min(data.len());
                 let max_end = if has_wide {
                     offset + piece_with_visible_rows(&data[offset..max_end], self.rows, self.cols)
@@ -899,6 +1024,15 @@ mod imp {
                         }
                     }
                 }
+                let mut letter = None;
+                match letter_without_width(&data[offset..end]) {
+                    Some(0) if self.query_scanner.is_ground() => {
+                        end = offset + 3;
+                        letter = std::str::from_utf8(&data[offset..end]).ok();
+                    }
+                    Some(0) | None => {}
+                    Some(len) => end = offset + len,
+                }
                 let repeat = repeat_sequence_end(&data[offset..end]);
                 if let Some(len) = repeat {
                     end = offset + len;
@@ -909,8 +1043,21 @@ mod imp {
                     });
                     end = restores.min().map_or(end, |len| offset + len);
                 }
+                if self.query_scanner.feed(&data[offset..end]) {
+                    self.pending_async_write = true;
+                }
                 let seqno = terminal.current_seqno();
-                terminal.advance_bytes(&data[offset..end]);
+                if let Some(letter) = letter {
+                    // Another letter makes the cell for it.
+                    terminal.advance_bytes(b"x");
+                    if let Some((column, width, _, attrs)) = self.character_before_cursor(&mut terminal) {
+                        let y = terminal.cursor_pos().y;
+                        let seqno = terminal.current_seqno();
+                        terminal.screen_mut().set_cell_grapheme(column, y, letter, width, attrs, seqno);
+                    }
+                } else {
+                    terminal.advance_bytes(&data[offset..end]);
+                }
                 if has_wide {
                     // Rows lose the mark of their wrap when they leave the screen.
                     let screen = terminal.screen_mut();
@@ -1505,6 +1652,53 @@ mod tests {
             "expected >=1150 scrollback lines emitted without saturation, got {}",
             pushed
         );
+    }
+
+    #[test]
+    fn wezterm_keeps_marks_that_come_alone() {
+        let row = |backend: &WeztermBackend| -> String {
+            backend.get_screen_rows_batch(0, 1).concat().iter().flat_map(|cell| cell.chars[..cell.char_count as usize].to_vec())
+                .collect::<String>().trim_end().to_string()
+        };
+        for text in [
+            "e\u{301}le\u{300}", "ที่นี่", "हिन्दी", "مَرْحَ", "👨\u{200d}👩\u{200d}👧", "❤\u{fe0f}", "မြန်မာ",
+        ] {
+            use unicode_normalization::UnicodeNormalization;
+            let want: String = text.nfc().chain("|".chars()).collect();
+            let mut by_char = WeztermBackend::new(4, 40).expect("backend");
+            for c in text.chars().chain(['|']) {
+                by_char.process_input(c.to_string().as_bytes()).expect("input");
+            }
+            assert_eq!(row(&by_char), want, "by characters");
+            let mut by_byte = WeztermBackend::new(4, 40).expect("backend");
+            for b in text.bytes().chain([b'|']) {
+                by_byte.process_input(&[b]).expect("input");
+            }
+            assert_eq!(row(&by_byte), want, "by bytes");
+            // The mark of a character at the end of the row does not wrap.
+            let mut narrow = WeztermBackend::new(4, 3).expect("backend");
+            // The end of a line stays in the scrollback.
+            let mut short = WeztermBackend::new(2, 40).expect("backend");
+            let channel = crate::event::EventChannel::new();
+            short.set_event_sender(channel.sender());
+            short.process_input(format!("{text}|\r\n1\r\n2\r\n").as_bytes()).expect("input");
+            let history: String = channel.drain().into_iter().flat_map(|event| match event {
+                TermEvent::ScrollbackPush(line) => vec![line],
+                TermEvent::ScrollbackPushBatch(lines) => lines,
+                _ => vec![],
+            }).take(1).flat_map(|line| line.cells.to_vec())
+                .flat_map(|cell| cell.chars[..cell.char_count as usize].to_vec()).collect();
+            assert_eq!(history.trim_end().nfc().collect::<String>(), want, "in the scrollback");
+            narrow.process_input("abe".as_bytes()).expect("input");
+            narrow.process_input("\u{301}".as_bytes()).expect("input");
+            narrow.process_input(b"x").expect("input");
+            assert_eq!(row(&narrow), "abé");
+        }
+        // Not within a sequence, nor without a character before.
+        let mut backend = WeztermBackend::new(4, 40).expect("backend");
+        backend.process_input("\u{301}ab\x1b]0;".as_bytes()).expect("input");
+        backend.process_input("\u{301}t\x07c".as_bytes()).expect("input");
+        assert_eq!(row(&backend), "abc");
     }
 
     #[test]
