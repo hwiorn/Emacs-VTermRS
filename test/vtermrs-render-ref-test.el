@@ -6982,7 +6982,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 (ert-deftest vtermrs-ref-windows-of-every-terminal-count ()
   "Ref test: hidden frames do not limit the size, those of other terminals do."
   (let ((frames '((gui x t) (icon x icon) (hidden x nil) (top t t) (covered t t)
-                  (other t t) (initial t t)))
+                  (child t t) (covered-child t t) (other t t) (initial t t)))
         (buffer (current-buffer)))
     (cl-letf (((symbol-function 'frame-list) (lambda () (mapcar #'car frames)))
               ((symbol-function 'framep) (lambda (frame) (nth 1 (assq frame frames))))
@@ -6990,11 +6990,32 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
               ((symbol-function 'daemonp) (lambda () t))
               ((symbol-function 'terminal-name)
                (lambda (frame) (if (eq frame 'initial) "initial_terminal" "/dev/tty")))
-              ((symbol-function 'tty-top-frame) (lambda (frame) (if (eq frame 'covered) 'top frame)))
+              ((symbol-function 'tty-top-frame)
+               ;; Emacs 31 has the root frame there.
+               (lambda (frame) (if (memq frame '(covered child covered-child)) 'top frame)))
+              ((symbol-function 'frame-parent)
+               (lambda (frame) (cdr (assq frame '((child . top) (covered-child . covered))))))
               ((symbol-function 'window-list) (lambda (frame &rest _) (list frame)))
               ((symbol-function 'window-buffer) (lambda (_) buffer)))
-      (should (equal (vtermrs--shown-windows buffer) '(gui top other)))
+      (should (equal (vtermrs--shown-windows buffer) '(gui top child other)))
       (should-not (vtermrs--shown-windows 'another)))))
+
+(ert-deftest vtermrs-ref-line-numbers-leave-the-size-alone ()
+  "Ref test: with line numbers the width depends on no output and no scrolling."
+  (let ((vtermrs-max-scrollback 1000) (shown 0))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (save-window-excursion
+        (switch-to-buffer (current-buffer))
+        (cl-letf (((symbol-function 'line-number-display-width) (lambda (&rest _) shown))
+                  ((symbol-function 'window-max-chars-per-line)
+                   (lambda (&rest _) (if (< emacs-major-version 28) 100 (- 100 shown)))))
+          (should (= (vtermrs--window-columns (selected-window)) 100))
+          (setq display-line-numbers t)
+          (should (equal (cl-loop for width in '(3 4 5 6)
+                                  do (setq shown width)
+                                  collect (vtermrs--window-columns (selected-window)))
+                         '(94 94 94 94))))))))
 
 (ert-deftest vtermrs-ref-copy-mode-exit-keeps-readers ()
   "Ref test: the end of copy mode moves only the window it was used in."
@@ -11878,6 +11899,70 @@ before the number that is its first row, and (answer) answers the last request."
     (should (equal vtermrs--server-ended "exited"))
     (should (equal (seq-take (lines) 5) '("line 0" "line 1" "line 2" "line 3" "vim")))))
 
+(ert-deftest vtermrs-ref-prompt-navigation ()
+  "Ref test: commands move between the prompts that the shell marked."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend)
+          (prompt (lambda (command) (concat "\e]133;A\a~ $ \e]133;B\a" command "\r\n"))))
+      (vtermrs-ref--with-link-term 5 'normal
+        (cl-flet ((at () (buffer-substring-no-properties (point) (line-end-position)))
+                  (words (&rest words) (cons backend words)))
+          (goto-char (point-min))
+          (should-error (vtermrs-previous-prompt) :type 'user-error)
+          ;; A long line, so that a new width moves the prompts below it.
+          (feed (concat (funcall prompt "one") (make-string 60 ?x) "\r\n"
+                        (funcall prompt "two") "1\r\n2\r\n3\r\n4\r\n"
+                        (funcall prompt "three") "\e]133;A\a~ $ \e]133;B\a"))
+          (dolist (cols '(40 25))
+            (vtermrs--set-size vtermrs--term 5 cols)
+            (feed "")
+            (goto-char (point-max))
+            (should (equal (cl-loop repeat 3 do (vtermrs-previous-prompt)
+                                    collect (string-trim-right (at)))
+                           '("three" "two" "one")))
+            (should-error (vtermrs-previous-prompt) :type 'user-error)
+            (vtermrs-next-prompt 2)
+            (should (equal (words (string-trim-right (at))) (words "three"))))
+          ;; In copy mode output does not move them.
+          (vtermrs-copy-mode 1)
+          (vtermrs--write-input vtermrs--term "a\r\nb\r\nc\r\nd\r\n")
+          (goto-char (point-max))
+          (vtermrs-previous-prompt)
+          (vtermrs-previous-prompt)
+          (should (equal (words (string-trim-right (at))) (words "two")))
+          (vtermrs-copy-mode -1)
+          ;; The alternate screen has none.
+          (feed "\e[?1049hvim")
+          (should-error (vtermrs-previous-prompt) :type 'user-error)
+          (feed "\e[?1049l")
+          ;; A cleared screen, with the prompt drawn again.
+          (feed "\e[H\e[2J\e]133;A\a~ $ \e]133;B\afour")
+          (goto-char (point-min))
+          (let ((found (cl-loop for pos in (vtermrs--prompt-positions)
+                                collect (progn (goto-char pos) (string-trim-right (at))))))
+            (should (equal (car (last found)) "four"))
+            (should (= (cl-count "four" found :test #'equal) 1))
+            (should-not (member "" found))))))))
+
+(ert-deftest vtermrs-ref-server-prompt-navigation ()
+  "Ref test: server mode marks prompts on the screen and in the scrollback."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 2 '("$ b" "x" "$ c"))
+    (pop requests)
+    (vtermrs--server-handle-message
+     '((type . "History") (epoch . 7) (asked . 0) (start . 0) (links . []) (wraps . [])
+       (rows . [[((c . "$ a"))] [((c . "out"))]]) (prompts . [[0 2]])))
+    (vtermrs--server-render-frame
+     (append '((p . [[0 2] [2 2]])) (vtermrs-ref--server-frame '("$ b" "x" "$ c") '(h . [7 0 0 2 :json-false])))
+     nil)
+    (goto-char (point-min))
+    (should (equal (cl-loop repeat 2 do (vtermrs-next-prompt) collect (char-after)) '(?b ?c)))
+    (vtermrs-previous-prompt 2)
+    (should (eq (char-after) ?a))
+    ;; Another frame without prompts leaves those of the scrollback.
+    (show 7 0 0 2 '("$ b" "x" "$ c"))
+    (should (= (length (vtermrs--prompt-positions)) 1))))
+
 (ert-deftest vtermrs-ref-overline-and-double-underline ()
   "Ref test: SGR 53 draws a line over the text, SGR 21 two below it."
   (dolist (method '(normal row-diff char-diff))
@@ -12193,7 +12278,8 @@ Each input is a string to write or a new size (ROWS . COLS)."
   (dolist (command '(vterm-insert vterm-send-escape vterm-send-tab vterm-send-space
                      vterm-send-backspace vterm-send-up vterm-send-down vterm-send-left
                      vterm-send-right vterm-send-C-c vterm-send-C-d vterm-undo
-                     vterm-send-start vterm-send-stop vterm-send-next-key))
+                     vterm-send-start vterm-send-stop vterm-send-next-key
+                     vterm-next-prompt vterm-previous-prompt))
     (should (fboundp command)))
   (dolist (variable '(vterm-buffer-name vterm-kill-buffer-on-exit vterm-environment
                       vterm-eval-cmds vterm-keymap-exceptions))

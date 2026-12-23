@@ -54,6 +54,7 @@ emacs-vtermrs/
 │   ├── event.rs               # TermEvent types
 │   ├── tracker.rs             # Feeds backends; follows links and images (module and server)
 │   ├── image_update.rs        # Image events for clients of the session server
+│   ├── prompts.rs             # Where the prompts of the shell are
 │   └── terminal_state.rs      # Thread-safe state wrapper
 ├── crates/
 │   ├── ghostty_vt/            # Zig FFI bindings
@@ -107,7 +108,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | OSC 7 | ✅ | Directory change |
 | OSC 8 | ✅ | Hyperlinks |
 | OSC 52 | ✅ | Clipboard |
-| OSC 133 | ✅ | Shell integration |
+| OSC 133 | ✅ | Shell integration; `C-c C-p` and `C-c C-n` move between prompts |
 | OSC 1337 | ✅ | iTerm2 images/files |
 | Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), display size (c/r), delete by image or all (d=a/i). Animation (a=f/a) and composition (a=c) are parsed but not rendered |
 | Sixel Graphics | ✅ | DCS Pq sequences, palette support |

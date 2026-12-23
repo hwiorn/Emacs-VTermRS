@@ -153,6 +153,10 @@ If ARG is a string, use it as the buffer name."
  (vterm-send-C-g "g" nil nil t) (vterm-send-C-l "l" nil nil t)
  (vterm-undo "_" nil nil t) (vterm-send-start "q" nil nil t) (vterm-send-stop "s" nil nil t))
 
+(unless (fboundp 'vterm-next-prompt)
+  (defalias 'vterm-next-prompt 'vtermrs-next-prompt)
+  (defalias 'vterm-previous-prompt 'vtermrs-previous-prompt))
+
 (unless (fboundp 'vterm-send-next-key)
   (defun vterm-send-next-key ()
     "Read a key and send it to the terminal, whatever it is bound to."

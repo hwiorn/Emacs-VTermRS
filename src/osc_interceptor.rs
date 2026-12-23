@@ -789,6 +789,9 @@ pub enum ScreenMark {
     MarginsChanged(ScrollRegion),
     /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
     MoveScreenToScrollback { region: ScrollRegion },
+    /// The shell starts to draw its prompt, or is done with it.
+    PromptStart,
+    PromptEnd,
     /// OSC 8 with a URI: the text that follows is linked.
     HyperlinkStart(Hyperlink),
     /// OSC 8 without a URI.
@@ -2627,6 +2630,7 @@ impl OscInterceptor {
             "P" => ShellIntegrationMark::PromptStart,
             _ => return false,
         };
+        self.mark_prompt(&mark);
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::ShellIntegration(mark));
@@ -2989,6 +2993,7 @@ impl OscInterceptor {
 
         match parts[0] {
             "A" => {
+                self.mark_prompt(&ShellIntegrationMark::PromptStart);
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ShellIntegration(
                         ShellIntegrationMark::PromptStart,
@@ -2997,6 +3002,7 @@ impl OscInterceptor {
                 }
             }
             "B" => {
+                self.mark_prompt(&ShellIntegrationMark::PromptEnd);
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ShellIntegration(ShellIntegrationMark::PromptEnd));
                     return true;
@@ -3095,6 +3101,7 @@ impl OscInterceptor {
             }
             _ => return false,
         };
+        self.mark_prompt(&mark);
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::ShellIntegration(mark));
@@ -5180,6 +5187,15 @@ impl OscInterceptor {
 
     pub fn scroll_region(&self) -> ScrollRegion {
         self.scroll_region
+    }
+
+    fn mark_prompt(&mut self, mark: &ShellIntegrationMark) {
+        let mark = match mark {
+            ShellIntegrationMark::PromptStart => ScreenMark::PromptStart,
+            ShellIntegrationMark::PromptEnd => ScreenMark::PromptEnd,
+            _ => return,
+        };
+        self.screen_marks.push((self.passthrough.len(), mark));
     }
 
     fn mark_for_links(&mut self, mark: ScreenMark) {

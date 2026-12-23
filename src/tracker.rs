@@ -11,6 +11,7 @@ use crate::backend::VtBackend;
 use crate::event::{EventSender, ImagePlace, TermEvent};
 use crate::images::{ImageLog, ImageOp, Layout, ShownImages};
 use crate::links::Links;
+use crate::prompts::Prompts;
 use crate::osc_interceptor::{OscInterceptor, RowShift, ScreenMark};
 
 /// A backend, or a box with one.
@@ -42,6 +43,7 @@ impl AsBackend for Box<dyn VtBackend + Send> {
 pub struct Tracker {
     pub links: Mutex<Links>,
     pub images: Mutex<ImageLog>,
+    pub prompts: Mutex<Prompts>,
     shown: Mutex<ShownImages>,
     /// The start of a character whose other bytes did not arrive yet. Backends
     /// get it whole, so that they can be resized at any time.
@@ -95,7 +97,7 @@ impl<B: AsBackend> Feeder<'_, B> {
 
     /// Resize the backend and follow what that does to the text.
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        let layout = (cols != self.cols && self.interceptor.lock().tracks_images())
+        let layout = (cols != self.cols && self.follows_lines())
             .then(|| self.layout(self.cols))
             .flatten();
         self.write_lock().resize(rows, cols)?;
@@ -148,6 +150,10 @@ impl<B: AsBackend> Feeder<'_, B> {
             self.feed_text(&text[start..offset + held])?;
             start = offset + held;
             crate::backend::apply_screen_mark(&mut *self.write_lock(), &mark)?;
+            if matches!(mark, ScreenMark::PromptStart | ScreenMark::PromptEnd) {
+                self.track_prompt(mark == ScreenMark::PromptStart);
+                continue;
+            }
             self.track_image_mark(&mark);
             self.track_link_mark(mark);
         }
@@ -161,6 +167,27 @@ impl<B: AsBackend> Feeder<'_, B> {
             self.write_lock().clear_scrollback();
         }
         Ok(filtered)
+    }
+
+    /// Whether something must know how a new width moves lines.
+    fn follows_lines(&self) -> bool {
+        self.interceptor.lock().tracks_images() || !self.tracker.prompts.lock().is_empty()
+    }
+
+    /// Note a prompt of the shell at the cursor.
+    fn track_prompt(&self, start: bool) {
+        let backend = self.read();
+        if backend.is_alt_screen() {
+            return;
+        }
+        let cursor = backend.get_cursor();
+        let line = self.sender.scrolled_lines() + i64::from(cursor.row);
+        let mut prompts = self.tracker.prompts.lock();
+        if start {
+            prompts.start(line, cursor.col);
+        } else {
+            prompts.end(line, cursor.col);
+        }
     }
 
     /// The layout of the main screen and its history in COLS columns, if it is
@@ -185,7 +212,8 @@ impl<B: AsBackend> Feeder<'_, B> {
     fn log_reflow(&self, old: &Layout, cols: u16) {
         if let Some(new) = self.layout(cols) {
             let moves = old.moves_to(&new);
-            if !moves.is_empty() {
+            self.tracker.prompts.lock().reflow(&moves, old.cols, new.cols);
+            if !moves.is_empty() && self.interceptor.lock().tracks_images() {
                 self.tracker.images.lock().push(ImageOp::Reflow(moves));
             }
         }
@@ -338,6 +366,8 @@ impl<B: AsBackend> Feeder<'_, B> {
             ScreenMark::ScreenTailErased => links.screen_tail_erased(&*backend, scrolled),
             ScreenMark::RowsMoved => links.rows_moved(&*backend, scrolled),
             ScreenMark::MoveScreenToScrollback { .. }
+            | ScreenMark::PromptStart
+            | ScreenMark::PromptEnd
             | ScreenMark::ImagePlaced
             | ScreenMark::ImagesErased { .. }
             | ScreenMark::RowsShifting { .. }

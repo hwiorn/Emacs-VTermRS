@@ -291,6 +291,20 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         ))
     }
 
+    /// The buffer line (1-based) of line 0, right after a redraw of the main screen.
+    pub fn line_origin(&self) -> Option<i64> {
+        if self.backend.read().is_alt_screen() {
+            return None;
+        }
+        let start = self.renderer.lock().screen_start_line();
+        Some(start - self.event_channel.sender().scrolled_lines())
+    }
+
+    /// Where the prompts of the shell end, as (line, column).
+    pub fn prompts(&self) -> Vec<(i64, u16)> {
+        self.tracker.prompts.lock().between(0..i64::MAX).to_vec()
+    }
+
     /// The buffer line (1-based) of the first screen row and the links to show
     /// after a redraw as (buffer line, span, shown in the scrollback before). `None` when nothing changes.
     pub fn visible_links(&self, all: bool) -> Option<(i64, Vec<(i64, LinkSpan, bool)>)> {

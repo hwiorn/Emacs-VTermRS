@@ -636,6 +636,9 @@ struct FrameData {
     history: Option<HistoryRange>,
     #[serde(default, rename = "w")]
     wraps: Vec<Wrap>,
+    /// The row and column where the prompts of the shell end.
+    #[serde(default, rename = "p")]
+    prompts: Vec<(u16, u16)>,
 }
 
 /// Which lines the scrollback has: its epoch, the line before which the last
@@ -852,6 +855,7 @@ enum ServerMessage {
         rows: Vec<Vec<SerializableCell>>,
         links: Vec<(u16, u16, String, String)>,
         wraps: Vec<Wrap>,
+        prompts: Vec<(u16, u16)>,
     },
     SessionExit {
         session_id: String,
@@ -1895,6 +1899,7 @@ impl Session {
                 let mut history = self.history.lock();
                 history.record(&events, channel.sender().scrolled_lines());
                 self.tracker.links.lock().forget_before(history.first());
+                self.tracker.prompts.lock().forget_before(history.first());
             }
             for ev in &events {
                 match ev {
@@ -2379,6 +2384,13 @@ impl Session {
         cell
     }
 
+    /// The prompts in LINES, with rows counted from the first of them.
+    fn prompts_between(&self, lines: std::ops::Range<i64>) -> Vec<(u16, u16)> {
+        let first = lines.start;
+        let prompts = self.tracker.prompts.lock();
+        prompts.between(lines).iter().map(|&(line, col)| ((line - first) as u16, col)).collect()
+    }
+
     fn history_range(&self, alt_screen: bool) -> HistoryRange {
         let history = self.history.lock();
         (history.epoch, history.kept, history.first(), history.end, alt_screen)
@@ -2433,7 +2445,8 @@ impl Session {
             .collect();
         let links = self.tracker.links_between(start..start.saturating_add(rows.len() as i64));
         wraps.retain(|(row, _)| usize::from(*row) < rows.len());
-        ServerMessage::History { epoch, asked, start, rows, links, wraps }
+        let prompts = self.prompts_between(start..start.saturating_add(rows.len() as i64));
+        ServerMessage::History { epoch, asked, start, rows, links, wraps, prompts }
     }
 
     fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
@@ -2452,6 +2465,7 @@ impl Session {
                 images: None,
                 history: None,
                 wraps: Vec::new(),
+                prompts: Vec::new(),
             });
             frame.history = frame.history.map(|(.., alt_screen)| self.history_range(alt_screen));
             return frame;
@@ -2545,6 +2559,11 @@ impl Session {
                 .tracks_images()
                 .then(|| (scrolled, alt_screen, self.tracker.screen_images(scrolled))),
             history: Some(self.history_range(alt_screen)),
+            prompts: if alt_screen {
+                Vec::new()
+            } else {
+                self.prompts_between(scrolled..i64::MAX)
+            },
             wraps: (0..self.rows.saturating_sub(1))
                 .filter(|row| backend.is_row_wrapped(*row))
                 .filter_map(|row| {
@@ -4695,6 +4714,7 @@ impl Server {
                         rows: Vec::new(),
                         links: Vec::new(),
                         wraps: Vec::new(),
+                        prompts: Vec::new(),
                     },
                     |session| session.get_history(epoch, start, end),
                 ))
@@ -7585,6 +7605,56 @@ mod tests {
         // The row after the last one asked for counts too.
         assert_eq!(wraps(2, 3), [(0, 0)]);
         assert_eq!(wraps(1, 2), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frames_and_history_have_the_prompts() {
+        let (mut session, _pty_reader, _wake_rx) = Session::new(
+            "prompts-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            4,
+            20,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let prompt = "\x1b]133;A\x07~/src $ \x1b]133;B\x07";
+        session
+            .process_pty_output(format!("{prompt}a\r\n1\r\n2\r\n{prompt}b\r\n3\r\n{prompt}").as_bytes())
+            .expect("prompts");
+        let frame = session.get_frame(false);
+        assert_eq!(frame.prompts, [(1, 8), (3, 8)]);
+        let (epoch, _, _, end, _) = frame.history.expect("history");
+        let ServerMessage::History { prompts, .. } = session.get_history(epoch, 0, end) else {
+            panic!("not a history reply")
+        };
+        assert_eq!(prompts, [(0, 8)]);
+        session.process_pty_output(b"\x1b[?1049h").expect("alternate screen");
+        assert_eq!(session.get_frame(false).prompts, []);
+        session.process_pty_output(b"\x1b[?1049l").expect("main screen");
+        // The shell clears the screen, and draws its prompt again.
+        session
+            .process_pty_output(format!("\x1b[H\x1b[2J{prompt}").as_bytes())
+            .expect("clear");
+        let after = session.get_frame(false).prompts;
+        assert_eq!(after, [(0, 8)]);
+        // Lines may come back from the scrollback then.
+        session.resize(4, 30).expect("resize");
+        let frame = session.get_frame(true);
+        let rows_with_prompt: Vec<_> = frame
+            .rows
+            .iter()
+            .filter(|row| row.cells.iter().map(|c| c.char.as_str()).collect::<String>().starts_with("~/src $"))
+            .map(|row| (row.index, 8))
+            .collect();
+        assert!(!rows_with_prompt.is_empty());
+        assert_eq!(frame.prompts, rows_with_prompt);
     }
 
     #[cfg(unix)]

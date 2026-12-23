@@ -562,6 +562,8 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--visible-links "vtermrs-module")
 (declare-function vtermrs--image-ops "vtermrs-module")
 (declare-function vtermrs--wrapped-lines "vtermrs-module")
+(declare-function vtermrs--line-origin "vtermrs-module")
+(declare-function vtermrs--prompts "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event-px "vtermrs-module")
@@ -1534,6 +1536,7 @@ all but START-LINES, the lines from the start of the window, tell where point is
         ;; While DEC 2026 synchronized output returns 'sync-pending, keep them
         ;; queued so they anchor to the synchronized post-render buffer.
         (unless (eq render-result 'sync-pending)
+          (vtermrs--note-line-origin)
           (vtermrs--apply-hyperlinks)
           (let ((to-run vtermrs--pending-deferred-events))
             (setq vtermrs--pending-deferred-events nil)
@@ -1563,13 +1566,7 @@ all but START-LINES, the lines from the start of the window, tell where point is
                                          (vtermrs--do-render))))))))))))
     (when (and vtermrs-enable-virtual-scrollback
                (buffer-live-p (current-buffer)))
-      (vtermrs--maybe-trigger-virtual-scroll))
-    (vtermrs--fit-beside-line-numbers)))
-
-(defun vtermrs--fit-beside-line-numbers ()
-  "Fit the terminal to its windows if line numbers may have become wider."
-  (when (bound-and-true-p display-line-numbers)
-    (vtermrs--fit-to-windows)))
+      (vtermrs--maybe-trigger-virtual-scroll))))
 
 (defconst vtermrs--hidden-render-delay 0.25
   "Seconds between renders of a buffer that no window shows.")
@@ -2120,6 +2117,8 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-c C-g")             #'vtermrs--self-insert)
     (define-key map (kbd "C-c C-u")             #'vtermrs--self-insert)
     (define-key map (kbd "C-c C-t")             #'vtermrs-copy-mode)
+    (define-key map (kbd "C-c C-n")             #'vtermrs-next-prompt)
+    (define-key map (kbd "C-c C-p")             #'vtermrs-previous-prompt)
     (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
     (define-key map (kbd "C-l")                 #'vtermrs-clear)
     ;; Mouse events (single/double/triple click, drag, wheel, and S/C/M modifiers
@@ -2245,6 +2244,8 @@ this adds the chosen kill instead of replacing the last paste."
 (defvar vtermrs-copy-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-t") #'vtermrs-copy-mode)
+    (define-key map (kbd "C-c C-n") #'vtermrs-next-prompt)
+    (define-key map (kbd "C-c C-p") #'vtermrs-previous-prompt)
     (define-key map (kbd "RET") #'vtermrs-copy-mode-done)
     (define-key map [return] #'vtermrs-copy-mode-done)
     (define-key map (kbd "q") #'vtermrs-copy-mode)
@@ -2310,6 +2311,69 @@ Each element of WRAPS is (ROW SPACES)."
       (end-of-line)
       (unless (eobp)
         (put-text-property (point) (1+ (point)) 'vtermrs-wrapped spaces)))))
+
+(defun vtermrs--server-mark-prompts (start prompts)
+  "Mark the rows in PROMPTS, counted from the line at START.
+Each element of PROMPTS is (ROW COLUMN), the place where a prompt ends."
+  (dolist (prompt (append prompts nil))
+    (pcase-let ((`(,row ,col) (append prompt nil)))
+      (goto-char start)
+      (when (and (zerop (forward-line row)) (not (eobp)))
+        (put-text-property (point) (1+ (point)) 'vtermrs-prompt col)))))
+
+(defvar-local vtermrs--line-origin nil
+  "The buffer line of the terminal's line 0, from the last redraw.
+It is nil while the alternate screen is shown.")
+
+(defun vtermrs--note-line-origin ()
+  "Note where the lines of the terminal are in the buffer, just redrawn."
+  (when (and (user-ptrp vtermrs--term) (fboundp 'vtermrs--line-origin))
+    (setq vtermrs--line-origin (vtermrs--line-origin vtermrs--term))))
+
+(defun vtermrs--prompt-positions ()
+  "Return the positions where the prompts of the shell end, in ascending order."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let ((positions nil))
+        (if vtermrs--server-mode
+            (let ((pos (point-min)))
+              (while (setq pos (text-property-not-all pos (point-max) 'vtermrs-prompt nil))
+                (goto-char pos)
+                (move-to-column (get-text-property pos 'vtermrs-prompt))
+                (push (point) positions)
+                (setq pos (1+ pos))))
+          (when (and vtermrs--line-origin vtermrs--term)
+            (let ((line 1))
+              (pcase-dolist (`(,number . ,col) (vtermrs--prompts vtermrs--term))
+                (let ((prompt-line (+ vtermrs--line-origin number)))
+                  ;; Its text may have left the buffer, or not be there yet.
+                  (when (and (>= prompt-line line)
+                             (zerop (forward-line (- prompt-line line))))
+                    (move-to-column col)
+                    (push (point) positions)
+                    (setq line prompt-line)))))))
+        (nreverse positions)))))
+
+(defun vtermrs-next-prompt (&optional n)
+  "Move to the end of the Nth prompt of the shell after this line.
+The shell has to mark its prompts, with OSC 133 or like for vterm."
+  (interactive "p")
+  (let* ((n (or n 1))
+         (positions (or (vtermrs--prompt-positions)
+                        (user-error "The shell marked no prompt here")))
+         (pos (if (> n 0)
+                  (nth (1- n) (cl-remove-if (lambda (pos) (<= pos (line-end-position)))
+                                            positions))
+                (nth (- -1 n) (cl-remove-if (lambda (pos) (>= pos (line-beginning-position)))
+                                            (reverse positions))))))
+    (goto-char (or pos (user-error "No %s prompt" (if (> n 0) "next" "previous"))))))
+
+(defun vtermrs-previous-prompt (&optional n)
+  "Move to the end of the Nth prompt of the shell before this line."
+  (interactive "p")
+  (vtermrs-next-prompt (- (or n 1))))
 
 (defun vtermrs--filter-buffer-substring (beg end &optional delete)
   "Return the text from BEG to END with lines that the terminal wrapped joined.
@@ -4141,7 +4205,7 @@ Lines before KEPT are the same as in the epoch before.")
 
 (defvar-local vtermrs--server-history-parts nil
   "The new lines that arrived while the old ones are shown, last part first.
-Each part is (ROWS LINKS WRAPS).  They are shown together, when all are here.")
+Each part is (ROWS LINKS WRAPS PROMPTS).  They are shown together, when all are here.")
 
 (defvar-local vtermrs--server-history-requested nil
   "The `vtermrs--server-history-range' of the request that waits for an answer.")
@@ -4326,15 +4390,15 @@ Hide them all while the alternate screen is shown."
                             (end . ,(nth 3 vtermrs--server-history-range))))
              "\n"))))
 
-(defun vtermrs--server-insert-history (start rows links wraps)
-  "Take ROWS, the scrollback from line START on, with their LINKS and WRAPS."
+(defun vtermrs--server-insert-history (start rows links wraps prompts)
+  "Take ROWS, the scrollback from line START on, with LINKS, WRAPS and PROMPTS."
   (pcase-let ((`(,epoch ,_ ,end) vtermrs--server-history))
     (when (> start end)
       ;; The server has no longer what comes before.
       (setq vtermrs--server-history-stale t
             vtermrs--server-history-parts nil
             vtermrs--server-history (list epoch start start))))
-  (push (list rows links wraps) vtermrs--server-history-parts)
+  (push (list rows links wraps prompts) vtermrs--server-history-parts)
   (cl-incf (nth 2 vtermrs--server-history) (length rows))
   (unless (and vtermrs--server-history-stale (vtermrs--server-history-missing-p))
     (vtermrs--server-show-new-history)))
@@ -4350,7 +4414,7 @@ Hide them all while the alternate screen is shown."
        (lambda ()
          (when replace
            (delete-region (point-min) (vtermrs--server-screen-top)))
-         (pcase-dolist (`(,rows ,links ,wraps) parts)
+         (pcase-dolist (`(,rows ,links ,wraps ,prompts) parts)
            (let ((beg (copy-marker (vtermrs--server-screen-top))))
              (vtermrs--server-append-history
               (mapconcat (lambda (row) (concat (vtermrs--server-render-row row) "\n"))
@@ -4361,6 +4425,7 @@ Hide them all while the alternate screen is shown."
                  (forward-line row)
                  (vtermrs--apply-hyperlink col text uri)))
              (vtermrs--server-mark-wrapped beg wraps)
+             (vtermrs--server-mark-prompts beg prompts)
              (set-marker beg nil))))
        replace))
     (vtermrs--server-update-history)
@@ -4386,7 +4451,8 @@ Hide them all while the alternate screen is shown."
                  ;; The buffer may have changed since.
                  (eql (cdr (assoc 'asked msg)) (nth 2 vtermrs--server-history)))
         (vtermrs--server-insert-history start rows (append (cdr (assoc 'links msg)) nil)
-                                       (cdr (assoc 'wraps msg)))
+                                       (cdr (assoc 'wraps msg))
+                                       (cdr (assoc 'prompts msg)))
         (when vtermrs--images
           (vtermrs--server-sync-images)))
       ;; Without an answer, a newer frame says what to ask for.
@@ -4756,11 +4822,12 @@ already fired when FRAME first arrived."
     (vtermrs--server-place-links frame)
     (with-silent-modifications
       (save-excursion
-        (remove-text-properties (vtermrs--server-screen-top) (point-max) '(vtermrs-wrapped nil))
-        (vtermrs--server-mark-wrapped (vtermrs--server-screen-top) (cdr (assoc 'w frame))))))
+        (remove-text-properties (vtermrs--server-screen-top) (point-max)
+                                '(vtermrs-wrapped nil vtermrs-prompt nil))
+        (vtermrs--server-mark-wrapped (vtermrs--server-screen-top) (cdr (assoc 'w frame)))
+        (vtermrs--server-mark-prompts (vtermrs--server-screen-top) (cdr (assoc 'p frame))))))
   (when (and frame (buffer-live-p (current-buffer)) (not replay))
     (vtermrs--server-note-images frame))
-  (vtermrs--fit-beside-line-numbers)
   (when (and frame (buffer-live-p (current-buffer)))
     (vtermrs--server-request-history))
   (when (buffer-live-p (current-buffer))
@@ -5944,13 +6011,32 @@ Passes ARG to `vtermrs'."
         (pop-to-buffer buf))
       buf)))
 
+(defun vtermrs--line-number-columns (window)
+  "Return how many columns to leave for line numbers in WINDOW.
+This is enough for all lines that the buffer can get, so that the size of the
+terminal depends neither on the output nor on which lines the window shows."
+  (with-selected-window window
+    (if (not (bound-and-true-p display-line-numbers))
+        0
+      (max (+ 2 (length (number-to-string (+ vtermrs-max-scrollback
+                                             (or (car vtermrs--last-size) 0)))))
+           (ceiling (line-number-display-width 'columns))))))
+
 (defun vtermrs--window-columns (window)
   "Return how many terminal columns fit in WINDOW beside its line numbers."
-  (- (window-max-chars-per-line window)
-     (if (< emacs-major-version 28)
-         ;; It does not count line numbers there.
-         (with-selected-window window (ceiling (line-number-display-width 'columns)))
-       0)))
+  (- (+ (window-max-chars-per-line window)
+        (if (< emacs-major-version 28)
+            0
+          ;; Since then it leaves out the line numbers that are shown now.
+          (with-selected-window window (ceiling (line-number-display-width 'columns)))))
+     (vtermrs--line-number-columns window)))
+
+(defun vtermrs--root-frame (frame)
+  "Return the frame at the top of the parents of FRAME."
+  (let (parent)
+    (while (setq parent (frame-parent frame))
+      (setq frame parent))
+    frame))
 
 (defun vtermrs--shown-windows (&optional buffer)
   "Return the windows that show BUFFER, or all without one, on every terminal.
@@ -5962,8 +6048,9 @@ Frames that something hides do not count."
                          ;; frame of a tty is on its screen.
                          (and (not (and (daemonp)
                                         (equal (terminal-name frame) "initial_terminal")))
-                              (or (null (tty-top-frame frame))
-                                  (eq (tty-top-frame frame) frame)))))
+                              ;; A child frame is shown with its root frame.
+                              (memq (tty-top-frame frame)
+                                    (list nil frame (vtermrs--root-frame frame))))))
            nconc (cl-loop for win in (window-list frame 'nomini)
                           when (or (null buffer) (eq (window-buffer win) buffer))
                           collect win)))
@@ -6645,6 +6732,7 @@ gone, the scrollback was rebuilt and ALL of them are set again."
   (if (fboundp 'vtermrs--redraw-force)
       (vtermrs--redraw-force vtermrs--term)
     (vtermrs--redraw vtermrs--term))
+  (vtermrs--note-line-origin)
   (vtermrs--apply-hyperlinks)
   (vtermrs--take-image-ops)
   ;; Images that still wait for their event need the pending operations.

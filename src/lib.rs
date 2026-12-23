@@ -15,6 +15,7 @@ mod io;
 mod images;
 mod links;
 pub mod osc_interceptor;
+pub mod prompts;
 mod renderer;
 pub mod scrollback;
 mod term;
@@ -1680,6 +1681,46 @@ fn visible_links<'a>(env: &'a Env, term_handle: Value<'a>, all: Value<'a>) -> Re
                 settled.into_lisp(env)?,
             ],
         )?);
+    }
+    env.call("list", list.as_slice())
+}
+
+/// The buffer line that terminal line 0 has now that the buffer was redrawn, or
+/// nil on the alternate screen.
+#[defun]
+fn line_origin<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let origin = match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => handle.read().line_origin(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().line_origin(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().line_origin(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().line_origin(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().line_origin(),
+    };
+    origin.into_lisp(env)
+}
+
+/// Return `((LINE . COLUMN)...)`: where the shell said that its prompts end, in
+/// ascending order. Lines count from the start of the terminal.
+#[defun]
+fn prompts<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let prompts = match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => handle.read().prompts(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().prompts(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().prompts(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().prompts(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().prompts(),
+    };
+    let mut list = Vec::with_capacity(prompts.len());
+    for (line, col) in prompts {
+        list.push(env.cons(line, i64::from(col))?);
     }
     env.call("list", list.as_slice())
 }
