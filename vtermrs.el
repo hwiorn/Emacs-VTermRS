@@ -845,50 +845,6 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 The name of a Unix socket, or a port on Windows.")
 
 ;;; ============================================================
-;;; Faces
-;;; ============================================================
-
-(defface vtermrs-color-black
-  '((t :foreground "#3F3F3F" :background "#2B2B2B"))
-  "Face for black color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-red
-  '((t :foreground "#E00000" :background "#E00000"))
-  "Face for red color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-green
-  '((t :foreground "#00E000" :background "#00E000"))
-  "Face for green color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-yellow
-  '((t :foreground "#E0E000" :background "#E0E000"))
-  "Face for yellow color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-blue
-  '((t :foreground "#0000E0" :background "#0000E0"))
-  "Face for blue color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-magenta
-  '((t :foreground "#E000E0" :background "#E000E0"))
-  "Face for magenta color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-cyan
-  '((t :foreground "#00E0E0" :background "#00E0E0"))
-  "Face for cyan color in vtermrs."
-  :group 'vtermrs)
-
-(defface vtermrs-color-white
-  '((t :foreground "#F0F0F0" :background "#F0F0F0"))
-  "Face for white color in vtermrs."
-  :group 'vtermrs)
-
-;;; ============================================================
 ;;; Internal Variables
 ;;; ============================================================
 
@@ -4099,8 +4055,9 @@ Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
              (list type hex))))
         (_ nil)))))
 
-(defcustom vtermrs-server-use-theme-palette nil
-  "When non-nil, server mode resolves ANSI 0..15 via `vtermrs--theme-palette'."
+(defcustom vtermrs-server-use-theme-palette t
+  "Non-nil means that the first 16 colors in server mode are those of the theme.
+Direct mode always uses these.  Otherwise they are the colors of xterm."
   :type 'boolean
   :group 'vtermrs)
 
@@ -7398,6 +7355,8 @@ quantize truecolor hex values via `color-values'."
 (defun vtermrs--sync-theme-palette ()
   "Sync the active Emacs theme's ANSI 16-color palette to Elisp and Rust renderers.
 Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
+  ;; Its faces have the colors that themes set.
+  (require 'ansi-color)
   (let* ((normal-faces
           '((vterm-color-black ansi-color-black "#2B2B2B")
             (vterm-color-red ansi-color-red "#CC6666")

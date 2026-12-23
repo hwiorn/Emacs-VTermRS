@@ -3812,8 +3812,9 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 189. vtermrs--indexed-color-to-hex Bounds Safety & Exact Boundary Hex
 (ert-deftest vtermrs-ref-indexed-color-to-hex-bounds ()
   "Ref test: vtermrs--indexed-color-to-hex handles 0..255 accurately and returns nil for invalid indices."
-  (should (equal (vtermrs--indexed-color-to-hex 0) "#000000"))
-  (should (equal (vtermrs--indexed-color-to-hex 15) "#ffffff"))
+  (let ((vtermrs-server-use-theme-palette nil))
+    (should (equal (vtermrs--indexed-color-to-hex 0) "#000000"))
+    (should (equal (vtermrs--indexed-color-to-hex 15) "#ffffff")))
   (should (equal (vtermrs--indexed-color-to-hex 16) "#000000"))
   (should (equal (vtermrs--indexed-color-to-hex 196) "#ff0000"))
   (should (equal (vtermrs--indexed-color-to-hex 231) "#ffffff"))
@@ -4571,6 +4572,28 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (equal (list backend name (and string (> (length string) 1)
                                                    (get-text-property 1 'display string)))
                            (list backend name '(image :type png))))))))))
+
+(ert-deftest vtermrs-ref-first-terminal-has-the-colors-of-the-theme ()
+  "Ref test: the colors do not depend on what was loaded before the first terminal."
+  (with-temp-buffer
+    (should (equal 0 (call-process
+                      (expand-file-name invocation-name invocation-directory) nil t nil
+                      "-Q" "--batch" "-L" (file-name-directory (locate-library "vtermrs.el"))
+                      "--eval" "(require 'vtermrs)"
+                      "--eval" "(let (first)
+                                  (vtermrs--sync-theme-palette)
+                                  (setq first vtermrs--theme-palette)
+                                  (require 'ansi-color)
+                                  (vtermrs--sync-theme-palette)
+                                  (princ (format \"<%S>\" (equal first vtermrs--theme-palette))))")))
+    (should (string-match-p "<t>" (buffer-string)))))
+
+(ert-deftest vtermrs-ref-server-mode-has-the-colors-of-direct-mode ()
+  "Ref test: the 16 colors of the theme are the same in both modes."
+  (let ((vtermrs--theme-palette (make-vector 16 "#123456")) (vtermrs--custom-palette nil))
+    (should (equal (vtermrs--indexed-color-to-hex 1) "#123456"))
+    (should (equal (vtermrs--indexed-color-to-hex 9) "#123456"))
+    (should (equal (vtermrs--indexed-color-to-hex 196) "#ff0000"))))
 
 (ert-deftest vtermrs-ref-cells-of-composed-text ()
   "Ref test: the cells of text are those that the terminal gives it."
@@ -12398,7 +12421,7 @@ before the number that is its first row, and (answer) answers the last request."
             (should (equal (lines) (append (cl-loop for i below 12 collect (format "new %d" i))
                                            '("b" "c"))))
             (should (looking-at-p "new 6$"))))
-      (setq vtermrs-server-use-theme-palette nil))))
+      (setq vtermrs-server-use-theme-palette t))))
 
 (ert-deftest vtermrs-ref-server-history-rejected-request ()
   "Ref test: nothing is asked for before the frame after a theme change, or blocked."
@@ -12422,7 +12445,7 @@ before the number that is its first row, and (answer) answers the last request."
           (show 7 0 0 5 '("b" "c"))
           (answer)
           (should (= (length (lines)) 7)))
-      (setq vtermrs-server-use-theme-palette nil))))
+      (setq vtermrs-server-use-theme-palette t))))
 
 (ert-deftest vtermrs-ref-server-exit-waits-for-copy-mode ()
   "Ref test: a session killed from outside ends after copy mode, and only once."
@@ -12475,7 +12498,7 @@ before the number that is its first row, and (answer) answers the last request."
                    '((type . "Error") (code . "SESSION_NOT_FOUND") (message . "gone"))
                  '((type . "History") (epoch . 7) (asked . 0) (start . 0) (rows . []) (links . [])))))
             (should (equal (list case ended) (list case 1))))
-        (setq vtermrs-server-use-theme-palette nil)))))
+        (setq vtermrs-server-use-theme-palette t)))))
 
 (ert-deftest vtermrs-ref-server-history-reader-in-erased-buffer ()
   "Ref test: a buffer that someone erased is filled again."

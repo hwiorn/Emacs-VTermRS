@@ -417,6 +417,10 @@ When a key is sent, the terminal should be invalidated (return 1)."
   "Create term, render to buffer, execute BODY with term and buffer available."
   (declare (indent 2))
   `(with-temp-buffer
+     ;; Not the colors of the theme, which depend on Emacs and on the display.
+     (vtermrs--set-ansi-palette
+      '("#2B2B2B" "#CC6666" "#B5BD68" "#F0C674" "#81A2BE" "#B294BB" "#8ABEB7" "#C5C8C6"
+        "#666666" "#D54E53" "#B9CA4A" "#E7C547" "#7AA6DA" "#C397D8" "#70C0B1" "#EAEAEA"))
      (let ((term (vterm--new ,rows ,cols 1000 nil nil nil nil nil)))
        (unwind-protect
            (progn ,@body)
@@ -1811,20 +1815,21 @@ This tests the elisp logic, not actual redisplay behavior."
 (ert-deftest vtermrs-server-mode-color-conversion ()
   "Test color conversion for Server mode rendering."
   (should (fboundp 'vtermrs--indexed-color-to-hex))
-  ;; Test standard 16 colors
-  (should (string= (vtermrs--indexed-color-to-hex 0) "#000000"))  ; black
-  (should (string= (vtermrs--indexed-color-to-hex 1) "#cd0000"))  ; red
-  (should (string= (vtermrs--indexed-color-to-hex 2) "#00cd00"))  ; green
-  (should (string= (vtermrs--indexed-color-to-hex 7) "#e5e5e5"))  ; white
-  ;; Test bright colors
-  (should (string= (vtermrs--indexed-color-to-hex 8) "#7f7f7f"))   ; bright black
-  (should (string= (vtermrs--indexed-color-to-hex 15) "#ffffff"))  ; bright white
-  ;; Test 216 color cube
-  (should (string= (vtermrs--indexed-color-to-hex 16) "#000000"))  ; 0,0,0
-  (should (string= (vtermrs--indexed-color-to-hex 231) "#ffffff")) ; 5,5,5
-  ;; Test grayscale
-  (should (string= (vtermrs--indexed-color-to-hex 232) "#080808"))  ; darkest gray
-  (should (string= (vtermrs--indexed-color-to-hex 255) "#eeeeee"))) ; lightest gray
+  (let ((vtermrs-server-use-theme-palette nil))
+    ;; Test standard 16 colors
+    (should (string= (vtermrs--indexed-color-to-hex 0) "#000000"))  ; black
+    (should (string= (vtermrs--indexed-color-to-hex 1) "#cd0000"))  ; red
+    (should (string= (vtermrs--indexed-color-to-hex 2) "#00cd00"))  ; green
+    (should (string= (vtermrs--indexed-color-to-hex 7) "#e5e5e5"))  ; white
+    ;; Test bright colors
+    (should (string= (vtermrs--indexed-color-to-hex 8) "#7f7f7f"))   ; bright black
+    (should (string= (vtermrs--indexed-color-to-hex 15) "#ffffff"))  ; bright white
+    ;; Test 216 color cube
+    (should (string= (vtermrs--indexed-color-to-hex 16) "#000000"))  ; 0,0,0
+    (should (string= (vtermrs--indexed-color-to-hex 231) "#ffffff")) ; 5,5,5
+    ;; Test grayscale
+    (should (string= (vtermrs--indexed-color-to-hex 232) "#080808"))  ; darkest gray
+    (should (string= (vtermrs--indexed-color-to-hex 255) "#eeeeee")))) ; lightest gray
 
 (ert-deftest vtermrs-server-mode-color-to-face-spec ()
   "Test color to face spec conversion."
@@ -1834,7 +1839,8 @@ This tests the elisp logic, not actual redisplay behavior."
     (should (equal (vtermrs--server-color-to-face-spec rgb-color :foreground)
                    '(:foreground "#ff8000"))))
   ;; Test indexed color
-  (let ((indexed-color '((type . "Indexed") (index . 1))))
+  (let ((indexed-color '((type . "Indexed") (index . 1)))
+        (vtermrs-server-use-theme-palette nil))
     (should (equal (vtermrs--server-color-to-face-spec indexed-color :foreground)
                    '(:foreground "#cd0000"))))
   ;; Test default color (should return nil)
