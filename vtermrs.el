@@ -517,6 +517,8 @@ Downloads and installs the server if not found."
   (interactive)
   (unless (vtermrs--tramp-remote-p)
     (user-error "Not in a TRAMP remote directory"))
+  (unless (vtermrs--tramp-ssh-args)
+    (user-error "The server needs a directory that TRAMP reaches with ssh"))
   (let* ((binary (vtermrs--find-server-binary t))
          (host (vtermrs--tramp-get-host))
          (user (vtermrs--tramp-get-user))
@@ -2904,11 +2906,35 @@ Matches Rust `get_socket_path()`: respects remote `VTERMRS_SOCKET', then
                       remote-user)))
       (format "/tmp/vtermrs-%s.sock" user))))
 
+(defun vtermrs--tramp-ssh-args ()
+  "Return the arguments with which ssh reaches the host of `default-directory'.
+Return nil if TRAMP does not use ssh for all of the way, as for a container: its
+name could be that of another host."
+  (when (vtermrs--tramp-remote-p)
+    (require 'tramp)
+    (let* ((methods '("ssh" "sshx" "scp" "scpx" "rsync" "sshfs"))
+           (vec (tramp-dissect-file-name default-directory))
+           (user (tramp-file-name-user vec))
+           (port (tramp-file-name-port vec))
+           (host (tramp-file-name-host vec))
+           (hops (mapcar (lambda (hop)
+                           (and (string-match
+                                 "\\`\\([^:]+\\):\\(\\(?:.*@\\)?.+?\\)\\(?:#\\([0-9]+\\)\\)?\\'" hop)
+                                (member (match-string 1 hop) methods)
+                                (concat (match-string 2 hop)
+                                        (and (match-string 3 hop)
+                                             (concat ":" (match-string 3 hop))))))
+                         (split-string (or (tramp-file-name-hop vec) "") "|" t))))
+      (when (and (member (vtermrs--tramp-get-method) methods) (not (memq nil hops)))
+        (append (and hops (list "-J" (mapconcat #'identity hops ",")))
+                (and port (list "-p" (format "%s" port)))
+                (list (if user (format "%s@%s" user host) host)))))))
+
 (defun vtermrs--tramp-check-remote-server ()
-  "Check if vtermrs server is running on the remote host.
+  "Check if vtermrs server is running on the remote host, and ssh leads there.
 Returns t if the server socket exists on the remote host and belongs to the
 user there, as in `vtermrs--own-socket-p'."
-  (when (vtermrs--tramp-remote-p)
+  (when (vtermrs--tramp-ssh-args)
     (let ((socket (shell-quote-argument (vtermrs--tramp-remote-socket-path)))
           (default-directory (file-remote-p default-directory)))
       (string-match-p
@@ -2923,63 +2949,56 @@ user there, as in `vtermrs--own-socket-p'."
 When RETURN-HANDLE is non-nil, return (LOCAL-PORT . PROC) without mutating
 buffer-local tunnel variables in the caller buffer (R14-H03).
 Otherwise store them in the current buffer and return LOCAL-PORT."
-  (when (vtermrs--tramp-remote-p)
-    (let* ((host (vtermrs--tramp-get-host))
-           (user (vtermrs--tramp-get-user))
-           (port (when (fboundp 'tramp-dissect-file-name)
-                   (ignore-errors
-                     (tramp-file-name-port (tramp-dissect-file-name default-directory)))))
-           (remote-socket (vtermrs--tramp-remote-socket-path))
-           (local-port (vtermrs--tramp-make-tunnel-socket)))
-      (when local-port
-        (let* ((ssh-target (if user (format "%s@%s" user host) host))
-               (ssh-args (append (when (and port (not (string-empty-p (format "%s" port))))
-                                   (list "-p" (format "%s" port)))
-                                 (list "-N" "-L"
-                                       (format "%s:%s" local-port remote-socket)
-                                       ssh-target)))
-               (proc (condition-case err
-                         (apply #'start-process "vtermrs-ssh-tunnel" nil "ssh" ssh-args)
-                       (error
-                        (vtermrs--tramp-delete-tunnel-socket local-port)
-                        (signal (car err) (cdr err))))))
-          (when (processp proc)
-            (set-process-sentinel proc (lambda (proc _event)
-                                         (unless (process-live-p proc)
-                                           (vtermrs--tramp-delete-tunnel-socket local-port)))))
-          (when (process-live-p proc)
-            (set-process-query-on-exit-flag proc nil)
-            ;; Poll local forwarded port readiness instead of fixed sleep (M24).
-            ;; Clean up the ssh child process via `unwind-protect' if interrupted (C-g).
-            (let ((deadline (+ (float-time) 3.0))
-                  (ready nil)
-                  (success nil))
-              (unwind-protect
-                  (progn
-                    (while (and (not ready)
-                                (process-live-p proc)
-                                (< (float-time) deadline))
-                      (let ((probe (ignore-errors
-                                     (vtermrs--tramp-make-client
-                                      local-port
-                                      :name "vtermrs-ssh-tunnel-probe"
-                                      :buffer nil
-                                      :nowait nil))))
-                        (if probe
-                            (progn
-                              (delete-process probe)
-                              (setq ready t))
-                          (sleep-for 0.05))))
-                    (when (and ready (process-live-p proc))
-                      (setq success t)
-                      (if return-handle
-                          (cons local-port proc)
-                        (setq vtermrs--tramp-tunnel-process proc)
-                        (setq vtermrs--tramp-tunnel-port local-port)
-                        local-port)))
-                (unless success
-                  (when (process-live-p proc)
-                    (ignore-errors (delete-process proc))))))))))))
+  (let ((ssh-target (vtermrs--tramp-ssh-args)))
+    (when ssh-target
+      (let* ((remote-socket (vtermrs--tramp-remote-socket-path))
+             (local-port (vtermrs--tramp-make-tunnel-socket)))
+        (when local-port
+          (let* ((ssh-args (append (butlast ssh-target)
+                                   (list "-N" "-L" (format "%s:%s" local-port remote-socket))
+                                   (last ssh-target)))
+                 (proc (condition-case err
+                           (apply #'start-process "vtermrs-ssh-tunnel" nil "ssh" ssh-args)
+                         (error
+                          (vtermrs--tramp-delete-tunnel-socket local-port)
+                          (signal (car err) (cdr err))))))
+            (when (processp proc)
+              (set-process-sentinel proc (lambda (proc _event)
+                                           (unless (process-live-p proc)
+                                             (vtermrs--tramp-delete-tunnel-socket local-port)))))
+            (when (process-live-p proc)
+              (set-process-query-on-exit-flag proc nil)
+              ;; Poll local forwarded port readiness instead of fixed sleep (M24).
+              ;; Clean up the ssh child process via `unwind-protect' if interrupted (C-g).
+              (let ((deadline (+ (float-time) 3.0))
+                    (ready nil)
+                    (success nil))
+                (unwind-protect
+                    (progn
+                      (while (and (not ready)
+                                  (process-live-p proc)
+                                  (< (float-time) deadline))
+                        (let ((probe (ignore-errors
+                                       (vtermrs--tramp-make-client
+                                        local-port
+                                        :name "vtermrs-ssh-tunnel-probe"
+                                        :buffer nil
+                                        :nowait nil))))
+                          (if probe
+                              (progn
+                                (delete-process probe)
+                                (setq ready t))
+                            (sleep-for 0.05))))
+                      (when (and ready (process-live-p proc))
+                        (setq success t)
+                        (if return-handle
+                            (cons local-port proc)
+                          (setq vtermrs--tramp-tunnel-process proc)
+                          (setq vtermrs--tramp-tunnel-port local-port)
+                          local-port)))
+                  (unless success
+                    (when (process-live-p proc)
+                      (ignore-errors (delete-process proc)))))))))))))
 
 (defun vtermrs--tramp-stop-tunnel ()
   "Stop the SSH tunnel for remote vtermrs server."

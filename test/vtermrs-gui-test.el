@@ -355,6 +355,31 @@
     (setq default-directory "/ssh:localhost:/tmp/")
     (vtermrs-gui--ssh (current-buffer))))
 
+(ert-deftest vtermrs-gui-ssh-hop ()
+  "The same through another host."
+  (skip-unless (getenv "VTERMRS_SSH_TEST"))
+  (require 'tramp)
+  (with-temp-buffer
+    (setq default-directory "/ssh:localhost|ssh:127.0.0.1:/tmp/")
+    (vtermrs-gui--ssh (current-buffer))))
+
+(ert-deftest vtermrs-gui-container ()
+  "A terminal in the container VTERMRS_DOCKER_TEST, which has only busybox."
+  (skip-unless (and (getenv "VTERMRS_DOCKER_TEST") (>= emacs-major-version 29)))
+  (require 'tramp)
+  (let ((vtermrs-shell "/bin/sh") (kill-buffer-query-functions nil) buf)
+    (with-temp-buffer
+      (setq default-directory (format "/docker:%s:/tmp/" (getenv "VTERMRS_DOCKER_TEST")))
+      (setq buf (vtermrs)))
+    (unwind-protect
+        (with-current-buffer buf
+          (vtermrs-send-string "echo \"<$(cat /etc/alpine-release)> $(pwd) $(stty size) $TERM\"\n")
+          (should (vtermrs-gui--shows "<3[.0-9]+> /tmp [1-9][0-9]+ [1-9][0-9]+ xterm-256color" 30))
+          (vtermrs-send-string "echo 한글 | cat\n")
+          (should (vtermrs-gui--shows "^한글" 10))
+          (vtermrs-gui--picture "container"))
+      (vtermrs-gui--kill buf))))
+
 (defun vtermrs-gui--ssh (remote)
   "Test terminals that are started from the buffer REMOTE."
   (let ((vtermrs-confirm-kill-processes nil) (kill-buffer-query-functions nil))

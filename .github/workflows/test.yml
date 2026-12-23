@@ -101,13 +101,17 @@ jobs:
           sudo systemctl start ssh
           ssh-keyscan localhost >> ~/.ssh/known_hosts
           install -m 755 target/debug/vtermrs ~/.local/bin/vtermrs
+          ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts
           ssh -o BatchMode=yes localhost true
+      - name: Start a container
+        run: docker run -d --name vtermrs-test alpine:3 sleep 1200
       - name: Test
         env:
           VTERMRS_TEST_MODULE: ${{ github.workspace }}/target/debug/libemacs_vtermrs.so
           VTERMRS_TEST_SERVER: ${{ github.workspace }}/target/debug/vtermrs
           VTERMRS_GUI_OUT: ${{ github.workspace }}/gui-out
           VTERMRS_SSH_TEST: '1'
+          VTERMRS_DOCKER_TEST: vtermrs-test
           LANG: C.UTF-8
         run: |
           mkdir -p "$VTERMRS_GUI_OUT"

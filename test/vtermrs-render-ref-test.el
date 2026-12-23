@@ -6511,6 +6511,7 @@ GRAPHIC is a form that tells whether all frames are graphical."
     ;; 3. vtermrs-start-remote-server uses process-file "sh" directly with quoted binary path
     (setq captured-calls nil)
     (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
+              (default-directory "/ssh:alice@box:/tmp/")
               ((symbol-function 'vtermrs--find-server-binary) (lambda (&optional _) evil-path))
               ((symbol-function 'vtermrs--tramp-get-host) (lambda () "box"))
               ((symbol-function 'vtermrs--tramp-get-user) (lambda () "alice"))
@@ -8841,7 +8842,7 @@ with foreground color and curly underline style preserved."
   "Ref test: the socket on the remote host has to belong to the user there."
   (let* ((dir (make-temp-file "vtermrs-test" t)) (own (expand-file-name "it's own" dir)))
     (unwind-protect
-        (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
+        (cl-letf (((symbol-function 'vtermrs--tramp-ssh-args) (lambda () '("box")))
                   ((symbol-function 'file-remote-p) (lambda (&rest _) "/")))
           (cl-flet ((check (path)
                       (cl-letf (((symbol-function 'vtermrs--tramp-remote-socket-path) (lambda () path)))
@@ -9022,6 +9023,33 @@ with foreground color and curly underline style preserved."
     (should (vtermrs-compat--cursor))
     (narrow-to-region 1 5)
     (should-not (vtermrs-compat--cursor))))
+
+(ert-deftest vtermrs-ref-tunnel-only-to-hosts-of-ssh ()
+  "Ref test: ssh is not asked for containers, and goes through the same hops."
+  (require 'tramp)
+  (let (args asked)
+    (cl-letf (((symbol-function 'start-process)
+               (lambda (_name _buffer _program &rest rest) (setq args rest) nil))
+              ((symbol-function 'shell-command-to-string)
+               (lambda (_) (setq asked t) "vtermrs-own"))
+              ((symbol-function 'file-exists-p) (lambda (_) nil))
+              ((symbol-function 'vtermrs--tramp-remote-socket-path) (lambda () "/tmp/r.sock"))
+              ((symbol-function 'vtermrs--tramp-make-tunnel-socket) (lambda () "/tmp/l.sock"))
+              ((symbol-function 'vtermrs--tramp-delete-tunnel-socket) #'ignore))
+      (pcase-dolist (`(,dir . ,want)
+                     '(("/ssh:b:/x" "b")
+                       ("/scp:u@b#23:/x" "-p" "23" "u@b")
+                       ("/ssh:a|ssh:u@b#23:/x" "-J" "a" "-p" "23" "u@b")
+                       ("/ssh:v@a#24|sshx:c|ssh:b:/x" "-J" "v@a:24,c" "b")
+                       ("/docker:b:/x") ("/sudo:root@b:/x")
+                       ("/ssh:a|sudo:root@a:/x") ("/docker:a|ssh:b:/x")))
+        (with-temp-buffer
+          (setq default-directory dir args nil asked nil)
+          (should (equal (list dir (and (vtermrs--tramp-check-remote-server) t) asked)
+                         (list dir (and want t) (and want t))))
+          (ignore-errors (vtermrs--tramp-start-tunnel t))
+          (should (equal (list dir (remove "-N" (remove "-L" (remove "/tmp/l.sock:/tmp/r.sock" args))))
+                         (list dir want))))))))
 
 (ert-deftest vtermrs-ref-composed-text ()
   "Ref test: text can be written with an input method of Emacs."
