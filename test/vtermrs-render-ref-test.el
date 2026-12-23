@@ -8418,6 +8418,240 @@ with foreground color and curly underline style preserved."
     (cl-letf (((symbol-function 'vtermrs--server-send-input) (lambda (_) (error "Sent"))))
       (vtermrs-send-focus-event t))))
 
+(ert-deftest vtermrs-ref-indirect-buffer-is-only-a-view ()
+  "Ref test: killing a clone of a terminal does not end the terminal."
+  (let ((base (generate-new-buffer " *base*")) clone)
+    (unwind-protect
+        (progn
+          (with-current-buffer base
+            (vtermrs-mode)
+            (setq vtermrs--process (start-process "sleep" base "sleep" "60"))
+            (setq clone (make-indirect-buffer base " *clone*" t)))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) (error "Asked"))))
+            (kill-buffer clone))
+          (should-not (buffer-live-p clone))
+          (should (process-live-p (buffer-local-value 'vtermrs--process base))))
+      (let ((proc (buffer-local-value 'vtermrs--process base)) (kill-buffer-query-functions nil))
+        (when (process-live-p proc) (delete-process proc))
+        (kill-buffer base)))))
+
+(ert-deftest vtermrs-ref-every-meta-character-has-meta ()
+  "Ref test: no key loses its Meta."
+  (dolist (char (append "abz.,<>_]\\" nil))
+    (should (eq (lookup-key vtermrs-mode-map (vector ?\e char)) #'vtermrs--self-insert-meta))))
+
+(ert-deftest vtermrs-ref-mouse-buttons-with-two-modifiers ()
+  "Ref test: clicks and the wheel are bound with several modifiers."
+  (dolist (mod '("C-S-" "M-S-" "C-M-" "C-M-S-"))
+    (dolist (key '("<down-mouse-1>" "<wheel-up>"))
+      (let ((command (lookup-key vtermrs-mode-map (kbd (concat mod key)))))
+        (should (equal (list mod key command)
+                       (list mod key (lookup-key vtermrs-mode-map (kbd key)))))))))
+
+(ert-deftest vtermrs-ref-pixel-scroll-reaches-programs ()
+  "Ref test: `pixel-scroll-precision-mode' does not take the wheel from programs."
+  (should (eq (lookup-key vtermrs-mode-map [remap pixel-scroll-precision]) #'vtermrs-pixel-scroll))
+  (let ((sent 0) (scrolled 0) (mouse t) (vtermrs--pixel-scroll-rest 0))
+    (cl-letf (((symbol-function 'vtermrs--mouse-enabled-for-event-p) (lambda (_) mouse))
+              ((symbol-function 'vtermrs--mouse-event-to-terminal) (lambda (_) (cl-incf sent)))
+              ((symbol-function 'pixel-scroll-precision) (lambda (_) (cl-incf scrolled)))
+              ((symbol-function 'frame-char-height) (lambda (&optional _) 10)))
+      (cl-flet ((wheel (pixels) (vtermrs-pixel-scroll `(wheel-up (nil 1 (0 . 0) 0) 1 nil (0 . ,pixels)))))
+        (mapc #'wheel '(4 4 4 28))
+        (should (equal sent 4))
+        (wheel -9)
+        (should (equal sent 4))
+        (setq mouse nil)
+        (wheel 30)
+        (should (equal (list sent scrolled) '(4 1)))))))
+
+(ert-deftest vtermrs-ref-keys-in-server-mode ()
+  "Ref test: names of keys are never typed as text, and those of the keypad work."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--server-mode t)
+    (let ((sent nil) (vtermrs-scroll-to-bottom-on-input nil))
+      (cl-letf (((symbol-function 'vtermrs--server-send-input)
+                 (lambda (keys) (push (if (listp keys) (concat keys) keys) sent))))
+        (dolist (key '("<kp-enter>" "<kp-0>" "<kp-add>" "<deletechar>" "<kp-left>" "<unknown>" "<"))
+          (vtermrs-send-key key))
+        (vtermrs-send-key "/" nil nil t)
+        (vtermrs-send-key "/" nil t t)
+        (should (equal (nreverse sent)
+                       '("\r" "0" "+" "\e[3~" "\e[D" "<" "\x1f" "\e\x1f")))
+        ;; With the Kitty protocol each has its own code.
+        (setq vtermrs--server-kitty-keyboard-flags 1 sent nil)
+        (vtermrs-send-key "/" nil nil t)
+        (vtermrs-send-key "@" nil nil t)
+        (should (equal (nreverse sent) '("\e[47;5u" "\e[32;5u")))))))
+
+(ert-deftest vtermrs-ref-keys-in-direct-mode ()
+  "Ref test: the same keys through the module."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (vtermrs-ref--with-link-term 4 'normal
+      (cl-flet ((bytes (&rest args)
+                  (let ((sent nil) (inhibit-read-only t))
+                    (cl-letf (((symbol-function 'vtermrs--flush-output) (lambda (s) (setq sent s))))
+                      (apply #'vtermrs--update vtermrs--term args))
+                    sent)))
+        (should (equal (cons vtermrs-backend (bytes "/" nil nil t)) (cons vtermrs-backend "\x1f")))
+        (feed "\e[>1u")
+        (should (equal (cons vtermrs-backend (bytes "/" nil nil t)) (cons vtermrs-backend "\e[47;5u")))
+        (should (equal (cons vtermrs-backend (bytes "@" nil nil t)) (cons vtermrs-backend "\e[32;5u")))))))
+
+(ert-deftest vtermrs-ref-socket-of-another-user ()
+  "Ref test: nothing is sent to a server of another user."
+  (let ((file (make-temp-file "vtermrs-test")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vtermrs--session-socket-path) (lambda () file)))
+          (should (vtermrs--session-server-running-p))
+          (cl-letf (((symbol-function 'user-uid) (lambda () 123456789)))
+            (should-not (vtermrs--session-server-running-p))
+            (should-error (vtermrs--make-local-server-process "x" nil file #'ignore #'ignore)))
+          ;; Nor through a link that another user can change.
+          (cl-letf* ((attributes (symbol-function 'file-attributes))
+                     ((symbol-function 'file-attributes)
+                      (lambda (name &optional format)
+                        (if (equal name "/tmp/link")
+                            (list "target" 1 123456789)
+                          (funcall attributes name format))))
+                     ((symbol-function 'file-truename) (lambda (&rest _) file)))
+            (should-not (vtermrs--own-socket-p "/tmp/link"))))
+      (delete-file file))))
+
+(ert-deftest vtermrs-ref-delete-on-a-tty ()
+  "Ref test: the key arrives as deletechar there."
+  (should (eq (lookup-key vtermrs-mode-map [deletechar]) #'vtermrs-send-delete)))
+
+(ert-deftest vtermrs-ref-remote-socket-of-another-user ()
+  "Ref test: the socket on the remote host has to belong to the user there."
+  (let* ((dir (make-temp-file "vtermrs-test" t)) (own (expand-file-name "it's own" dir)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
+                  ((symbol-function 'file-remote-p) (lambda (&rest _) "/")))
+          (cl-flet ((check (path)
+                      (cl-letf (((symbol-function 'vtermrs--tramp-remote-socket-path) (lambda () path)))
+                        (and (vtermrs--tramp-check-remote-server) t))))
+            (should-not (check own))
+            (write-region "" nil own nil 'quiet)
+            (should (check own))
+            (make-symbolic-link own (expand-file-name "link" dir))
+            (should (check (expand-file-name "link" dir)))
+            (unless (zerop (user-uid))
+              (should-not (check "/etc/passwd"))
+              (make-symbolic-link "/etc/passwd" (expand-file-name "other" dir))
+              (should-not (check (expand-file-name "other" dir))))))
+      (delete-directory dir t))))
+
+(ert-deftest vtermrs-ref-tunnel-leaves-no-directories ()
+  "Ref test: the directory of a tunnel goes if ssh cannot start or Emacs ends."
+  (let* ((default-directory "/ssh:me@box:/home/") (vtermrs--tramp-tunnel-sockets nil)
+         (temporary-file-directory (file-name-as-directory (make-temp-file "vtermrs-test" t))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vtermrs--tramp-remote-socket-path) (lambda () "/run/remote"))
+                  ((symbol-function 'start-process) (lambda (&rest _) (error "No ssh"))))
+          (should-error (vtermrs--tramp-start-tunnel t))
+          (should-not (directory-files temporary-file-directory nil "vtermrs"))
+          (should (file-directory-p (file-name-directory (vtermrs--tramp-make-tunnel-socket))))
+          (vtermrs--tramp-delete-tunnel-sockets)
+          (should-not (directory-files temporary-file-directory nil "vtermrs")))
+      (delete-directory temporary-file-directory t))))
+
+(ert-deftest vtermrs-ref-tunnel-is-private ()
+  "Ref test: the local end of a tunnel is a socket that only this user can reach."
+  (let ((default-directory "/ssh:me@box:/home/") args)
+    (cl-letf (((symbol-function 'vtermrs--tramp-remote-socket-path) (lambda () "/run/remote"))
+              ((symbol-function 'start-process)
+               (lambda (_name _buffer &rest command)
+                 (setq args command)
+                 (let* ((local (car (split-string (cadr (member "-L" command)) ":")))
+                        (server (make-network-process :name "remote" :server t :family 'local
+                                                      :service local :noquery t)))
+                   (should (= (logand (file-modes (file-name-directory local)) #o077) 0))
+                   server)))
+              ((symbol-function 'process-live-p) (lambda (proc) (and proc (memq (process-status proc) '(listen run open))))))
+      (pcase-let ((`(,local . ,proc) (vtermrs--tramp-start-tunnel t)))
+        (should (file-exists-p local))
+        (let ((client (vtermrs--tramp-make-client local :name "client" :noquery t)))
+          (should (eq (process-status client) 'open))
+          (delete-process client))
+        (delete-process proc)
+        (vtermrs--tramp-delete-tunnel-socket local)
+        (should-not (file-exists-p (file-name-directory local)))))))
+
+(ert-deftest vtermrs-ref-compat-vterm-mode-starts-a-shell ()
+  "Ref test: packages make a terminal with `vterm-mode' in a buffer of their own."
+  (require 'vtermrs-compat)
+  (let ((buf (generate-new-buffer "*vterm<1>*")) (vtermrs-shell "/bin/sh"))
+    (unwind-protect
+        (with-current-buffer buf
+          (vterm-mode)
+          (should (equal (buffer-name) "*vterm<1>*"))
+          (let ((proc vtermrs--process) (deadline (+ (float-time) 20)))
+            (should (process-live-p proc))
+            ;; It is one already.
+            (vterm-mode)
+            (should (eq vtermrs--process proc))
+            (vterm-send-string "echo $((20+3))x\n")
+            (while (and (not (string-match-p "23x" (buffer-string))) (< (float-time) deadline))
+              (accept-process-output proc 0.1)
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render))
+            (should (string-match-p "23x" (buffer-string)))))
+      (with-current-buffer buf
+        (when (processp vtermrs--process) (delete-process vtermrs--process)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest vtermrs-ref-compat-numbers-and-names ()
+  "Ref test: `vterm' takes numbers, and a name with a percent sign is one."
+  (require 'vtermrs-compat)
+  (let ((existing (generate-new-buffer "*vterm*<71>")))
+    (unwind-protect
+        (save-window-excursion
+          (with-current-buffer existing (vtermrs-mode))
+          (should (eq (vterm 71) existing))
+          (let ((vtermrs-buffer-name-format "100% vterm"))
+            (should (equal (vtermrs--next-buffer-name) "100% vterm")))
+          (let ((vtermrs-buffer-name-format "t-%d"))
+            (should (string-match-p "\\`t-[0-9]+\\'" (vtermrs--next-buffer-name)))))
+      (kill-buffer existing)))
+  (should (eq (indirect-variable 'vterm-copy-mode) 'vtermrs-copy-mode)))
+
+(ert-deftest vtermrs-ref-compat-edits-the-command-line ()
+  "Ref test: functions that evil-collection uses to edit the command."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-link-term 4 'normal
+    (feed "\e]133;A\a~ $ \e]133;B\aecho one two")
+    (let ((keys nil) (start (save-excursion (goto-char (point-min)) (search-forward "$ ") (point))))
+      (cl-letf (((symbol-function 'vtermrs-send-key) (lambda (key &rest _) (push key keys))))
+        (vterm-reset-cursor-point)
+        (should (= (point) (+ start 12)))
+        (should (= (vterm-get-prompt-point) start))
+        (vterm-beginning-of-line)
+        (should (= (point) start))
+        (should-not (vterm-goto-char (1- start)))
+        (should-not keys)
+        (should (vterm-goto-char (+ start 9)))
+        (should (equal keys '("<left>" "<left>" "<left>")))
+        (setq keys nil)
+        (vterm-delete-region (+ start 10) (+ start 12))
+        (should (equal keys '("<delete>" "<delete>" "<left>" "<left>")))))))
+
+(ert-deftest vtermrs-ref-composed-text ()
+  "Ref test: text can be written with an input method of Emacs."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (let ((sent nil) (default-input-method "korean-hangul") method)
+      (cl-letf (((symbol-function 'vtermrs-send-string) (lambda (text &rest _) (push text sent)))
+                ((symbol-function 'read-string)
+                 (lambda (&rest _)
+                   (with-temp-buffer
+                     (run-hooks 'minibuffer-setup-hook)
+                     (setq method current-input-method))
+                   "한글")))
+        (call-interactively (lookup-key vtermrs-mode-map (kbd "C-c C-e")))
+        (should (equal (list method sent) '("korean-hangul" ("한글"))))))))
+
 ;;; 366. Codex f33e693 audit P-01/P-02/T-01: OSC 7501 per-ID selective clear & socket path env
 (ert-deftest vtermrs-ref-osc-7501-per-id-and-socket-path ()
   (with-temp-buffer
@@ -10403,7 +10637,8 @@ PRESERVE is the preserveAspectRatio flag."
             (insert "a\r\nb\r\r\n10%\r20%\r\n"))
           (dolist (strip '(t nil))
             (should (equal (vtermrs-detached-session-output-with-meta session strip)
-                           '("a\nb\n10%\r20%\n")))))
+                           ;; Without escape sequences it is as on a screen.
+                           (if strip '("a\nb\n20%\n") '("a\nb\n10%\r20%\n"))))))
       (delete-file log))))
 
 ;;; Audit 23: reading position with a full scrollback ring
@@ -10465,7 +10700,7 @@ PRESERVE is the preserveAspectRatio flag."
                       ("C-S-<left>" "<left>" t nil t) ("M-S-<left>" "<left>" t t nil)
                       ("C-<f5>" "<f5>" nil nil t) ("C-<return>" "<return>" nil nil t)
                       ("C-<delete>" "<delete>" nil nil t) ("C-<next>" "<next>" nil nil t)
-                      ("C-M-<right>" "<right>" nil t t) ("C-/" "_" nil nil t)))
+                      ("C-M-<right>" "<right>" nil t t) ("C-/" "/" nil nil t)))
         (setq sent nil)
         (let* ((keys (kbd (car case)))
                (cmd (lookup-key vtermrs-mode-map keys))

@@ -139,6 +139,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | SIMD base64 | ✅ | base64-simd, 8-9 GB/sec |
 | LUT hex parsing | ✅ | LUT-based, 33333M ops/sec for color parsing |
 | Async event channel | ✅ | Emacs 27+ (timer polling), Emacs 28+ (`open_channel`) |
+| Input methods of Emacs | ✅ | `C-c C-e` reads text in the minibuffer; they do not work in the terminal itself |
 | Session management | ✅ | tmux/Zellij ✅, vtermrs server ✅ |
 
 ---

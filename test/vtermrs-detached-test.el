@@ -123,6 +123,126 @@
         (should (equal (vtermrs-detached-session-output s t) (format "RUN '%d'\n" i)))
         (should (= (vtermrs-detached-session-exit-code s) 7))))))
 
+(ert-deftest vtermrs-detached-test-output-looks-as-on-a-terminal ()
+  "Titles, erased lines and progress redraws leave no traces; colors stay."
+  (cl-flet ((clean (text)
+              (with-temp-buffer
+                (insert text)
+                (vtermrs-detached--clean-output (point-min) (point-max))
+                (buffer-string))))
+    (should (equal (clean "\e]0;T\aa\e]8;;http://x\e\\b\e]8;;\e\\\n") "ab\n"))
+    (should (equal (clean "10%\r100%\ndone\n") "100%\ndone\n"))
+    (should (equal (clean "one\nlong line\e[2K\rok\n") "one\nok\n"))
+    (should (equal (clean "long line\r\e[Kok\n") "ok\n"))
+    (should (equal (clean "\e[?25l\e[1;31mred\e[0m\e(B\e[1A\n") "\e[1;31mred\e[0m\n"))
+    (should (equal (clean "cut \e]0;tit") "cut "))
+    ;; A sequence without an end takes no other line, nor what follows it.
+    (should (equal (clean "x\e]y\n\e[31mERROR\e[0m\n\e]0;t\aafter\n")
+                   "x\n\e[31mERROR\e[0m\nafter\n"))))
+
+(ert-deftest vtermrs-detached-test-view-appends ()
+  "New output leaves the text, errors, point and mark of the view alone."
+  (vtermrs-detached-test--with-sandbox
+    (let* ((log (expand-file-name "x.log" tmp-root))
+           (vtermrs-detached-max-log-bytes 4000)
+           (session (vtermrs-detached-session--create
+                     :id "x" :command "c" :working-directory "/tmp/" :host "h" :origin 'compile
+                     :state 'active :started-at 1.0 :log-file log :backend 'local))
+           (add (lambda (text) (let ((coding-system-for-write 'utf-8-unix))
+                                 (write-region text nil log t 'quiet))))
+           (buf (generate-new-buffer "view")))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer buf)
+            (funcall add "one\r\n\e[31m/etc/hosts:3: error: a\r\nred 1")
+            (vtermrs-detached-log-mode)
+            (vtermrs-detached--render-log-buffer session)
+            (goto-char (point-min))
+            (search-forward "hosts")
+            (push-mark (point) t)
+            (let ((mark (mark t)) (kept (copy-marker (point))))
+              (backward-char 2)
+              (funcall add "0%\r한글\e[0m plain\r\nlast")
+              (vtermrs-detached--update-view buf session)
+              (should (looking-at "ts:3"))
+              (should (= (mark t) mark kept))
+              (should (string-suffix-p "error: a\n한글 plain\nlast" (buffer-string)))
+              ;; The color goes on from the line before.
+              (search-forward "한")
+              (should (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at (1- (point)))))
+              (search-forward "plain")
+              (should-not (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at (1- (point))))))
+            ;; What the incomplete line sets does not reach the text before it.
+            (funcall add "\na \e[1mbo")
+            (vtermrs-detached--update-view buf session)
+            (funcall add "ld\e[0m plain")
+            ;; Nor does narrowing stop the updates.
+            (narrow-to-region (point) (1+ (point)))
+            (vtermrs-detached--update-view buf session)
+            (should (= (buffer-size) (save-restriction (widen) (- (point-max) (point-min)))))
+            (widen)
+            (goto-char (point-max))
+            (search-backward "a bold plain")
+            (should-not (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at (point))))
+            (should (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at (+ 3 (point)))))
+            (funcall add "\nlast")
+            (vtermrs-detached--update-view buf session)
+            ;; At the end it follows.
+            (goto-char (point-max))
+            (funcall add " more\nnew")
+            (vtermrs-detached--update-view buf session)
+            (should (eobp))
+            (should (looking-back "last more\nnew" (point-min)))
+            ;; Much output: the text at point stays there while the start goes.
+            (funcall add (concat "\n" (mapconcat #'number-to-string (number-sequence 1000 1600) "\n") "\n"))
+            (vtermrs-detached--update-view buf session)
+            (goto-char (point-min))
+            (search-forward "1550\n")
+            (dotimes (i 3)
+              (funcall add (concat (mapconcat #'number-to-string
+                                              (number-sequence (+ 2000 (* i 100)) (+ 2099 (* i 100))) "\n")
+                                   "\n"))
+              (vtermrs-detached--update-view buf session)
+              (should (looking-at "1551\n")))
+            (should (< (buffer-size) 6000))
+            (should (string-match-p "\\`Command: c\n" (buffer-string)))
+            ;; It ends, with more output at once than is shown.
+            (goto-char (point-max))
+            (funcall add (concat (make-string 5000 ?x) "\n" (make-string 1500 ?한) "\nlast one\n"))
+            (setf (vtermrs-detached-session-state session) 'inactive
+                  (vtermrs-detached-session-status session) 'success)
+            (vtermrs-detached--update-view buf session)
+            (should (string-suffix-p "─\n한" (replace-regexp-in-string "\\(─\n.\\)\\(?:.\\|\n\\)*" "\\1"
+                                                                    (buffer-string))))
+            (should (string-suffix-p "한\nlast one\n" (buffer-string)))
+            (should (string-match-p "success" (buffer-string)))
+            (should-not (string-match-p "active" (buffer-string)))
+            ;; A shorter log is another one.
+            (write-region "NEW\n" nil log nil 'quiet)
+            (vtermrs-detached--update-view buf session)
+            (should (string-suffix-p "─\nNEW\n" (buffer-string))))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when vtermrs-detached--view-timer (cancel-timer vtermrs-detached--view-timer)))
+          (kill-buffer buf))))))
+
+(ert-deftest vtermrs-detached-test-view-follows-the-session ()
+  "The output of an active session appears in its buffer."
+  (vtermrs-detached-test--with-sandbox
+    (let* ((session (vtermrs-detached-start-session "sleep 1; echo RESULT-$((2+2))" 'shell-command "/tmp/"))
+           (buf (save-window-excursion (vtermrs-detached-view-session session)))
+           (deadline (+ (float-time) 30)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (string-match-p "active" (buffer-string)))
+            (goto-char (point-max))
+            (while (and (not (string-match-p "success" (buffer-string))) (< (float-time) deadline))
+              (accept-process-output nil 0.1))
+            (should (string-match-p "success\\(?:.\\|\n\\)*RESULT-4" (buffer-string)))
+            (should (eobp))
+            (should-not vtermrs-detached--view-timer))
+        (kill-buffer buf)))))
+
 (ert-deftest vtermrs-detached-test-view-copy-diff-annotate-and-delete ()
   "View buffer enables compilation-minor-mode; copy, diff, annotate, and delete work end-to-end."
   (vtermrs-detached-test--with-sandbox

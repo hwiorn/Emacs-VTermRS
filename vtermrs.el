@@ -839,7 +839,8 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
   "SSH tunnel process for remote vtermrs server connection.")
 
 (defvar-local vtermrs--tramp-tunnel-port nil
-  "Local port for SSH tunnel to remote vtermrs server.")
+  "Local end of the SSH tunnel to the remote vtermrs server.
+The name of a Unix socket, or a port on Windows.")
 
 ;;; ============================================================
 ;;; Faces
@@ -1707,7 +1708,7 @@ Returns a string suitable for sending to the terminal."
      ((or (null key) (string-empty-p key))
       (setq result nil))
      ;; Special keys (support both Emacs angle-bracket names and short names)
-     ((member key '("RET" "<return>"))
+     ((member key '("RET" "<return>" "<kp-enter>"))
       (setq result (cond (ctrl (format "\e[13;%du" (if meta 7 5)))
                          (meta "\e\r")
                          (t "\r"))))
@@ -1790,8 +1791,8 @@ Returns a string suitable for sending to the terminal."
                 (11 (if (> mod 1) (format "\e[23;%d~" mod) "\e[23~"))
                 (12 (if (> mod 1) (format "\e[24;%d~" mod) "\e[24~"))
                 (_ nil)))))
-     ;; Internal Direct-mode pseudo-keys must never be typed verbatim into a Server shell
-     ((member key '("<clear_scrollback>" "<start_paste>" "<end_paste>"))
+     ;; Names of other keys, and of the pseudo-keys of direct mode, are no text.
+     ((string-match-p "\\`<.+>\\'" key)
       (setq result nil))
      ;; Single character
      ((= (length key) 1)
@@ -1847,7 +1848,7 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
                 ((member key '("ESC" "<escape>")) 27)
                 ((member key '("DEL" "backspace" "<backspace>")) 127)
                 ((= (length key) 1)
-                 (let ((ch (aref key 0)))
+                 (let ((ch (if (and ctrl (equal key "@")) ?\s (aref key 0)))) ; C-SPC is also C-@
                    (if (and eff-shift (>= ch ?A) (<= ch ?Z))
                        (+ ch 32)
                      ch)))
@@ -1864,10 +1865,35 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
             (format "\e[%du" cp)
           (format "\e[%d;%du" cp mod))))))
 
+(defun vtermrs-send-composed-text (text)
+  "Send TEXT, written in the minibuffer with an input method of Emacs.
+Input methods do not work in the terminal itself.  This uses the one of the
+buffer, or `default-input-method'."
+  (interactive
+   (list (let ((method (or current-input-method default-input-method)))
+           (minibuffer-with-setup-hook
+               (lambda ()
+                 (when (and method (not current-input-method))
+                   (activate-input-method method)))
+             (read-string "Send text: ")))))
+  (vtermrs-send-string text))
+
+(defconst vtermrs--key-synonyms
+  (append '(("<deletechar>" . "<delete>") ("<kp-decimal>" . ".") ("<kp-separator>" . ",")
+            ("<kp-add>" . "+") ("<kp-subtract>" . "-") ("<kp-multiply>" . "*")
+            ("<kp-divide>" . "/") ("<kp-equal>" . "=") ("<kp-space>" . "SPC") ("<kp-tab>" . "<tab>")
+            ("<kp-page-up>" . "<prior>") ("<kp-page-down>" . "<next>"))
+          (mapcar (lambda (n) (cons (format "<kp-%d>" n) (number-to-string n)))
+                  (number-sequence 0 9))
+          (mapcar (lambda (name) (cons (format "<kp-%s>" name) (format "<%s>" name)))
+                  '("up" "down" "left" "right" "home" "end" "prior" "next" "insert" "delete")))
+  "Names of keys that do the same as another one.")
+
 (defun vtermrs-send-key (key &optional shift meta ctrl _accept-proc-output)
   "Send KEY to the terminal.
 Optional _ACCEPT-PROC-OUTPUT is accepted for `vterm.el' compatibility."
   (interactive "sKey: ")
+  (setq key (or (cdr (assoc key vtermrs--key-synonyms)) key))
   (when vtermrs-scroll-to-bottom-on-input
     (vtermrs--scroll-to-bottom))
   (if (bound-and-true-p vtermrs--server-mode)
@@ -2050,9 +2076,9 @@ Left out on purpose: S-prior and S-next scroll, S-insert pastes, C-insert copies
           (define-key map (kbd name) #'vtermrs--self-insert))))))
 
 (defun vtermrs-send-ctrl-slash ()
-  "Send C-/ as terminals do: the same byte as C-_ (0x1f)."
+  "Send C-/, which is the same byte as C-_ (0x1f) in most programs."
   (interactive)
-  (vtermrs-send-key "_" nil nil t))
+  (vtermrs-send-key "/" nil nil t))
 
 (defcustom vtermrs-keymap-exceptions
   '("C-c" "C-x" "C-g" "C-h" "C-u" "M-x" "M-o" "C-y" "M-y")
@@ -2073,6 +2099,7 @@ These keys will not be sent to the terminal."
     (define-key map [backspace]                 #'vtermrs-send-backspace)
     (define-key map (kbd "DEL")                 #'vtermrs-send-backspace)
     (define-key map [delete]                    #'vtermrs-send-delete)
+    (define-key map [deletechar]                #'vtermrs-send-delete)
     (define-key map [M-backspace]               #'vtermrs-send-meta-backspace)
     (define-key map (kbd "M-DEL")               #'vtermrs-send-meta-backspace)
     (define-key map [C-backspace]               #'vtermrs-send-ctrl-backspace)
@@ -2101,16 +2128,9 @@ These keys will not be sent to the terminal."
     (define-key map [remap yank-pop]            #'vtermrs-yank-pop)
     (define-key map [remap xterm-paste]         #'vtermrs-xterm-paste)
     ;; Special control keys
-    (define-key map (kbd "C-]")                 #'vtermrs--self-insert)
-    (define-key map (kbd "M-<")                 #'vtermrs--self-insert)
-    (define-key map (kbd "M->")                 #'vtermrs--self-insert)
     (define-key map (kbd "C-SPC")               #'vtermrs--self-insert)
     (define-key map (kbd "S-SPC")               #'vtermrs-send-space)
-    (define-key map (kbd "C-_")                 #'vtermrs--self-insert)
     (define-key map (kbd "C-/")                 #'vtermrs-send-ctrl-slash)
-    (define-key map (kbd "M-.")                 #'vtermrs--self-insert)
-    (define-key map (kbd "M-,")                 #'vtermrs--self-insert)
-    (define-key map (kbd "C-\\")                #'vtermrs--self-insert)
     ;; C-c prefix commands
     (define-key map (kbd "C-c C-c")             #'vtermrs--self-insert)
     (define-key map (kbd "C-c C-y")             #'vtermrs--self-insert)
@@ -2120,10 +2140,11 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-c C-n")             #'vtermrs-next-prompt)
     (define-key map (kbd "C-c C-p")             #'vtermrs-previous-prompt)
     (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
+    (define-key map (kbd "C-c C-e")             #'vtermrs-send-composed-text)
     (define-key map (kbd "C-l")                 #'vtermrs-clear)
     ;; Mouse events (single/double/triple click, drag, wheel, and S/C/M modifiers
     ;; for TUI frameworks such as ratatui, htop, btop, tmux, and vim)
-    (dolist (mod '("" "S-" "C-" "M-"))
+    (dolist (mod '("" "S-" "C-" "M-" "C-S-" "M-S-" "C-M-" "C-M-S-"))
       (dolist (btn '("mouse-1" "mouse-2" "mouse-3"))
         (define-key map (kbd (format "<%s%s>" mod btn)) #'vtermrs-mouse-down)
         (define-key map (kbd (format "<%sdown-%s>" mod btn)) #'vtermrs-mouse-down)
@@ -2143,6 +2164,7 @@ These keys will not be sent to the terminal."
       (define-key map (kbd (format "<%smouse-6>" mod)) #'vtermrs-wheel-left)
       (define-key map (kbd (format "<%smouse-7>" mod)) #'vtermrs-wheel-right))
     (define-key map [mouse-movement] #'vtermrs-mouse-movement)
+    (define-key map [remap pixel-scroll-precision] #'vtermrs-pixel-scroll)
     map)
   "Keymap for vtermrs-mode.")
 
@@ -2489,7 +2511,7 @@ are not killed without confirmation."
 (defun vtermrs--query-kill-buffer ()
   "Query user before killing buffer with running process.
 Returns t to proceed with kill, nil to abort."
-  (if (not (vtermrs--process-running-p))
+  (if (or (buffer-base-buffer) (not (vtermrs--process-running-p)))
       t  ; No running process, safe to kill
     (if (and vtermrs-enable-session-management
              (bound-and-true-p vtermrs--server-mode))
@@ -2642,6 +2664,42 @@ Returns nil if not a TRAMP path."
     (let ((vec (tramp-dissect-file-name default-directory)))
       (tramp-file-name-method vec))))
 
+(defvar vtermrs--tramp-tunnel-sockets nil
+  "The sockets that are local ends of tunnels.")
+
+(defun vtermrs--tramp-make-tunnel-socket ()
+  "Return a name for the local end of a tunnel, in a new private directory.
+On Windows return a port, which every local user can connect to."
+  (if (eq system-type 'windows-nt)
+      (vtermrs--tramp-find-free-port)
+    ;; Names of sockets are short, 103 bytes at most on macOS.
+    (let* ((temporary-file-directory (if (> (string-bytes temporary-file-directory) 70)
+                                         "/tmp/"
+                                       temporary-file-directory))
+           (local (expand-file-name "server" (make-temp-file "vtermrs-" t))))
+      (push local vtermrs--tramp-tunnel-sockets)
+      (add-hook 'kill-emacs-hook #'vtermrs--tramp-delete-tunnel-sockets)
+      local)))
+
+(defun vtermrs--tramp-delete-tunnel-socket (local)
+  "Delete LOCAL, from `vtermrs--tramp-make-tunnel-socket', with its directory."
+  (when (stringp local)
+    (setq vtermrs--tramp-tunnel-sockets (delete local vtermrs--tramp-tunnel-sockets))
+    (ignore-errors (delete-directory (file-name-directory local) t))))
+
+(defun vtermrs--tramp-delete-tunnel-sockets ()
+  "Delete the local ends of all tunnels, as Emacs ends."
+  (mapc #'vtermrs--tramp-delete-tunnel-socket vtermrs--tramp-tunnel-sockets))
+
+(defun vtermrs--tramp-make-client (local &rest args)
+  "Connect to LOCAL, the local end of a tunnel.
+ARGS are more arguments for `make-network-process'."
+  (apply #'make-network-process
+         (append (if (stringp local)
+                     (list :family 'local :service local)
+                   (list :family 'ipv4 :host "127.0.0.1" :service local))
+                 args)))
+
 (defun vtermrs--tramp-find-free-port ()
   "Find a free local port for SSH tunnel."
   (let ((min-port (car vtermrs-tramp-tunnel-port-range))
@@ -2687,10 +2745,17 @@ Matches Rust `get_socket_path()`: respects remote `VTERMRS_SOCKET', then
 
 (defun vtermrs--tramp-check-remote-server ()
   "Check if vtermrs server is running on the remote host.
-Returns t if the server socket exists on the remote host."
+Returns t if the server socket exists on the remote host and belongs to the
+user there, as in `vtermrs--own-socket-p'."
   (when (vtermrs--tramp-remote-p)
-    (let ((remote-socket (vtermrs--tramp-remote-socket-path)))
-      (file-exists-p (concat (file-remote-p default-directory) remote-socket)))))
+    (let ((socket (shell-quote-argument (vtermrs--tramp-remote-socket-path)))
+          (default-directory (file-remote-p default-directory)))
+      (string-match-p
+       "vtermrs-own"
+       (shell-command-to-string
+        ;; find looks at a link itself, and test -O at what it leads to.
+        (format "test -O %s && test -n \"$(find %s -prune -user \"$(id -u)\")\" && echo vtermrs-own"
+                socket socket))))))
 
 (defun vtermrs--tramp-start-tunnel (&optional return-handle)
   "Start SSH tunnel to remote vtermrs server.
@@ -2703,20 +2768,24 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
            (port (when (fboundp 'tramp-dissect-file-name)
                    (ignore-errors
                      (tramp-file-name-port (tramp-dissect-file-name default-directory)))))
-           (local-port (vtermrs--tramp-find-free-port))
-           (remote-socket (vtermrs--tramp-remote-socket-path)))
+           (remote-socket (vtermrs--tramp-remote-socket-path))
+           (local-port (vtermrs--tramp-make-tunnel-socket)))
       (when local-port
         (let* ((ssh-target (if user (format "%s@%s" user host) host))
                (ssh-args (append (when (and port (not (string-empty-p (format "%s" port))))
                                    (list "-p" (format "%s" port)))
                                  (list "-N" "-L"
-                                       (format "%d:%s" local-port remote-socket)
+                                       (format "%s:%s" local-port remote-socket)
                                        ssh-target)))
-               (proc (apply #'start-process
-                            "vtermrs-ssh-tunnel"
-                            nil
-                            "ssh"
-                            ssh-args)))
+               (proc (condition-case err
+                         (apply #'start-process "vtermrs-ssh-tunnel" nil "ssh" ssh-args)
+                       (error
+                        (vtermrs--tramp-delete-tunnel-socket local-port)
+                        (signal (car err) (cdr err))))))
+          (when (processp proc)
+            (set-process-sentinel proc (lambda (proc _event)
+                                         (unless (process-live-p proc)
+                                           (vtermrs--tramp-delete-tunnel-socket local-port)))))
           (when (process-live-p proc)
             (set-process-query-on-exit-flag proc nil)
             ;; Poll local forwarded port readiness instead of fixed sleep (M24).
@@ -2730,12 +2799,10 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
                                 (process-live-p proc)
                                 (< (float-time) deadline))
                       (let ((probe (ignore-errors
-                                     (make-network-process
+                                     (vtermrs--tramp-make-client
+                                      local-port
                                       :name "vtermrs-ssh-tunnel-probe"
                                       :buffer nil
-                                      :host "127.0.0.1"
-                                      :service local-port
-                                      :family 'ipv4
                                       :nowait nil))))
                         (if probe
                             (progn
@@ -2763,9 +2830,10 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
 
 (defun vtermrs--tramp-tunnel-socket-path ()
   "Get the local socket path for the SSH tunnel.
-This is a TCP connection to localhost:port, not a Unix socket."
-  (when vtermrs--tramp-tunnel-port
-    (format "127.0.0.1:%d" vtermrs--tramp-tunnel-port)))
+On Windows this is localhost:port."
+  (if (integerp vtermrs--tramp-tunnel-port)
+      (format "127.0.0.1:%d" vtermrs--tramp-tunnel-port)
+    vtermrs--tramp-tunnel-port))
 
 (defun vtermrs--tramp-server-send-message (message)
   "Send MESSAGE to remote vtermrs server via SSH tunnel.
@@ -2774,12 +2842,10 @@ Returns parsed JSON response or nil on error."
     (unless port
       (error "SSH tunnel not established"))
     (with-temp-buffer
-      (let ((proc (make-network-process
+      (let ((proc (vtermrs--tramp-make-client
+                   port
                    :name "vtermrs-tramp-client"
                    :buffer (current-buffer)
-                   :host "127.0.0.1"
-                   :service port
-                   :family 'ipv4
                    :coding 'utf-8-unix
                    :sentinel #'ignore)))
         (unwind-protect
@@ -2925,6 +2991,16 @@ or `<temp-dir>/vtermrs-<user>.sock' on Windows."
                        "/tmp"))))
         (expand-file-name (format "vtermrs-%s.sock" username) dir))))
 
+(defun vtermrs--own-socket-p (socket-path)
+  "Return non-nil unless SOCKET-PATH belongs to another user.
+Anyone can create it in /tmp, and would get what is typed.  The same is true
+of a symbolic link to it, which its owner can change at any time."
+  (or (eq system-type 'windows-nt)
+      (let ((owner (lambda (file)
+                     (file-attribute-user-id (file-attributes file 'integer)))))
+        (and (memql (funcall owner socket-path) (list nil 0 (user-uid)))
+             (memql (funcall owner (file-truename socket-path)) (list nil (user-uid)))))))
+
 (defun vtermrs--make-local-server-process (name buffer socket-path &optional filter sentinel)
   "Create a network process connected to local vtermrs server at SOCKET-PATH.
 On Unix, connects via a local Unix domain socket.
@@ -2949,6 +3025,8 @@ On Windows, reads the `host:port' loopback endpoint written into SOCKET-PATH."
                              :coding 'utf-8-unix)
                        (when filter (list :filter filter))
                        (when sentinel (list :sentinel sentinel)))))
+    (unless (vtermrs--own-socket-p socket-path)
+      (error "The vtermrs server at %s belongs to another user" socket-path))
     (apply #'make-network-process
            (append (list :name name
                          :buffer buffer
@@ -3001,8 +3079,10 @@ Returns parsed JSON response or nil on error."
 
 (defun vtermrs--session-server-running-p ()
   "Check if vtermrs server is running.
-Returns t if the Unix socket exists."
-  (file-exists-p (vtermrs--session-socket-path)))
+Returns t if the Unix socket exists and is not one of another user."
+  (let ((socket-path (vtermrs--session-socket-path)))
+    (and (file-exists-p socket-path)
+         (vtermrs--own-socket-p socket-path))))
 
 (defun vtermrs--session-server-list-sessions ()
   "List available sessions from vtermrs server."
@@ -3521,12 +3601,10 @@ touching caller buffer-local tunnel state (R14-H03)."
   "Connect to remote vtermrs server for SESSION-ID via SSH tunnel."
   (unless vtermrs--tramp-tunnel-port
     (error "SSH tunnel not established"))
-  (let ((proc (make-network-process
+  (let ((proc (vtermrs--tramp-make-client
+               vtermrs--tramp-tunnel-port
                :name (format "vtermrs-tramp-%s" session-id)
                :buffer (current-buffer)
-               :host "127.0.0.1"
-               :service vtermrs--tramp-tunnel-port
-               :family 'ipv4
                :coding 'utf-8-unix
                :filter #'vtermrs--server-filter
                :sentinel #'vtermrs--tramp-sentinel)))
@@ -5401,6 +5479,12 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
   "Inline image/hyperlink events queued while DEC 2026 sync output is pending.")
 
 (defun vtermrs--cleanup ()
+  "Clean up when this buffer is killed.
+An indirect buffer, as of `clone-indirect-buffer', only shows the terminal."
+  (unless (buffer-base-buffer)
+    (vtermrs--cleanup-terminal)))
+
+(defun vtermrs--cleanup-terminal ()
   "Clean up vtermrs resources."
   (setq vtermrs--pending-pre-events nil)
   (dolist (ev vtermrs--pending-deferred-events)
@@ -6073,12 +6157,24 @@ This bypasses server detection and always uses the Rust module directly."
   (let* ((shell (if arg
                     (read-string "Shell: " vtermrs-shell)
                   vtermrs-shell))
-         (buf-name (format vtermrs-buffer-name-format
-                           (cl-incf vtermrs--buffer-counter)))
-         (buf (generate-new-buffer buf-name)))
+         (buf (generate-new-buffer (vtermrs--next-buffer-name))))
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
+    (vtermrs--start-shell shell)
+    buf))
+
+(defun vtermrs--next-buffer-name ()
+  "Return the name for the next terminal, from `vtermrs-buffer-name-format'."
+  (cl-incf vtermrs--buffer-counter)
+  (condition-case nil
+      (format vtermrs-buffer-name-format vtermrs--buffer-counter)
+    ;; A plain name with a percent sign.
+    (error vtermrs-buffer-name-format)))
+
+(defun vtermrs--start-shell (shell)
+  "Run SHELL in a new terminal in the current buffer, in direct mode."
+  (let ((buf (current-buffer)))
     (let* ((width (min 1000 (max 2 (vtermrs--window-columns (selected-window)))))
            (height (min 500 (max 1 (vtermrs--window-lines (selected-window)))))
            (is-remote (file-remote-p default-directory))
@@ -6142,8 +6238,7 @@ This bypasses server detection and always uses the Rust module directly."
           (process-put proc 'adjust-window-size-function #'ignore)
           (set-process-query-on-exit-flag proc nil)
           (unless is-windows
-            (set-process-window-size proc height width)))))
-    buf))
+            (set-process-window-size proc height width)))))))
 
 (defun vtermrs--resize-to-window ()
   "Make the terminal fit in every window that shows it.
@@ -7933,6 +8028,31 @@ Return nil if POS is in the scrollback."
             (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl px py))
            (t
             (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl px py)))))))))
+
+(defvar vtermrs--pixel-scroll-rest 0
+  "Pixels of `vtermrs-pixel-scroll' that did not make a line yet.")
+
+(declare-function pixel-scroll-precision "pixel-scroll" (event))
+
+(defun vtermrs-pixel-scroll (event)
+  "Scroll by the pixels of the wheel EVENT, or send it to a program that uses the mouse.
+This is for `pixel-scroll-precision-mode'."
+  (interactive "e")
+  (if (not (vtermrs--mouse-enabled-for-event-p event))
+      (pixel-scroll-precision event)
+    (let* ((delta (cdr-safe (nth 4 event)))
+           (window (vtermrs--mouse-event-window event))
+           (height (frame-char-height (and (window-live-p window) (window-frame window)))))
+      (if (not (numberp delta))
+          (vtermrs--mouse-event-to-terminal event)
+        ;; The rest of a movement in the other direction does not count.
+        (when (< (* delta vtermrs--pixel-scroll-rest) 0)
+          (setq vtermrs--pixel-scroll-rest 0))
+        (let* ((pixels (+ vtermrs--pixel-scroll-rest delta))
+               (lines (truncate pixels height)))
+          (setq vtermrs--pixel-scroll-rest (- pixels (* lines height)))
+          (dotimes (_ (min 20 (abs lines)))
+            (vtermrs--mouse-event-to-terminal event)))))))
 
 (defun vtermrs--pixel-mouse-enabled-p ()
   "Return non-nil if DEC 1016 (SGR-Pixels) mouse reporting is active."

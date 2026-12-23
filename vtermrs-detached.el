@@ -27,6 +27,7 @@
 
 (require 'cl-lib)
 (require 'ansi-color)
+(require 'comint)
 (require 'compile)
 (require 'diff)
 (require 'json)
@@ -981,9 +982,28 @@ Returns cons cell (CONTENT . TRUNCATED)."
           (set-buffer-multibyte t)
           (cons (buffer-string) truncated))))))
 
+(defun vtermrs-detached--clean-output (start end)
+  "Show what a terminal would leave of the output from START to END.
+Colors (SGR sequences) stay."
+  (let ((end (copy-marker end))
+        (case-fold-search nil))
+    ;; Titles, links, images and the like.
+    (goto-char start)
+    (while (re-search-forward "\e[]PX^_][^\a\e\n]*\\(?:\a\\|\e\\\\\\)?" end t)
+      (replace-match "" t t))
+    ;; A line that is erased and written again.
+    (goto-char start)
+    (while (re-search-forward "\e\\[2K\\|\r\\(?:\e\\[[0-9;]*m\\)*\e\\[0?K" end t)
+      (delete-region (max start (line-beginning-position)) (point)))
+    (goto-char start)
+    (while (re-search-forward "\e\\(?:\\[[0-?]*[ -/]*[@-ln-~]\\|[ -/]+[0-~]\\|[0-Z`-~]\\)" end t)
+      (replace-match "" t t))
+    (comint-carriage-motion start end)
+    (set-marker end nil)))
+
 (defun vtermrs-detached-session-output-with-meta (session &optional strip-ansi)
   "Return `(OUTPUT . TRUNCATED-P)' captured for SESSION.
-When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
+When STRIP-ANSI is non-nil, strip escape sequences."
   (let* ((log-file (vtermrs-detached-session-log-file session))
          (pair (cond
                 ((and log-file (file-readable-p log-file))
@@ -998,7 +1018,14 @@ When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
          ;; The PTY turns "\n" into "\r\n"; a lone "\r" is a progress redraw.
          (raw (replace-regexp-in-string "\r+\n" "\n" (or (car pair) "")))
          (truncated (and (cdr pair) t)))
-    (cons (if strip-ansi (ansi-color-filter-apply raw) raw) truncated)))
+    (cons (if strip-ansi
+              (with-temp-buffer
+                (insert raw)
+                (vtermrs-detached--clean-output (point-min) (point-max))
+                (ansi-color-filter-region (point-min) (point-max))
+                (buffer-string))
+            raw)
+          truncated)))
 
 (defun vtermrs-detached-session-output (session &optional strip-ansi)
   "Return the output string captured for SESSION.
@@ -1222,33 +1249,181 @@ Falls back to `vtermrs-detached-view-session' if SESSION is inactive or local."
                 (cons (cons 'compilation-minor-mode map)
                       minor-mode-overriding-map-alist))))
 
+(defvar-local vtermrs-detached--view-timer nil
+  "Timer that shows new output of an active session.")
+
+(defvar-local vtermrs-detached--view-body nil
+  "Marker where the output starts, after the header.")
+
+(defvar-local vtermrs-detached--view-tail nil
+  "Marker where the last line starts, which is not complete.")
+
+(defvar-local vtermrs-detached--view-offset nil
+  "Where the line at `vtermrs-detached--view-tail' starts in the log file.
+This is nil if the session has no log file that Emacs can read.")
+
+(defun vtermrs-detached--insert-header (session)
+  "Insert what is known about SESSION at point."
+  (insert (propertize
+           (format "Command: %s\nDir:     %s (%s)\nStatus:  %s  Exit: %s  Duration: %s  Backend: %s\n%s\n"
+                   (vtermrs-detached-session-command session)
+                   (vtermrs-detached-session-working-directory session)
+                   (vtermrs-detached-session-host session)
+                   (if (vtermrs-detached-session-active-p session)
+                       "active"
+                     (symbol-name (vtermrs-detached-session-status session)))
+                   (if (vtermrs-detached-session-exit-code session)
+                       (number-to-string (vtermrs-detached-session-exit-code session))
+                     "-")
+                   (vtermrs-detached--format-duration
+                    (vtermrs-detached-session-duration session))
+                   (vtermrs-detached-session-backend session)
+                   (make-string 72 ?─))
+           'face 'vtermrs-detached-header-face)))
+
+(defun vtermrs-detached--insert-output (text)
+  "Insert TEXT at the end of the buffer as a terminal would show it."
+  (let ((start (goto-char (point-max))))
+    (insert (replace-regexp-in-string "\r+\n" "\n" text))
+    (vtermrs-detached--clean-output start (point-max))
+    (ansi-color-apply-on-region start (point-max))))
+
+(defun vtermrs-detached--log-size (session)
+  "Return the size of the log file of SESSION, or nil without a readable one."
+  (let ((log-file (vtermrs-detached-session-log-file session)))
+    (and log-file (file-readable-p log-file)
+         (file-attribute-size (file-attributes log-file)))))
+
+(defun vtermrs-detached--read-log-from (path offset)
+  "Return the text in PATH from the byte OFFSET as (LINES LAST LENGTH).
+LINES are the complete lines, which have LENGTH bytes, and LAST is the rest."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally path nil offset (+ offset vtermrs-detached-max-log-bytes))
+    (goto-char (point-max))
+    (let* ((last (if (search-backward "\n" nil t) (1+ (point)) (point-min)))
+           (decode (lambda (start end)
+                     (decode-coding-string (buffer-substring start end) 'utf-8-unix))))
+      (list (funcall decode (point-min) last) (funcall decode last (point-max))
+            (- last (point-min))))))
+
+(defun vtermrs-detached--append-log (session)
+  "Append what is new in the log file of SESSION.
+The text before stays, with the errors that `compilation-minor-mode' found."
+  (let ((start (- (vtermrs-detached--log-size session) vtermrs-detached-max-log-bytes)))
+    ;; More than is shown at all: begin again there.
+    (when (> start vtermrs-detached--view-offset)
+      (setq vtermrs-detached--view-offset start
+            ansi-color-context-region nil)
+      (delete-region vtermrs-detached--view-body (point-max))
+      (set-marker vtermrs-detached--view-tail (point-max))))
+  (pcase-let ((`(,lines ,last ,length)
+               (vtermrs-detached--read-log-from (vtermrs-detached-session-log-file session)
+                                                vtermrs-detached--view-offset)))
+    (delete-region vtermrs-detached--view-tail (point-max))
+    ;; After a cut the text can start with the rest of a character.
+    (when (= vtermrs-detached--view-tail vtermrs-detached--view-body)
+      (setq lines (replace-regexp-in-string "\\`[\x3fff80-\x3fffff]+" "" lines)))
+    (vtermrs-detached--insert-output lines)
+    (set-marker vtermrs-detached--view-tail (point-max))
+    (cl-incf vtermrs-detached--view-offset length)
+    ;; The last line comes again with its end, in the colors from before it.
+    (let ((context (copy-tree ansi-color-context-region)))
+      ;; It can start with (COLORS FOREGROUND BACKGROUND), with a bool-vector.
+      (when (bool-vector-p (car-safe (car context)))
+        (setcar (car context) (copy-sequence (caar context))))
+      (vtermrs-detached--insert-output last)
+      (setq ansi-color-context-region context))
+    (let ((excess (- (point-max) vtermrs-detached--view-body vtermrs-detached-max-log-bytes)))
+      ;; Not for each line, as that is slow.
+      (when (> excess (/ vtermrs-detached-max-log-bytes 4))
+        (goto-char (+ vtermrs-detached--view-body excess))
+        (forward-line 1)
+        (delete-region vtermrs-detached--view-body (min (point) vtermrs-detached--view-tail))))))
+
 (defun vtermrs-detached--render-log-buffer (session)
   "Populate current buffer with SESSION metadata header and ANSI-rendered log."
+  (widen)
   (let ((inhibit-read-only t)
-        (raw (vtermrs-detached-session-output session nil)))
+        (size (vtermrs-detached--log-size session)))
     (erase-buffer)
-    (setq default-directory (vtermrs-detached-session-working-directory session))
-    (setq vtermrs-detached--view-session-id (vtermrs-detached-session-id session))
-    (insert (propertize
-             (format "Command: %s\nDir:     %s (%s)\nStatus:  %s  Exit: %s  Duration: %s  Backend: %s\n%s\n"
-                     (vtermrs-detached-session-command session)
-                     (vtermrs-detached-session-working-directory session)
-                     (vtermrs-detached-session-host session)
-                     (if (vtermrs-detached-session-active-p session)
-                         "active"
-                       (symbol-name (vtermrs-detached-session-status session)))
-                     (if (vtermrs-detached-session-exit-code session)
-                         (number-to-string (vtermrs-detached-session-exit-code session))
-                       "-")
-                     (vtermrs-detached--format-duration
-                      (vtermrs-detached-session-duration session))
-                     (vtermrs-detached-session-backend session)
-                     (make-string 72 ?─))
-             'face 'vtermrs-detached-header-face))
-    (let ((body-start (point)))
-      (insert raw)
-      (ansi-color-apply-on-region body-start (point-max)))
-    (goto-char (point-min))))
+    (setq default-directory (vtermrs-detached-session-working-directory session)
+          vtermrs-detached--view-session-id (vtermrs-detached-session-id session)
+          ansi-color-context-region nil)
+    (vtermrs-detached--insert-header session)
+    (setq vtermrs-detached--view-body (copy-marker (point))
+          vtermrs-detached--view-tail (copy-marker (point))
+          vtermrs-detached--view-offset (and size 0))
+    (if (not size)
+        (vtermrs-detached--insert-output (vtermrs-detached-session-output session nil))
+      (vtermrs-detached--append-log session))
+    (goto-char (point-min)))
+  (vtermrs-detached--follow-session session))
+
+(defun vtermrs-detached--follow-session (session)
+  "Update the current buffer while SESSION is active."
+  (when (timerp vtermrs-detached--view-timer)
+    (cancel-timer vtermrs-detached--view-timer))
+  (setq vtermrs-detached--view-timer
+        (when (vtermrs-detached-session-active-p session)
+          (run-with-timer 1 nil #'vtermrs-detached--update-view (current-buffer) session))))
+
+(defun vtermrs-detached--update-view (buffer session)
+  "Show new output of SESSION in BUFFER.
+Point and mark stay on their text, or at the end if they are there."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (save-restriction
+        (widen)
+        (vtermrs-detached--update-output session)))))
+
+(defun vtermrs-detached--update-output (session)
+  "Do the work of `vtermrs-detached--update-view' for SESSION in this buffer."
+  (let* ((active (vtermrs-detached-session-active-p session))
+         (size (vtermrs-detached--log-size session))
+         (inhibit-read-only t)
+         (tail (marker-position vtermrs-detached--view-tail))
+         ;; Only the last line is written again.
+         (place (lambda (pos)
+                  (cond ((null pos) nil)
+                        ((= pos (point-max)) 'end)
+                        ((> pos tail) (- pos tail)))))
+         (put (lambda (place set)
+                (pcase place
+                  ('end (funcall set (point-max)))
+                  ((pred integerp) (funcall set (min (+ tail place) (point-max)))))))
+         (point (copy-marker (point)))
+         (point-place (funcall place (point)))
+         (mark-place (funcall place (mark t)))
+         (windows (mapcar (lambda (win) (cons win (funcall place (window-point win))))
+                          (get-buffer-window-list (current-buffer) nil t))))
+    (when (or windows (not active))
+      (cond
+       ;; Another log than before.
+       ((and size vtermrs-detached--view-offset
+             (< size vtermrs-detached--view-offset))
+        (vtermrs-detached--render-log-buffer session))
+       ((and size vtermrs-detached--view-offset
+             (> size vtermrs-detached--view-offset))
+        (setq tail (copy-marker tail))
+        (vtermrs-detached--append-log session))
+       ;; Without a file, all of it comes from the server: once, at the end.
+       ((and (not active) (null vtermrs-detached--view-offset))
+        (delete-region vtermrs-detached--view-body (point-max))
+        (vtermrs-detached--insert-output (vtermrs-detached-session-output session nil))))
+      (unless active
+        (let ((old (marker-position vtermrs-detached--view-body)))
+          (goto-char vtermrs-detached--view-body)
+          (vtermrs-detached--insert-header session)
+          (set-marker vtermrs-detached--view-body (point))
+          (delete-region (point-min) old)))
+      (goto-char point)
+      (funcall put point-place #'goto-char)
+      (funcall put mark-place (lambda (pos) (set-marker (mark-marker) pos)))
+      (pcase-dolist (`(,win . ,place) windows)
+        (funcall put place (lambda (pos) (set-window-point win pos)))))
+    (set-marker point nil)
+    (vtermrs-detached--follow-session session)))
 
 (defun vtermrs-detached-log-refresh ()
   "Refresh the current detached session log buffer."

@@ -20,12 +20,18 @@
 
 (require 'vtermrs)
 
+(defun vtermrs-compat--buffer-name (arg)
+  "Return the name of terminal ARG if that is a number, and ARG otherwise."
+  (if (numberp arg) (format "*vterm*<%d>" arg) arg))
+
 ;;;###autoload
 (defun vterm (&optional arg)
   "Create a new terminal using vtermrs backend.
 If ARG is a string, switch to or create a vtermrs buffer with that name
-(matching `emacs-libvterm' semantics).  With prefix ARG, prompt for shell."
+(matching `emacs-libvterm' semantics).  A number means the terminal with that
+number.  With another prefix ARG, prompt for shell."
   (interactive "P")
+  (setq arg (vtermrs-compat--buffer-name arg))
   (if (stringp arg)
       (let ((existing (get-buffer arg)))
         (if (and existing (with-current-buffer existing (derived-mode-p 'vtermrs-mode)))
@@ -41,8 +47,9 @@ If ARG is a string, switch to or create a vtermrs buffer with that name
 ;;;###autoload
 (defun vterm-other-window (&optional arg)
   "Create or switch to a vtermrs terminal in another window.
-If ARG is a string, use it as the buffer name."
+If ARG is a string, use it as the buffer name.  A number is as for `vterm'."
   (interactive "P")
+  (setq arg (vtermrs-compat--buffer-name arg))
   (if (stringp arg)
       (let ((existing (get-buffer arg)))
         (if (and existing (with-current-buffer existing (derived-mode-p 'vtermrs-mode)))
@@ -55,20 +62,35 @@ If ARG is a string, use it as the buffer name."
             buf)))
     (vtermrs-other-window arg)))
 
-(defalias 'vterm-mode 'vtermrs-mode)
+(defun vterm-mode ()
+  "Make the current buffer a terminal and start `vtermrs-shell' in it.
+Packages like multi-vterm create their terminals with this."
+  (interactive)
+  (unless (and (derived-mode-p 'vtermrs-mode) (vtermrs--process-running-p))
+    (vtermrs-mode)
+    (setq-local vtermrs--keep-buffer-name t)
+    (vtermrs--start-shell vtermrs-shell)))
+
 (defalias 'vterm-send-key 'vtermrs-send-key)
 (defalias 'vterm-send-string 'vtermrs-send-string)
 (defalias 'vterm-send-return 'vtermrs-send-return)
 (defalias 'vterm-copy-mode 'vtermrs-copy-mode)
 (defalias 'vterm-yank-pop 'vtermrs-yank-pop)
-(defalias 'vterm-copy-mode-done 'vtermrs-copy-mode-done)
+
+(defun vterm-copy-mode-done (arg)
+  "Copy the region, or this line without one, and leave `vterm-copy-mode'.
+With prefix ARG, copy nothing."
+  (interactive "P")
+  (unless (or arg (use-region-p))
+    (kill-ring-save (line-beginning-position) (line-end-position)))
+  (vtermrs-copy-mode-done arg))
 
 ;; Variable compatibility aliases for `vterm.el' users and third-party packages
 (defun vtermrs-compat--alias-variable (old new)
   "Make OLD an alias of NEW, taking over a value that OLD already has."
   (when (boundp old)
     (let ((value (symbol-value old)))
-      (if (memq old '(vterm-mode-hook vterm-exit-functions))
+      (if (memq old '(vterm-mode-hook vterm-copy-mode-hook vterm-exit-functions))
           (dolist (function (if (functionp value) (list value) value))
             (add-hook new function))
         (funcall (or (get new 'custom-set) #'set) new value)))
@@ -79,6 +101,8 @@ If ARG is a string, use it as the buffer name."
   (vtermrs-compat--alias-variable 'vterm-mode-map 'vtermrs-mode-map)
   (vtermrs-compat--alias-variable 'vterm-copy-mode-map 'vtermrs-copy-mode-map)
   (vtermrs-compat--alias-variable 'vterm-mode-hook 'vtermrs-mode-hook)
+  (vtermrs-compat--alias-variable 'vterm-copy-mode 'vtermrs-copy-mode)
+  (vtermrs-compat--alias-variable 'vterm-copy-mode-hook 'vtermrs-copy-mode-hook)
   (vtermrs-compat--alias-variable 'vterm-exit-functions 'vtermrs-exit-functions)
   (vtermrs-compat--alias-variable 'vterm-shell 'vtermrs-shell)
   (vtermrs-compat--alias-variable 'vterm-max-scrollback 'vtermrs-max-scrollback)
@@ -120,8 +144,6 @@ If ARG is a string, use it as the buffer name."
   (defalias 'vterm-clear 'vtermrs-clear))
 (unless (fboundp 'vterm-clear-scrollback)
   (defalias 'vterm-clear-scrollback 'vtermrs-clear-scrollback))
-(unless (fboundp 'vterm-copy-mode-done)
-  (defalias 'vterm-copy-mode-done 'vtermrs-copy-mode-done))
 
 ;; Commands and functions of vterm.el that other packages call
 (unless (fboundp 'vterm-insert)
@@ -145,7 +167,7 @@ If ARG is a string, use it as the buffer name."
 
 (vtermrs-compat--define-key-commands
  (vterm-send-escape "<escape>") (vterm-send-tab "<tab>") (vterm-send-space " ")
- (vterm-send-backspace "<backspace>") (vterm-send-delete "<delete>")
+ (vterm-send-backspace "<backspace>") (vterm-send-meta-backspace "<backspace>" nil t) (vterm-send-delete "<delete>")
  (vterm-send-up "<up>") (vterm-send-down "<down>")
  (vterm-send-left "<left>") (vterm-send-right "<right>")
  (vterm-send-prior "<prior>") (vterm-send-next "<next>")
@@ -163,6 +185,73 @@ If ARG is a string, use it as the buffer name."
     (interactive)
     (dolist (key (vtermrs--translate-event-to-args (read-event)))
       (apply #'vtermrs-send-key key))))
+
+;; What evil-collection and similar packages use to edit the command line.
+(unless (fboundp 'vterm--self-insert)
+  (defalias 'vterm--self-insert 'vtermrs--self-insert))
+
+(defun vterm-reset-cursor-point ()
+  "Move point to the cursor of the terminal."
+  (interactive)
+  (when vtermrs--last-cursor-point
+    (goto-char (min (point-max) vtermrs--last-cursor-point))))
+
+(defun vterm-get-prompt-point ()
+  "Return the end of the last prompt before point, or the start of the line."
+  (or (car (last (cl-remove-if (lambda (pos) (> pos (point))) (vtermrs--prompt-positions))))
+      (line-beginning-position)))
+
+(defun vterm-beginning-of-line ()
+  "Move point to the start of the command, or of the line."
+  (interactive "^")
+  (let ((prompt (vterm-get-prompt-point)))
+    (goto-char (if (> (point) prompt)
+                   (max prompt (line-beginning-position))
+                 (line-beginning-position)))))
+
+(defun vterm-end-of-line ()
+  "Move point to the end of the line."
+  (interactive "^")
+  (end-of-line))
+
+(defun vterm-cursor-in-command-buffer-p (&optional pos)
+  "Return non-nil if POS, or point, is in the command that is being edited."
+  (save-excursion
+    (let ((pos (or pos (point))))
+      (vterm-reset-cursor-point)
+      (<= (vterm-get-prompt-point) pos))))
+
+(defun vtermrs-compat--characters (start end)
+  "Return how many characters the terminal has between START and END.
+The ends of rows do not count."
+  (let ((text (buffer-substring-no-properties start end)))
+    (- (length text) (cl-count ?\n text))))
+
+(defun vtermrs-compat--send-keys (key count)
+  "Send KEY to the terminal COUNT times and show what that does."
+  (dotimes (_ count)
+    (vtermrs-send-key key))
+  (when (and (> count 0) vtermrs--process (process-live-p vtermrs--process))
+    (accept-process-output vtermrs--process 0.1)
+    (setq vtermrs--render-pending t)
+    (vtermrs--do-render)))
+
+(defun vterm-goto-char (pos)
+  "Move the cursor of the terminal to POS in the command that is being edited.
+Return non-nil if that is possible."
+  (when (vterm-cursor-in-command-buffer-p pos)
+    (vterm-reset-cursor-point)
+    (let ((cursor (point)))
+      (if (< pos cursor)
+          (vtermrs-compat--send-keys "<left>" (vtermrs-compat--characters pos cursor))
+        (vtermrs-compat--send-keys "<right>" (vtermrs-compat--characters cursor pos))))
+    t))
+
+(defun vterm-delete-region (start end)
+  "Delete the text from START to END in the command that is being edited."
+  (let ((count (vtermrs-compat--characters start end)))
+    (when (vterm-goto-char start)
+      (vtermrs-compat--send-keys "<delete>" count))))
 
 ;; Packages that require vterm get this layer instead.
 (unless (featurep 'vterm)

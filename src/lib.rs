@@ -702,6 +702,8 @@ fn encode_kitty_key(
                 None
             }
         }
+        // C-SPC is also C-@.
+        "@" if mod_bits & 4 != 0 => Some(format_csi_u(32, mod_bits)),
         "SPC" => {
             if mod_bits != 0 || report_all {
                 Some(format_csi_u(32, mod_bits))
@@ -780,6 +782,9 @@ fn process_key_generic<B: VtBackend>(backend: &mut B, key: &str, modifiers: Modi
         _ => {
             if key == "j" && modifiers.contains(Modifiers::CTRL) {
                 backend.keyboard_unichar('\n', modifiers & Modifiers::ALT);
+            } else if key == "/" && modifiers.contains(Modifiers::CTRL) {
+                // Terminals send the byte of C-_.
+                backend.keyboard_unichar('_', modifiers);
             } else if let Some(c) = key.chars().next() {
                 if key.chars().count() == 1 {
                     backend.keyboard_unichar(c, modifiers);
