@@ -8124,7 +8124,9 @@ Negative while the window starts in the scrollback, nil if unknown."
   (let ((char-width-table char-width-table))
     (while (char-table-parent char-width-table)
       (setq char-width-table (char-table-parent char-width-table)))
-    (string-width (buffer-substring-no-properties start end))))
+    ;; `string-width' would count what is composed into one glyph, such as an
+    ;; emoji with the color of its skin, which takes several cells.
+    (apply #'+ (mapcar #'char-width (buffer-substring-no-properties start end)))))
 
 (defun vtermrs--posn-text-cell (pos)
   "Return the cell (COL . ROW) in the window of the text at mouse position POS.

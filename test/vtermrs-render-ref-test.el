@@ -4552,6 +4552,20 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; Wave 28: Mouse Edge Cases, OSC 52 Guards & Scrollback Move Hook Safety (#226-#229)
 ;;; ============================================================
 
+(ert-deftest vtermrs-ref-cells-of-composed-text ()
+  "Ref test: the cells of text are those that the terminal gives it."
+  (dolist (backend '(libvtermrs alacritty))
+    (dolist (text '("🙂" "👍🏽" "👩‍💻" "❤️" "🇰🇷" "é" "한글" "नि" "─→"))
+      (with-temp-buffer
+        (let* ((vtermrs-backend backend)
+               (term (vtermrs--new 5 40 50 nil nil nil nil nil)))
+          (vtermrs--write-input term (concat text "X"))
+          (insert text)
+          (let ((cells (vtermrs--debug-row-cells term 0)))
+            (should (string-match "\\[\\([0-9]+\\):c=X" cells))
+            (should (equal (list backend text (vtermrs--cells-between (point-min) (point-max)))
+                           (list backend text (string-to-number (match-string 1 cells)))))))))))
+
 (ert-deftest vtermrs-ref-fit-after-font-changes-on-top-of-each-other ()
   "Ref test: each change of a face that is remapped already fits the terminal."
   (with-temp-buffer

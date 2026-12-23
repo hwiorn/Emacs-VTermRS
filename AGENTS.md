@@ -323,7 +323,8 @@ M-x vtermrs-start-remote-server ; Start remote server (installs if needed)
 # Rust tests
 cargo test --features "backend-libvterm,backend-wezterm" --lib
 
-# ERT tests (GitHub runs them on Linux with Emacs 27.1 to 30.2, see .github/workflows/test.yml)
+# ERT tests (GitHub runs them on Linux with Emacs 27.1 to 30.2, see .github/workflows/test.yml,
+# also test/vtermrs-gui-test.el on a graphical frame and test/vtermrs-server-e2e.el)
 ./run_test.sh
 
 # Benchmarks
@@ -421,6 +422,8 @@ Overlines (SGR 53) are not shown: `alacritty_terminal` does not know them.
 
 - A wide character is put into a single free last column instead of the next row.
 - On screens of a few short rows, a row of emoji or rare characters can lose the mark of its wrap, so that copied text has a newline there.
+
+- wezterm and ghostty give an emoji of several characters, such as one with the color of its skin, two cells. Emacs counts the cells of each character, so clicks right of it in the same line are off. This also holds for sessions of the server with these backends.
 
 ### Performance Characteristics
 
