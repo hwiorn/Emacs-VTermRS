@@ -149,12 +149,24 @@ impl ShownImages {
         self.images
             .retain(|&((_, l, c, a), id)| (l, c, a, id) != (line, col, alt, kitty_id));
         if self.images.len() >= MAX_SHOWN {
-            self.images.remove(0);
+            // Give up the main screen's topmost one, or else the oldest.
+            let first = self.images.iter().enumerate().min_by_key(|(_, &((number, line, _, alt), _))| {
+                (alt, if alt { 0 } else { line }, number)
+            });
+            if let Some((index, _)) = first {
+                self.images.remove(index);
+            }
         }
         self.last_number += 1;
         let place = (self.last_number, line, col, alt);
         self.images.push((place, kitty_id));
         place
+    }
+
+    /// Remove the Kitty image KITTY_ID everywhere, or all images without one.
+    pub fn delete(&mut self, kitty_id: Option<u32>) {
+        self.images
+            .retain(|&(_, id)| kitty_id.is_some() && id != kitty_id);
     }
 
     pub fn apply(&mut self, op: &ImageOp) {

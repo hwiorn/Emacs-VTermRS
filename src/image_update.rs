@@ -106,13 +106,23 @@ pub(crate) fn image_updates(
     let events = events
         .into_iter()
         .map(|event| {
+            // The id of an image that is shown, if it is a Kitty image with one.
             let kitty_id = match &event {
                 TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => Some(None),
-                TermEvent::KittyImage(img) => matches!(
-                    img.action,
-                    KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
-                )
-                .then_some(img.image_id),
+                TermEvent::KittyImage(img) => {
+                    let id = img.image_id.filter(|&id| id > 0);
+                    match img.action {
+                        KittyImageAction::Delete => shown.delete(id),
+                        // New data for an id replaces its images.
+                        KittyImageAction::TransmitAndDisplay if id.is_some() => shown.delete(id),
+                        _ => {}
+                    }
+                    matches!(
+                        img.action,
+                        KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
+                    )
+                    .then_some(id)
+                }
                 _ => None,
             };
             let place = kitty_id.and_then(|kitty_id| {

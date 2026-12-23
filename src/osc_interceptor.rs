@@ -4204,7 +4204,8 @@ impl OscInterceptor {
                     image.image_id = None;
                     image.image_number = None;
                 }
-                'i' | 'I' if image.image_id.is_some() => {}
+                // No image has the id 0.
+                'i' | 'I' if image.image_id.is_some_and(|id| id > 0) => {}
                 // Position, z-index, placement and frame selectors are not
                 // tracked here; ignoring them must not delete everything.
                 _ => return true,

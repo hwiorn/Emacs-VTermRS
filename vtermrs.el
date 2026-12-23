@@ -4041,10 +4041,13 @@ In copy mode the buffer does not follow the screen, so image events wait."
   "Show the image of EVENT, or do what else it says."
   (cl-flet ((field (name) (cdr (assoc name event))))
     (let* ((place (vtermrs--server-image-event-place event))
+           ;; An image that is gone again already is not shown.
+           (gone (and place (not (assq (car place) vtermrs--server-image-places))))
            (vtermrs--image-anchor
-            (cdr (or (assq (car place) vtermrs--server-image-places) place)))
+            (cdr (assq (car place) vtermrs--server-image-places)))
            (last-image (car (last vtermrs--images))))
       (pcase (field 'event_type)
+        ((and (or "InlineImage" "SixelImage") (guard gone)) nil)
         ("InlineImage"
          (vtermrs--handle-inline-image
           (field 'name) (field 'source_type) (field 'source_data)
@@ -4053,7 +4056,11 @@ In copy mode the buffer does not follow the screen, so image events wait."
          (vtermrs--handle-sixel-image (field 'width) (field 'height) (field 'data)))
         ("KittyImage"
          (vtermrs--handle-kitty-image
-          (field 'action) (field 'format) (field 'source_type) (field 'source_data)
+          (if gone
+              ;; Its data can be shown later.
+              (if (equal (field 'action) "TransmitAndDisplay") "Transmit" "")
+            (field 'action))
+          (field 'format) (field 'source_type) (field 'source_data)
           (field 'width) (field 'height) (field 'id) (field 'columns) (field 'rows))))
       (let ((image (car (last vtermrs--images))))
         (when (and place image (not (eq image last-image)))
@@ -4257,6 +4264,9 @@ already fired when FRAME first arrived."
   (when (and frame (buffer-live-p (current-buffer)) (not replay))
     (vtermrs--server-note-images frame))
   (when (buffer-live-p (current-buffer))
+    ;; A new image can be where another one was before this frame.
+    (when (and vtermrs--images vtermrs--image-screen (not vtermrs-copy-mode))
+      (vtermrs--server-sync-images))
     (let ((rang-bell nil))
       (dolist (event (vtermrs--server-image-events events))
         (when (and (listp event) (buffer-live-p (current-buffer)))

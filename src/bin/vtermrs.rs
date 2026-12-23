@@ -7065,6 +7065,24 @@ mod tests {
         session.process_pty_output(b"\x1b[H\x1b[J").expect("erase");
         assert_eq!(session.get_frame(false).images.map(|(_, _, places)| places), Some(vec![]));
         assert!(Session::map_serializable_events(&session.drain_raw_events()).is_empty());
+        // Deleted Kitty images make room, and new data for an id replaces the old.
+        session.process_pty_output(b"\x1b_Ga=T,f=24,s=1,v=1,i=9999;AAAA\x1b\\").expect("logo");
+        for id in 1..300 {
+            let frame = format!(
+                "\x1b[3;1H\x1b_Ga=T,f=24,s=1,v=1,i={id};AAAA\x1b\\\x1b_Ga=d,d=I,i={}\x1b\\",
+                id - 1
+            );
+            session.process_pty_output(frame.as_bytes()).expect("animation");
+        }
+        session
+            .process_pty_output(b"\x1b[4;1H\x1b_Ga=T,f=24,s=1,v=1,i=299;AAAA\x1b\\")
+            .expect("again");
+        let places = session.get_frame(false).images.map(|(_, _, places)| places);
+        let numbers: Vec<_> = places.unwrap_or_default().iter().map(|place| place.0).collect();
+        assert_eq!(numbers, [2, 302]);
+        session.process_pty_output(b"\x1b_Ga=d\x1b\\").expect("delete all");
+        assert_eq!(session.get_frame(false).images.map(|(_, _, places)| places), Some(vec![]));
+        session.drain_raw_events();
         // Raw clients get every byte at once, backends whole characters.
         let raw = session.process_pty_output(b"caf\xe9").expect("partial character");
         assert_eq!(raw.1, b"caf\xe9");

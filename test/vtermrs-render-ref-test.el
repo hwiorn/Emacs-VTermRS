@@ -11427,7 +11427,21 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (vtermrs-copy-mode -1)
         (should (equal (shown) '("c")))
         (vtermrs--server-render-frame (frame '("n" "b" "c") 3 :json-false) nil)
-        (should-not vtermrs--images)))))
+        (should-not vtermrs--images)
+        ;; A new image where another one was before it moved.
+        (vtermrs--server-render-frame (frame '("a" "" "") 3 :json-false '(60 3)) (vector (image 60 3)))
+        (vtermrs--server-render-frame (frame '("b" "a" "") 3 :json-false '(60 4) '(61 3))
+                                      (vector (image 61 3)))
+        (should (equal (shown) '("b" "a")))
+        ;; The same in copy mode, and an image that is gone already.
+        (vtermrs-copy-mode 1)
+        (vtermrs--server-render-frame (frame '("c" "b" "a") 3 :json-false '(60 5) '(61 4) '(62 3))
+                                      (vector (image 62 3)))
+        (vtermrs-copy-mode -1)
+        (should (equal (shown) '("c" "b" "a")))
+        (vtermrs--server-render-frame (frame '("c" "b" "a") 3 :json-false '(60 5) '(61 4) '(62 3))
+                                      (vector (image 63 4)))
+        (should (equal (shown) '("c" "b" "a")))))))
 
 (defun vtermrs-ref--text-after (rows cols &rest inputs)
   "Return the lines of a terminal of ROWS and COLS after INPUTS, without wrapping.
