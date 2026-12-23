@@ -11443,6 +11443,179 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                       (vector (image 63 4)))
         (should (equal (shown) '("c" "b" "a")))))))
 
+(defmacro vtermrs-ref--with-server-history (&rest body)
+  "Run BODY in a server mode buffer of three rows, whose requests go to `requests'.
+\(show EPOCH KEPT FIRST ROWS [ALT]) renders a frame whose screen follows the lines
+before the number that is its first row, and (answer) answers the last request."
+  (declare (indent 0))
+  `(let ((requests nil) (label "line"))
+     (cl-letf (((symbol-function 'process-live-p) (lambda (proc) (eq proc 'server)))
+               ((symbol-function 'delete-process) #'ignore)
+               ((symbol-function 'set-process-filter) #'ignore)
+               ((symbol-function 'set-process-sentinel) #'ignore)
+               ((symbol-function 'process-send-string)
+                (lambda (_ text)
+                  (push (let ((json-object-type 'alist)) (json-read-from-string text))
+                        requests))))
+       (with-temp-buffer
+         (vtermrs-mode)
+         (setq vtermrs--server-mode t
+               vtermrs--server-process 'server
+               vtermrs--session-id "s")
+         (cl-labels
+             ((show (epoch kept first end rows &optional alt)
+                (vtermrs--server-render-frame
+                 (vtermrs-ref--server-frame
+                  rows `(h . [,epoch ,kept ,first ,end ,(or alt :json-false)]))
+                 nil))
+              (answer (&optional gone)
+                (let* ((request (or (pop requests) (error "No request")))
+                       (start (max (or gone 0) (alist-get 'start request))))
+                  (should (equal (alist-get 'type request) "GetHistory"))
+                  (vtermrs--server-handle-message
+                   `((type . "History") (epoch . ,(alist-get 'epoch request)) (start . ,start)
+                     (rows . ,(vconcat
+                               (cl-loop for n from start below (alist-get 'end request)
+                                        collect `[((c . ,(format "%s %d" label n)))])))
+                     (links . [[0 0 ,label "u:1"]])))))
+              (lines () (split-string (buffer-substring-no-properties (point-min) (point-max))
+                                      "\n")))
+           ,@body)
+         (setq vtermrs--server-process nil)))))
+
+(ert-deftest vtermrs-ref-server-history ()
+  "Ref test: in server mode the buffer has the scrollback above the screen."
+  (let ((vtermrs-max-scrollback 5))
+    (vtermrs-ref--with-server-history
+      (show 7 0 0 0 '("a" "b" "c"))
+      (should-not requests)
+      (show 7 0 0 2 '("c" "d" "e"))
+      (show 7 0 0 3 '("d" "e" "f"))
+      ;; One request at a time, and the next one asks for the rest.
+      (should (= (length requests) 1))
+      (answer)
+      (should (equal (lines) '("line 0" "line 1" "d" "e" "f")))
+      (should (equal (vtermrs-ref--links) '(("line" . "u:1"))))
+      (answer)
+      (should (equal (lines) '("line 0" "line 1" "line 2" "d" "e" "f")))
+      (should (= (line-number-at-pos) 4))
+      (should (equal (mapcar #'cdr (vtermrs-ref--links)) '("u:1" "u:1")))
+      ;; Rows and links of the screen leave the scrollback alone.
+      (vtermrs--server-render-frame
+       '((full . :json-false) (nr . 3) (nc . 20) (cr . 1) (cc . 1) (cv . t)
+         (h . [7 0 0 3 :json-false]) (r . [((i . 1) (h . 7) (c . [((c . "X"))]))])
+         (l . [[1 0 "X" "u:2"]]))
+       nil)
+      (should (equal (lines) '("line 0" "line 1" "line 2" "d" "X" "f")))
+      (should (equal (mapcar #'cdr (vtermrs-ref--links)) '("u:1" "u:1" "u:2")))
+      (should (= (line-number-at-pos) 5))
+      ;; Only the last lines are kept, and lines that are gone are not awaited.
+      (show 7 0 0 7 '("x" "y" "z"))
+      (should (equal (lines) '("line 2" "x" "y" "z")))
+      (answer)
+      (should (equal (lines) '("line 2" "line 3" "line 4" "line 5" "line 6" "x" "y" "z")))
+      ;; Old lines stay until the new ones are here.
+      (show 7 0 0 90 '("x" "y" "z"))
+      (should (equal (lines) '("line 2" "line 3" "line 4" "line 5" "line 6" "x" "y" "z")))
+      (should (equal (alist-get 'start (car requests)) 85))
+      (answer 88)
+      (should (equal (lines) '("line 88" "line 89" "x" "y" "z")))
+      (should-not requests)
+      ;; The alternate screen hides it.
+      (show 7 0 0 90 '("vim" "" "") t)
+      (should (equal (lines) '("vim" "" "")))
+      (show 7 0 0 90 '("x" "y" "z"))
+      (should (equal (lines) '("line 88" "line 89" "x" "y" "z")))
+      (should-not requests)
+      ;; A resize took line 89 back and wrapped it; two resizes change everything.
+      (setq label "new")
+      (show 8 89 0 90 '("x" "y" "z"))
+      (should (equal (lines) '("line 88" "x" "y" "z")))
+      (answer)
+      (should (equal (lines) '("line 88" "new 89" "x" "y" "z")))
+      (show 10 89 0 90 '("x" "y" "z"))
+      (should (equal (lines) '("line 88" "new 89" "x" "y" "z")))
+      (answer)
+      (should (equal (lines) '("new 85" "new 86" "new 87" "new 88" "new 89" "x" "y" "z")))
+      ;; Cleared.
+      (show 10 89 90 90 '("x" "y" "z"))
+      (should (equal (lines) '("x" "y" "z")))
+      (should-not requests))))
+
+(ert-deftest vtermrs-ref-server-history-of-old-epoch ()
+  "Ref test: an answer that comes after the scrollback changed is not shown."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 2 '("a" "b"))
+    (show 8 0 0 1 '("a" "b"))
+    (answer)
+    (should (equal (lines) '("a" "b")))
+    (answer)
+    (should (equal (lines) '("line 0" "a" "b")))
+    ;; Asked for before the frame that says there is more or something else.
+    (show 8 0 0 2 '("b" "c"))
+    (show 9 0 0 2 '("b" "c"))
+    (pop requests)
+    (vtermrs--server-handle-message '((type . "History") (epoch . 8) (start . 1) (rows . []) (links . [])))
+    (should (equal (alist-get 'epoch (car requests)) 9))
+    (answer)
+    (should (equal (lines) '("line 0" "line 1" "b" "c")))
+    ;; An empty answer is not asked for again before the next frame.
+    (show 8 0 0 2 '("b" "c"))
+    (pop requests)
+    (vtermrs--server-handle-message '((type . "History") (epoch . 8) (start . 1) (rows . []) (links . [])))
+    (should-not requests)
+    (show 8 0 0 2 '("b" "c"))
+    (should requests)))
+
+(ert-deftest vtermrs-ref-server-history-copy-mode ()
+  "Ref test: copy mode keeps the buffer, and shows the lines and the exit after it."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 2 '("a" "b"))
+    (vtermrs-copy-mode 1)
+    (answer)
+    (show 7 0 0 4 '("c" "d"))
+    (should (equal (lines) '("a" "b")))
+    (should-not requests)
+    (let* ((ended nil) (vtermrs-kill-buffer-on-exit nil)
+           (vtermrs-exit-functions (list (lambda (&rest _) (setq ended (lines))))))
+      (vtermrs--server-handle-message
+       '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
+      (should-not ended)
+      (vtermrs-copy-mode -1)
+      (should-not ended)
+      (answer)
+      (should (equal (seq-take ended 6) '("line 0" "line 1" "line 2" "line 3" "c" "d")))
+      (should (equal vtermrs--server-ended "exited")))))
+
+(ert-deftest vtermrs-ref-server-history-reading ()
+  "Ref test: a window that shows the scrollback stays, one at the end follows."
+  (vtermrs-ref--with-server-history
+    (save-window-excursion
+      (switch-to-buffer (current-buffer))
+      (show 7 0 0 50 '("a" "b" "c"))
+      (answer)
+      (should (= (point) (vtermrs--server-screen-top)))
+      (should (= (window-start) (vtermrs--server-screen-top)))
+      (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) #'ignore))
+        (goto-char (point-min))
+        (forward-line 9)
+        (set-window-start nil (point))
+        (show 7 0 0 51 '("b" "c" "d"))
+        (answer)
+        (should (looking-at-p "line 9$"))
+        (should (= (window-start) (point)))
+        ;; As far above the screen when all lines are new after a resize.
+        (setq label "new")
+        (show 9 0 0 51 '("b" "c" "d"))
+        (should (looking-at-p "line 9$"))
+        (answer)
+        (should (looking-at-p "new 9$"))
+        (should (= (window-start) (point))))
+      ;; Input goes back to the screen.
+      (vtermrs--scroll-to-bottom)
+      (show 7 0 0 51 '("b" "c" "d"))
+      (should (= (point) (window-start) (vtermrs--server-screen-top))))))
+
 (defun vtermrs-ref--text-after (rows cols &rest inputs)
   "Return the lines of a terminal of ROWS and COLS after INPUTS, without wrapping.
 Each input is a string to write or a new size (ROWS . COLS)."

@@ -56,6 +56,7 @@ M-x vtermrs-zellij          ; Zellij
 - Full vtermrs feature support (OSC, images, scrollback)
 - No external dependencies
 - JSON-based IPC protocol
+- Scrollback: the server keeps up to 10,000 lines for each session, and Emacs shows the last `vtermrs-max-scrollback` of them, also after it attaches to a running session
 
 **Status:** ✅ Implemented (server binary ready, PTY integration pending)
 
@@ -364,8 +365,7 @@ M-x vtermrs-list-sessions
 1. **PTY Integration** - Full terminal session management
 2. **Screen Restoration** - Restore screen state on attach
 3. **Multi-client Support** - Exclusive/takeover/shared policies
-4. **Scrollback Sync** - Sync scrollback on attach
-5. **Image Handling** - Preserve images across sessions
+4. **Image Handling** - Preserve images across sessions
 
 ### All Backends
 

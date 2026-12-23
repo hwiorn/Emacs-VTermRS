@@ -2204,11 +2204,11 @@ this adds the chosen kill instead of replacing the last paste."
       (goto-char vtermrs--last-cursor-point)
       (vtermrs--sync-windows-to-cursor vtermrs--last-cursor-point t))
     (cond
-     ((and vtermrs--server-mode
-           vtermrs--server-deferred-frames
-           (buffer-live-p (current-buffer)))
-      (let ((frame (pop vtermrs--server-deferred-frames)))
-        (vtermrs--server-render-frame frame nil t)))
+     ((and vtermrs--server-mode (buffer-live-p (current-buffer)))
+      (when-let* ((frame (pop vtermrs--server-deferred-frames)))
+        (vtermrs--server-render-frame frame nil t))
+      (vtermrs--server-request-history)
+      (vtermrs--server-finish-exit))
      ((and vtermrs--exit-event (buffer-live-p (current-buffer)))
       (vtermrs--finish-exit vtermrs--exit-event))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
@@ -3586,7 +3586,9 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
       ("Attached"
        (let ((actual-id (cdr (assoc 'session_id msg))))
          (setq vtermrs--server-attached t
-               vtermrs--server-ended nil)
+               vtermrs--server-ended nil
+               vtermrs--server-history-requested nil
+               vtermrs--server-exit-message nil)
          (when (and (stringp actual-id) (not (string-empty-p actual-id)))
            (setq vtermrs--session-id actual-id))
          (message "vtermrs: Attached to session %s" actual-id)
@@ -3614,9 +3616,16 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
        (let ((msg-sid (cdr (assoc 'session_id msg)))
              (code (cdr (assoc 'exit_code msg))))
          ;; Ignore stale SessionExit events belonging to a previously attached session (R14-H02)
-         (when (or (null msg-sid)
-                   (null vtermrs--session-id)
-                   (equal msg-sid vtermrs--session-id))
+         (cond
+          ((not (or (null msg-sid)
+                    (null vtermrs--session-id)
+                    (equal msg-sid vtermrs--session-id))))
+          ;; The server still has lines to show.
+          ((and (vtermrs--server-history-missing-p)
+                (process-live-p vtermrs--server-process))
+           (setq vtermrs--server-exit-message msg)
+           (vtermrs--server-request-history))
+          (t
            (if (integerp code)
                (message "vtermrs: Session exited (exit %d)" code)
              (message "vtermrs: Session exited"))
@@ -3640,7 +3649,8 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                                  (current-buffer)
                                  (if (integerp code)
                                      (format "exited with code %d" code)
-                                   "exited"))))))
+                                   "exited")))))))
+      ("History" (vtermrs--server-handle-history msg))
       ("InputAck"
        (let ((seq (cdr (assoc 'seq msg))))
          (setq vtermrs--server-retry-attempts 0)
@@ -4026,6 +4036,229 @@ In copy mode the buffer does not follow the screen, so image events wait."
                       (list number line col (eq alt t))))
                   (nth 2 images)))))
 
+;; In server mode the buffer holds lines of the server's scrollback, then the screen.
+;; A frame says which lines the server has, and the missing ones are asked for.
+
+(defvar-local vtermrs--server-screen-start nil
+  "Marker at the start of the screen, after the scrollback, or nil without one.")
+
+(defvar-local vtermrs--server-history nil
+  "The scrollback in the buffer as (EPOCH START END), or nil.
+It holds the lines from START up to END, which the server numbers.")
+
+(defvar-local vtermrs--server-history-range nil
+  "The scrollback of the server as (EPOCH KEPT START END ALT), from the last frame.
+Lines before KEPT are the same as in the epoch before.")
+
+(defvar-local vtermrs--server-history-hidden nil
+  "The text of the scrollback while the alternate screen is shown.")
+
+(defvar-local vtermrs--server-history-stale nil
+  "Non-nil if the buffer still shows a scrollback that new lines will replace.")
+
+(defvar-local vtermrs--server-history-requested nil
+  "The `vtermrs--server-history-range' of the request that waits for an answer.")
+
+(defvar-local vtermrs--server-exit-message nil
+  "A SessionExit message that waits for the last lines of the scrollback.")
+
+(defun vtermrs--server-screen-top ()
+  "Return the position where the screen starts."
+  (or (and vtermrs--server-screen-start
+           (marker-position vtermrs--server-screen-start))
+      (point-min)))
+
+(defun vtermrs--server-history-length ()
+  "Return the number of scrollback lines in the buffer."
+  (count-lines (point-min) (vtermrs--server-screen-top)))
+
+(defun vtermrs--server-change-history (function)
+  "Call FUNCTION, which edits the buffer before the screen.
+Positions on the screen, of point and windows too, stay on their text.  Those
+in the scrollback stay as many lines above the screen if their text goes."
+  (let* ((top (vtermrs--server-screen-top))
+         (place (lambda (pos)
+                  (cond ((not (integerp pos)) nil)
+                        ((>= pos top) (- pos top))
+                        (t (cons (copy-marker pos)
+                                 (count-lines (save-excursion (goto-char pos) (line-beginning-position))
+                                              top))))))
+         (point (funcall place (point)))
+         (cursor (funcall place vtermrs--last-cursor-point))
+         (windows (mapcar (lambda (win)
+                            (list win (funcall place (window-start win))
+                                  (funcall place (window-point win))))
+                          (get-buffer-window-list (current-buffer) nil t)))
+         (inhibit-read-only t)
+         (inhibit-modification-hooks t))
+    (with-silent-modifications
+      (save-excursion (funcall function)))
+    (setq top (vtermrs--server-screen-top))
+    (cl-flet ((position (place)
+                (pcase place
+                  ((pred integerp) (+ top place))
+                  (`(,marker . ,lines)
+                   (prog1 (if (< (point-min) marker top)
+                              (marker-position marker)
+                            (save-excursion
+                              (goto-char top)
+                              (forward-line (- lines))
+                              (point)))
+                     (set-marker marker nil))))))
+      (goto-char (position point))
+      (when cursor (setq vtermrs--last-cursor-point (position cursor)))
+      (pcase-dolist (`(,win ,start ,point) windows)
+        (set-window-start win (position start) t)
+        (set-window-point win (position point))))))
+
+(defun vtermrs--server-append-history (text)
+  "Insert TEXT, whole lines, between the scrollback and the screen."
+  (unless vtermrs--server-screen-start
+    (setq vtermrs--server-screen-start (copy-marker (point-min))))
+  (goto-char vtermrs--server-screen-start)
+  (insert text)
+  (set-marker vtermrs--server-screen-start (point)))
+
+(defun vtermrs--server-forget-history ()
+  "Remove the scrollback from the buffer, so that it is asked for again."
+  (when vtermrs--server-history
+    (vtermrs--server-change-history
+     (lambda () (delete-region (point-min) (vtermrs--server-screen-top)))))
+  (setq vtermrs--server-history nil
+        vtermrs--server-history-hidden nil
+        vtermrs--server-history-stale nil))
+
+(defun vtermrs--server-update-history ()
+  "Remove the lines from the buffer that the scrollback of the server lacks.
+Hide them all while the alternate screen is shown."
+  (pcase-let ((`(,epoch ,kept ,first ,end ,alt) vtermrs--server-history-range))
+    (cond
+     ((and alt vtermrs--server-history (not vtermrs--server-history-hidden))
+      (vtermrs--server-change-history
+       (lambda ()
+         (setq vtermrs--server-history-hidden
+               (delete-and-extract-region (point-min) (vtermrs--server-screen-top))))))
+     ((not alt)
+      (when-let* ((text vtermrs--server-history-hidden))
+        (vtermrs--server-change-history
+         (lambda () (vtermrs--server-append-history text)))
+        (setq vtermrs--server-history-hidden nil))
+      (pcase-let* ((from (max first (- end vtermrs-max-scrollback)))
+                   (`(,old-epoch ,old-start ,old-end) vtermrs--server-history)
+                   (valid (cond ((eql old-epoch epoch) end)
+                                ((eql old-epoch (1- epoch)) (min end kept))))
+                   (new-end (and valid (min old-end valid)))
+                   (new-start (and valid (max old-start from))))
+        (if (not (and valid (< new-start new-end)))
+            (progn
+              (if (and (< from end) (< (point-min) (vtermrs--server-screen-top)))
+                  ;; Someone may read the old lines until the new ones are here.
+                  (setq vtermrs--server-history-stale t)
+                (vtermrs--server-forget-history))
+              (setq vtermrs--server-history (list epoch from from)))
+          (when (or (> new-start old-start) (< new-end old-end))
+            (vtermrs--server-change-history
+             (lambda ()
+               (goto-char (vtermrs--server-screen-top))
+               (forward-line (- new-end old-end))
+               (delete-region (point) (vtermrs--server-screen-top))
+               (goto-char (point-min))
+               (forward-line (- new-start old-start))
+               (delete-region (point-min) (point)))))
+          (setq vtermrs--server-history (list epoch new-start new-end))))))))
+
+(defun vtermrs--server-history-missing-p ()
+  "Return non-nil if the server has lines that the buffer lacks."
+  (pcase vtermrs--server-history-range
+    (`(,epoch ,_ ,first ,end ,alt)
+     (and (not alt) (< first end) (> vtermrs-max-scrollback 0)
+          (not (and (eql epoch (car vtermrs--server-history))
+                    (>= (nth 2 vtermrs--server-history) end)))))))
+
+(defun vtermrs--server-request-history ()
+  "Ask the server for the lines that the buffer lacks, unless it was asked."
+  (when (and (not vtermrs--server-history-requested)
+             (not vtermrs-copy-mode)
+             vtermrs--server-history
+             (vtermrs--server-history-missing-p)
+             (process-live-p vtermrs--server-process))
+    (setq vtermrs--server-history-requested vtermrs--server-history-range)
+    (process-send-string
+     vtermrs--server-process
+     (concat (json-encode `((type . "GetHistory")
+                            (session_id . ,vtermrs--session-id)
+                            (epoch . ,(car vtermrs--server-history))
+                            (start . ,(nth 2 vtermrs--server-history))
+                            (end . ,(nth 3 vtermrs--server-history-range))))
+             "\n"))))
+
+(defun vtermrs--server-insert-history (start rows links)
+  "Append ROWS, the scrollback from line START on, with their LINKS."
+  (when (> start (nth 2 vtermrs--server-history))
+    ;; The server has no longer what comes before.
+    (setq vtermrs--server-history-stale t
+          vtermrs--server-history (list (car vtermrs--server-history-range) start start)))
+  (vtermrs--server-change-history
+   (lambda ()
+     (when vtermrs--server-history-stale
+       (setq vtermrs--server-history-stale nil)
+       (delete-region (point-min) (vtermrs--server-screen-top)))
+     (let ((beg (copy-marker (vtermrs--server-screen-top))))
+       (vtermrs--server-append-history
+        (mapconcat (lambda (row) (concat (vtermrs--server-render-row row) "\n"))
+                   rows ""))
+       (dolist (link links)
+         (pcase-let ((`(,row ,col ,text ,uri) (append link nil)))
+           (goto-char beg)
+           (forward-line row)
+           (vtermrs--apply-hyperlink col text uri)))
+       (set-marker beg nil))))
+  (cl-incf (nth 2 vtermrs--server-history) (length rows))
+  (vtermrs--server-update-history)
+  (vtermrs--server-note-image-screen))
+
+(defun vtermrs--server-handle-history (msg)
+  "Show the lines of the scrollback in MSG, and ask for the next ones."
+  (let ((rows (append (cdr (assoc 'rows msg)) nil))
+        (start (cdr (assoc 'start msg)))
+        (asked-for (prog1 vtermrs--server-history-requested
+                     (setq vtermrs--server-history-requested nil))))
+    ;; The buffer does not change in copy mode, and is asked for again after it.
+    (unless vtermrs-copy-mode
+      (when (and rows
+                 (eql (cdr (assoc 'epoch msg)) (car vtermrs--server-history))
+                 (not vtermrs--server-history-hidden)
+                 (>= start (nth 2 vtermrs--server-history)))
+        (vtermrs--server-insert-history start rows (append (cdr (assoc 'links msg)) nil))
+        (when vtermrs--images
+          (vtermrs--server-sync-images)))
+      ;; Without an answer, a newer frame says what to ask for.
+      (cond ((or rows (not (equal asked-for vtermrs--server-history-range)))
+             (vtermrs--server-request-history))
+            ;; The session is gone.
+            (vtermrs--server-exit-message
+             (setq vtermrs--server-history-range nil)))
+      (vtermrs--server-finish-exit))))
+
+(defun vtermrs--server-finish-exit ()
+  "Handle the exit of the session if it waited for lines that are here now."
+  (when (and vtermrs--server-exit-message (not (vtermrs--server-history-missing-p)))
+    (vtermrs--server-handle-message
+     (prog1 vtermrs--server-exit-message
+       (setq vtermrs--server-exit-message nil)))))
+
+(defvar-local vtermrs--server-image-screen nil
+  "The line of the first screen row and whether the alternate screen is shown.")
+
+(defun vtermrs--server-note-image-screen ()
+  "Note which lines the buffer shows, for the images."
+  (pcase-let ((`(,first ,alt) vtermrs--server-image-screen))
+    (when first
+      (let ((history (vtermrs--server-history-length)))
+        (setq vtermrs--image-screen
+              (list (- (1+ history) first) (line-number-at-pos (point-max))
+                    (1+ history) alt))))))
+
 (defun vtermrs--server-place-links (frame)
   "Set the links of FRAME, just rendered, and note which lines it shows."
   (when-let* ((field (assoc 'l frame)))
@@ -4034,17 +4267,16 @@ In copy mode the buffer does not follow the screen, so image events wait."
       (with-silent-modifications
         (save-excursion
           (remove-text-properties
-           (point-min) (point-max)
+           (vtermrs--server-screen-top) (point-max)
            '(vtermrs-hyperlink nil help-echo nil mouse-face nil follow-link nil keymap nil))
           (dolist (link (append (cdr field) nil))
             (pcase-let ((`(,row ,col ,text ,uri) (append link nil)))
-              (goto-char (point-min))
+              (goto-char (vtermrs--server-screen-top))
               (when (zerop (forward-line row))
                 (vtermrs--apply-hyperlink col text uri))))))))
   (when-let* ((images (append (cdr (assoc 'im frame)) nil)))
-    (setq vtermrs--image-screen
-          (list (- 1 (car images)) (line-number-at-pos (point-max)) 1
-                (eq (cadr images) t)))))
+    (setq vtermrs--server-image-screen (list (car images) (eq (cadr images) t))))
+  (vtermrs--server-note-image-screen))
 
 (defun vtermrs--server-handle-image-event (event)
   "Show the image of EVENT, or do what else it says."
@@ -4082,7 +4314,14 @@ In copy mode the buffer does not follow the screen, so image events wait."
       (pcase (assq (overlay-get ov 'vtermrs-server-image) vtermrs--server-image-places)
         (`(,_ ,line ,col ,alt)
          (setcdr image (list line col alt nil))
-         (if-let* ((pos (vtermrs--image-position line alt)))
+         (if-let* ((pos (and (or alt
+                                 (>= line (car vtermrs--server-image-screen))
+                                 ;; The buffer may lack lines above the screen yet.
+                                 (pcase vtermrs--server-history
+                                   (`(,_ ,start ,end)
+                                    (and (not vtermrs--server-history-stale) (<= start line) (< line end)
+                                         (= end (car vtermrs--server-image-screen))))))
+                             (vtermrs--image-position line alt))))
              (move-overlay ov pos pos (current-buffer))
            (delete-overlay ov)))
         (_ (vtermrs--delete-image image))))))
@@ -4092,6 +4331,17 @@ In copy mode the buffer does not follow the screen, so image events wait."
 
 (defvar-local vtermrs--server-frame-directory nil
   "Directory carried by the last rendered server frame.")
+
+(defun vtermrs--server-show-screen (windows)
+  "Show the whole screen, and no scrollback, in those of WINDOWS where it fits."
+  (let ((top (vtermrs--server-screen-top)))
+    (when (> top (point-min))
+      (let ((lines (count-lines top (point-max))))
+        (dolist (win windows)
+          (when (and (window-live-p win)
+                     (/= (window-start win) top)
+                     (>= (window-body-height win) lines))
+            (set-window-start win top t)))))))
 
 (defun vtermrs--server-render-frame (frame events &optional replay)
   "Render FRAME data and process EVENTS from server.
@@ -4113,8 +4363,10 @@ already fired when FRAME first arrived."
            (has-cv (or (assoc 'cv frame) (assoc 'cursor_visible frame)))
            (visible-p (if has-cv
                           (and cursor-visible (not (eq cursor-visible :json-false)))
-                        vtermrs--cursor-visible))
-           (saved-pt (point)))
+                        vtermrs--cursor-visible)))
+      (when-let* ((history (append (cdr (assoc 'h frame)) nil)))
+        (setq vtermrs--server-history-range
+              (append (cl-subseq history 0 4) (list (eq (nth 4 history) t)))))
       ;; Every frame repeats the title and directory.  Apply them only on change
       ;; so they do not undo `rename-buffer' or `cd' done by the user.
       (unless replay
@@ -4134,144 +4386,163 @@ already fired when FRAME first arrived."
         (when has-cv
           (vtermrs--handle-cursor-visibility visible-p))
         (if vtermrs-copy-mode
-          (setq vtermrs--server-deferred-frames
-                (list (vtermrs--server-merge-frames
-                       (car vtermrs--server-deferred-frames) frame)))
-        (let* ((selected-win (let ((w (selected-window)))
-                               (and (window-live-p w)
-                                    (eq (window-buffer w) (current-buffer))
-                                    w)))
-               (selected-was-at-bottom (and selected-win
-                                            (vtermrs--window-at-bottom-p selected-win)))
-               (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
-                                                 (get-buffer-window-list (current-buffer) nil t)))
-               (inhibit-read-only t)
-               (inhibit-modification-hooks t))
-          (when rows
-        (unless vtermrs--server-row-cache
-          (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
-        (if (vtermrs--server-rows-full-p is-full-frame rows)
-            (progn
-              (clrhash vtermrs--server-row-cache)
-              (setq vtermrs--server-padded-row nil)
-              (remove-overlays (point-min) (point-max) 'vtermrs t)
-              (erase-buffer)
-              (let ((total-rows (length rows)))
-                (dotimes (i total-rows)
-                  (let* ((row-data (if (vectorp rows) (aref rows i) (nth i rows)))
-                         (cells (if (and (listp row-data) (assoc 'c row-data))
-                                    (cdr (assoc 'c row-data))
-                                  row-data))
-                         (rendered (vtermrs--server-render-row cells)))
-                    (puthash i rendered vtermrs--server-row-cache)
-                    (insert rendered)
-                    (when (< i (1- total-rows))
-                      (insert "\n"))))))
-          (let ((total-rows (max 0 (min 500 (if (integerp num-rows) num-rows 24))))
-                (safe-cols (max 0 (min 1000 (if (integerp num-cols) num-cols 80)))))
-            (cond
-             ((= (hash-table-count vtermrs--server-row-cache) 0)
-              (setq vtermrs--server-padded-row nil)
-              (remove-overlays (point-min) (point-max) 'vtermrs t)
-              (erase-buffer)
-              (dotimes (i total-rows)
-                (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
-                (insert (make-string safe-cols ?\s))
-                (when (< i (1- total-rows))
-                  (insert "\n"))))
-             ;; Recover full screen from cache if buffer was externally erased
-             ((= (point-min) (point-max))
-              (dotimes (i total-rows)
-                (insert (or (gethash i vtermrs--server-row-cache)
-                            (make-string safe-cols ?\s)))
-                (when (< i (1- total-rows))
-                  (insert "\n")))))
-            ;; Trim ghost rows & stale cache keys when terminal height shrinks
-            (let ((stale-keys nil))
-              (maphash (lambda (k _v)
-                         (when (and (integerp k) (>= k total-rows))
-                           (push k stale-keys)))
-                       vtermrs--server-row-cache)
-              (dolist (k stale-keys)
-                (remhash k vtermrs--server-row-cache)))
-            (save-excursion
-              (goto-char (point-min))
-              (when (and (> total-rows 0)
-                         (= (forward-line (1- total-rows)) 0)
-                         (bolp))
-                (let ((trim-start (line-end-position)))
-                  (when (< trim-start (point-max))
-                    (remove-overlays trim-start (point-max) 'vtermrs t)
-                    (delete-region trim-start (point-max))))))
-            ;; Ensure buffer has at least total-rows lines when terminal height grows
-            (when (> total-rows 0)
-              (save-excursion
-                (goto-char (point-min))
-                (let* ((rem (forward-line (1- total-rows)))
-                       (missing (if (and (eobp) (not (bolp))) (1+ rem) rem)))
-                  (when (> missing 0)
-                    (goto-char (point-max))
-                    (insert (make-string missing ?\n))))))
-            (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
-              (dolist (row-data rows-list)
-                (when (listp row-data)
-                  (let* ((row-idx (cdr (assoc 'i row-data)))
-                         (cells (cdr (assoc 'c row-data)))
-                         (rendered (vtermrs--server-render-row cells)))
-                    (when (and (integerp row-idx) (>= row-idx 0) (< row-idx total-rows))
-                      (puthash row-idx rendered vtermrs--server-row-cache)
+            (setq vtermrs--server-deferred-frames
+                  (list (vtermrs--server-merge-frames
+                         (car vtermrs--server-deferred-frames) frame)))
+          (let* ((selected-win (let ((w (selected-window)))
+                                 (and (window-live-p w)
+                                      (eq (window-buffer w) (current-buffer))
+                                      w)))
+                 (selected-was-at-bottom (and selected-win
+                                              (vtermrs--window-at-bottom-p selected-win)))
+                 (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
+                                                   (get-buffer-window-list (current-buffer) nil t)))
+                 (show-screen (or selected-was-at-bottom vtermrs--scroll-to-bottom-pending))
+                 (inhibit-read-only t)
+                 (inhibit-modification-hooks t)
+                 saved-pt reading)
+            (when (= (point-min) (point-max))
+              (setq vtermrs--server-history nil
+                    vtermrs--server-history-hidden nil
+                    vtermrs--server-history-stale nil))
+            (when vtermrs--server-history-range
+              (vtermrs--server-update-history))
+            ;; Someone who reads the scrollback stays there.
+            (setq saved-pt (point)
+                  reading (and selected-win (not show-screen)
+                               (< (min saved-pt (window-start selected-win))
+                                  (vtermrs--server-screen-top))))
+            (save-restriction
+              (narrow-to-region (vtermrs--server-screen-top) (point-max))
+              (when rows
+                (unless vtermrs--server-row-cache
+                  (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
+                (if (vtermrs--server-rows-full-p is-full-frame rows)
+                    (progn
+                      (clrhash vtermrs--server-row-cache)
+                      (setq vtermrs--server-padded-row nil)
+                      (remove-overlays (point-min) (point-max) 'vtermrs t)
+                      (delete-region (point-min) (point-max))
+                      (let ((total-rows (length rows)))
+                        (dotimes (i total-rows)
+                          (let* ((row-data (if (vectorp rows) (aref rows i) (nth i rows)))
+                                 (cells (if (and (listp row-data) (assoc 'c row-data))
+                                            (cdr (assoc 'c row-data))
+                                          row-data))
+                                 (rendered (vtermrs--server-render-row cells)))
+                            (puthash i rendered vtermrs--server-row-cache)
+                            (insert rendered)
+                            (when (< i (1- total-rows))
+                              (insert "\n"))))))
+                  (let ((total-rows (max 0 (min 500 (if (integerp num-rows) num-rows 24))))
+                        (safe-cols (max 0 (min 1000 (if (integerp num-cols) num-cols 80)))))
+                    (cond
+                     ((= (hash-table-count vtermrs--server-row-cache) 0)
+                      (setq vtermrs--server-padded-row nil)
+                      (remove-overlays (point-min) (point-max) 'vtermrs t)
+                      (delete-region (point-min) (point-max))
+                      (dotimes (i total-rows)
+                        (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
+                        (insert (make-string safe-cols ?\s))
+                        (when (< i (1- total-rows))
+                          (insert "\n"))))
+                     ;; Recover full screen from cache if buffer was externally erased
+                     ((= (point-min) (point-max))
+                      (dotimes (i total-rows)
+                        (insert (or (gethash i vtermrs--server-row-cache)
+                                    (make-string safe-cols ?\s)))
+                        (when (< i (1- total-rows))
+                          (insert "\n")))))
+                    ;; Trim ghost rows & stale cache keys when terminal height shrinks
+                    (let ((stale-keys nil))
+                      (maphash (lambda (k _v)
+                                 (when (and (integerp k) (>= k total-rows))
+                                   (push k stale-keys)))
+                               vtermrs--server-row-cache)
+                      (dolist (k stale-keys)
+                        (remhash k vtermrs--server-row-cache)))
+                    (save-excursion
+                      (goto-char (point-min))
+                      (when (and (> total-rows 0)
+                                 (= (forward-line (1- total-rows)) 0)
+                                 (bolp))
+                        (let ((trim-start (line-end-position)))
+                          (when (< trim-start (point-max))
+                            (remove-overlays trim-start (point-max) 'vtermrs t)
+                            (delete-region trim-start (point-max))))))
+                    ;; Ensure buffer has at least total-rows lines when terminal height grows
+                    (when (> total-rows 0)
                       (save-excursion
                         (goto-char (point-min))
-                        (let* ((rem (forward-line row-idx))
+                        (let* ((rem (forward-line (1- total-rows)))
                                (missing (if (and (eobp) (not (bolp))) (1+ rem) rem)))
                           (when (> missing 0)
                             (goto-char (point-max))
-                            (insert (make-string missing ?\n))))
-                        (let ((line-start (point))
-                              (line-end (line-end-position)))
-                          (remove-overlays line-start line-end 'vtermrs t)
-                          (delete-region line-start line-end)
-                          (insert rendered)))))))))))
-          ;; Always restore any previously cursor-padded row before cursor positioning
-          ;; so moving left on the same row never leaves stale trailing spaces.
-          (when (integerp vtermrs--server-padded-row)
-            (let ((cached (and vtermrs--server-row-cache
-                               (gethash vtermrs--server-padded-row vtermrs--server-row-cache))))
-              (when (stringp cached)
-                (save-excursion
-                  (goto-char (point-min))
-                  (when (and (= (forward-line vtermrs--server-padded-row) 0)
-                             (bolp))
-                    (let ((ls (point))
-                          (le (line-end-position)))
-                      (remove-overlays ls le 'vtermrs t)
-                      (delete-region ls le)
-                      (insert cached))))))
-            (setq vtermrs--server-padded-row nil))
-          (cond
-           ((and visible-p
-                 (integerp cursor-row) (integerp cursor-col)
-                 (>= cursor-row 0) (>= cursor-col 0))
-            (let ((max-col (max 0 (min 1000 (if (integerp num-cols) num-cols 1000)))))
-              (goto-char (point-min))
-              (when (and (= (forward-line cursor-row) 0) (bolp))
-                (let ((old-end (line-end-position)))
-                  (move-to-column (min cursor-col max-col) t)
-                  (when (> (line-end-position) old-end)
-                    (setq vtermrs--server-padded-row cursor-row))))
-              (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none))))
-           ((not visible-p)
-            ;; Cursor hidden: keep stationary at saved-pt across consecutive hidden frames
-            ;; (e.g. vim mid-redraw ?25l), or stay at point-min when already at point-min (htop).
-            (let ((park-pt (if (> saved-pt (point-min))
-                               (min (max saved-pt (point-min)) (point-max))
-                             (point-min))))
-              (goto-char park-pt)
-              (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom (or at-bottom-wins 'none))))))))))
+                            (insert (make-string missing ?\n))))))
+                    (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
+                      (dolist (row-data rows-list)
+                        (when (listp row-data)
+                          (let* ((row-idx (cdr (assoc 'i row-data)))
+                                 (cells (cdr (assoc 'c row-data)))
+                                 (rendered (vtermrs--server-render-row cells)))
+                            (when (and (integerp row-idx) (>= row-idx 0) (< row-idx total-rows))
+                              (puthash row-idx rendered vtermrs--server-row-cache)
+                              (save-excursion
+                                (goto-char (point-min))
+                                (let* ((rem (forward-line row-idx))
+                                       (missing (if (and (eobp) (not (bolp))) (1+ rem) rem)))
+                                  (when (> missing 0)
+                                    (goto-char (point-max))
+                                    (insert (make-string missing ?\n))))
+                                (let ((line-start (point))
+                                      (line-end (line-end-position)))
+                                  (remove-overlays line-start line-end 'vtermrs t)
+                                  (delete-region line-start line-end)
+                                  (insert rendered)))))))))))
+              ;; Always restore any previously cursor-padded row before cursor positioning
+              ;; so moving left on the same row never leaves stale trailing spaces.
+              (when (integerp vtermrs--server-padded-row)
+                (let ((cached (and vtermrs--server-row-cache
+                                   (gethash vtermrs--server-padded-row vtermrs--server-row-cache))))
+                  (when (stringp cached)
+                    (save-excursion
+                      (goto-char (point-min))
+                      (when (and (= (forward-line vtermrs--server-padded-row) 0)
+                                 (bolp))
+                        (let ((ls (point))
+                              (le (line-end-position)))
+                          (remove-overlays ls le 'vtermrs t)
+                          (delete-region ls le)
+                          (insert cached))))))
+                (setq vtermrs--server-padded-row nil)))
+            (cond
+             ((and visible-p
+                   (integerp cursor-row) (integerp cursor-col)
+                   (>= cursor-row 0) (>= cursor-col 0))
+              (let ((max-col (max 0 (min 1000 (if (integerp num-cols) num-cols 1000)))))
+                (goto-char (vtermrs--server-screen-top))
+                (when (and (= (forward-line cursor-row) 0) (bolp))
+                  (let ((old-end (line-end-position)))
+                    (move-to-column (min cursor-col max-col) t)
+                    (when (> (line-end-position) old-end)
+                      (setq vtermrs--server-padded-row cursor-row))))
+                (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none))))
+             ((not visible-p)
+              ;; Cursor hidden: keep stationary at saved-pt across consecutive hidden frames
+              ;; (e.g. vim mid-redraw ?25l), or stay at the top of the screen when there (htop).
+              (let ((park-pt (min (max saved-pt (vtermrs--server-screen-top)) (point-max))))
+                (goto-char park-pt)
+                (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom (or at-bottom-wins 'none)))))
+            (when reading
+              (goto-char (min saved-pt (point-max))))
+            (vtermrs--server-show-screen
+             (if show-screen (cl-adjoin selected-win at-bottom-wins) at-bottom-wins)))))))
   (when (and frame (buffer-live-p (current-buffer)) (not vtermrs-copy-mode))
     (vtermrs--server-place-links frame))
   (when (and frame (buffer-live-p (current-buffer)) (not replay))
     (vtermrs--server-note-images frame))
+  (when (and frame (buffer-live-p (current-buffer)))
+    (vtermrs--server-request-history))
   (when (buffer-live-p (current-buffer))
     ;; A new image can be where another one was before this frame.
     (when (and vtermrs--images vtermrs--image-screen (not vtermrs-copy-mode))
@@ -4416,12 +4687,15 @@ PROC is the network process, EVENT describes what happened."
       (with-current-buffer buf
         (when (eq proc vtermrs--server-process)
           (ignore-errors (set-process-filter proc nil))
-          (message "vtermrs: Server connection %s" (string-trim event))
-          (setq vtermrs--server-process nil
-                vtermrs--server-ended "disconnected")
-          (force-mode-line-update)
-          (vtermrs--server-clear-input-queues)
-          (vtermrs--cleanup-exit-status-and-cursor))))))
+          (setq vtermrs--server-process nil)
+          (if vtermrs--server-exit-message
+              (progn (setq vtermrs--server-history-range nil)
+                     (vtermrs--server-finish-exit))
+            (message "vtermrs: Server connection %s" (string-trim event))
+            (setq vtermrs--server-ended "disconnected")
+            (force-mode-line-update)
+            (vtermrs--server-clear-input-queues)
+            (vtermrs--cleanup-exit-status-and-cursor)))))))
 
 (defvar-local vtermrs--server-input-seq 0
   "Monotonic sequence counter for server-mode Input messages.")
@@ -6480,6 +6754,8 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
            ((and vtermrs--server-mode vtermrs-server-use-theme-palette)
             (when (hash-table-p vtermrs--server-row-cache)
               (clrhash vtermrs--server-row-cache))
+            (unless vtermrs-copy-mode
+              (vtermrs--server-forget-history))
             (vtermrs--server-request-resync))))))))
 
 (when (boundp 'enable-theme-functions)

@@ -309,6 +309,15 @@ impl Links {
         self.cursor_moved(backend, scrolled);
     }
 
+    /// The spans that start in LINES, oldest first.
+    pub fn between(&self, lines: std::ops::Range<i64>) -> impl Iterator<Item = &LinkSpan> {
+        self.spans.iter().filter(move |span| lines.contains(&span.line))
+    }
+
+    pub fn forget_before(&mut self, oldest_line: i64) {
+        self.spans.retain(|span| span.line >= oldest_line);
+    }
+
     /// Spans to show, newest first, each with whether it was settled before, or `None` when there is nothing to do.
     /// Scrollback spans are returned once, except the newest settled one: if
     /// its properties are gone, the caller asks again with ALL.

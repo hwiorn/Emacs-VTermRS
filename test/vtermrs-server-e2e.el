@@ -145,8 +145,57 @@
                         shown)
                 (expect "Alternate screen" "printf '\\033[?1049h'" '(nil nil))
                 (expect "Main screen" "printf '\\033[?1049l'" shown)
-                (expect "Scrolled away" "seq 40" '(nil nil)))))
+                (expect "In the scrollback" "echo done"
+                        (progn (vtermrs-send-string "seq 40\n")
+                               (let ((deadline (+ (float-time) 3.0)))
+                                 (while (and (zerop (vtermrs--server-history-length))
+                                             (< (float-time) deadline))
+                                   (accept-process-output proc 0.05)))
+                               shown)))))
           (message "[PASS] 5. Server mode shows links and images")
+
+          ;; 2e. The scrollback, also after a resize, for a new client, and cleared
+          (cl-labels ((numbers ()
+                        (save-excursion
+                          (goto-char (point-min))
+                          (cl-loop while (re-search-forward "^\\([0-9]+\\) *$" nil t)
+                                   collect (string-to-number (match-string 1)))))
+                      (expect-numbers (step want)
+                        (let ((deadline (+ (float-time) 5.0)))
+                          (while (and (not (equal (numbers) want)) (< (float-time) deadline))
+                            (accept-process-output nil 0.05))
+                          (unless (equal (numbers) want)
+                            (error "%s: want %S, got %S! Buffer:\n%s"
+                                   step want (numbers) (buffer-string))))))
+            (vtermrs-send-string "PS1='$ '; clear\n")
+            (vtermrs-clear-scrollback)
+            (vtermrs-send-string "seq 1 300\n")
+            (expect-numbers "History" (number-sequence 1 300))
+            (vtermrs--server-send-resize 12 40)
+            (vtermrs-send-string "seq 301 310\n")
+            (expect-numbers "Lower screen" (number-sequence 1 310))
+            (vtermrs--server-send-resize 35 100)
+            (vtermrs-send-string "seq 311 320\n")
+            (expect-numbers "Higher screen" (number-sequence 1 320))
+            (delete-process proc)
+            (let ((inhibit-read-only t)) (erase-buffer))
+            (vtermrs-mode)
+            (setq vtermrs--server-mode t
+                  vtermrs--session-id id1
+                  proc (make-network-process
+                        :name "vtermrs-server-e2e" :buffer buf :family 'local :service sock
+                        :coding 'utf-8-unix :filter #'vtermrs--server-filter
+                        :sentinel #'vtermrs--server-sentinel)
+                  vtermrs--server-process proc)
+            (process-send-string
+             proc (concat (json-encode `((type . "Attach") (session_id . ,id1)
+                                         (mode . "Frame") (force . :json-false)))
+                          "\n"))
+            (expect-numbers "New client" (number-sequence 1 320))
+            (vtermrs-clear-scrollback)
+            (vtermrs-send-string "clear; seq 321 325\n")
+            (expect-numbers "Cleared" (number-sequence 321 325)))
+          (message "[PASS] 6. Server mode shows the scrollback")
 
           (delete-process proc)))
       (let ((kill-buffer-query-functions nil))
@@ -158,7 +207,7 @@
            (sessions (cdr (assoc 'sessions list-resp))))
       (unless (= (length sessions) 0)
         (error "Expected 0 sessions after Kill, got %S" sessions))
-      (message "[PASS] 6. Session Kill + List verified (0 remaining)"))))
+      (message "[PASS] 7. Session Kill + List verified (0 remaining)"))))
 
 (provide 'vtermrs-server-e2e)
 ;;; vtermrs-server-e2e.el ends here

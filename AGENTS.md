@@ -155,6 +155,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ VT parsing on server side (Frame protocol)
 - ✅ Server mode rendering in pure Elisp
 - ✅ Links and images in server mode (a client that attaches later does not get earlier images)
+- ✅ Scrollback in server mode, also on attach: frames say which lines the server has (at most 10,000), and Emacs asks for the ones it lacks (`GetHistory`), up to `vtermrs-max-scrollback`
 - ✅ DWIM mode selection (`M-x vtermrs` auto-detects best mode)
 
 **TRAMP Integration:**
@@ -211,7 +212,6 @@ The backend is auto-selected via `vtermrs--effective-backend` which queries avai
 |---------|--------|--------|-------------|
 | Windows runtime support | 8-16hr | 🚧 | PTY alternatives (ConPTY), Named pipes, PostMessage. Build infrastructure complete. |
 | Session naming/grouping | 2-4hr | ⏳ | Advanced session management features |
-| Screen state restoration | 4-6hr | ⏳ | Restore screen/scrollback on session attach |
 
 ### Not Applicable
 

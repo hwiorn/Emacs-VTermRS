@@ -331,6 +331,13 @@ enum ClientMessage {
     ClearScrollback {
         session_id: String,
     },
+    /// Ask for the lines of the scrollback from START up to END.
+    GetHistory {
+        session_id: String,
+        epoch: u64,
+        start: i64,
+        end: i64,
+    },
     List,
     Kill {
         session_id: String,
@@ -621,6 +628,106 @@ struct FrameData {
     /// places of all images, once there was one.
     #[serde(default, rename = "im", skip_serializing_if = "Option::is_none")]
     images: Option<(i64, bool, Vec<ImagePlace>)>,
+    #[serde(default, rename = "h", skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryRange>,
+}
+
+/// Which lines the scrollback has: its epoch, the line before which the last
+/// epoch's lines are still valid, the first line, the line after the last one, and
+/// whether the alternate screen is shown.
+type HistoryRange = (u64, i64, i64, i64, bool);
+
+/// The scrollback of a session. Its lines are numbered from the start of the
+/// session, and a line keeps its number and text during an epoch.
+struct History {
+    lines: RingScrollback,
+    epoch: u64,
+    /// Lines before this one are the same as in the previous epoch.
+    kept: i64,
+    /// The line after the last one, which is the first of the screen.
+    end: i64,
+}
+
+impl History {
+    fn new(capacity: usize) -> Self {
+        Self {
+            lines: RingScrollback::new(capacity),
+            // Another server may have used the same session id before.
+            epoch: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            kept: 0,
+            end: 0,
+        }
+    }
+
+    fn first(&self) -> i64 {
+        self.end - self.lines.len() as i64
+    }
+
+    /// Apply EVENTS, after which SCROLLED lines have left the screen.
+    fn record(&mut self, events: &[TermEvent], scrolled: i64) {
+        let mut lowest = None;
+        for event in events {
+            match event {
+                TermEvent::ScrollbackPush(line) => {
+                    self.lines.push(line.clone());
+                    self.end += 1;
+                }
+                TermEvent::ScrollbackPushBatch(lines) => {
+                    for line in lines {
+                        self.lines.push(line.clone());
+                    }
+                    self.end += lines.len() as i64;
+                }
+                TermEvent::ScrollbackPop(count) => {
+                    for _ in 0..*count {
+                        self.lines.pop();
+                    }
+                    self.end -= *count as i64;
+                    lowest = Some(lowest.map_or(self.end, |line: i64| line.min(self.end)));
+                }
+                TermEvent::ScrollbackClear => self.lines.clear(),
+                _ => {}
+            }
+        }
+        if let Some(lowest) = lowest {
+            self.epoch += 1;
+            self.kept = lowest;
+        }
+        self.end = scrolled;
+    }
+}
+
+/// Join the CELLS of a row that look the same, and leave out the empty end.
+fn cell_runs(cells: impl Iterator<Item = SerializableCell>) -> Vec<SerializableCell> {
+    let mut runs: Vec<SerializableCell> = Vec::new();
+    for mut cell in cells {
+        // The second cell of a wide character is empty, except for Hangul Jamo.
+        let jamo = |c| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{a960}'..='\u{a97f}' | '\u{d7b0}'..='\u{d7ff}');
+        if cell.width == 0 && !cell.char.starts_with(jamo) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.fg == cell.fg && run.bg == cell.bg && run.attrs == cell.attrs => {
+                run.char.push_str(&cell.char)
+            }
+            _ => {
+                cell.width = 1;
+                runs.push(cell);
+            }
+        }
+    }
+    if let Some(run) = runs.last_mut() {
+        let plain = run.fg == SerializableColor::Default
+            && run.bg == SerializableColor::Default
+            && run.attrs == CellAttrs::empty().into();
+        if plain {
+            run.char.truncate(run.char.trim_end_matches(' ').len());
+            if run.char.is_empty() {
+                runs.pop();
+            }
+        }
+    }
+    runs
 }
 
 /// Terminal events sent to clients
@@ -725,6 +832,14 @@ enum ServerMessage {
     Frame {
         frame: FrameData,
         events: Vec<SerializableTermEvent>,
+    },
+    /// The lines of the scrollback from START on, and the row, column, text and URI
+    /// of their links. There are no lines if EPOCH is over.
+    History {
+        epoch: u64,
+        start: i64,
+        rows: Vec<Vec<SerializableCell>>,
+        links: Vec<(u16, u16, String, String)>,
     },
     SessionExit {
         session_id: String,
@@ -894,8 +1009,7 @@ struct Session {
     raw_replay_buf: parking_lot::Mutex<std::collections::VecDeque<u8>>,
     /// Set to true if writing to the detached session log file failed (H11).
     log_write_failed: AtomicBool,
-    #[allow(dead_code)]
-    scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
+    history: parking_lot::Mutex<History>,
     pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
     /// Where the links and images are.
     tracker: Tracker,
@@ -1392,7 +1506,7 @@ impl Session {
                 final_binary_frame: None,
                 raw_replay_buf: parking_lot::Mutex::new(std::collections::VecDeque::new()),
                 log_write_failed: AtomicBool::new(false),
-                scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
+                history: parking_lot::Mutex::new(History::new(10_000)),
                 pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
                 tracker: Tracker::default(),
                 links_shown: AtomicBool::new(false),
@@ -1510,10 +1624,11 @@ impl Session {
 
         if let Some(feeder) = self.feeder() {
             feeder.resize(rows, cols)?;
-            self.tracker.image_updates(Vec::new());
         }
         self.rows = rows;
         self.cols = cols;
+        // The scrollback and the images may have changed.
+        self.process_pty_output_chunk(&[])?;
         self.row_hashes = Arc::new(RowHashCache::new(rows as usize));
         self.binary_row_hashes = Arc::new(RowHashCache::new(rows as usize));
 
@@ -1759,7 +1874,11 @@ impl Session {
             .unwrap_or_default();
         let events = self.tracker.image_updates(events);
         if !events.is_empty() {
-            let mut sb_opt = None;
+            if let Some(ref channel) = self.event_channel {
+                let mut history = self.history.lock();
+                history.record(&events, channel.sender().scrolled_lines());
+                self.tracker.links.lock().forget_before(history.first());
+            }
             for ev in &events {
                 match ev {
                     TermEvent::ProgramStatusQuery => {
@@ -2032,25 +2151,7 @@ impl Session {
                     TermEvent::TerminalReply(reply) => {
                         replies.extend_from_slice(reply.as_bytes());
                     }
-                    TermEvent::ScrollbackPush(line) => {
-                        sb_opt
-                            .get_or_insert_with(|| self.scrollback.lock())
-                            .push(line.clone());
-                    }
-                    TermEvent::ScrollbackPushBatch(lines) => {
-                        let sb = sb_opt.get_or_insert_with(|| self.scrollback.lock());
-                        for line in lines {
-                            sb.push(line.clone());
-                        }
-                    }
-                    TermEvent::ScrollbackPop(count) => {
-                        let sb = sb_opt.get_or_insert_with(|| self.scrollback.lock());
-                        for _ in 0..*count {
-                            sb.pop();
-                        }
-                    }
                     TermEvent::ScrollbackClear => {
-                        sb_opt.get_or_insert_with(|| self.scrollback.lock()).clear();
                         if let Some(ref backend) = self.backend {
                             backend.write().clear_scrollback();
                         }
@@ -2058,7 +2159,6 @@ impl Session {
                     _ => {}
                 }
             }
-            drop(sb_opt);
             // Allowlist ONLY lightweight protocol events actually forwarded by
             // map_serializable_events/map_binary_events and enforce a 1 MiB byte cap
             // so detached sessions never accumulate large image/file payloads (R12-H03).
@@ -2246,9 +2346,38 @@ impl Session {
         cell
     }
 
+    fn history_range(&self, alt_screen: bool) -> HistoryRange {
+        let history = self.history.lock();
+        (history.epoch, history.kept, history.first(), history.end, alt_screen)
+    }
+
+    /// The scrollback from line START up to END, or as much as fits in a message.
+    fn get_history(&self, epoch: u64, start: i64, end: i64) -> ServerMessage {
+        const MAX_LINES: i64 = 1000;
+        let (start, lines) = {
+            let history = self.history.lock();
+            let start = start.max(history.first());
+            let end = end.min(history.end).min(start.saturating_add(MAX_LINES));
+            if epoch != history.epoch || start >= end {
+                (start, Vec::new())
+            } else {
+                let skip = (start - history.first()) as usize;
+                (start, history.lines.get_oldest_range(skip, (end - start) as usize))
+            }
+        };
+        let links = self.tracker.links_between(start..start.saturating_add(lines.len() as i64));
+        let rows = lines
+            .into_iter()
+            .map(|line| {
+                cell_runs(line.cells.into_iter().map(|c| self.resolve_cell_palette(c).into()))
+            })
+            .collect();
+        ServerMessage::History { epoch, start, rows, links }
+    }
+
     fn get_frame_inner(&self, force_full: bool, update_hashes: bool) -> FrameData {
         let Some(ref backend_arc) = self.backend else {
-            return self.final_frame.clone().unwrap_or(FrameData {
+            let mut frame = self.final_frame.clone().unwrap_or(FrameData {
                 rows: Vec::new(),
                 cursor_row: 0,
                 cursor_col: 0,
@@ -2260,7 +2389,10 @@ impl Session {
                 is_full_frame: true,
                 links: None,
                 images: None,
+                history: None,
             });
+            frame.history = frame.history.map(|(.., alt_screen)| self.history_range(alt_screen));
+            return frame;
         };
         let backend = backend_arc.read();
         let cursor = backend.get_cursor();
@@ -2273,7 +2405,7 @@ impl Session {
         let links = if alt_screen {
             Vec::new()
         } else {
-            self.tracker.screen_links(scrolled)
+            self.tracker.links_between(scrolled..i64::MAX)
         };
         if !links.is_empty() {
             self.links_shown.store(true, Ordering::Release);
@@ -2350,6 +2482,7 @@ impl Session {
                 .lock()
                 .tracks_images()
                 .then(|| (scrolled, alt_screen, self.tracker.screen_images(scrolled))),
+            history: Some(self.history_range(alt_screen)),
         }
     }
 
@@ -2677,7 +2810,6 @@ impl Session {
         self.shutdown_wake_tx = None;
         self.writer_wake_tx = None;
         self.child_killer = None;
-        self.scrollback.lock().clear();
         self.row_hashes.clear_all();
         self.binary_row_hashes.clear_all();
         let mut pending = self.pending_events.lock();
@@ -4461,6 +4593,14 @@ impl Server {
                     })
                 }
             }
+            ClientMessage::GetHistory { session_id, epoch, start, end } => {
+                let lookup_id = self.find_session_id(&session_id).unwrap_or(session_id);
+                let sessions = self.sessions.read();
+                Ok(sessions.get(&lookup_id).map_or(
+                    ServerMessage::History { epoch, start, rows: Vec::new(), links: Vec::new() },
+                    |session| session.get_history(epoch, start, end),
+                ))
+            }
             ClientMessage::ClearScrollback { session_id } => {
                 let lookup_id = self
                     .find_session_id(&session_id)
@@ -4478,7 +4618,7 @@ impl Server {
                         if let Some(ref backend) = session.backend {
                             backend.write().clear_scrollback();
                         }
-                        session.scrollback.lock().clear();
+                        session.history.lock().lines.clear();
                         // Preserve current visible screen replay & row hashes; append CSI 3 J
                         // to raw replay buffer so raw reattach clears scrollback without wiping screen.
                         session.push_raw_replay(b"\x1b[3J");
@@ -4488,6 +4628,19 @@ impl Server {
                     }
                 };
                 if cleared {
+                    let frame = self.sessions.read().get(&lookup_id).map(|session| FrameData {
+                        rows: Vec::new(),
+                        is_full_frame: false,
+                        ..session.get_frame_inner(false, false)
+                    });
+                    if let Some(frame) = frame {
+                        broadcast_to_session(
+                            &self.sessions,
+                            &lookup_id,
+                            &ServerMessage::Frame { frame, events: Vec::new() },
+                            Some(ClientMode::Frame),
+                        );
+                    }
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {
@@ -7174,6 +7327,89 @@ mod tests {
         // Raw clients get every byte at once, backends whole characters.
         let raw = session.process_pty_output(b"caf\xe9").expect("partial character");
         assert_eq!(raw.1, b"caf\xe9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frames_tell_which_history_exists() {
+        let (mut session, _pty_reader, _wake_rx) = Session::new(
+            "history-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            4,
+            20,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let text = |session: &Session, epoch, start, end| {
+            let ServerMessage::History { start, rows, links, .. } =
+                session.get_history(epoch, start, end)
+            else {
+                panic!("not a history reply")
+            };
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|row| row.iter().map(|run| run.char.as_str()).collect())
+                .collect();
+            (start, rows, links)
+        };
+        let range = |session: &Session| session.get_frame(false).history.expect("history");
+        let (epoch, kept, first, end, alt) = range(&session);
+        assert_eq!((kept, first, end, alt), (0, 0, 0, false));
+
+        session
+            .process_pty_output(
+                "1\r\n2 \x1b]8;;u:1\x1b\\open\x1b]8;;\x1b\\\r\n\x1b[31m빨강\x1b[m 3\r\n4\r\n5\r\n6\r\n7".as_bytes(),
+            )
+            .expect("lines");
+        assert_eq!(range(&session), (epoch, 0, 0, 3, false));
+        let link = (1, 2, "open".to_string(), "u:1".to_string());
+        let lines = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            text(&session, epoch, -5, 99),
+            (0, lines(&["1", "2 open", "빨강 3"]), vec![link])
+        );
+        assert_eq!(text(&session, epoch, 2, 3), (2, lines(&["빨강 3"]), vec![]));
+        assert_eq!(text(&session, epoch + 1, 0, 3).1, lines(&[]));
+        let ServerMessage::History { rows, .. } = session.get_history(epoch, 2, 3) else {
+            panic!("not a history reply")
+        };
+        assert_eq!(rows[0].len(), 2, "one run for each look");
+
+        // The alternate screen has no history, but hides the one of the main screen.
+        session.process_pty_output(b"\x1b[?1049h\n\n\n\n\n").expect("alternate screen");
+        assert_eq!(range(&session), (epoch, 0, 0, 3, true));
+        session.process_pty_output(b"\x1b[?1049l").expect("main screen");
+
+        // A higher screen takes lines back, and the frame of the resize knows.
+        session.resize(6, 20).expect("resize");
+        let (epoch2, kept, first, end, _) = range(&session);
+        assert_eq!((epoch2, kept, first, end), (epoch + 1, 1, 0, 1));
+        assert_eq!(text(&session, epoch2, 0, 9).1, lines(&["1"]));
+
+        session.process_pty_output(b"\x1b[3J").expect("clear");
+        let (epoch3, _, first, end, _) = range(&session);
+        assert_eq!((epoch3, first, end), (epoch2, 1, 1));
+
+        // An ended session keeps its history.
+        session.process_pty_output(b"\r\n8\r\n9").expect("more");
+        session.release_finished_resources();
+        assert_eq!(range(&session), (epoch3, 1, 1, 3, false));
+        assert_eq!(text(&session, epoch3, 0, 9), (1, lines(&["2 open", "빨강 3"]), vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_history_comes_in_parts() {
+        let mut history = History::new(3000);
+        let line = emacs_vtermrs::scrollback::ScrollbackLine { cells: Vec::new(), wrapped: false };
+        history.record(&vec![TermEvent::ScrollbackPush(line); 5000], 5000);
+        assert_eq!((history.first(), history.end), (2000, 5000));
     }
 
     #[test]

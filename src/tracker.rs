@@ -61,15 +61,14 @@ impl Tracker {
         self.shown.lock().places(scrolled)
     }
 
-    /// The row, column, text and URI of each link on the screen, whose first line
-    /// is SCROLLED.
-    pub fn screen_links(&self, scrolled: i64) -> Vec<(u16, u16, String, String)> {
+    /// The row, column, text and URI of each link in LINES, with rows counted
+    /// from the first of them.
+    pub fn links_between(&self, lines: std::ops::Range<i64>) -> Vec<(u16, u16, String, String)> {
+        let first = lines.start;
         self.links
             .lock()
-            .collect(scrolled, scrolled, true)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(span, _)| ((span.line - scrolled) as u16, span.col, span.text, span.uri))
+            .between(lines)
+            .map(|span| ((span.line - first) as u16, span.col, span.text.clone(), span.uri.clone()))
             .collect()
     }
 }
