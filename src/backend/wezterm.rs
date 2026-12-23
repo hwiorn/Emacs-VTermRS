@@ -1069,6 +1069,17 @@ mod imp {
             links
         }
 
+        fn held_links(&self) -> Vec<u16> {
+            // Rows that a smaller screen lacks come back when it grows.
+            let mut links = Vec::new();
+            self.terminal.lock().screen().for_each_phys_line(|_, line| {
+                links.extend(line.visible_cells().filter_map(|cell| {
+                    Some(crate::backend::link_number(cell.attrs().hyperlink()?.uri()))
+                }));
+            });
+            links
+        }
+
         fn is_row_wrapped(&self, row: u16) -> bool {
             if row + 1 >= self.rows {
                 return false;

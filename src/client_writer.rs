@@ -281,7 +281,8 @@ mod tests {
 
         let all = reader.join().unwrap();
         let frames = all.iter().take_while(|&&b| b == b'f').count();
-        assert!(frames % (64 * 1024) == 0 && frames <= FRAME_LIMIT, "{frames}");
+        // The socket takes some more, about 200 KB on Linux.
+        assert!(frames % (64 * 1024) == 0 && frames <= 3 * FRAME_LIMIT, "{frames}");
         assert_eq!(&all[frames..], b"eventsnapshotnext");
     }
 

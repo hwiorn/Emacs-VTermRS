@@ -383,11 +383,35 @@ mod tests {
             term.write_input(format!("\x1b[H{}", link(&format!("http://{i}"), "n")).as_bytes()).unwrap();
         }
         assert_eq!(links(&term), [span(0, 0, 1, "n", "http://2999")]);
+        // Nor do rows that come back get links of others.
+        let rows: Vec<_> = (0..4).map(|i| link(&format!("http://row{i}"), &format!("row{i}"))).collect();
+        term.write_input(format!("\x1b[2J\x1b[H{}", rows.join("\r\n")).as_bytes()).unwrap();
+        term.resize(2, 20).unwrap();
+        for i in 0..3000 {
+            term.write_input(format!("\x1b[H\x1b[K{}", link(&format!("http://n{i}"), "n")).as_bytes()).unwrap();
+        }
         term.resize(4, 30).unwrap();
+        for (_, _, _, text, uri) in links(&term) {
+            assert!(uri == format!("http://{text}") || (text == "n" && uri == "http://n2999"), "{text} {uri}");
+        }
         term.write_input(b"\x1b[?1049l").unwrap();
         // On the main screen, a link that cannot be followed ends the one before.
         term.write_input(b"\x1bc\x1b]8;;http://a\x1b\\one\x1b[1;4r\x1b]8;;http://b\x1b\\two\x1b]8;;\x1b\\").unwrap();
         assert!(links(&term).iter().all(|link| !link.3.contains("two")), "{:?}", links(&term));
+    }
+
+    /// Needs the version of libvterm-rs that Cargo.toml has.
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
+    fn libvtermrs_links_only_text_that_is_linked() {
+        use crate::backend::libvtermrs::LibvtermrsBackend;
+        let mut backend = LibvtermrsBackend::new(2, 4).unwrap();
+        backend.process_input(b"q").unwrap();
+        backend.set_link(1).unwrap();
+        backend.process_input("\u{301}w".as_bytes()).unwrap();
+        assert_eq!(backend.row_links(0), [0, 1, 0, 0]);
+        backend.process_input(b"\x1b#8").unwrap();
+        assert_eq!(backend.row_links(0), [0; 4]);
     }
 
     macro_rules! suite {

@@ -201,6 +201,10 @@ pub trait VtBackend: Send + Sync {
     fn row_links(&self, _row: u16) -> Vec<u16> {
         Vec::new()
     }
+    /// The links that any cell has which can be on the screen again.
+    fn held_links(&self) -> Vec<u16> {
+        (0..self.get_rows()).flat_map(|row| self.row_links(row)).collect()
+    }
 
     /// Called before a sequence that can show the other screen.
     fn screen_switching(&mut self) {}

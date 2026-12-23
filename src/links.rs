@@ -106,7 +106,7 @@ impl UriTable {
     /// Forget the links that no cell of BACKEND has any more.
     fn free_unused(&mut self, backend: &dyn VtBackend) {
         let mut used = vec![false; self.uris.len() + 1];
-        for link in (0..backend.get_rows()).flat_map(|row| backend.row_links(row)) {
+        for link in backend.held_links() {
             if let Some(used) = used.get_mut(usize::from(link)) {
                 *used = true;
             }
