@@ -333,6 +333,21 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-w
 ./target/release/backend_bench --interceptor # OSC interceptor benchmarks
 ```
 
+### Releasing
+
+A tag `v*` starts `.github/workflows/build.yml`: it checks the version, runs all of
+`test.yml`, builds for six platforms, and publishes a GitHub release with the archives,
+modules, servers and `SHA256SUMS.txt`. Nothing is published if any of these fails.
+
+```bash
+# After setting the same version in Cargo.toml, vtermrs.el (twice) and vtermrs-compat.el:
+./scripts/check-version.sh refs/tags/v0.1.63
+git tag v0.1.63 && git push origin v0.1.63
+
+# The same without publishing:
+gh workflow run build.yml --ref main
+```
+
 ### Adding a New Backend
 
 1. Create `src/backend/mybackend.rs`

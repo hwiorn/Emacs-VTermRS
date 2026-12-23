@@ -16,6 +16,18 @@ env:
   CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER: lld-link
 
 jobs:
+  version:
+    name: One version everywhere
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the version of the tag and the files
+        run: bash scripts/check-version.sh "$GITHUB_REF"
+
+  test:
+    name: Test
+    uses: ./.github/workflows/test.yml
+
   build:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -184,13 +196,15 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+    needs: [version, test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
+          # The tests have artifacts too, which do not belong to a release.
+          pattern: release-*
           path: release-files
           merge-multiple: true
 
@@ -206,5 +220,6 @@ jobs:
         with:
           generate_release_notes: true
           files: release-files/*
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

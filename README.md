@@ -46,7 +46,7 @@
 - **O(1) Tiered Ring-Buffer & `zstd` Scrollback Compression**: Hot tier (1,024 recent lines uncompressed for O(1) access) + Cold tier (256-line `zstd` level-3 compressed blocks with O(1) head-offset eviction & 1-block decode cache — up to **94× / -98.9%** cold-tier memory reduction); full wide-char (CJK/Hangul/emoji) and color preservation
 - **Modern Terminal Protocols**: OSC 0/1/2/4/7/8/10–14/52/133/1337, Kitty Graphics & Keyboard (CSI-u), Sixel, DEC Mouse 1000/1002/1003/1005/1006/1015/1016, DEC 2026 Synchronized Output
 - **Persistent Session Server & TRAMP**: Sessions survive Emacs restarts/crashes via Unix socket IPC and SSH tunneling
-- **Prebuilt Multi-Platform Releases**: Automated GitHub Actions builds for **7 platforms** — macOS (Apple Silicon / Intel), Linux (`x86_64` / `aarch64` / `armv7`), and Windows (`x86_64` / `aarch64`)
+- **Prebuilt Multi-Platform Releases**: Automated GitHub Actions builds for **6 platforms** — macOS (Apple Silicon / Intel), Linux (`x86_64` / `aarch64`), and Windows (`x86_64` / `aarch64`)
 
 ---
 
