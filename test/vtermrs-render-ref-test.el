@@ -8983,6 +8983,46 @@ with foreground color and curly underline style preserved."
     (should (eq (indirect-variable 'vterm--process) 'vtermrs--process))
     (should-not (vterm-check-proc))))
 
+(ert-deftest vtermrs-ref-compat-joins-wrapped-commands ()
+  "Ref test: the rows of a long command are one line for evil-collection."
+  (require 'vtermrs-compat)
+  (dolist (backend vtermrs-ref--backends)
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 6 'normal
+        (vtermrs--set-size vtermrs--term 6 20)
+        ;; Rows of 20 cells, the first one ends with a space.
+        (feed "out\r\n$ echo abcdefgh ijk lm > file; 한글 end")
+        (goto-char (point-min))
+        (search-forward "abc")
+        (let ((prompt (save-excursion (goto-char (point-min)) (search-forward "$ ") (point)))
+              (end (save-excursion (goto-char (point-min)) (search-forward "글 end") (point))))
+          (dolist (text '("abc" "file" "end"))
+            (goto-char (point-min))
+            (search-forward text)
+            (should (equal (list backend text (vterm--get-prompt-point) (vterm--get-end-of-line)
+                                 (vterm--get-beginning-of-line))
+                           (list backend text prompt end (- prompt 2))))
+            (vterm-beginning-of-line)
+            (should (= (point) prompt))
+            (vterm-end-of-line)
+            (should (= (point) end)))
+          (should (= (vtermrs-compat--characters prompt end)
+                     (length "echo abcdefgh ijk lm > file; 한글 end"))))))))
+
+(ert-deftest vtermrs-ref-compat-usual-prompts ()
+  "Ref test: the text of a prompt is found when the shell marks none."
+  (require 'vtermrs-compat)
+  (dolist (prompt '("$ " "root# " "u@h ~/a % " "~> " "❯ " ">>> " "(gdb) " "u@h:~$ "))
+    (with-temp-buffer
+      (insert prompt "cmd > x")
+      (should (equal (list prompt (vterm--get-prompt-point)) (list prompt (1+ (length prompt)))))))
+  (with-temp-buffer
+    (insert "$ one\n$ two")
+    (setq vtermrs--last-cursor-point (point-max))
+    (should (vtermrs-compat--cursor))
+    (narrow-to-region 1 5)
+    (should-not (vtermrs-compat--cursor))))
+
 (ert-deftest vtermrs-ref-composed-text ()
   "Ref test: text can be written with an input method of Emacs."
   (with-temp-buffer

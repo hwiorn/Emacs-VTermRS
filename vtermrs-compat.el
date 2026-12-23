@@ -201,7 +201,7 @@ With prefix ARG, copy nothing."
                                ;; An older module does nothing here.
                                (and (vtermrs--reset-point vtermrs--term) (point))))))
                     vtermrs--last-cursor-point)))
-    (and cursor (min (point-max) cursor))))
+    (and cursor (<= (point-min) cursor (point-max)) cursor)))
 
 (defun vterm-reset-cursor-point ()
   "Move point to the cursor of the terminal."
@@ -213,30 +213,47 @@ With prefix ARG, copy nothing."
 (defvaralias 'vterm--process 'vtermrs--process)
 (defvaralias 'vterm--term 'vtermrs--term)
 
+(defun vtermrs-compat--wrapped-p ()
+  "Return non-nil if the terminal wrapped the row of point into the next one."
+  (let ((line (line-number-at-pos nil t)))
+    (assq line
+          (cond (vtermrs--server-mode
+                 (vtermrs--server-wrapped-lines (line-beginning-position)
+                                                (min (point-max) (1+ (line-end-position)))))
+                ((and (user-ptrp vtermrs--term) (fboundp 'vtermrs--wrapped-lines))
+                 (vtermrs--wrapped-lines vtermrs--term line (1+ line)))))))
+
 (defun vterm-get-prompt-point ()
   "Return the end of the last prompt before point.
 If the shell marks no prompts, look for what is like one in the line of point,
 or return its start."
   (or (car (last (cl-remove-if (lambda (pos) (> pos (point))) (vtermrs--prompt-positions))))
       (save-excursion
-        (forward-line 0)
-        (if (looking-at "[^#$%>❯➜λ\n]*[#$%>❯➜λ] ")
+        (goto-char (vterm--get-beginning-of-line))
+        (if (looking-at "\\(?:([[:alnum:]-]+)\\|[^#$%>❯➜λ\n]*[#$%>❯➜λ]+\\) ")
             (match-end 0)
           (point)))))
 
 (defalias 'vterm--get-prompt-point 'vterm-get-prompt-point)
 
 (defun vterm--get-beginning-of-line (&optional pos)
-  "Return the start of the line of POS, or of point."
+  "Return the start of the line of POS, or of point.
+All rows of a line that the terminal wrapped belong to it."
   (save-excursion
     (when pos (goto-char pos))
-    (line-beginning-position)))
+    (forward-line 0)
+    (while (and (not (bobp))
+                (save-excursion (forward-line -1) (vtermrs-compat--wrapped-p)))
+      (forward-line -1))
+    (point)))
 
 (defun vterm--get-end-of-line (&optional pos)
   "Return the end of the text in the line of POS, or of point.
-Spaces count only up to the cursor of the terminal."
+All rows of a line that the terminal wrapped belong to it.  Spaces count only up
+to the cursor of the terminal."
   (save-excursion
     (when pos (goto-char pos))
+    (while (and (vtermrs-compat--wrapped-p) (zerop (forward-line 1))))
     (let ((beg (line-beginning-position))
           (end (line-end-position))
           (cursor (vtermrs-compat--cursor)))
@@ -251,10 +268,11 @@ Spaces count only up to the cursor of the terminal."
   (process-live-p (buffer-local-value 'vtermrs--process (or buffer (current-buffer)))))
 
 (defun vterm-yank-primary ()
-  "Send the primary selection to the terminal."
+  "Send the primary selection to the terminal, at point if that is possible."
   (interactive)
   (let ((text (gui-get-primary-selection)))
     (when (and text (not (string-empty-p text)))
+      (vterm-goto-char (point))
       (let ((kill-ring (list text)) (kill-ring-yank-pointer nil)
             (interprogram-paste-function nil))
         (vtermrs-yank)))))
@@ -267,13 +285,13 @@ Spaces count only up to the cursor of the terminal."
   (interactive "^")
   (let ((prompt (vterm-get-prompt-point)))
     (goto-char (if (> (point) prompt)
-                   (max prompt (line-beginning-position))
-                 (line-beginning-position)))))
+                   prompt
+                 (vterm--get-beginning-of-line)))))
 
 (defun vterm-end-of-line ()
   "Move point to the end of the line."
   (interactive "^")
-  (end-of-line))
+  (goto-char (vterm--get-end-of-line)))
 
 (defun vterm-cursor-in-command-buffer-p (&optional pos)
   "Return non-nil if POS, or point, is in the command that is being edited."
@@ -284,8 +302,8 @@ Spaces count only up to the cursor of the terminal."
 
 (defun vtermrs-compat--characters (start end)
   "Return how many characters the terminal has between START and END.
-The ends of rows do not count."
-  (let ((text (buffer-substring-no-properties start end)))
+The ends of rows do not count, but the spaces that a wrapped row ends with do."
+  (let ((text (filter-buffer-substring start end)))
     (- (length text) (cl-count ?\n text))))
 
 (defun vtermrs-compat--send-keys (key count)
