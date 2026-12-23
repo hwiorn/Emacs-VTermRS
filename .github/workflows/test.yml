@@ -151,8 +151,9 @@ jobs:
           mkdir -p "$VTERMRS_GUI_OUT"
           touch "$VTERMRS_GUI_OUT/log.txt"
           tail -f "$VTERMRS_GUI_OUT/log.txt" &
+          # The application does not start in this directory.
           /Applications/Emacs.app/Contents/MacOS/Emacs \
-            -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run &
+            -Q -L "$PWD" -L "$PWD/test" -l vtermrs-gui-test.el -f vtermrs-gui-run &
           emacs=$!
           # Emacs has its own use for the signals of alarm and timeout.
           (sleep 240
