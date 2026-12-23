@@ -9027,7 +9027,11 @@ with foreground color and curly underline style preserved."
 (ert-deftest vtermrs-ref-tunnel-only-to-hosts-of-ssh ()
   "Ref test: ssh is not asked for containers, and goes through the same hops."
   (require 'tramp)
-  (let (args asked)
+  (let ((tramp-methods (if (assoc "docker" tramp-methods)
+                           tramp-methods
+                         ;; Emacs 29 was the first to have it.
+                         (cons '("docker") tramp-methods)))
+        args asked)
     (cl-letf (((symbol-function 'start-process)
                (lambda (_name _buffer _program &rest rest) (setq args rest) nil))
               ((symbol-function 'shell-command-to-string)
