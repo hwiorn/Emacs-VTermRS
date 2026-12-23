@@ -4574,6 +4574,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 
 (ert-deftest vtermrs-ref-cells-of-composed-text ()
   "Ref test: the cells of text are those that the terminal gives it."
+  ;; Only graphical frames compose emoji into one glyph: see vtermrs-gui-test.el.
   (dolist (backend '(libvtermrs alacritty))
     (dolist (text '("🙂" "👍🏽" "👩‍💻" "❤️" "🇰🇷" "é" "한글" "नि" "─→"))
       (with-temp-buffer
