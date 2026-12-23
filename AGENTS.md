@@ -323,7 +323,7 @@ M-x vtermrs-start-remote-server ; Start remote server (installs if needed)
 # Rust tests
 cargo test --features "backend-libvterm,backend-wezterm" --lib
 
-# ERT tests
+# ERT tests (GitHub runs them on Linux with Emacs 27.1 to 30.2, see .github/workflows/test.yml)
 ./run_test.sh
 
 # Benchmarks

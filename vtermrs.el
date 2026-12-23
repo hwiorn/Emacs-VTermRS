@@ -1520,7 +1520,7 @@ MOVED is by how many rows the terminal says that text moved, or nil."
           until best
           when (or left right)
           do (goto-char (point-min))
-          (while (re-search-forward (concat "\\(" (funcall regexp left) "\\)[ \n]*\\("
+          (while (re-search-forward (concat "\\(" (funcall regexp left) (if left "\\)[ \n]*\\(" "\\)\\(")
                                             (funcall regexp right) "\\)")
                                     nil t)
             (let ((next (match-end 0))
@@ -1714,6 +1714,8 @@ MOVED is as in `vtermrs--find-place'."
           (unless (eq render-result 'sync-pending)
             (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none))
             (vtermrs--readers-after-redraw readers origin (and last (= last (point-min)))))
+          ;; Edits have to update each marker until it is collected.
+          (when last (set-marker last nil))
           ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
           ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
           (when (eq render-result 'sync-pending)

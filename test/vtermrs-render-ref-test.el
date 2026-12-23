@@ -10911,8 +10911,9 @@ BODY calls (feed STRING) to write input and render."
 (ert-deftest vtermrs-ref-readers-of-wrapped-lines ()
   "Ref test: places are found again when lines are wrapped for another width."
   (dolist (backend '(libvtermrs wezterm ghostty alacritty))
-    (let ((vtermrs-backend backend) (vtermrs-ref--link-scrollback 1000))
-      (vtermrs-ref--with-link-term 6 'normal
+    (dolist (method '(normal row-diff char-diff))
+     (let ((vtermrs-backend backend) (vtermrs-ref--link-scrollback 1000))
+      (vtermrs-ref--with-link-term 6 method
         (delete-other-windows)
         (vtermrs--set-size vtermrs--term 6 60)
         (feed (mapconcat (lambda (i) (format "%04d %s end" i (make-string 40 ?x)))
@@ -10928,7 +10929,7 @@ BODY calls (feed STRING) to write input and render."
                 (vtermrs--set-size vtermrs--term 6 cols)
                 (feed "")
                 (should (equal (list backend cols place (vtermrs--place-text (point) -1) (char-after))
-                               (list backend cols place text next)))))))))))
+                               (list backend cols place text next))))))))))))
 
 (ert-deftest vtermrs-ref-selected-reader-after-the-alternate-screen ()
   "Ref test: also the selected window returns, unless keys were typed in it."
