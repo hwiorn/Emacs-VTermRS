@@ -2169,7 +2169,7 @@ impl BatchRenderer {
                 }
             } else if let Some(fg_val) = self.color_to_value(env, fg)? {
                 props.push(env.intern(":foreground")?);
-                if attrs.contains(CellAttrs::BOLD) && attrs.contains(CellAttrs::DIM) {
+                if attrs.contains(CellAttrs::DIM) {
                     if let Ok(hex) = fg_val.into_rust::<String>() {
                         if let Some(dimmed) = Self::dim_hex_color(&hex) {
                             props.push(dimmed.into_lisp(env)?);
@@ -2391,7 +2391,7 @@ impl BatchRenderer {
                     parts.push(":foreground \"bg:default\"".to_string());
                 }
             } else if let Some(fg_str) = color_token(fg) {
-                let fg_out = if attrs.contains(CellAttrs::BOLD) && attrs.contains(CellAttrs::DIM) {
+                let fg_out = if attrs.contains(CellAttrs::DIM) {
                     if let Some(rest) = fg_str.strip_prefix("idx:") {
                         format!("dim-idx:{}", rest)
                     } else {

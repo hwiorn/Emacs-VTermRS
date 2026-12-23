@@ -394,6 +394,29 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (eq (plist-get f :weight) 'light))
             (should (equal (upcase (plist-get f :foreground)) "#808080"))))))))
 
+(ert-deftest vtermrs-ref-sgr-dim-colors ()
+  "Faint text (SGR 2) with a color of its own gets two thirds of that color."
+  (dolist (b '(libvtermrs ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term "\033[H\033[2;38;2;150;90;60mRGB\033[0m \033[2;38;5;120mINDEX\033[0m \033[2;4;38;2;150;90;60mLINE\033[0m \033[38;2;150;90;60mFULL")
+          (vtermrs--redraw term)
+          (dolist (c '(("RGB" "#643C28" light) ("INDEX" "#5AAA5A" light)
+                       ("LINE" "#643C28" light) ("FULL" "#965A3C" nil)))
+            (goto-char (point-min))
+            (should (search-forward (car c) nil t))
+            (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+              (should (equal (list b (car c) (upcase (plist-get f :foreground)))
+                             (list b (car c) (cadr c))))
+              (should (eq (plist-get f :weight) (caddr c)))))))))
+  (let ((face (vtermrs--server-cell-to-face
+               '((f . ((t . "R") (r . 150) (g . 90) (b . 60))) (a . ((D . t)))))))
+    (should (equal (upcase (plist-get face :foreground)) "#643C28"))
+    (should (eq (plist-get face :weight) 'light))))
+
 ;;; 17. Normal-Screen Curly Underline & Underline Color (Neovim/Vim/Claude LSP diagnostics)
 (ert-deftest vtermrs-ref-normal-screen-curly-underline-color ()
   "Ref test: Curly underline (SGR 4:3) + underline color (SGR 58;2) render on normal screen."
@@ -7794,7 +7817,8 @@ when fg is omitted, matching Direct mode."
       (should (eq (plist-get face-dim :weight) 'light))
       (should (equal (plist-get face-dim :foreground) "#808080"))
       (should (eq (plist-get face-dim-fg :weight) 'light))
-      (should (equal (plist-get face-dim-fg :foreground) "#0a141e")))))
+      ;; A color of its own is dimmed too, as in direct mode.
+      (should (equal (plist-get face-dim-fg :foreground) "#060d14")))))
 
 ;;; 330. OSC 12 / OSC 112 Cursor Color Save & Restore
 (ert-deftest vtermrs-ref-osc12-osc112-cursor-color-restore ()

@@ -4188,7 +4188,7 @@ non-nil, otherwise falls back to the standard xterm 256-color palette."
             (format "#%02x%02x%02x" gray gray gray)))))))
 
 (defun vtermrs--dim-hex-color (hex)
-  "Attenuate #RRGGBB HEX string to 2/3 brightness for combined bold+dim."
+  "Return the color #RRGGBB HEX with 2/3 of its brightness, for faint text."
   (when (and (stringp hex)
              (= (length hex) 7)
              (eq (aref hex 0) ?#))
@@ -4209,7 +4209,7 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
            (is-dim (eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t))
            (face-props nil))
       (when-let* ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
-        (if (and is-bold is-dim)
+        (if is-dim
             (let ((dimmed (vtermrs--dim-hex-color (cadr fg-spec))))
               (push (list :foreground (or dimmed (cadr fg-spec))) face-props))
           (push fg-spec face-props)))
