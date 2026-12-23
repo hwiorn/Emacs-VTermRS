@@ -3291,14 +3291,13 @@ It needs them to answer programs that ask for a color."
     (when fg (push `(fg_color . ,fg) res))
     (when bg (push `(bg_color . ,bg) res))
     (when cur (push `(cursor_color . ,cur) res))
-    (when vtermrs-server-use-theme-palette
-      (vtermrs--sync-theme-palette)
-      (push `(ansi_colors . ,(vconcat
-                              (mapcar (lambda (hex)
-                                        (vconcat (mapcar (lambda (i) (string-to-number (substring hex i (+ i 2)) 16))
-                                                         '(1 3 5))))
-                                      vtermrs--theme-palette)))
-            res))
+    (vtermrs--sync-theme-palette)
+    (let ((vtermrs--custom-palette nil)
+          (rgb (lambda (index)
+                 (let ((hex (vtermrs--indexed-color-to-hex index)))
+                   (vconcat (mapcar (lambda (i) (string-to-number (substring hex i (+ i 2)) 16))
+                                    '(1 3 5)))))))
+      (push `(ansi_colors . ,(vconcat (mapcar rgb (number-sequence 0 15)))) res))
     res))
 
 (defun vtermrs--session-server-create-session (shell args cwd env rows cols)
@@ -3883,13 +3882,14 @@ This is for lost messages and for new themes."
              vtermrs--session-id)
     ;; The lost message may have been the answer.
     (setq vtermrs--server-history-requested nil)
-    (ignore-errors
-      (process-send-string
-       vtermrs--server-process
-       (concat (json-encode (append `((type . "Resync")
-                                      (session_id . ,vtermrs--session-id))
-                                    (vtermrs--server-theme-color-alist)))
-               "\n")))))
+    (let ((colors (ignore-errors (vtermrs--server-theme-color-alist))))
+      (ignore-errors
+        (process-send-string
+         vtermrs--server-process
+         (concat (json-encode (append `((type . "Resync")
+                                        (session_id . ,vtermrs--session-id))
+                                      colors))
+                 "\n"))))))
 
 (defun vtermrs--server-parse-json (line)
   "Parse server message LINE into alists and lists.

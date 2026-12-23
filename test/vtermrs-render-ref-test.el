@@ -4604,8 +4604,21 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (let ((vtermrs-server-use-theme-palette t))
         (should (equal (alist-get 'ansi_colors (vtermrs--server-theme-color-alist))
                        (make-vector 16 [18 52 255]))))
+      ;; Those that are shown, not nothing: the server may have those of the theme.
       (let ((vtermrs-server-use-theme-palette nil))
-        (should-not (assq 'ansi_colors (vtermrs--server-theme-color-alist)))))))
+        (should (equal (aref (alist-get 'ansi_colors (vtermrs--server-theme-color-alist)) 1)
+                       [205 0 0]))))))
+
+(ert-deftest vtermrs-ref-resync-does-not-need-the-theme ()
+  "Ref test: the server is asked for a full frame even if the theme has a fault."
+  (let ((vtermrs--server-process 'proc) (vtermrs--session-id "1") sent)
+    (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+              ((symbol-function 'process-send-string) (lambda (_ text) (push text sent)))
+              ((symbol-function 'vtermrs--server-theme-color-alist)
+               (lambda () (error "No such color"))))
+      (vtermrs--server-request-resync)
+      (should (equal (length sent) 1))
+      (should (string-match-p "Resync" (car sent))))))
 
 (ert-deftest vtermrs-ref-server-mode-has-the-colors-of-direct-mode ()
   "Ref test: the 16 colors of the theme are the same in both modes."
