@@ -168,6 +168,11 @@
                             (error "%s: want %S, got %S! Buffer:\n%s"
                                    step want (numbers) (buffer-string))))))
             (vtermrs-send-string "PS1='$ '; clear\n")
+            ;; What is typed before the screen is clear can end up beside the output.
+            (let ((deadline (+ (float-time) 5.0)))
+              (while (and (not (string-match-p "\\`[ \n]*\\$[ \n]*\\'" (buffer-string)))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05)))
             (vtermrs-clear-scrollback)
             (vtermrs-send-string "seq 1 300\n")
             (expect-numbers "History" (number-sequence 1 300))
