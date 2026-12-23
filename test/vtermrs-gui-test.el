@@ -43,6 +43,13 @@
   (or (vtermrs-gui--wait (lambda () (string-match-p regexp (buffer-string))) seconds)
       (progn (message "No %S in:\n%s" regexp (buffer-string)) nil)))
 
+(defun vtermrs-gui--kill (buf)
+  "Kill the terminal BUF without a question."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq-local kill-buffer-query-functions nil))
+    (kill-buffer buf)))
+
 (defmacro vtermrs-gui--with-terminal (&rest body)
   "Run BODY in a terminal that fills the frame."
   (declare (indent 0))
@@ -55,7 +62,7 @@
              (vtermrs-send-string "PS1='> '; stty -echo; clear; echo ready\n")
              (should (vtermrs-gui--shows "^ready"))
              ,@body)
-         (when (buffer-live-p buf) (kill-buffer buf))))))
+         (vtermrs-gui--kill buf)))))
 
 (defun vtermrs-gui--size-is-right (what)
   "Check that the program knows the size of the window after WHAT."
@@ -193,7 +200,7 @@
             (vtermrs-send-string "echo \"<$SSH_CONNECTION> $(pwd) $(stty size)\"\n")
             (should (vtermrs-gui--shows "<127\\.0\\.0\\.1 .*> /tmp [0-9]+ [0-9]+\\|<::1 .*> /tmp [0-9]+ [0-9]+" 30))
             (vtermrs-gui--picture "ssh-direct"))
-        (when (buffer-live-p buf) (kill-buffer buf))))
+        (vtermrs-gui--kill buf)))
     ;; Server mode, through the tunnel.
     (vtermrs-start-remote-server)
     (should (vtermrs-gui--wait #'vtermrs--tramp-check-remote-server 15))
@@ -208,11 +215,11 @@
             (should (vtermrs-gui--shows "over-42 한글" 30))
             (vtermrs-gui--picture "ssh-server")
             (let ((socket vtermrs--tramp-tunnel-port))
-              (kill-buffer buf)
+              (vtermrs-gui--kill buf)
               ;; Nothing is left of the tunnel.
               (should (vtermrs-gui--wait
                        (lambda () (not (file-exists-p (file-name-directory socket)))) 10))))
-        (when (buffer-live-p buf) (kill-buffer buf))))))
+        (vtermrs-gui--kill buf)))))
 
 (defun vtermrs-gui-run ()
   "Run the tests, write a log, and exit with their result."
