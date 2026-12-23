@@ -200,7 +200,8 @@
                      (setq rows (ignore-errors
                                   (list (place "^top") (place (concat "^below-" (car case))))))
                      (pcase rows
-                       (`((,line . ,y) (,below . ,below-y))
+                       ;; A row that is not displayed yet has no place.
+                       (`((,line . ,(and (pred numberp) y)) (,below . ,(and (pred numberp) below-y)))
                         (>= (- below-y y (* (- below line) (default-line-height))) height))))
                    5)
                   (vtermrs-gui--tell "Rows %S, image %S at %S of %S, window from %S, images %S, screen %S"

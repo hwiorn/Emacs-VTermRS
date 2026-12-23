@@ -13750,34 +13750,29 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (kill-buffer other))))
 
 (ert-deftest vtermrs-ref-a-burst-is-one-frame ()
-  "A screen that comes in pieces is not drawn before its last piece."
-  (let* ((places nil) (buf (generate-new-buffer "*burst*"))
-         (note (lambda (&rest _) (push (count-lines (point-min) (line-beginning-position)) places))))
-    (unwind-protect
-        (with-current-buffer buf
-          (vtermrs-mode)
-          (setq vtermrs--term (vtermrs--new 24 80 100 nil nil nil nil nil)
-                vtermrs--process
-                (make-process :name "burst" :buffer buf :noquery t :coding 'binary
-                              :connection-type 'pipe :filter #'vtermrs--filter :sentinel #'ignore
-                              :command (list "sh" "-c" "read x; i=0; while [ $i -lt 20 ]; do printf 'row\\r\\n'; i=$((i+1)); done; printf '> '; sleep 5")))
-          (advice-add 'vtermrs--do-render :after note)
-          ;; The first piece is there and the time to draw it has come.
-          (vtermrs--filter vtermrs--process "x\r\n")
-          (process-send-string vtermrs--process "go\n")
-          (sleep-for 0)
-          (let ((wait (symbol-function 'accept-process-output)))
-            (cl-letf* ((late nil)
-                       ((symbol-function 'accept-process-output)
-                        (lambda (&optional p s ms one)
-                          ;; However slow this computer is, the rest comes now.
-                          (if late (funcall wait p s ms one) (setq late t) (funcall wait p 3 ms one)))))
-              (vtermrs--read-rest-of-burst)
-              (vtermrs--do-render)))
-          (should (equal (delete-dups places) '(21))))
-      (advice-remove 'vtermrs--do-render note)
-      (with-current-buffer buf (when (process-live-p vtermrs--process) (delete-process vtermrs--process)))
-      (let ((kill-buffer-query-functions nil)) (kill-buffer buf)))))
+  "A screen that comes in pieces is drawn after a pause, but not much later."
+  (with-temp-buffer
+    (let ((rendered 0) (now 100.0))
+      (cl-letf (((symbol-function 'float-time) (lambda (&rest _) now))
+                ((symbol-function 'vtermrs--do-render)
+                 (lambda () (setq rendered (1+ rendered) vtermrs--render-timer nil)))
+                ((symbol-function 'run-at-time) (lambda (_ _ f &rest args) (cons f args))))
+        (cl-flet ((fire () (apply (car vtermrs--render-timer) (cdr vtermrs--render-timer)))
+                  (pass (seconds) (setq now (+ now seconds))))
+          (setq vtermrs--last-output-time now)
+          (vtermrs--schedule-render)
+          (pass 0.004) (setq vtermrs--last-output-time now) (fire)
+          (should (= rendered 0))
+          (pass 0.002) (setq vtermrs--last-output-time now) (fire)
+          (should (= rendered 0))
+          (pass 0.002) (fire)
+          (should (= rendered 1))
+          ;; Endless output is shown too.
+          (vtermrs--schedule-render)
+          (let ((start now))
+            (while (= rendered 1)
+              (pass 0.002) (setq vtermrs--last-output-time now) (fire))
+            (should (< (- now start) 0.03))))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -896,6 +896,9 @@ The name of a Unix socket, or a port on Windows.")
 (defvar-local vtermrs--use-channel nil
   "Non-nil if using async channel instead of timer polling.")
 
+(defvar-local vtermrs--last-output-time 0
+  "When output of the process came last.")
+
 (defvar-local vtermrs--render-timer nil
   "Timer for coalesced rendering.")
 
@@ -1760,27 +1763,29 @@ MOVED is as in `vtermrs--find-place'."
                             elapsed)))
              (buf (current-buffer)))  ; Capture buffer at schedule time
         (setq vtermrs--render-timer
-              (run-at-time delay nil
-                           (lambda ()
-                             (when (buffer-live-p buf)
-                               (with-current-buffer buf
-                                 (vtermrs--read-rest-of-burst)
-                                 (when (buffer-live-p buf)
-                                   (vtermrs--do-render))))))))))))
+              (run-at-time delay nil #'vtermrs--render-after-burst buf
+                           (+ (float-time) delay vtermrs--burst-limit))))))))
 
-(defconst vtermrs--burst-limit 0.012
+(defconst vtermrs--burst-limit 0.016
   "Seconds that a render waits at most for output that comes without a pause.")
 
-(defun vtermrs--read-rest-of-burst ()
-  "Read the output that is still coming, up to `vtermrs--burst-limit'.
-A program's screen comes in pieces; one drawn in between shows the cursor in the
-middle of the screen."
-  (when (process-live-p vtermrs--process)
-    (let ((process vtermrs--process)
-          (latest (+ (float-time) vtermrs--burst-limit)))
-      (while (and (accept-process-output process 0.001 nil t)
-                  (< (float-time) latest))))))
+(defconst vtermrs--burst-pause 0.002
+  "Seconds without output after which a burst is over.")
 
+(defun vtermrs--render-after-burst (buffer latest &optional seen)
+  "Render BUFFER once its output pauses, at the time LATEST at the latest.
+A program's screen comes in pieces; one drawn in between shows the cursor in the
+middle of the screen.  SEEN is when output had come last at the last look."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (if (and vtermrs--render-timer
+               (not (eql seen vtermrs--last-output-time))
+               (< (float-time) latest))
+          ;; Emacs reads output only between timers: look again after that.
+          (setq vtermrs--render-timer
+                (run-at-time vtermrs--burst-pause nil #'vtermrs--render-after-burst
+                             buffer latest vtermrs--last-output-time))
+        (vtermrs--do-render)))))
 
 (defun vtermrs--cancel-render-timer ()
   "Cancel pending render timer."
@@ -1859,6 +1864,7 @@ and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
                     (vtermrs--do-render))
                 ;; Flush terminal query replies (CPR/DA1 for htop/vim) immediately without
                 ;; forcing a synchronous full redraw; coalesce rendering at 144fps.
+                (setq vtermrs--last-output-time (float-time))
                 (vtermrs--update vtermrs--term nil)
                 (vtermrs--schedule-render)))))))))
 
