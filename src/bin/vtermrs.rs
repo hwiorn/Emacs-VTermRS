@@ -277,6 +277,9 @@ enum ClientMessage {
         bg_color: Option<[u8; 3]>,
         #[serde(default)]
         cursor_color: Option<[u8; 3]>,
+        /// The first 16 colors.
+        #[serde(default)]
+        ansi_colors: Option<Vec<[u8; 3]>>,
         #[serde(default)]
         on_exit: ExitPolicy,
         #[serde(default)]
@@ -299,6 +302,9 @@ enum ClientMessage {
         bg_color: Option<[u8; 3]>,
         #[serde(default)]
         cursor_color: Option<[u8; 3]>,
+        /// The first 16 colors.
+        #[serde(default)]
+        ansi_colors: Option<Vec<[u8; 3]>>,
     },
     AttachBinary {
         session_id: String,
@@ -310,6 +316,9 @@ enum ClientMessage {
         bg_color: Option<[u8; 3]>,
         #[serde(default)]
         cursor_color: Option<[u8; 3]>,
+        /// The first 16 colors.
+        #[serde(default)]
+        ansi_colors: Option<Vec<[u8; 3]>>,
     },
     Detach {
         session_id: String,
@@ -327,6 +336,15 @@ enum ClientMessage {
     },
     Resync {
         session_id: String,
+        #[serde(default)]
+        fg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        cursor_color: Option<[u8; 3]>,
+        /// The first 16 colors.
+        #[serde(default)]
+        ansi_colors: Option<Vec<[u8; 3]>>,
     },
     ClearScrollback {
         session_id: String,
@@ -1001,6 +1019,8 @@ struct Session {
     default_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     default_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     default_cursor_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    /// The first 16 colors as the client shows them, if it told.
+    default_ansi_colors: parking_lot::Mutex<Vec<[u8; 3]>>,
     mouse_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     mouse_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     selection_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
@@ -1504,6 +1524,7 @@ impl Session {
                 default_fg_color: parking_lot::Mutex::new(None),
                 default_bg_color: parking_lot::Mutex::new(None),
                 default_cursor_color: parking_lot::Mutex::new(None),
+                default_ansi_colors: parking_lot::Mutex::new(Vec::new()),
                 mouse_fg_color: parking_lot::Mutex::new(None),
                 mouse_bg_color: parking_lot::Mutex::new(None),
                 selection_fg_color: parking_lot::Mutex::new(None),
@@ -1703,6 +1724,12 @@ impl Session {
         }
         if let Some(c) = cursor {
             *self.default_cursor_color.lock() = Some(c);
+        }
+    }
+
+    fn set_default_ansi_colors(&self, colors: Vec<[u8; 3]>) {
+        if colors.len() == 16 {
+            *self.default_ansi_colors.lock() = colors;
         }
     }
 
@@ -2143,7 +2170,13 @@ impl Session {
                                 replies.extend_from_slice(fmt_osc("19", rgb).as_bytes());
                             }
                             ColorTarget::Palette(idx) => {
+                                let default = self
+                                    .default_ansi_colors
+                                    .lock()
+                                    .get(*idx as usize)
+                                    .map(|c| (c[0], c[1], c[2]));
                                 let rgb = self.palette.lock()[*idx as usize]
+                                    .or(default)
                                     .unwrap_or_else(|| xterm_256_rgb(*idx));
                                 replies.extend_from_slice(
                                     fmt_osc(&format!("4;{}", idx), rgb).as_bytes(),
@@ -4171,7 +4204,13 @@ impl Server {
     ) -> Result<ServerMessage> {
         match msg {
             ClientMessage::Ping => Ok(ServerMessage::Pong),
-            ClientMessage::Resync { session_id } => {
+            ClientMessage::Resync {
+                session_id,
+                fg_color,
+                bg_color,
+                cursor_color,
+                ansi_colors,
+            } => {
                 // Send a fresh full-frame snapshot serialized under frame_publish_lock
                 // so clients can recover from oversized/corrupted frame drops (R12-H05).
                 let lookup_id = self
@@ -4179,9 +4218,16 @@ impl Server {
                     .unwrap_or_else(|| session_id.clone());
                 let pub_lock_opt = {
                     let sessions = self.sessions.read();
-                    sessions
-                        .get(&lookup_id)
-                        .map(|s| Arc::clone(&s.frame_publish_lock))
+                    sessions.get(&lookup_id).map(|s| {
+                        // The theme of the client may be a new one.
+                        s.set_default_colors(
+                            fg_color.map(|c| (c[0], c[1], c[2])),
+                            bg_color.map(|c| (c[0], c[1], c[2])),
+                            cursor_color.map(|c| (c[0], c[1], c[2])),
+                        );
+                        s.set_default_ansi_colors(ansi_colors.unwrap_or_default());
+                        Arc::clone(&s.frame_publish_lock)
+                    })
                 };
                 let _publish_guard = pub_lock_opt.as_ref().map(|l| l.lock());
                 if send_session_snapshot(&self.sessions, &lookup_id, writer, *client_mode) {
@@ -4207,6 +4253,7 @@ impl Server {
                 fg_color,
                 bg_color,
                 cursor_color,
+                ansi_colors,
                 on_exit,
                 review_secs,
             } => {
@@ -4257,6 +4304,7 @@ impl Server {
                     bg_color.map(|c| (c[0], c[1], c[2])),
                     cursor_color.map(|c| (c[0], c[1], c[2])),
                 );
+                session.set_default_ansi_colors(ansi_colors.unwrap_or_default());
 
                 let shutdown_flag = Arc::clone(&session.shutdown);
                 let log_writer = session.log_writer.clone();
@@ -4351,8 +4399,13 @@ impl Server {
                 fg_color,
                 bg_color,
                 cursor_color,
+                ansi_colors,
             } => {
-                if fg_color.is_some() || bg_color.is_some() || cursor_color.is_some() {
+                if fg_color.is_some()
+                    || bg_color.is_some()
+                    || cursor_color.is_some()
+                    || ansi_colors.is_some()
+                {
                     if let Some(actual_id) = self.find_session_id(&session_id) {
                         if let Some(session) = self.sessions.read().get(&actual_id) {
                             session.set_default_colors(
@@ -4360,6 +4413,7 @@ impl Server {
                                 bg_color.map(|c| (c[0], c[1], c[2])),
                                 cursor_color.map(|c| (c[0], c[1], c[2])),
                             );
+                            session.set_default_ansi_colors(ansi_colors.unwrap_or_default());
                         }
                     }
                 }
@@ -4383,8 +4437,13 @@ impl Server {
                 fg_color,
                 bg_color,
                 cursor_color,
+                ansi_colors,
             } => {
-                if fg_color.is_some() || bg_color.is_some() || cursor_color.is_some() {
+                if fg_color.is_some()
+                    || bg_color.is_some()
+                    || cursor_color.is_some()
+                    || ansi_colors.is_some()
+                {
                     if let Some(actual_id) = self.find_session_id(&session_id) {
                         if let Some(session) = self.sessions.read().get(&actual_id) {
                             session.set_default_colors(
@@ -4392,6 +4451,7 @@ impl Server {
                                 bg_color.map(|c| (c[0], c[1], c[2])),
                                 cursor_color.map(|c| (c[0], c[1], c[2])),
                             );
+                            session.set_default_ansi_colors(ansi_colors.unwrap_or_default());
                         }
                     }
                 }
@@ -5591,6 +5651,7 @@ fn cmd_new(
         fg_color: None,
         bg_color: None,
         cursor_color: None,
+        ansi_colors: None,
         on_exit: ExitPolicy::default(),
         review_secs: None,
     })?;
@@ -5656,6 +5717,7 @@ fn cmd_attach(
         fg_color: None,
         bg_color: None,
         cursor_color: None,
+        ansi_colors: None,
     })?;
 
     let (session_id, rows, cols) = match response {
@@ -7836,6 +7898,24 @@ mod tests {
         assert!(s.contains("\x1b]10;rgb:d0d0/d0d0/d0d0\x1b\\"), "got: {:?}", s);
         assert!(s.contains("\x1b]11;rgb:1212/1414/1616\x1b\\"), "got: {:?}", s);
         assert!(s.contains("\x1b]12;rgb:aaaa/bbbb/cccc\x1b\\"), "got: {:?}", s);
+
+        // The first 16 colors are those that the client shows, except for overrides
+        let ask = b"\x1b]4;1;?\x07\x1b]4;16;?\x07";
+        let reply = |bytes: &[u8]| {
+            let (replies, _) = session.process_pty_output(bytes).expect("palette query");
+            String::from_utf8_lossy(&replies).into_owned()
+        };
+        assert!(reply(ask).contains("\x1b]4;1;rgb:cdcd/0000/0000\x1b\\"));
+        let mut colors = vec![[0u8; 3]; 16];
+        colors[1] = [0xef, 0x29, 0x2a];
+        session.set_default_ansi_colors(colors);
+        let s = reply(ask);
+        assert!(s.contains("\x1b]4;1;rgb:efef/2929/2a2a\x1b\\"), "got: {:?}", s);
+        assert!(s.contains("\x1b]4;16;rgb:0000/0000/0000\x1b\\"), "got: {:?}", s);
+        reply(b"\x1b]4;1;rgb:01/02/03\x07");
+        assert!(reply(ask).contains("\x1b]4;1;rgb:0101/0202/0303\x1b\\"));
+        reply(b"\x1b]104;1\x07");
+        assert!(reply(ask).contains("\x1b]4;1;rgb:efef/2929/2a2a\x1b\\"));
 
         // 2. Extended color targets: OSC 13/14 (mouse), 17/19 (selection bg/fg), 5;0 (bold)
         let (replies2, _) = session
