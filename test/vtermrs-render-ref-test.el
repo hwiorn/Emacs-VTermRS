@@ -11604,5 +11604,59 @@ Each input is a string to write or a new size (ROWS . COLS)."
                      vterm-send-right vterm-send-C-c vterm-send-C-d))
     (should (fboundp command))))
 
+(ert-deftest vtermrs-ref-events-stay-in-their-buffer ()
+  "Ref test: an event that switches or kills the buffer leaves other buffers alone."
+  (let* ((other (generate-new-buffer "vtermrs-other"))
+         (vtermrs-eval-cmds `(("switch" ,(lambda (&rest _) (set-buffer other)))
+                              ("kill" ,(lambda (&rest _) (kill-buffer)))))
+         (vtermrs-user-var-hook (list (lambda (&rest _) (set-buffer other))))
+         (frame '((r . [[((c . "x"))]]) (full . t) (nr . 1) (nc . 4)
+                  (cr . 0) (cc . 0) (cv . t) (t . "title")))
+         (events '[((event_type . "EmacsShellCommand") (command . "switch") (args . []))
+                   ((event_type . "UserVarChanged") (name . "n") (value . "v"))
+                   ((event_type . "ApplicationCursorKeysChanged") (enabled . t))]))
+    (unwind-protect
+        (progn
+          (with-current-buffer other (insert "precious"))
+          ;; Direct mode.
+          (with-temp-buffer
+            (vtermrs-mode)
+            (vtermrs--handle-events '((emacs-shell-command "switch" nil)
+                                      (user-var-changed "n" "v")
+                                      (bracketed-paste-changed t)))
+            (should (derived-mode-p 'vtermrs-mode))
+            (should vtermrs--server-bracketed-paste))
+          ;; Server mode: the next event, and the next message of the same read.
+          (with-temp-buffer
+            (vtermrs-mode)
+            (setq vtermrs--server-mode t)
+            (vtermrs--server-render-frame frame events)
+            (should (derived-mode-p 'vtermrs-mode))
+            (should vtermrs--server-app-cursor)
+            (should (equal (string-trim (buffer-string)) "x")))
+          (let ((terminal (generate-new-buffer "vtermrs-events")) (messages nil))
+            (with-current-buffer terminal
+              (vtermrs-mode)
+              (setq vtermrs--server-mode t))
+            (cl-letf (((symbol-function 'process-buffer) (lambda (_) terminal))
+                      ((symbol-function 'vtermrs--server-parse-json) #'identity)
+                      ((symbol-function 'vtermrs--server-handle-message)
+                       (lambda (line)
+                         (push (cons line (current-buffer)) messages)
+                         (set-buffer other))))
+              (vtermrs--server-filter 'proc "1\n2\n"))
+            (should (equal messages `(("2" . ,terminal) ("1" . ,terminal))))
+            ;; A killed terminal ends it.
+            (with-current-buffer terminal
+              (vtermrs--server-render-frame
+               frame `[((event_type . "EmacsShellCommand") (command . "kill") (args . []))
+                       ,@(append events nil)]))
+            (should-not (buffer-live-p terminal)))
+          (with-current-buffer other
+            (should (equal (buffer-string) "precious"))
+            (should-not (local-variable-p 'vtermrs--server-app-cursor))
+            (should-not (local-variable-p 'vtermrs--server-bracketed-paste))))
+      (kill-buffer other))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

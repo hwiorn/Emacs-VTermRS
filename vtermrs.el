@@ -3568,14 +3568,16 @@ Buffers partial socket reads in O(1) chunks so split JSON lines never incur O(N^
                   (dolist (line complete-lines)
                     (when (and (buffer-live-p buf) (> (length line) 0))
                       (condition-case err
-                          (vtermrs--server-handle-message
-                           (vtermrs--server-parse-json line))
+                          (with-current-buffer buf
+                            (vtermrs--server-handle-message
+                             (vtermrs--server-parse-json line)))
                         (error
                          (setq need-resync t)
                          (message "vtermrs: Failed to parse server message: %s"
                                   (error-message-string err))))))
                   (when (and need-resync (buffer-live-p buf))
-                    (vtermrs--server-request-resync)))))))))))
+                    (with-current-buffer buf
+                      (vtermrs--server-request-resync))))))))))))
 
 (defun vtermrs--server-handle-message (msg)
   "Handle a message MSG from the vtermrs server."
@@ -4274,12 +4276,14 @@ already fired when FRAME first arrived."
     ;; A new image can be where another one was before this frame.
     (when (and vtermrs--images vtermrs--image-screen (not vtermrs-copy-mode))
       (vtermrs--server-sync-images))
-    (let ((rang-bell nil))
+    (let ((rang-bell nil)
+          ;; A command of the shell or a hook may switch to another buffer.
+          (buf (current-buffer)))
       (dolist (event (vtermrs--server-image-events events))
-        (when (and (listp event) (buffer-live-p (current-buffer)))
+        (when (and (listp event) (buffer-live-p buf))
           (condition-case err
-              (let ((event-type (cdr (assoc 'event_type event))))
-                (pcase event-type
+              (with-current-buffer buf
+                (pcase (cdr (assoc 'event_type event))
                   ((guard (vtermrs--server-image-event-p event))
                    (vtermrs--server-handle-image-event event))
                   ("Bell"
@@ -5641,15 +5645,17 @@ Isolates errors per event and cleans up any unhanded-over Rust-owned image
 temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H03, R25-M01)."
   (when (and events (listp events))
     (let ((rang-bell nil)
+          ;; A command of the shell or a hook may switch to another buffer.
+          (buf (current-buffer))
           (remaining events))
       (unwind-protect
-          (while (and remaining (buffer-live-p (current-buffer)))
+          (while (and remaining (buffer-live-p buf))
             (let ((event (pop remaining))
                   (event-done nil))
               (when (listp event)
                 (unwind-protect
                     (condition-case err
-                        (progn
+                        (with-current-buffer buf
                           (pcase (car event)
           ('clipboard-set
            (vtermrs--handle-clipboard-set (nth 1 event) (nth 2 event)))
