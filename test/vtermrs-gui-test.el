@@ -133,8 +133,9 @@
                     ("iterm" . ,(format "\\033]1337;File=inline=1;width=10;height=3;preserveAspectRatio=0:%s\\007"
                                         vtermrs-gui--png))
                     ("sixel" . "\\033Pq#0;2;100;0;0#0!90~-!90~-!90~-!90~\\033\\\\")))
-      (vtermrs-send-string (format "clear; printf 'top\\n%s'; printf '\\n\\n\\n\\nbelow\\n'\n" (cdr case)))
-      (should (vtermrs-gui--shows "^below"))
+      (vtermrs-send-string (format "clear; printf 'top\\n%s'; printf '\\n\\n\\n\\nbelow-%s\\n'\n"
+                                   (cdr case) (car case)))
+      (should (vtermrs-gui--shows (concat "^below-" (car case))))
       (should (vtermrs-gui--wait (lambda () vtermrs--images) 5))
       (redisplay t)
       (let* ((overlay (caar (last vtermrs--images)))
@@ -193,8 +194,9 @@
   "The cell of a click after emoji is the one that the terminal has there."
   (vtermrs-gui--with-terminal
     (dolist (text '("🙂" "👍🏽" "👩‍💻" "❤️" "🇰🇷" "é" "한글"))
-      (vtermrs-send-string (format "clear; printf '%sX\\nend\\n'\n" text))
-      (should (vtermrs-gui--shows "^end"))
+      (vtermrs-send-string (format "clear; printf '%sX\\n'\n" text))
+      ;; Not the text before.
+      (should (vtermrs-gui--shows (concat "^" text "X")))
       (redisplay t)
       (goto-char (point-min))
       (search-forward "X")
