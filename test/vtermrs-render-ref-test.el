@@ -4627,6 +4627,96 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
     (should (equal (vtermrs--indexed-color-to-hex 9) "#123456"))
     (should (equal (vtermrs--indexed-color-to-hex 196) "#ff0000"))))
 
+(defmacro vtermrs-ref--with-narrow-hangul (graphic &rest body)
+  "Run BODY where each Hangul syllable needs 20 pixels.
+GRAPHIC is a form that tells whether all frames are graphical."
+  (declare (indent 1))
+  `(let ((buf (generate-new-buffer "*vtermrs-align*")) (old (window-buffer)))
+     (unwind-protect
+         (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) ,graphic))
+                   ((symbol-function 'vtermrs--wide-glyph-pixels)
+                    (lambda (pos _)
+                      (pcase (char-after pos)
+                        (#x200d 'joins)
+                        ((pred (<= #x1f000)) 'fits)
+                        (_ 20)))))
+           (set-window-buffer nil buf)
+           (with-current-buffer buf ,@body))
+       (set-window-buffer nil old)
+       (kill-buffer buf))))
+
+(defun vtermrs-ref--widths ()
+  "Return each text with a least width in the buffer, with its pixels."
+  (let ((pos (point-min)) widths)
+    (while (< pos (point-max))
+      (let ((next (next-single-property-change pos 'display nil (point-max)))
+            (width (get-text-property pos 'display)))
+        (when width
+          (push (cons (buffer-substring-no-properties pos next) (caar (nth 1 width))) widths))
+        (setq pos next)))
+    (nreverse widths)))
+
+(ert-deftest vtermrs-ref-align-wide-characters ()
+  "Ref test: words of wide characters get the width of their cells."
+  (vtermrs-ref--with-narrow-hangul t
+    (insert "|한글 가|\n🙂나🙂 x\n다\u200d라\n")
+    (vtermrs--note-aligned-font)
+    (vtermrs--align-wide-text (point-min) (point-max))
+    (should (equal (vtermrs-ref--widths)
+                   '(("한글" . 40) ("가" . 20) ("나" . 20) ("다\u200d라" . 40))))
+    ;; A part of a row is enough to do all of it again.
+    (goto-char 3)
+    (delete-char 1)
+    (vtermrs--align-wide-text 3 4)
+    (should (equal (car (vtermrs-ref--widths)) '("한" . 20)))))
+
+(ert-deftest vtermrs-ref-align-again-for-another-font ()
+  "Ref test: widths go when the font changes, also while the buffer is hidden."
+  (vtermrs-ref--with-narrow-hangul t
+    (insert "한글\n")
+    (vtermrs--note-aligned-font)
+    (vtermrs--align-wide-text (point-min) (point-max))
+    (vtermrs--note-aligned-font)
+    (should (vtermrs-ref--widths))
+    (set-window-buffer nil old)
+    (setq line-spacing 5)
+    (set-window-buffer nil buf)
+    (vtermrs--note-aligned-font)
+    (should-not (vtermrs-ref--widths))
+    (should vtermrs--aligned-font)))
+
+(ert-deftest vtermrs-ref-no-widths-on-text-frames ()
+  "Ref test: pixels would be columns on a text frame."
+  (let ((graphic t))
+    (vtermrs-ref--with-narrow-hangul graphic
+      (insert "한글\n")
+      (vtermrs--note-aligned-font)
+      (vtermrs--align-wide-text (point-min) (point-max))
+      (should (vtermrs-ref--widths))
+      (setq graphic nil)
+      (vtermrs--note-aligned-font)
+      (should-not (vtermrs-ref--widths))
+      (vtermrs--align-wide-text (point-min) (point-max))
+      (should-not (vtermrs-ref--widths)))))
+
+(ert-deftest vtermrs-ref-align-with-and-without-the-option ()
+  "Ref test: the alignment shares jit-lock with other modes, and can be off."
+  (skip-unless (>= emacs-major-version 30))
+  (dolist (vtermrs-align-wide-characters '(t nil))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (should (eq (and (memq #'vtermrs--align-wide-text jit-lock-functions) t)
+                  vtermrs-align-wide-characters)))))
+
+(ert-deftest vtermrs-ref-align-the-screen-again-after-char-diff ()
+  "Ref test: only the live screen is done again after characters were deleted."
+  (with-temp-buffer
+    (insert (propertize "old\none\ntwo" 'fontified t))
+    (let ((vtermrs--aligned-font '(1)) (vtermrs--last-size '(2 . 40)))
+      (vtermrs--align-screen-again)
+      (should (get-text-property 1 'fontified))
+      (should-not (text-property-any 5 (point-max) 'fontified t)))))
+
 (ert-deftest vtermrs-ref-cells-of-composed-text ()
   "Ref test: the cells of text are those that the terminal gives it."
   ;; Only graphical frames compose emoji into one glyph: see vtermrs-gui-test.el.

@@ -1664,7 +1664,10 @@ MOVED is as in `vtermrs--find-place'."
               (pcase vtermrs-render-method
                 ('normal (vtermrs--redraw vtermrs--term))
                 ('row-diff (vtermrs--redraw-diff vtermrs--term))
-                ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
+                ('char-diff
+                 (vtermrs--redraw-char-diff vtermrs--term)
+                 ;; This may have deleted characters without any new text.
+                 (vtermrs--align-screen-again))
                 (_ (vtermrs--redraw vtermrs--term))))
         ;; Place links and deferred inline images only after an actual redraw.
         ;; While DEC 2026 synchronized output returns 'sync-pending, keep them
@@ -2594,8 +2597,8 @@ With prefix ARG, keep the region without copying."
   (add-hook 'display-line-numbers-mode-hook #'vtermrs--fit-to-windows nil t)
   (add-hook 'pre-redisplay-functions #'vtermrs--note-font nil t)
   ;; Emacs 29 leaves out this width when it looks for the text under the mouse.
-  (when (>= emacs-major-version 30)
-    (setq-local fontification-functions '(vtermrs--align-wide-text)))
+  (when (and vtermrs-align-wide-characters (>= emacs-major-version 30))
+    (jit-lock-register #'vtermrs--align-wide-text))
   (setq-local scroll-margin 0)
   (setq-local hscroll-margin 0)
   (setq-local hscroll-step 1)
@@ -6312,24 +6315,67 @@ Frames that something hides do not count."
       (with-selected-window window (floor (window-screen-lines)))
     (window-body-height window)))
 
-(defvar-local vtermrs--narrow-glyphs nil
-  "Hash table from wide characters to the pixels of two cells, or to `fits'.
-The latter are those with a glyph of that width.")
+(defcustom vtermrs-align-wide-characters t
+  "Non-nil means to line up what is right of Hangul and other wide characters.
+The glyphs of these are often narrower than two characters of the font for
+ASCII.  Such text then gets the width of its terminal cells.  This needs a
+graphical frame and Emacs 30 or later, and counts for new terminals."
+  :type 'boolean
+  :group 'vtermrs)
 
-(defun vtermrs--align-wide-text (start)
-  "Give the wide characters in the rows at START the width of their cells.
-The fonts for Hangul, for example, are often narrower than two characters of the
-font for ASCII, so that what follows in the row would be too far left.  Emacs
-calls this through `fontification-functions' for text that it displays first."
-  (let ((window (get-buffer-window (current-buffer) 'visible)))
+(defvar-local vtermrs--aligned-font nil
+  "The font for which wide characters are aligned, as `vtermrs--window-font' has it.
+This is nil while they are not.")
+
+(defvar-local vtermrs--narrow-glyphs nil
+  "Hash table from wide characters to the pixels of two cells, `fits' or `joins'.
+The former two are those with a glyph that is narrower and not, the latter takes
+no cell, as it belongs to the character before.")
+
+(defun vtermrs--window-font (window)
+  "Return what the size of the text in WINDOW depends on.
+Its buffer has to be current."
+  (let ((frame (window-frame window)))
+    (list (frame-char-height frame) (frame-char-width frame)
+          (or line-spacing (frame-parameter frame 'line-spacing))
+          face-remapping-alist)))
+
+(defun vtermrs--note-aligned-font ()
+  "Undo the alignment of wide characters if it is not for the font of the buffer.
+It is in pixels, which are columns on text frames."
+  (let* ((window (get-buffer-window (current-buffer) 'visible))
+         (font (and window
+                    (cl-every (lambda (win) (display-graphic-p (window-frame win)))
+                              (get-buffer-window-list (current-buffer) nil 'visible))
+                    (vtermrs--window-font window))))
+    (when (and window (not (equal font vtermrs--aligned-font)))
+      (setq vtermrs--aligned-font (copy-tree font)
+            vtermrs--narrow-glyphs nil)
+      (with-silent-modifications
+        (remove-text-properties (point-min) (point-max) '(fontified nil display nil))))))
+
+(defun vtermrs--align-screen-again ()
+  "Have the wide characters on the live screen aligned again when it is shown."
+  (when (and vtermrs--aligned-font (consp vtermrs--last-size))
     (save-excursion
-      (goto-char start)
-      ;; Whole rows: the new text may continue or cut a word that was there.
-      (let ((beg (line-beginning-position))
-            (end (min (point-max) (1+ (line-end-position 20)))))
-        (with-silent-modifications
-          (put-text-property beg end 'fontified t)
-          (when (and window (display-graphic-p (window-frame window)))
+      (goto-char (point-max))
+      (forward-line (- 1 (car vtermrs--last-size)))
+      (with-silent-modifications
+        (remove-text-properties (point) (point-max) '(fontified nil))))))
+
+(defun vtermrs--align-wide-text (start end)
+  "Give the wide characters in the rows from START to END the width of their cells.
+The fonts for Hangul, for example, are often narrower than two characters of the
+font for ASCII, so that what follows in the row would be too far left.  Jit-lock
+calls this for text that Emacs displays first."
+  (let ((window (and vtermrs--aligned-font
+                     (get-buffer-window (current-buffer) 'visible))))
+    (when window
+      (save-excursion
+        ;; Whole rows: the new text may continue or cut a word that was there.
+        (let ((beg (progn (goto-char start) (line-beginning-position)))
+              (end (progn (goto-char end) (line-end-position))))
+          (with-silent-modifications
             (remove-text-properties beg end '(display nil))
             (unless vtermrs--narrow-glyphs
               (setq vtermrs--narrow-glyphs (make-hash-table)))
@@ -6344,26 +6390,28 @@ calls this through `fontification-functions' for text that it displays first."
                                      (puthash char (vtermrs--wide-glyph-pixels (point) window)
                                               vtermrs--narrow-glyphs))))
                     (forward-char)
-                    (if (integerp pixels)
-                        (setq width (+ width pixels))
-                      (vtermrs--set-width word-start (1- (point)) width)
-                      (setq word-start (point) width 0))))
+                    (cond ((integerp pixels) (setq width (+ width pixels)))
+                          ((eq pixels 'fits)
+                           (vtermrs--set-width word-start (1- (point)) width)
+                           (setq word-start (point) width 0)))))
                 (vtermrs--set-width word-start last width)))))))))
 
 (defun vtermrs--set-width (start end pixels)
   "Display the text from START to END with a width of PIXELS at least."
-  (when (< start end)
+  (when (and (< start end) (> pixels 0))
     ;; Emacs takes characters with the same list as one text.
     (put-text-property start end 'display `(min-width ((,pixels))))))
 
 (defun vtermrs--wide-glyph-pixels (pos window)
   "Return the pixels of two cells if the glyph at POS in WINDOW is narrower.
-Return `fits' if it is not, or if its character takes one cell."
+Return `joins' if its character takes no cell, and `fits' otherwise."
   (let* ((cells (vtermrs--cells-between pos (1+ pos)))
          (pixels (* 2 (window-font-width window)))
          (font (and (= cells 2) (ignore-errors (font-at pos window))))
          (glyph (and font (aref (font-get-glyphs font pos (1+ pos)) 0))))
-    (if (and glyph (< (aref glyph 4) pixels)) pixels 'fits)))
+    (cond ((= cells 0) 'joins)
+          ((and glyph (< (aref glyph 4) pixels)) pixels)
+          (t 'fits))))
 
 (defun vtermrs--note-font (window)
   "Fit the terminal to its windows again if WINDOW shows its text in another size.
@@ -6371,18 +6419,14 @@ This is for `pre-redisplay-functions'.  There is no hook for all changes of the
 font, of faces and of `line-spacing'.  The window parameter `vtermrs--font' is
 what the size of the text depended on when WINDOW last displayed it."
   (when (windowp window)
-    (let* ((frame (window-frame window))
-           (font (list (frame-char-height frame) (frame-char-width frame)
-                       (or line-spacing (frame-parameter frame 'line-spacing))
-                       face-remapping-alist))
+    (when (memq #'vtermrs--align-wide-text jit-lock-functions)
+      (vtermrs--note-aligned-font))
+    (let* ((font (vtermrs--window-font window))
            (old (window-parameter window 'vtermrs--font)))
       (unless (equal font old)
         (let ((first (null old)) (buf (current-buffer)))
           ;; Changes of a face that is remapped already modify the list in place.
           (set-window-parameter window 'vtermrs--font (copy-tree font))
-          (setq vtermrs--narrow-glyphs nil)
-          (with-silent-modifications
-            (remove-text-properties (point-min) (point-max) '(fontified nil)))
           ;; Not now, in the middle of a redisplay.
           (unless first
             (run-at-time 0 nil (lambda ()
