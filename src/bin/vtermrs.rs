@@ -531,7 +531,8 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
             }
         }
     }
-    xxh3_64(&buf)
+    // Emacs 27 to 29 cannot read integers above `i64::MAX`.
+    xxh3_64(&buf) >> 1
 }
 
 fn hash_binary_row(cells: &[BinaryCell]) -> u64 {
@@ -7008,6 +7009,17 @@ mod tests {
         cache.set(99, 777);
         cache.clear_all();
         assert_eq!(cache.get(0), 0);
+    }
+
+    #[test]
+    fn test_emacs_can_read_the_hashes_of_rows() {
+        // The JSON parser of Emacs 27 to 29 refuses a whole message with an integer
+        // that has no place in 64 bits with a sign.
+        for i in 0u8..64 {
+            let row = [SerializableCell::from(Cell::new(char::from(b'0' + i)))];
+            let hash = hash_row(&row);
+            assert!(i64::try_from(hash).is_ok(), "{i}: {hash}");
+        }
     }
 
     #[test]
