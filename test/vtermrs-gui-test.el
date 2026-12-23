@@ -133,11 +133,7 @@
       (should (vtermrs-gui--wait (lambda () vtermrs--images) 5))
       (redisplay t)
       (let* ((overlay (caar (last vtermrs--images)))
-             (image (cl-some (lambda (prop)
-                               (let ((value (overlay-get overlay prop)))
-                                 (cond ((eq (car-safe value) 'image) value)
-                                       ((stringp value) (get-text-property 0 'display value)))))
-                             '(display before-string after-string))))
+             (image (overlay-get overlay 'vtermrs-image-spec)))
         (should (equal (list (car case) (line-number-at-pos (overlay-start overlay)))
                        (list (car case) (1+ (progn (goto-char (point-min))
                                                    (re-search-forward "^top")
@@ -241,7 +237,8 @@
           (redisplay t)
           (setq stats (ert-run-tests-batch "vtermrs-gui")
                 result (if (zerop (ert-stats-completed-unexpected stats)) 0 1)))
-      (error (message "Failed: %s" (error-message-string err))))
+      ;; ERT needs to see the errors of tests first.
+      ((debug error) (message "Failed: %s" (error-message-string err))))
     (let ((confirm-kill-processes nil) (kill-emacs-query-functions nil))
       (kill-emacs result))))
 
