@@ -1983,13 +1983,13 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                "printf 'BIN_START\\377\\376한글복구_OK\\n'\n")
               (let ((deadline (+ (float-time) 5.0)))
                 (while (and (< (float-time) deadline)
-                            (not (string-match-p "^BIN_START.*한글복구_OK" (buffer-string))))
+                            (not (string-match-p "^\\(?:[$#] \\)*BIN_START.*한글복구_OK" (buffer-string))))
                   (accept-process-output proc 0.05)
                   (when vtermrs--term
                     (let ((inhibit-read-only t))
                       (vtermrs--redraw vtermrs--term)))))
               (let ((txt (buffer-string)))
-                (should (string-match-p "^BIN_START" txt))
+                (should (string-match-p "^\\(?:[$#] \\)*BIN_START" txt))
                 (should (string-match-p "한글복구_OK" txt)))))
         (when (buffer-live-p buf)
           (let ((proc (get-buffer-process buf)))
@@ -2740,11 +2740,11 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (vtermrs-send-string "\necho AFTER_SIGINT_한글_OK\n")
             (let ((deadline (+ (float-time) 3.0)))
               (while (and (< (float-time) deadline)
-                          (not (string-match-p "^AFTER_SIGINT_한글_OK" (buffer-string))))
+                          (not (string-match-p "^\\(?:[$#] \\)*AFTER_SIGINT_한글_OK" (buffer-string))))
                 (accept-process-output proc 0.05)
                 (when vtermrs--term
                   (let ((inhibit-read-only t)) (vtermrs--redraw vtermrs--term)))))
-            (should (string-match-p "^AFTER_SIGINT_한글_OK" (buffer-string)))))
+            (should (string-match-p "^\\(?:[$#] \\)*AFTER_SIGINT_한글_OK" (buffer-string)))))
       (when (buffer-live-p buf)
         (let ((proc (get-buffer-process buf)))
           (when (and proc (process-live-p proc))
@@ -10813,6 +10813,83 @@ BODY calls (feed STRING) to write input and render."
              ,@body))
        (kill-buffer buf))))
 
+(ert-deftest vtermrs-ref-readers-keep-their-place ()
+  "Ref test: point, region and narrowing stay on their text when all is redrawn."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (method '(normal row-diff char-diff))
+      (let ((vtermrs-backend backend) (vtermrs-ref--link-scrollback 1000))
+        (vtermrs-ref--with-link-term 6 method
+          (cl-labels ((line (n) (goto-char (point-min)) (search-forward (format "line %d\n" n))
+                            (backward-char 3))
+                      (at (pos) (save-excursion (goto-char pos)
+                                                (list (- pos (line-beginning-position))
+                                                      (string-trim-right (vtermrs--line-text)))))
+                      (check (what &rest places)
+                        (should (equal (list backend method what places)
+                                       (list backend method what '((5 "line 50") (4 "line 43")))))))
+            (delete-other-windows)
+            (feed (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 100) "\r\n"))
+            (line 43)
+            (push-mark (1- (point)) t t)
+            (line 50)
+            (set-window-start nil (line-beginning-position))
+            ;; Another width.
+            (vtermrs--set-size vtermrs--term 6 35)
+            (feed "")
+            (check 'width (at (point)) (at (mark)))
+            (should mark-active)
+            ;; A full screen program that comes and goes, and prints something.
+            (feed "\e[?1049h\e[H\e[2Jvim")
+            (feed "\e[?1049l\r\nmore")
+            (check 'alternate (at (point)) (at (mark)))
+            ;; Another window, while the selected one follows.
+            (let ((other (split-window)))
+              (set-window-point other (progn (line 50) (point)))
+              (deactivate-mark)
+              (goto-char (point-max))
+              (feed "\e[?1049h\e[H\e[2Jvim")
+              (feed "\e[?1049l")
+              (should (equal (list backend method (at (window-point other)))
+                             (list backend method '(5 "line 50"))))
+              (delete-window other))
+            ;; Narrowed.
+            (let ((beg (progn (line 20) (line-beginning-position)))
+                  (end (progn (line 23) (line-end-position))))
+              (narrow-to-region beg end)
+              (vtermrs--set-size vtermrs--term 6 38)
+              (feed "")
+              (should (equal (list backend method
+                                   (mapcar #'string-trim-right (split-string (buffer-string) "\n")))
+                             (list backend method '("line 20" "line 21" "line 22" "line 23"))))
+              (widen))))))))
+
+(ert-deftest vtermrs-ref-copy-mode-loses-no-lines ()
+  "Ref test: a large scrollback gets all lines that come in copy mode."
+  (let ((vtermrs-backend 'libvtermrs) (vtermrs-ref--link-scrollback 50000))
+    (vtermrs-ref--with-link-term 5 'normal
+      (feed "n1\r\n")
+      (vtermrs-copy-mode 1)
+      (dotimes (i 20)
+        (vtermrs--write-input vtermrs--term
+                              (mapconcat (lambda (j) (format "n%d\r\n" (+ 2 (* i 1000) j)))
+                                         (number-sequence 0 999) "")))
+      (vtermrs-copy-mode -1)
+      (should (= (count-matches "^n[0-9]+" (point-min) (point-max)) 20001)))))
+
+(ert-deftest vtermrs-ref-overline-with-every-method ()
+  "Ref test: no method of rendering loses the overline."
+  (dolist (method '(normal row-diff char-diff))
+    (vtermrs-ref--with-link-term 3 method
+      (feed "x")
+      (feed "\r\n\e[53mover\e[0m")
+      (goto-char (point-min))
+      (search-forward "ov")
+      (should (equal (list method (plist-get (or (get-text-property (1- (point)) 'face)
+                                                 (cl-some (lambda (o) (overlay-get o 'face))
+                                                          (overlays-at (1- (point)))))
+                                             :overline))
+                     (list method t))))))
+
 (ert-deftest vtermrs-ref-links-on-the-alternate-screen ()
   "Ref test: links of full screen programs are shown, and go with them."
   (dolist (backend '(libvtermrs wezterm ghostty alacritty))
@@ -12081,6 +12158,24 @@ before the number that is its first row, and (answer) answers the last request."
              '((type . "SessionExit") (session_id . "s") (exit_code . 0)))
             (should (equal (shown) '(16 16)))
             (should (= (window-point) (vtermrs--server-screen-top)))))))))
+
+(ert-deftest vtermrs-ref-server-history-keeps-the-mark ()
+  "Ref test: the region stays where it is when the scrollback is changed."
+  (vtermrs-ref--with-server-history
+    (show 7 0 0 50 '("a" "b" "c"))
+    (answer)
+    (goto-char (point-min))
+    (forward-line 20)
+    (forward-char 2)
+    (push-mark (point) t t)
+    (let ((line (line-number-at-pos)) (text (buffer-substring (point-min) (vtermrs--server-screen-top))))
+      (vtermrs--server-change-history
+       (lambda ()
+         (delete-region (point-min) (vtermrs--server-screen-top))
+         (vtermrs--server-append-history text))
+       t)
+      (should (equal (list (line-number-at-pos (mark)) (save-excursion (goto-char (mark)) (current-column)))
+                     (list line 2))))))
 
 (ert-deftest vtermrs-ref-server-history-theme-change ()
   "Ref test: new colors do not lose lines, whatever answer is on its way."

@@ -1451,47 +1451,124 @@ frame-coalesced screens are never mutated before redraw."
   (string-trim-right (buffer-substring-no-properties
                       (line-beginning-position) (line-end-position))))
 
-(defun vtermrs--note-readers (selected following)
-  "Note what the windows show that are neither SELECTED nor FOLLOWING the output.
-Each element is (WINDOW MARKER TEXT LINES-ABOVE LINES-BELOW START-LINES), where
-all but START-LINES, the lines from the start of the window, tell where point is."
-  (cl-loop for win in (get-buffer-window-list (current-buffer) nil t)
-           unless (or (not (window-live-p win)) (eq win selected) (memq win following)
-                      (= (window-point win) (point-min)))
-           collect (save-excursion
-                     (goto-char (window-point win))
-                     (let ((line (line-beginning-position))
-                           (start (window-start win)))
-                       (list win (point-marker) (vtermrs--line-text)
-                             (count-lines (point-min) line)
-                             (count-lines line (point-max))
-                             ;; A new window has no start yet.
-                             (and (<= start line)
-                                  (<= (count-lines start line) (window-body-height win))
-                                  (count-lines start line)))))))
+(defun vtermrs--note-place (pos)
+  "Return what is needed to find the text at POS after a redraw.
+This is (MARKER LINE OFFSET TEXT BELOW): the line and the characters before POS
+in it, its text, and the number of lines from it to the end."
+  (save-excursion
+    (goto-char pos)
+    (let ((line (line-beginning-position)))
+      (list (copy-marker pos)
+            (1+ (count-lines (point-min) line))
+            (- pos line)
+            (vtermrs--line-text)
+            (count-lines line (point-max))))))
 
-(defun vtermrs--restore-readers (readers)
-  "Show again what READERS showed if a redraw replaced the whole buffer."
-  (pcase-dolist (`(,win ,marker ,text ,above ,below ,start-lines) readers)
-    (when (and (window-live-p win) (= marker (point-min)))
-      (save-excursion
-        ;; Lines may be gone at the start, or rows at the end.
-        (goto-char (point-min))
-        (forward-line above)
-        (unless (equal (vtermrs--line-text) text)
-          (goto-char (point-max))
-          (forward-line (- 1 below)))
-        (set-window-point win (point))
+(defun vtermrs--place-lost-p (place)
+  "Return non-nil if a redraw replaced the text at PLACE."
+  (pcase-let ((`(,marker ,line ,offset . ,_) place))
+    (and (= marker (point-min)) (or (> line 1) (> offset 0)))))
+
+(defun vtermrs--find-place (place moved)
+  "Return the position of PLACE in a buffer that a redraw replaced.
+MOVED is by how many lines the terminal says that text moved, or nil."
+  (pcase-let ((`(,_ ,line ,offset ,text ,below) place))
+    (save-excursion
+      (or (cl-loop for try in (list (and moved (+ line moved)) line)
+                   when (and try (>= try 1)
+                             (progn (goto-char (point-min))
+                                    (zerop (forward-line (1- try))))
+                             (equal (vtermrs--line-text) text))
+                   return t)
+          ;; The text was wrapped again, or is gone at the start.
+          (progn (goto-char (point-max))
+                 (forward-line (- 1 below))))
+      (min (line-end-position) (+ (point) offset)))))
+
+(defvar-local vtermrs--line-origin nil
+  "The buffer line of the terminal's line 0, from the last redraw.
+It is nil while the alternate screen is shown.")
+
+(defvar-local vtermrs--main-screen-readers nil
+  "What windows showed of the main screen when the alternate one was shown.
+This is (ORIGIN . READERS), see `vtermrs--line-origin' and `vtermrs--note-readers'.")
+
+(defun vtermrs--note-readers (following)
+  "Note what the windows show that are not FOLLOWING the output, and the region.
+Each element is (WINDOW PLACE START-LINES), where START-LINES are the lines from
+the start of the window to PLACE.  WINDOW is nil for the mark."
+  (nconc
+   (when (and mark-active (mark t))
+     (list (list nil (vtermrs--note-place (mark t)))))
+   (cl-loop for win in (get-buffer-window-list (current-buffer) nil t)
+            unless (or (not (window-live-p win)) (memq win following)
+                       (= (window-point win) (point-min)))
+            collect (save-excursion
+                      (goto-char (window-point win))
+                      (let ((line (line-beginning-position))
+                            (start (window-start win)))
+                        (list win (vtermrs--note-place (window-point win))
+                              ;; A new window has no start yet.
+                              (and (<= start line)
+                                   (<= (count-lines start line) (window-body-height win))
+                                   (count-lines start line))))))))
+
+(defun vtermrs--restore-readers (readers moved &optional skip)
+  "Show again what READERS showed.
+MOVED is as in `vtermrs--find-place'.  Leave the window SKIP alone."
+  (pcase-dolist (`(,win ,place ,start-lines) readers)
+    (cond
+     ((null win)
+      (when (mark t)
+        (set-marker (mark-marker) (vtermrs--find-place place moved))))
+     ((and (window-live-p win) (eq (window-buffer win) (current-buffer)) (not (eq win skip)))
+      (let ((pos (vtermrs--find-place place moved)))
+        (set-window-point win pos)
         (when start-lines
-          (forward-line (- start-lines))
-          (set-window-start win (point) t))))
-    (set-marker marker nil)))
+          (save-excursion
+            (goto-char pos)
+            (forward-line (- start-lines))
+            (set-window-start win (point) t))))))
+    (set-marker (car place) nil)))
+
+(defun vtermrs--readers-after-redraw (readers origin following)
+  "Restore READERS after a redraw if it replaced the text that they show.
+ORIGIN was the value of `vtermrs--line-origin' before it.  FOLLOWING are the
+windows that followed the output."
+  (let ((moved (and origin vtermrs--line-origin (- vtermrs--line-origin origin)))
+        (skip (car (memq (selected-window) following))))
+    (cond
+     ;; The alternate screen hides the text.
+     ((and origin (null vtermrs--line-origin) (fboundp 'vtermrs--line-origin))
+      (setq vtermrs--main-screen-readers (cons origin readers)))
+     ((and vtermrs--line-origin vtermrs--main-screen-readers)
+      (pcase-let ((`(,old . ,readers) vtermrs--main-screen-readers))
+        (setq vtermrs--main-screen-readers nil)
+        (vtermrs--restore-readers readers (- vtermrs--line-origin old) skip)))
+     (t
+      (vtermrs--restore-readers
+       (cl-remove-if-not (lambda (reader) (vtermrs--place-lost-p (nth 1 reader))) readers)
+       moved)))))
 
 (defun vtermrs--do-render ()
   "Execute pending render, also while the buffer is narrowed."
-  (save-restriction
-    (widen)
-    (vtermrs--do-render-widened)))
+  (let* ((origin vtermrs--line-origin)
+         (narrowed (and (buffer-narrowed-p) vtermrs--render-pending
+                        (let ((beg (point-min)) (end (point-max)))
+                          (save-restriction
+                            (widen)
+                            (list (vtermrs--note-place beg) (vtermrs--note-place end)))))))
+    (save-restriction
+      (widen)
+      (vtermrs--do-render-widened))
+    (when (and narrowed (buffer-live-p (current-buffer)))
+      (pcase-let ((`(,beg ,end) narrowed))
+        (when (save-restriction (widen) (and vtermrs--line-origin (vtermrs--place-lost-p end)))
+          (widen)
+          (let ((moved (and origin (- vtermrs--line-origin origin))))
+            (narrow-to-region (vtermrs--find-place beg moved) (vtermrs--find-place end moved))))
+        (set-marker (car beg) nil)
+        (set-marker (car end) nil)))))
 
 (defun vtermrs--do-render-widened ()
   "Execute pending render in the whole buffer."
@@ -1512,6 +1589,8 @@ all but START-LINES, the lines from the start of the window, tell where point is
                                         (vtermrs--window-at-bottom-p selected-win)))
            (at-bottom-wins (cl-remove-if-not #'vtermrs--window-at-bottom-p
                                              (get-buffer-window-list (current-buffer) nil t)))
+           (following (append (and selected-was-at-bottom (list selected-win)) at-bottom-wins))
+           (origin vtermrs--line-origin)
            (readers nil)
            (render-result nil))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.).
@@ -1525,14 +1604,13 @@ all but START-LINES, the lines from the start of the window, tell where point is
                  vtermrs--term
                  (not (bound-and-true-p vtermrs-copy-mode)))
         ;; Render the terminal
-        (setq readers (vtermrs--note-readers selected-win at-bottom-wins)
+        (setq readers (vtermrs--note-readers following)
               render-result
               (pcase vtermrs-render-method
                 ('normal (vtermrs--redraw vtermrs--term))
                 ('row-diff (vtermrs--redraw-diff vtermrs--term))
                 ('char-diff (vtermrs--redraw-char-diff vtermrs--term))
                 (_ (vtermrs--redraw vtermrs--term))))
-        (vtermrs--restore-readers readers)
         ;; Place links and deferred inline images only after an actual redraw.
         ;; While DEC 2026 synchronized output returns 'sync-pending, keep them
         ;; queued so they anchor to the synchronized post-render buffer.
@@ -1552,7 +1630,8 @@ all but START-LINES, the lines from the start of the window, tell where point is
         ;; selected viewports unless keyboard input requested scrolling to bottom).
         (when (buffer-live-p (current-buffer))
           (unless (eq render-result 'sync-pending)
-            (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none)))
+            (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none))
+            (vtermrs--readers-after-redraw readers origin following))
           ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
           ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
           (when (eq render-result 'sync-pending)
@@ -2342,10 +2421,6 @@ Each element of PROMPTS is (ROW COLUMN), the place where a prompt ends."
       (goto-char start)
       (when (and (zerop (forward-line row)) (not (eobp)))
         (put-text-property (point) (1+ (point)) 'vtermrs-prompt col)))))
-
-(defvar-local vtermrs--line-origin nil
-  "The buffer line of the terminal's line 0, from the last redraw.
-It is nil while the alternate screen is shown.")
 
 (defun vtermrs--note-line-origin ()
   "Note where the lines of the terminal are in the buffer, just redrawn."
@@ -4308,16 +4383,17 @@ Each part is (ROWS LINKS WRAPS PROMPTS).  They are shown together, when all are 
   "Call FUNCTION, which edits the buffer before the screen.
 FROM-START means that it deletes the first lines.
 Positions on the screen, of point and windows too, stay on their text.  Those
-in the scrollback stay as many lines above the screen if their text goes."
+in the scrollback stay as many lines above the screen if their text goes.
+So does the mark."
   (let* ((top (vtermrs--server-screen-top))
          (place (lambda (pos)
                   (cond ((not (integerp pos)) nil)
                         ((>= pos top) (- pos top))
-                        (t (cons (copy-marker pos)
-                                 (count-lines (save-excursion (goto-char pos) (line-beginning-position))
-                                              top))))))
+                        (t (let ((line (save-excursion (goto-char pos) (line-beginning-position))))
+                             (list (copy-marker pos) (count-lines line top) (- pos line)))))))
          (point (funcall place (point)))
          (cursor (funcall place vtermrs--last-cursor-point))
+         (mark (funcall place (mark t)))
          (windows (mapcar (lambda (win)
                             (list win (funcall place (window-start win))
                                   (funcall place (window-point win))))
@@ -4332,17 +4408,18 @@ in the scrollback stay as many lines above the screen if their text goes."
     (cl-flet ((position (place)
                 (pcase place
                   ((pred integerp) (+ top place))
-                  (`(,marker . ,lines)
+                  (`(,marker ,lines ,column)
                    (prog1 (if (and (< marker top)
                                    (not (and from-start (= marker (point-min)))))
                               (marker-position marker)
                             (save-excursion
                               (goto-char top)
                               (forward-line (- lines))
-                              (point)))
+                              (min (line-end-position) (+ (point) column))))
                      (set-marker marker nil))))))
       (goto-char (position point))
       (when cursor (setq vtermrs--last-cursor-point (position cursor)))
+      (when mark (set-marker (mark-marker) (position mark)))
       (pcase-dolist (`(,win ,start ,point) windows)
         (set-window-start win (position start) t)
         (set-window-point win (position point))))))

@@ -32,7 +32,7 @@ else
 fi
 
 ln -sf "$ARTIFACT" "$PROJECT_ROOT/vtermrs-module.so"
-PRELOAD_MOD="(progn (setq vtermrs-install-dir \"$PROJECT_ROOT\") (module-load \"$ARTIFACT\") (setq vtermrs--module-loaded t))"
+PRELOAD_MOD="(progn (setq vtermrs-install-dir \"$PROJECT_ROOT\") (module-load \"$ARTIFACT\") (setq vtermrs--module-loaded t) (when (< (frame-width) 80) (set-frame-size (selected-frame) 80 24)))"
 
 echo "=== Test 1: vtermrs standalone ==="
 emacs -Q -L "$PROJECT_ROOT" --batch \

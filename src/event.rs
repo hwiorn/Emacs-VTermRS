@@ -220,6 +220,8 @@ pub struct EventChannel {
     /// Lines that have left the top of the screen so far.
     scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
     least_scrolled: Arc<std::sync::atomic::AtomicI64>,
+    /// More scrolled lines do not wait to be drained.
+    scrollback_limit: Arc<std::sync::atomic::AtomicUsize>,
     wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
@@ -230,6 +232,16 @@ pub struct EventChannel {
 }
 
 impl EventChannel {
+    /// Let all lines that a scrollback of LINES lines can show wait, within reason.
+    pub fn set_scrollback_limit(&self, lines: usize) {
+        let limit = lines.clamp(MAX_BUFFERED_SCROLLBACK_LINES, 8 * MAX_BUFFERED_SCROLLBACK_LINES);
+        self.scrollback_limit.store(limit, Ordering::Release);
+    }
+
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback_limit.load(Ordering::Acquire)
+    }
+
     pub fn new() -> Self {
         // A bounded channel would allocate all its slots, about 25 MB, at once.
         // `EventSender::deliver` enforces the limit instead.
@@ -241,6 +253,7 @@ impl EventChannel {
             damage_pending: Arc::new(AtomicBool::new(false)),
             scrolled_lines: Arc::default(),
             least_scrolled: Arc::default(),
+            scrollback_limit: Arc::new(std::sync::atomic::AtomicUsize::new(MAX_BUFFERED_SCROLLBACK_LINES)),
             wrapped_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
@@ -273,6 +286,7 @@ impl EventChannel {
             damage_pending: Arc::clone(&self.damage_pending),
             scrolled_lines: Arc::clone(&self.scrolled_lines),
             least_scrolled: Arc::clone(&self.least_scrolled),
+            scrollback_limit: Arc::clone(&self.scrollback_limit),
             wrapped_lines: Arc::clone(&self.wrapped_lines),
             resync_needed: Arc::clone(&self.resync_needed),
             scrollback_clear_dropped: Arc::clone(&self.scrollback_clear_dropped),
@@ -462,6 +476,8 @@ pub struct EventSender {
     /// Lines that have left the top of the screen so far.
     scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
     least_scrolled: Arc<std::sync::atomic::AtomicI64>,
+    /// More scrolled lines do not wait to be drained.
+    scrollback_limit: Arc<std::sync::atomic::AtomicUsize>,
     wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
@@ -539,18 +555,19 @@ impl EventSender {
         // Route scrollback pushes through a bounded FIFO oldest-evicting ring so
         // bursts in copy-mode always preserve the newest 16,384 lines instead of
         // dropping recent output (H3).
+        let limit = self.scrollback_limit.load(Ordering::Acquire);
         match event {
             TermEvent::ScrollbackPushBatch(mut lines) => {
                 if !lines.is_empty() {
-                    if lines.len() > MAX_BUFFERED_SCROLLBACK_LINES {
-                        let drop_count = lines.len() - MAX_BUFFERED_SCROLLBACK_LINES;
+                    if lines.len() > limit {
+                        let drop_count = lines.len() - limit;
                         lines.drain(..drop_count);
                     }
                     let mut ring = self.scrollback_ring.lock();
                     let overflow = ring
                         .len()
                         .saturating_add(lines.len())
-                        .saturating_sub(MAX_BUFFERED_SCROLLBACK_LINES);
+                        .saturating_sub(limit);
                     if overflow > 0 {
                         let to_drop = overflow.min(ring.len());
                         ring.drain(..to_drop);
@@ -571,7 +588,7 @@ impl EventSender {
             TermEvent::ScrollbackPush(line) => {
                 {
                     let mut ring = self.scrollback_ring.lock();
-                    if ring.len() >= MAX_BUFFERED_SCROLLBACK_LINES {
+                    if ring.len() >= limit {
                         ring.pop_front();
                     }
                     ring.push_back(line);
@@ -709,6 +726,7 @@ impl EventSender {
             damage_pending: Arc::new(AtomicBool::new(false)),
             scrolled_lines: Arc::default(),
             least_scrolled: Arc::default(),
+            scrollback_limit: Arc::new(std::sync::atomic::AtomicUsize::new(MAX_BUFFERED_SCROLLBACK_LINES)),
             wrapped_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),

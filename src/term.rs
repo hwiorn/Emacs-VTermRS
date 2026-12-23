@@ -46,6 +46,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         max_scrollback: usize,
     ) -> Result<Self> {
         let event_channel = create_event_channel();
+        event_channel.set_scrollback_limit(max_scrollback);
         backend.set_event_sender(event_channel.sender());
 
         let mut backend = backend;
@@ -345,7 +346,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         if raw.is_empty() {
             return;
         }
-        const MAX_PENDING_RENDER_SCROLLBACK_LINES: usize = 16_384;
+        let max_scrollback_lines = self.event_channel.scrollback_limit();
         let mut render_q = self.pending_render_events.lock();
         let mut proto_q = self.pending_protocol_events.lock();
         let mut has_bell = proto_q.iter().any(|e| matches!(e, TermEvent::Bell));
@@ -363,14 +364,14 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                            q: &mut Vec<TermEvent>,
                            sb_lines: &mut usize| {
             if !batch.is_empty() {
-                if batch.len() > MAX_PENDING_RENDER_SCROLLBACK_LINES {
-                    let drop_n = batch.len() - MAX_PENDING_RENDER_SCROLLBACK_LINES;
+                if batch.len() > max_scrollback_lines {
+                    let drop_n = batch.len() - max_scrollback_lines;
                     batch.drain(..drop_n);
                 }
                 // Evict oldest queued scrollback lines first so newest output is never dropped (H4).
                 let mut overflow = (*sb_lines)
                     .saturating_add(batch.len())
-                    .saturating_sub(MAX_PENDING_RENDER_SCROLLBACK_LINES);
+                    .saturating_sub(max_scrollback_lines);
                 if overflow > 0 {
                     for ev in q.iter_mut() {
                         if overflow == 0 {
@@ -409,15 +410,15 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
                     }
                 }
                 TermEvent::ScrollbackPush(line) => {
-                    if pending_batch.len() >= MAX_PENDING_RENDER_SCROLLBACK_LINES {
+                    if pending_batch.len() >= max_scrollback_lines {
                         pending_batch.remove(0);
                     }
                     pending_batch.push(line);
                 }
                 TermEvent::ScrollbackPushBatch(mut lines) => {
                     pending_batch.append(&mut lines);
-                    if pending_batch.len() > MAX_PENDING_RENDER_SCROLLBACK_LINES {
-                        let drop_n = pending_batch.len() - MAX_PENDING_RENDER_SCROLLBACK_LINES;
+                    if pending_batch.len() > max_scrollback_lines {
+                        let drop_n = pending_batch.len() - max_scrollback_lines;
                         pending_batch.drain(..drop_n);
                     }
                 }

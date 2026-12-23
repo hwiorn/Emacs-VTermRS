@@ -2652,6 +2652,7 @@ impl BatchRenderer {
                     || f.contains(":inverse-video")
                     || f.contains(":underline")
                     || f.contains(":strike-through")
+                    || f.contains(":overline")
             })
             .map(|(_, e, _)| *e)
             .max()
@@ -3118,7 +3119,7 @@ impl BatchRenderer {
                         i += 1;
                     }
                 }
-                ":strike-through" | ":inverse-video" => {
+                ":strike-through" | ":inverse-video" | ":overline" => {
                     if i + 1 < parts.len() && parts[i + 1] == "t" {
                         props.push(env.intern(parts[i])?);
                         props.push(env.intern("t")?);
