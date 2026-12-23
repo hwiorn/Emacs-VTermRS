@@ -8368,8 +8368,27 @@ with foreground color and curly underline style preserved."
         (dolist (decoded '(nil t))
           (vtermrs--handle-directory-changed "/ssh:evil@example.invalid:/x" decoded))
         (vtermrs--handle-directory-changed "/ssh%3Aevil@example.invalid:/x")
-        (vtermrs--handle-directory-changed "%2Fssh:evil@example.invalid:/x"))
+        (vtermrs--handle-directory-changed "%2Fssh:evil@example.invalid:/x")
+        ;; Emacs simplifies names before it looks who handles them.
+        (dolist (name '("/x/../ssh:evil@example.invalid:/x" "//ssh:evil@example.invalid:/x"
+                        "/.././../ssh:evil@example.invalid:/x" "/./ssh:evil@example.invalid:/x"))
+          (let ((default-directory temporary-file-directory))
+            (should (vtermrs--foreign-file-p name))
+            (vtermrs--handle-directory-changed name t))))
       (should (equal default-directory here)))))
+
+(ert-deftest vtermrs-ref-shell-command-opens-no-foreign-file ()
+  "Ref test: commands from the output get no names of files on other hosts."
+  (let* ((opened nil)
+         (vtermrs-eval-cmds (list (list "find-file" (lambda (file) (push file opened))))))
+    (with-temp-buffer
+      (dolist (case '(("/tmp/" "/etc/hosts" t) ("/tmp/" "notes" t) ("/tmp/" "/ssh:evil:/x" nil)
+                      ("/tmp/" "/../ssh:evil:~/x" nil) ("/ssh:here:/home/" "/ssh:evil:/x" nil)
+                      ("/ssh:here:/home/" "/ssh:here:/x" t) ("/ssh:here:/home/" "notes" t)))
+        (pcase-let ((`(,here ,file ,ok) case))
+          (setq default-directory here opened nil)
+          (vtermrs--handle-emacs-shell-command "find-file" (list file))
+          (should (equal (cons case opened) (cons case (and ok (list file))))))))))
 
 (ert-deftest vtermrs-ref-focus-of-an-ended-session ()
   "Ref test: a session that ended hears nothing about the focus, and nor does the user."

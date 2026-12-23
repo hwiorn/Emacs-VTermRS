@@ -6410,16 +6410,22 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
       (process-send-string vtermrs--process (format "\033[4;%d;%dt" px-h px-w)))))
 
 (defun vtermrs--handle-emacs-shell-command (command args)
-  "Execute allowlisted Emacs COMMAND with ARGS from OSC 51;E."
+  "Execute allowlisted Emacs COMMAND with ARGS from OSC 51;E.
+Files on another host are refused: output must not make Emacs connect to it."
   (when (stringp command)
     (let* ((entry (assoc command vtermrs-eval-cmds))
            (fn (cadr entry)))
-      (when (functionp fn)
+      (cond
+       ((not (functionp fn)))
+       ((and (listp args)
+             (cl-some (lambda (arg) (and (stringp arg) (vtermrs--foreign-file-p arg))) args))
+        (message "vtermrs: OSC 51 command %s refused: it names a file on another host" command))
+       (t
         (condition-case err
             (apply fn (if (listp args) args nil))
           (error
            (message "vtermrs: OSC 51 command %s failed: %s"
-                    command (error-message-string err))))))))
+                    command (error-message-string err)))))))))
 
 (defun vtermrs--handle-progress (state percent)
   "Handle OSC 9;4 progress STATE and PERCENT (0..100)."
@@ -6771,6 +6777,18 @@ Falls back cleanly to `message' on macOS, headless, or non-D-Bus Emacs."
            (message "vtermrs notification: %s - %s" safe-title safe-body)))
       (message "vtermrs notification: %s - %s" safe-title safe-body))))
 
+(defun vtermrs--foreign-file-p (name)
+  "Return non-nil if NAME is a file on another host than this buffer is on."
+  (let ((here (file-remote-p default-directory)))
+    ;; Names like /x/../ssh:host: become remote only when they are expanded.
+    ;; Expanding one that is remote already can connect.
+    (unless (or (file-remote-p name)
+                (and here (not (file-name-absolute-p name))))
+      ;; Emacs leaves // and /.. at the start, but may drop them later.
+      (setq name (replace-regexp-in-string "\\`\\(?:/+\\.\\.\\)*/+" "/" (expand-file-name name))))
+    (let ((remote (file-remote-p name)))
+      (and remote (not (equal remote here))))))
+
 (defun vtermrs--handle-directory-changed (dir &optional already-decoded)
   "Handle OSC 7 directory change to DIR.
 When ALREADY-DECODED is non-nil (e.g. from Rust OscInterceptor), skips
@@ -6780,8 +6798,9 @@ exists, decodes UTF-8 percent-encoded paths if needed, and preserves any active
 TRAMP remote prefix on `default-directory'.  A remote DIR is ignored."
   (when (and (stringp dir) (not (string-empty-p dir))
              ;; Output must not make Emacs connect to another host.
-             (not (file-remote-p dir))
-             (or already-decoded (not (file-remote-p (url-unhex-string dir)))))
+             (cl-notany (lambda (name)
+                          (or (file-remote-p name) (vtermrs--foreign-file-p name)))
+                        (if already-decoded (list dir) (list dir (url-unhex-string dir)))))
     (let* ((remote (file-remote-p default-directory))
            (apply-remote
             (lambda (p)
