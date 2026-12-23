@@ -359,9 +359,12 @@
   "The same through another host."
   (skip-unless (getenv "VTERMRS_SSH_TEST"))
   (require 'tramp)
-  (with-temp-buffer
-    (setq default-directory "/ssh:localhost|ssh:127.0.0.1:/tmp/")
-    (vtermrs-gui--ssh (current-buffer))))
+  ;; Dired gets a name without the hop.
+  (let ((dired (dired-noselect "/ssh:localhost|ssh:127.0.0.1:/tmp/")))
+    (with-current-buffer dired
+      (message "Hop: %s, ssh %S" default-directory (vtermrs--tramp-ssh-args))
+      (should (equal (vtermrs--tramp-ssh-args) '("-J" "localhost" "127.0.0.1"))))
+    (vtermrs-gui--ssh dired)))
 
 (ert-deftest vtermrs-gui-container ()
   "A terminal in the container VTERMRS_DOCKER_TEST, which has only busybox."

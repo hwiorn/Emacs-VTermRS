@@ -556,6 +556,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--redraw-diff "vtermrs-module")
 (declare-function vtermrs--redraw-char-diff "vtermrs-module")
 (declare-function vtermrs--reset-point "vtermrs-module")
+(declare-function tramp-compute-multi-hops "tramp-sh")
 (declare-function vtermrs--redraw-force "vtermrs-module")
 (declare-function vtermrs--set-size "vtermrs-module")
 (declare-function vtermrs--set-channel "vtermrs-module")
@@ -2911,24 +2912,32 @@ Matches Rust `get_socket_path()`: respects remote `VTERMRS_SOCKET', then
 Return nil if TRAMP does not use ssh for all of the way, as for a container: its
 name could be that of another host."
   (when (vtermrs--tramp-remote-p)
-    (require 'tramp)
-    (let* ((methods '("ssh" "sshx" "scp" "scpx" "rsync" "sshfs"))
-           (vec (tramp-dissect-file-name default-directory))
-           (user (tramp-file-name-user vec))
-           (port (tramp-file-name-port vec))
-           (host (tramp-file-name-host vec))
-           (hops (mapcar (lambda (hop)
-                           (and (string-match
-                                 "\\`\\([^:]+\\):\\(\\(?:.*@\\)?.+?\\)\\(?:#\\([0-9]+\\)\\)?\\'" hop)
-                                (member (match-string 1 hop) methods)
-                                (concat (match-string 2 hop)
-                                        (and (match-string 3 hop)
-                                             (concat ":" (match-string 3 hop))))))
-                         (split-string (or (tramp-file-name-hop vec) "") "|" t))))
-      (when (and (member (vtermrs--tramp-get-method) methods) (not (memq nil hops)))
-        (append (and hops (list "-J" (mapconcat #'identity hops ",")))
-                (and port (list "-p" (format "%s" port)))
-                (list (if user (format "%s@%s" user host) host)))))))
+    (require 'tramp-sh)
+    ;; The name of a directory alone does not tell the hops, as buffers get one
+    ;; without them.  TRAMP refuses some ways itself.
+    (let ((way (ignore-errors
+                 (tramp-compute-multi-hops (tramp-dissect-file-name default-directory)))))
+      (when (and way
+                 (cl-every (lambda (vec)
+                             (member (tramp-file-name-method vec)
+                                     '("ssh" "sshx" "scp" "scpx" "rsync" "sshfs")))
+                           way))
+        (let ((host (lambda (vec)
+                      (if (tramp-file-name-user vec)
+                          (format "%s@%s" (tramp-file-name-user vec) (tramp-file-name-host vec))
+                        (tramp-file-name-host vec))))
+              (hops (butlast way))
+              (vec (car (last way))))
+          (append (and hops
+                       (list "-J" (mapconcat
+                                   (lambda (hop)
+                                     (concat (funcall host hop)
+                                             (and (tramp-file-name-port hop)
+                                                  (format ":%s" (tramp-file-name-port hop)))))
+                                   hops ",")))
+                  (and (tramp-file-name-port vec)
+                       (list "-p" (format "%s" (tramp-file-name-port vec))))
+                  (list (funcall host vec))))))))
 
 (defun vtermrs--tramp-check-remote-server ()
   "Check if vtermrs server is running on the remote host, and ssh leads there.
@@ -2955,7 +2964,7 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
              (local-port (vtermrs--tramp-make-tunnel-socket)))
         (when local-port
           (let* ((ssh-args (append (butlast ssh-target)
-                                   (list "-N" "-L" (format "%s:%s" local-port remote-socket))
+                                   (list "-N" "-L" (format "%s:%s" local-port remote-socket) "--")
                                    (last ssh-target)))
                  (proc (condition-case err
                            (apply #'start-process "vtermrs-ssh-tunnel" nil "ssh" ssh-args)
