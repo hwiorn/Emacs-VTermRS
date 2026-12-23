@@ -790,7 +790,7 @@ When nil without session management, processes are killed silently."
 
 (defcustom vtermrs-auto-reattach 'last
   "Auto-reattach behavior when vtermrs server is running.
-- `last': Reattach to most recently used session
+- `last': Reattach to most recently used session that no terminal here shows
 - `ask': Prompt user to select session
 - nil: Always create new session"
   :type '(choice (const :tag "Reattach to last session" last)
@@ -3568,6 +3568,16 @@ Uses the configured session backend."
 ;;; High-level Session Commands
 ;;; ============================================================
 
+(defun vtermrs--last-free-session (sessions)
+  "Return the id of the first of SESSIONS that no terminal of this Emacs shows."
+  (let ((shown (cl-loop for buf in (buffer-list)
+                        when (process-live-p
+                              (buffer-local-value 'vtermrs--server-process buf))
+                        collect (buffer-local-value 'vtermrs--session-id buf))))
+    (cl-loop for session in sessions
+             for id = (plist-get session :id)
+             unless (member id shown) return id)))
+
 (defun vtermrs--filter-interactive-sessions (sessions)
   "Filter SESSIONS to live interactive sessions (excluding exited/detached)
 sorted by most recently attached or started."
@@ -3621,7 +3631,7 @@ Otherwise, auto-detect and attach to existing session or create new one."
                 (session-id (or session-name
                                (and sessions
                                     (eq vtermrs-auto-reattach 'last)
-                                    (plist-get (car sessions) :id))
+                                    (vtermrs--last-free-session sessions))
                                (and sessions
                                     (eq vtermrs-auto-reattach 'ask)
                                     (let ((choice (completing-read "Session (empty for new): "
@@ -3709,7 +3719,7 @@ the existing buffer's tunnel (R14-H03)."
                  (or session-name
                      (and sessions
                           (eq vtermrs-auto-reattach 'last)
-                          (plist-get (car sessions) :id))
+                          (vtermrs--last-free-session sessions))
                      (and sessions
                           (eq vtermrs-auto-reattach 'ask)
                           (let ((choice (completing-read "Remote session (empty for new): "
@@ -6326,7 +6336,7 @@ Reattaches to existing active interactive session or creates new one based on `v
          (session-id (cond
                       ;; Reattach to last session
                       ((and sessions (eq vtermrs-auto-reattach 'last))
-                       (plist-get (car sessions) :id))
+                       (vtermrs--last-free-session sessions))
                       ;; Ask user
                       ((and sessions (eq vtermrs-auto-reattach 'ask))
                        (let ((choice (completing-read "Session (empty for new): "

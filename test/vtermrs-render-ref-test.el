@@ -13379,7 +13379,33 @@ Each input is a string to write or a new size (ROWS . COLS)."
              (ninth (vterm 9)))
         (should-not (eq ninth text))
         (should (buffer-live-p text))
-        (should (eq (vterm 9) ninth))))))
+        (should (eq (vterm 9) ninth))
+        ;; One that got another name since then is not meant any more.
+        (with-current-buffer ninth (rename-buffer "*vt-mine*"))
+        (should-not (eq (vterm 9) ninth))))))
+
+(ert-deftest vtermrs-ref-reattach-only-to-sessions-not-shown ()
+  "Two terminals of this Emacs do not get the same session by themselves."
+  (let ((vtermrs-auto-reattach 'last) (proc nil) (got nil)
+        (sessions '((:id "a" :alive t :last-attached 3) (:id "b" :alive t :last-attached 2))))
+    (cl-letf (((symbol-function 'vtermrs--session-server-list-sessions) (lambda () sessions))
+              ((symbol-function 'vtermrs--server-create-session) (lambda (&rest _) "new"))
+              ((symbol-function 'vtermrs--server-mode-create) (lambda (id &rest _) (setq got id))))
+      (should (equal (vtermrs--dwim-server-mode) "a"))
+      (with-temp-buffer
+        (unwind-protect
+            (progn
+              (setq proc (make-pipe-process :name "vt-shown" :noquery t)
+                    vtermrs--server-process proc
+                    vtermrs--session-id "a")
+              (should (equal (vtermrs--dwim-server-mode) "b"))
+              (setq sessions (list (car sessions)))
+              (should (equal (vtermrs--dwim-server-mode) "new"))
+              ;; A terminal without a connection leaves its session free.
+              (delete-process proc)
+              (should (equal (vtermrs--dwim-server-mode) "a"))
+              (should (equal got "a")))
+          (delete-process proc))))))
 
 (ert-deftest vtermrs-ref-compat-vterm-is-shown-as-the-user-wants ()
   "`display-buffer-alist' counts for new and for running terminals."

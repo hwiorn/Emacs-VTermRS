@@ -60,7 +60,8 @@ It has one `%s', for the title that the shell or a program sets."
                       (format vterm-buffer-name-string title)))))))
 
 (defvar-local vtermrs-compat--name nil
-  "The name that was asked for this terminal, which another buffer may have.")
+  "The name that was asked for this terminal, and the one that it got.
+These differ if another buffer had the former.")
 
 (defun vtermrs-compat--find (name)
   "Return the terminal for NAME, or nil."
@@ -69,7 +70,8 @@ It has one `%s', for the title that the shell or a program sets."
         buffer
       (and buffer
            (cl-find-if (lambda (other)
-                         (equal (buffer-local-value 'vtermrs-compat--name other) name))
+                         (equal (buffer-local-value 'vtermrs-compat--name other)
+                                (cons name (buffer-name other))))
                        (buffer-list))))))
 
 (defun vterm--internal (pop-to-buffer-function &optional arg)
@@ -101,7 +103,7 @@ POP-TO-BUFFER-FUNCTION shows its buffer, which this returns."
         (with-current-buffer buffer
           (vtermrs-compat--name-buffer name)
           (unless new
-            (setq vtermrs-compat--name name)))))
+            (setq vtermrs-compat--name (cons name (buffer-name)))))))
     (when (buffer-live-p buffer)
       (funcall pop-to-buffer-function buffer))
     buffer))
