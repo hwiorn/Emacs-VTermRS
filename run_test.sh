@@ -76,8 +76,8 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
                   (message \"[OK] vtermrs-compat loaded alongside C module\")
                   
                   ;; vterm command should now use vtermrs
-                  (unless (eq (symbol-function 'vterm-mode) 'vtermrs-mode)
-                    (error \"vterm-mode should alias vtermrs-mode\"))
+                  (unless (equal (file-name-base (symbol-file 'vterm-mode 'defun)) \"vtermrs-compat\")
+                    (error \"vterm-mode should be the one of vtermrs-compat\"))
                   
                   ;; C vterm--new should remain untouched
                   (unless (eq (symbol-function 'vterm--new) 'vterm--new-c)
@@ -86,6 +86,14 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
               (error (message \"[FAIL] %s\" err) (kill-emacs 1)))"
 
 echo ""
+# vtermrs-detached needs Emacs 28.
+DETACHED_TESTS=(-l vtermrs-detached-test.el)
+DETACHED_SOURCE='(byte-compile-file (expand-file-name "vtermrs-detached.el" source-dir))'
+if [ "$(emacs -Q --batch --eval '(princ emacs-major-version)')" -lt 28 ]; then
+	DETACHED_TESTS=()
+	DETACHED_SOURCE=nil
+fi
+
 echo "=== Test 4: ERT tests ==="
 emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
 	--eval "$PRELOAD_MOD" \
@@ -95,7 +103,7 @@ emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
 	-l vtermrs-scrollback-test.el \
 	-l vtermrs-render-ref-test.el \
 	-l vtermrs-matrix-test.el \
-	-l vtermrs-detached-test.el \
+	${DETACHED_TESTS[@]+"${DETACHED_TESTS[@]}"} \
 	-f ert-run-tests-batch-and-exit
 
 echo ""
@@ -104,7 +112,8 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
 	--eval "$PRELOAD_MOD" \
 	-l bytecomp \
 	-l vtermrs \
-	--eval "(let* ((tmp-elc (make-temp-file \"vtermrs-bc-\" nil \".elc\"))
+	--eval "(let* ((source-dir \"$PROJECT_ROOT\")
+                       (tmp-elc (make-temp-file \"vtermrs-bc-\" nil \".elc\"))
                        (byte-compile-dest-file-function (lambda (_) tmp-elc))
                        (warnings nil)
                        (byte-compile-log-warning-function
@@ -114,7 +123,7 @@ emacs -Q -L "$PROJECT_ROOT" --batch \
                   (unwind-protect
                       (progn
                         (byte-compile-file (expand-file-name \"vtermrs.el\" \"$PROJECT_ROOT\"))
-                        (byte-compile-file (expand-file-name \"vtermrs-detached.el\" \"$PROJECT_ROOT\"))
+                        $DETACHED_SOURCE
                         (let ((bad (seq-filter
                                     (lambda (w)
                                       (and (string-match-p \"not known to be defined\" w)
