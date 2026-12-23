@@ -396,7 +396,7 @@ fn exit_code_of(status: &portable_pty::ExitStatus) -> i32 {
     #[cfg(unix)]
     if let Some(name) = status.signal() {
         let signal = (1..32).find(|&n| {
-            // SAFETY: n is a signal of the system, whose name is a static string.
+            // SAFETY: the name is only read here, before the next call can replace it.
             let text = unsafe { libc::strsignal(n) };
             !text.is_null()
                 && unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy() == name

@@ -4206,7 +4206,10 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
            (raw-attrs (or (cdr (assoc 'a cell)) (cdr (assoc 'attrs cell))))
            (attrs (when (listp raw-attrs) raw-attrs))
            (is-bold (eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t))
-           (is-dim (eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t))
+           ;; Hidden reversed text is a block of the full color.
+           (is-dim (and (eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t)
+                        (not (and (eq (or (cdr (assoc 'H attrs)) (cdr (assoc 'hidden attrs))) t)
+                                  (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)))))
            (face-props nil))
       (when-let* ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
         (if is-dim

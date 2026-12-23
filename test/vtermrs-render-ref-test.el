@@ -415,7 +415,16 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
   (let ((face (vtermrs--server-cell-to-face
                '((f . ((t . "R") (r . 150) (g . 90) (b . 60))) (a . ((D . t)))))))
     (should (equal (upcase (plist-get face :foreground)) "#643C28"))
-    (should (eq (plist-get face :weight) 'light))))
+    (should (eq (plist-get face :weight) 'light)))
+  ;; Hidden reversed text is a block of the full color, as in direct mode.
+  (let* ((attrs '(a . ((D . t) (H . t) (R . t))))
+         (face (vtermrs--server-cell-to-face
+                `((f . ((t . "R") (r . 150) (g . 90) (b . 60))) ,attrs)))
+         (plain (vtermrs--server-cell-to-face (list attrs))))
+    (should (equal (upcase (plist-get face :foreground)) "#965A3C"))
+    (should (equal (upcase (plist-get face :background)) "#965A3C"))
+    (should-not (equal (plist-get plain :background) "#808080"))
+    (should (equal (plist-get plain :foreground) (plist-get plain :background)))))
 
 ;;; 17. Normal-Screen Curly Underline & Underline Color (Neovim/Vim/Claude LSP diagnostics)
 (ert-deftest vtermrs-ref-normal-screen-curly-underline-color ()
