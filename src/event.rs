@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 #[cfg(unix)]
 pub use std::os::unix::io::RawFd;
 #[cfg(not(unix))]
@@ -189,7 +189,9 @@ pub struct EventChannel {
 
 impl EventChannel {
     pub fn new() -> Self {
-        let (sender, receiver) = bounded(MAX_EVENT_CHANNEL_CAPACITY);
+        // A bounded channel would allocate all its slots, about 25 MB, at once.
+        // `EventSender::deliver` enforces the limit instead.
+        let (sender, receiver) = unbounded();
         Self {
             sender,
             receiver,
@@ -589,7 +591,12 @@ impl EventSender {
         // Non-blocking try_send prevents copy-mode pauses or event floods
         // from ever blocking the producer or growing unboundedly to OOM.
         let mut delivered = true;
-        match self.sender.try_send(event) {
+        let result = if self.sender.len() < MAX_EVENT_CHANNEL_CAPACITY {
+            self.sender.send(event)
+        } else {
+            Err(crossbeam_channel::SendError(event))
+        };
+        match result {
             Ok(()) => {}
             Err(err) => {
                 if payload_bytes_to_add > 0 {
@@ -686,6 +693,12 @@ pub fn create_event_channel() -> SharedEventChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_channel_allocates_no_slots() {
+        // The limit is checked when sending: see the test below.
+        assert_eq!(EventChannel::new().receiver.capacity(), None);
+    }
 
     #[test]
     fn event_channel_caps_capacity_without_blocking() {
