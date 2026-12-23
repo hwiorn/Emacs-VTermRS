@@ -93,8 +93,14 @@ jobs:
           path: target/debug
       - name: Install Emacs and fonts
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends emacs-gtk xvfb xauth openssh-server fonts-dejavu-core fonts-nanum-coding fonts-noto-color-emoji
+          # A download that hangs must not use up the time of the job.
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo tee /etc/apt/apt.conf.d/99timeout
+          sudo timeout 120 apt-get update -q || sudo timeout 120 apt-get update -q
+          pkgs="emacs-gtk xvfb xauth openssh-server fonts-dejavu-core fonts-nanum-coding fonts-noto-color-emoji"
+          for try in 1 2 3; do
+            sudo timeout 150 apt-get install -qy --no-install-recommends --download-only $pkgs && break
+          done
+          sudo apt-get install -qy --no-install-recommends $pkgs
           if [ ${{ matrix.emacs }} = snap ]; then
             sudo snap install emacs --classic
             echo EMACS=/snap/bin/emacs >> "$GITHUB_ENV"
