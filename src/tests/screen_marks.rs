@@ -268,6 +268,76 @@ mod tests {
         }
     }
 
+    /// The text before each prompt that is still known, by the line it is in.
+    fn prompt_rows<B: BackendExt + Send + Sync + 'static>(term: &Term<B>) -> Vec<(i64, u16)> {
+        term.line_origin();
+        let first = term.event_channel.sender().scrolled_lines();
+        term.prompts().into_iter().map(|(line, col)| (line - first, col)).collect()
+    }
+
+    fn run_prompts_leave_with_their_rows<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.resize(6, 20).unwrap();
+        let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+        term.write_input(format!("{prompt}a\r\nx\r\n{prompt}b\r\n{prompt}c").as_bytes()).unwrap();
+        assert_eq!(prompt_rows(&term), [(0, 2), (2, 2), (3, 2)]);
+        // Rows inserted above, and one deleted.
+        term.write_input(b"\x1b[2;1H\x1b[2L").unwrap();
+        assert_eq!(prompt_rows(&term), [(0, 2), (4, 2), (5, 2)]);
+        term.write_input(b"\x1b[M").unwrap();
+        assert_eq!(prompt_rows(&term), [(0, 2), (3, 2), (4, 2)]);
+        // The rest of the screen, but not the prompt that the cursor is behind.
+        term.write_input(b"\x1b[4;3H\x1b[J").unwrap();
+        assert_eq!(prompt_rows(&term), [(0, 2), (3, 2)]);
+        // Text that scrolls between margins, below the first prompt.
+        term.write_input(b"\x1b[2;6r\x1b[6;1Hq\r\n1\x1b[r\x1b[H").unwrap();
+        assert_eq!(prompt_rows(&term), [(0, 2), (2, 2)]);
+        // All of it, by a program that prints no prompt.
+        term.write_input(b"\x1b[H\x1b[2Jtop").unwrap();
+        assert!(prompt_rows(&term).iter().all(|&(row, _)| row < 0));
+    }
+
+    fn run_prompts_without_history<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 0).unwrap();
+        term.write_input(b"\x1b]133;A\x07$ \x1b]133;B\x07a\r\n1\r\n2\r\n3\r\n4\r\n5").unwrap();
+        assert_eq!(prompt_rows(&term), []);
+    }
+
+    fn run_wrapped_prompts_after_much_output<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.resize(5, 20).unwrap();
+        // More lines than are remembered to follow a new width, some of two rows.
+        for _ in 0..70 {
+            term.write_input(format!("{}\r\n", "y".repeat(25)).repeat(5).as_bytes()).unwrap();
+            term.write_input("x\r\n".repeat(995).as_bytes()).unwrap();
+        }
+        let prompt = format!("\x1b]133;A\x07{}\x1b]133;B\x07", "p".repeat(24));
+        term.write_input(format!("{prompt}a\r\nout\r\n{prompt}b").as_bytes()).unwrap();
+        assert_eq!(prompt_rows(&term), [(1, 4), (4, 4)]);
+        for (cols, col) in [(40, 24), (20, 4), (30, 24), (10, 4), (20, 4)] {
+            term.resize(5, cols).unwrap();
+            let rows = prompt_rows(&term);
+            let shown = screen(&term);
+            assert_eq!(rows.len(), 2, "{cols}");
+            let (row, at) = rows[1];
+            assert_eq!(at, col, "{cols}");
+            let text: Vec<char> = shown[row as usize].chars().collect();
+            assert_eq!(text[at as usize], 'b', "{cols} {shown:?}");
+        }
+    }
+
+    fn run_many_parameters<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        for count in [16, 17, 32, 33, 500] {
+            for end in ["m", "H", "r", "h", "t"] {
+                term.write_input(format!("\x1b[{}1{end}", "1;".repeat(count)).as_bytes()).unwrap();
+                term.write_input(format!("\x1b[{}1{end}", "99999999999;".repeat(count)).as_bytes()).unwrap();
+            }
+        }
+        term.write_input(b"\x1bcok").unwrap();
+        assert!(screen(&term)[0].starts_with("ok"));
+    }
+
     macro_rules! suite {
         ($name:ident, $ty:ty) => {
             mod $name {
@@ -346,6 +416,26 @@ mod tests {
                 #[test]
                 fn no_half_characters() {
                     run_no_half_characters(new());
+                }
+
+                #[test]
+                fn prompts_leave_with_their_rows() {
+                    run_prompts_leave_with_their_rows(new());
+                }
+
+                #[test]
+                fn prompts_without_history() {
+                    run_prompts_without_history(new());
+                }
+
+                #[test]
+                fn wrapped_prompts_after_much_output() {
+                    run_wrapped_prompts_after_much_output(new());
+                }
+
+                #[test]
+                fn many_parameters() {
+                    run_many_parameters(new());
                 }
             }
         };

@@ -100,6 +100,9 @@ impl<B: AsBackend> Feeder<'_, B> {
         let layout = (cols != self.cols && self.follows_lines())
             .then(|| self.layout(self.cols))
             .flatten();
+        if layout.is_some() {
+            self.sender.note_scrolled_lines();
+        }
         self.write_lock().resize(rows, cols)?;
         if let Some(old) = layout {
             self.log_reflow(&old, cols);
@@ -177,7 +180,7 @@ impl<B: AsBackend> Feeder<'_, B> {
     /// Note a prompt of the shell at the cursor.
     fn track_prompt(&self, start: bool) {
         let backend = self.read();
-        if backend.is_alt_screen() {
+        if backend.is_alt_screen() || !self.keeps_history {
             return;
         }
         let cursor = backend.get_cursor();
@@ -211,10 +214,13 @@ impl<B: AsBackend> Feeder<'_, B> {
     /// Log how the lines moved from the layout OLD to the one in COLS columns.
     fn log_reflow(&self, old: &Layout, cols: u16) {
         if let Some(new) = self.layout(cols) {
-            let moves = old.moves_to(&new);
+            let moves = old.text_moves(&new, self.sender.least_scrolled_lines());
             self.tracker.prompts.lock().reflow(&moves, old.cols, new.cols);
-            if !moves.is_empty() && self.interceptor.lock().tracks_images() {
-                self.tracker.images.lock().push(ImageOp::Reflow(moves));
+            if self.interceptor.lock().tracks_images() {
+                let moves = old.row_moves(&new, &moves);
+                if !moves.is_empty() {
+                    self.tracker.images.lock().push(ImageOp::Reflow(moves));
+                }
             }
         }
     }
@@ -223,6 +229,7 @@ impl<B: AsBackend> Feeder<'_, B> {
     fn track_screen_switch(&self, mark: &ScreenMark) {
         if *mark == ScreenMark::ScreenSwitching {
             if let Some(layout) = self.layout(self.cols) {
+                self.sender.note_scrolled_lines();
                 self.tracker.images.lock().hidden = Some(layout);
             }
         } else if !self.read().is_alt_screen() {
@@ -267,10 +274,18 @@ impl<B: AsBackend> Feeder<'_, B> {
             // each saved row.
             (by + saved, saved, scrolled)
         };
+        let follows_images = self.interceptor.lock().tracks_images();
         let mut images = self.tracker.images.lock();
+        let mut prompts = self.tracker.prompts.lock();
         // An image that moves past the last row is gone, but not one below the region.
         for (first, last, by) in [(bottom, rows + below, below), (first, bottom, by)] {
-            if by != 0 && first < last {
+            if by == 0 || first >= last {
+                continue;
+            }
+            if !alt {
+                prompts.move_rows(base + first, base + last, by);
+            }
+            if follows_images {
                 images.push(ImageOp::Move {
                     first: base + first,
                     last: base + last,
@@ -281,7 +296,7 @@ impl<B: AsBackend> Feeder<'_, B> {
         }
     }
 
-    /// Log where MARK, which was just reached in the stream, affects images.
+    /// Log where MARK, which was just reached in the stream, affects images and prompts.
     fn track_image_mark(&self, mark: &ScreenMark) {
         if let ScreenMark::MarginsChanged(region) = mark {
             self.tracker.images.lock().region = *region;
@@ -319,6 +334,19 @@ impl<B: AsBackend> Feeder<'_, B> {
         };
         let cursor = backend.get_cursor();
         let line = top + cursor.row as i64;
+        if let ScreenMark::ImagesErased { whole_screen } = mark {
+            if !alt {
+                let mut prompts = self.tracker.prompts.lock();
+                if *whole_screen {
+                    prompts.erase_from(top);
+                } else {
+                    prompts.erase_after(line, Some(cursor.col));
+                }
+            }
+            if !self.interceptor.lock().tracks_images() {
+                return;
+            }
+        }
         self.tracker.images.lock().push(match mark {
             ScreenMark::ImagePlaced => ImageOp::Place {
                 line,
@@ -380,17 +408,21 @@ impl<B: AsBackend> Feeder<'_, B> {
 
     /// Feed output between two marks to the backend.
     fn feed_text(&self, bytes: &[u8]) -> Result<()> {
-        let scrolls_images = {
+        let links_shown = self.links_on_screen();
+        let follows_rows = {
+            let follows_images = self.interceptor.lock().tracks_images();
             let alt = self.read().is_alt_screen();
             let images = self.tracker.images.lock();
             if alt {
-                images.alt_images()
+                follows_images && images.alt_images()
             } else {
                 images.region.margins.is_some()
+                    && (follows_images
+                        || (!links_shown && !self.tracker.prompts.lock().is_empty()))
             }
         };
         // Links are not followed on such screens.
-        if scrolls_images && self.interceptor.lock().tracks_images() {
+        if follows_rows {
             self.feed_following_images(bytes)
         } else {
             self.feed_tracking_links(bytes)

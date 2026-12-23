@@ -8320,6 +8320,65 @@ with foreground color and curly underline style preserved."
         (should (equal (nreverse sent)
                        '("\e[I" "\e[O" "\e[200~hello\nworld\e[201~")))))))
 
+(ert-deftest vtermrs-ref-focus-follows-the-selected-window ()
+  "Ref test: programs hear when their terminal gets or loses the focus, once."
+  (let ((bufs (list (generate-new-buffer " *focus-a*") (generate-new-buffer " *focus-b*")))
+        (focus t) (sent nil))
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'frame-focus-state) (lambda (&optional _) focus))
+                    ((symbol-function 'vtermrs-send-focus-event)
+                     (lambda (on) (push (cons (cl-position (current-buffer) bufs) (and on t)) sent))))
+            (cl-flet ((told () (run-hook-with-args 'window-selection-change-functions (selected-frame))
+                        (prog1 (sort sent (lambda (a b) (< (car a) (car b)))) (setq sent nil))))
+              (delete-other-windows)
+              (switch-to-buffer (car bufs))
+              (let ((a (selected-window)) (b (split-window)))
+                (set-window-buffer b (nth 1 bufs))
+                (dolist (buf bufs)
+                  (with-current-buffer buf
+                    (vtermrs-mode)
+                    (vtermrs--set-focus-events t)))
+                (should-not (told))
+                (select-window b)
+                (should (equal (told) '((0) (1 . t))))
+                (should-not (told))
+                ;; The frame loses the focus and gets it back.
+                (setq focus nil)
+                (should (equal (told) '((1))))
+                (setq focus t)
+                (should (equal (told) '((1 . t))))
+                ;; Another buffer in the window.
+                (switch-to-buffer "*scratch*")
+                (should (equal (told) '((1))))
+                (select-window a)
+                (should (equal (told) '((0 . t))))
+                (with-current-buffer (car bufs) (vtermrs--set-focus-events nil))
+                (select-window b)
+                (should-not (told))))))
+      (mapc #'kill-buffer bufs))))
+
+;; Output is not trusted: a file with this can be printed.
+(ert-deftest vtermrs-ref-directory-changed-ignores-remote-names ()
+  "Ref test: output cannot make Emacs open a connection."
+  (dolist (here (list temporary-file-directory "/ssh:here:/home/"))
+    (with-temp-buffer
+      (setq default-directory here)
+      (cl-letf (((symbol-function 'file-directory-p) (lambda (dir) (when (string-match-p "evil" dir) (error "Looked at %s" dir)))))
+        (dolist (decoded '(nil t))
+          (vtermrs--handle-directory-changed "/ssh:evil@example.invalid:/x" decoded))
+        (vtermrs--handle-directory-changed "/ssh%3Aevil@example.invalid:/x")
+        (vtermrs--handle-directory-changed "%2Fssh:evil@example.invalid:/x"))
+      (should (equal default-directory here)))))
+
+(ert-deftest vtermrs-ref-focus-of-an-ended-session ()
+  "Ref test: a session that ended hears nothing about the focus, and nor does the user."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--server-mode t vtermrs--focus-events-enabled t vtermrs--server-ended "ended")
+    (cl-letf (((symbol-function 'vtermrs--server-send-input) (lambda (_) (error "Sent"))))
+      (vtermrs-send-focus-event t))))
+
 ;;; 366. Codex f33e693 audit P-01/P-02/T-01: OSC 7501 per-ID selective clear & socket path env
 (ert-deftest vtermrs-ref-osc-7501-per-id-and-socket-path ()
   (with-temp-buffer
@@ -11290,10 +11349,16 @@ BODY calls (feed STRING) to write input and render."
 
 (ert-deftest vtermrs-ref-copy-joins-after-wide-characters ()
   "Ref test: a row that ends with a wide character is joined, also after one write."
-  ;; wezterm drops the mark of the wrap when such a row leaves the screen.
-  (dolist (backend '(libvtermrs ghostty alacritty))
+  (dolist (backend '(libvtermrs ghostty alacritty wezterm))
     (let ((vtermrs-backend backend)
           (text (concat (make-string 38 ?a) "한xyz")))
+      ;; Two rows, which one line feed after a wrap scrolls away.
+      (vtermrs-ref--with-link-term 2 'normal
+        (let ((full (apply #'concat (make-list 50 "가나"))))
+          (feed (concat full "\r\n" full "\r\n1\r\n2"))
+          (should (equal (cons backend (seq-take (split-string (filter-buffer-substring
+                                                                (point-min) (point-max)) "\n") 2))
+                         (list backend full full)))))
       (vtermrs-ref--with-link-term 3 'normal
         (feed "x\r\ny\r\nz")
         (feed (concat "\e[H\e[2J" text "\r\n1\r\n2\r\n3\r\n4"))
@@ -11930,6 +11995,13 @@ before the number that is its first row, and (answer) answers the last request."
           (vtermrs-previous-prompt)
           (vtermrs-previous-prompt)
           (should (equal (words (string-trim-right (at))) (words "two")))
+          (vtermrs-copy-mode -1)
+          ;; Not even when it clears the screen.
+          (feed (concat "\r\n" (funcall prompt "shown")))
+          (vtermrs-copy-mode 1)
+          (let ((positions (vtermrs--prompt-positions)))
+            (vtermrs--write-input vtermrs--term (concat "\e[H\e[2J" (funcall prompt "new")))
+            (should (equal (words (vtermrs--prompt-positions)) (words positions))))
           (vtermrs-copy-mode -1)
           ;; The alternate screen has none.
           (feed "\e[?1049hvim")

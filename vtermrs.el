@@ -4069,6 +4069,9 @@ continuation cells and normalizing empty cell strings to space."
 (defvar-local vtermrs--focus-events-enabled nil
   "Non-nil when DEC Mode 1004 (focus reporting) is enabled.")
 
+(defvar-local vtermrs--focused nil
+  "Whether the program knows this terminal as the one with the focus.")
+
 (defvar-local vtermrs--server-bracketed-paste nil
   "Non-nil when DEC Mode 2004 (bracketed paste) is enabled in server mode.")
 
@@ -4894,8 +4897,8 @@ already fired when FRAME first arrived."
                     (cdr (assoc 'msg event))))
                   ("FocusEventsChanged"
                    (let ((en (cdr (assoc 'enabled event))))
-                     (setq vtermrs--focus-events-enabled
-                           (and en (not (eq en :json-false))))))
+                     (vtermrs--set-focus-events
+                      (and en (not (eq en :json-false))))))
                   ("BracketedPasteChanged"
                    (let ((en (cdr (assoc 'enabled event))))
                      (setq vtermrs--server-bracketed-paste
@@ -6293,7 +6296,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
           ('program-status-query
            (vtermrs--handle-program-status-query))
           ('focus-events-changed
-           (setq vtermrs--focus-events-enabled (nth 1 event)))
+           (vtermrs--set-focus-events (nth 1 event)))
           ('bracketed-paste-changed
            (setq vtermrs--server-bracketed-paste (nth 1 event)))
           ('terminal-reply
@@ -6774,14 +6777,15 @@ When ALREADY-DECODED is non-nil (e.g. from Rust OscInterceptor), skips
 re-decoding `%XX' escapes so literal `%20' directory names are preserved.
 Otherwise avoids double URL-decoding literal `%' directories when DIR already
 exists, decodes UTF-8 percent-encoded paths if needed, and preserves any active
-TRAMP remote prefix on `default-directory'."
-  (when (and (stringp dir) (not (string-empty-p dir)))
+TRAMP remote prefix on `default-directory'.  A remote DIR is ignored."
+  (when (and (stringp dir) (not (string-empty-p dir))
+             ;; Output must not make Emacs connect to another host.
+             (not (file-remote-p dir))
+             (or already-decoded (not (file-remote-p (url-unhex-string dir)))))
     (let* ((remote (file-remote-p default-directory))
            (apply-remote
             (lambda (p)
-              (if (and remote (not (file-remote-p p)))
-                  (concat remote p)
-                p)))
+              (concat remote p)))
            (direct (funcall apply-remote (file-name-as-directory dir)))
            (has-hex-escape (and (not already-decoded)
                                 (string-match-p "%[0-9a-fA-F][0-9a-fA-F]" dir)))
@@ -6886,7 +6890,8 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
 
 (defun vtermrs-send-focus-event (focused)
   "Send DEC 1004 focus-in (`ESC[I') or focus-out (`ESC[O') when enabled."
-  (when (bound-and-true-p vtermrs--focus-events-enabled)
+  (when (and (bound-and-true-p vtermrs--focus-events-enabled)
+             (not (bound-and-true-p vtermrs--server-ended)))
     (let ((seq (if focused "\e[I" "\e[O")))
       (cond
        ((bound-and-true-p vtermrs--server-mode)
@@ -6894,22 +6899,38 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
        ((and vtermrs--process (process-live-p vtermrs--process))
         (process-send-string vtermrs--process seq))))))
 
-(defun vtermrs--on-focus-change ()
-  "Forward Emacs frame focus changes to visible `vtermrs-mode' buffers."
-  (when (fboundp 'frame-focus-state)
-    (let ((focused (frame-focus-state))
-          (seen nil))
-      (dolist (win (window-list nil 'no-minibuf))
-        (let ((buf (window-buffer win)))
-          (unless (memq buf seen)
-            (push buf seen)
-            (with-current-buffer buf
-              (when (and (derived-mode-p 'vtermrs-mode)
-                         vtermrs--focus-events-enabled)
-                (vtermrs-send-focus-event focused)))))))))
+(defun vtermrs--focused-p ()
+  "Return non-nil when keys go to this buffer.
+The minibuffer does not count as leaving the window it was called from."
+  (and (fboundp 'frame-focus-state)
+       (cl-some (lambda (win)
+                  (let ((frame (window-frame win)))
+                    (and (frame-focus-state frame)
+                         (eq win (if (eq (frame-selected-window frame) (minibuffer-window frame))
+                                     (minibuffer-selected-window)
+                                   (frame-selected-window frame))))))
+                (vtermrs--shown-windows (current-buffer)))))
+
+(defun vtermrs--set-focus-events (enabled)
+  "Report changes of the focus from now on if ENABLED is non-nil."
+  (setq vtermrs--focus-events-enabled enabled
+        vtermrs--focused (and enabled (vtermrs--focused-p))))
+
+(defun vtermrs--on-focus-change (&optional _frame)
+  "Tell the programs that asked for it whether their terminal has the focus now."
+  (dolist (buf (buffer-list))
+    (when (buffer-local-value 'vtermrs--focus-events-enabled buf)
+      (with-current-buffer buf
+        (let ((focused (vtermrs--focused-p)))
+          (unless (eq (null focused) (null vtermrs--focused))
+            (setq vtermrs--focused focused)
+            (vtermrs-send-focus-event focused)))))))
 
 (when (boundp 'after-focus-change-function)
   (add-function :after after-focus-change-function #'vtermrs--on-focus-change))
+(add-hook 'window-selection-change-functions #'vtermrs--on-focus-change)
+(add-hook 'window-buffer-change-functions #'vtermrs--on-focus-change)
+(add-hook 'after-delete-frame-functions #'vtermrs--on-focus-change)
 
 (defun vtermrs--handle-user-var-changed (name value)
   "Handle user variable change: NAME = VALUE."

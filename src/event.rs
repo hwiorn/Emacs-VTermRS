@@ -217,6 +217,7 @@ pub struct EventChannel {
     damage_pending: Arc<AtomicBool>,
     /// Lines that have left the top of the screen so far.
     scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
+    least_scrolled: Arc<std::sync::atomic::AtomicI64>,
     wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
@@ -237,6 +238,7 @@ impl EventChannel {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             scrolled_lines: Arc::default(),
+            least_scrolled: Arc::default(),
             wrapped_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),
@@ -268,6 +270,7 @@ impl EventChannel {
             signal_pending: Arc::clone(&self.signal_pending),
             damage_pending: Arc::clone(&self.damage_pending),
             scrolled_lines: Arc::clone(&self.scrolled_lines),
+            least_scrolled: Arc::clone(&self.least_scrolled),
             wrapped_lines: Arc::clone(&self.wrapped_lines),
             resync_needed: Arc::clone(&self.resync_needed),
             scrollback_clear_dropped: Arc::clone(&self.scrollback_clear_dropped),
@@ -456,6 +459,7 @@ pub struct EventSender {
     damage_pending: Arc<AtomicBool>,
     /// Lines that have left the top of the screen so far.
     scrolled_lines: Arc<std::sync::atomic::AtomicI64>,
+    least_scrolled: Arc<std::sync::atomic::AtomicI64>,
     wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
@@ -468,6 +472,17 @@ pub struct EventSender {
 impl EventSender {
     pub fn scrolled_lines(&self) -> i64 {
         self.scrolled_lines.load(Ordering::Acquire)
+    }
+
+    /// Watch from now on how many of the scrolled lines stay as they are.
+    pub fn note_scrolled_lines(&self) {
+        self.least_scrolled.store(self.scrolled_lines(), Ordering::Release);
+    }
+
+    /// The least number of scrolled lines since `note_scrolled_lines`: those before
+    /// did not return to the screen.
+    pub fn least_scrolled_lines(&self) -> i64 {
+        self.least_scrolled.load(Ordering::Acquire)
     }
 
     /// Whether each of the last lines that left the screen went on in the next
@@ -506,7 +521,8 @@ impl EventSender {
             _ => 0,
         };
         if scrolled != 0 {
-            self.scrolled_lines.fetch_add(scrolled, Ordering::AcqRel);
+            let before = self.scrolled_lines.fetch_add(scrolled, Ordering::AcqRel);
+            self.least_scrolled.fetch_min(before + scrolled, Ordering::AcqRel);
             self.log_wrapped_lines(&event);
         }
         // Coalesce redundant Damage events per drain cycle: backends already
@@ -690,6 +706,7 @@ impl EventSender {
             signal_pending: Arc::new(AtomicBool::new(false)),
             damage_pending: Arc::new(AtomicBool::new(false)),
             scrolled_lines: Arc::default(),
+            least_scrolled: Arc::default(),
             wrapped_lines: Arc::default(),
             resync_needed: Arc::new(AtomicBool::new(false)),
             scrollback_clear_dropped: Arc::new(AtomicBool::new(false)),

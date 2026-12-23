@@ -36,6 +36,16 @@ pub struct ImageLog {
     alt_images: bool,
 }
 
+/// The first line and the number of rows of a line of text, before and after it was
+/// wrapped again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextMove {
+    pub old_first: i64,
+    pub old_rows: i64,
+    pub new_first: i64,
+    pub new_rows: i64,
+}
+
 /// The rows of the main screen and its history.
 pub struct Layout {
     /// Whether each row goes on in the next one.
@@ -46,10 +56,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The first line and the number of rows of each line of text.
-    fn text_lines(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
-        let mut line = self.last_line + 1 - self.wrapped.len() as i64;
-        self.wrapped
+    fn first_line(&self) -> i64 {
+        self.last_line + 1 - self.wrapped.len() as i64
+    }
+
+    /// The first line and the number of rows of each line of text, beginning with
+    /// the row at START.
+    fn text_lines(&self, start: i64) -> impl Iterator<Item = (i64, i64)> + '_ {
+        let mut line = start.max(self.first_line());
+        let skipped = ((line - self.first_line()) as usize).min(self.wrapped.len());
+        self.wrapped[skipped..]
             .split_inclusive(|wrapped| !wrapped)
             .map(move |rows| {
                 let first = line;
@@ -58,15 +74,27 @@ impl Layout {
             })
     }
 
-    /// How the lines moved on the way to the layout NEW, as in `ImageOp::Reflow`.
+    /// Where each line of text went on the way to the layout NEW. The rows before
+    /// START did not change.
     ///
-    /// Both start with the same line of text. The cursor is no guide: it can
-    /// end up in another line, and blank rows below the text come and go.
-    pub fn moves_to(&self, new: &Layout) -> Vec<(i64, i64)> {
+    /// The text at START is the same in both. The cursor is no guide: it can end up
+    /// in another line, and blank rows below the text come and go.
+    pub fn text_moves(&self, new: &Layout, start: i64) -> Vec<TextMove> {
+        self.text_lines(start)
+            .zip(new.text_lines(start))
+            .map(|((old_first, old_rows), (new_first, new_rows))| TextMove {
+                old_first,
+                old_rows,
+                new_first,
+                new_rows,
+            })
+            .collect()
+    }
+
+    /// The same as `ImageOp::Reflow` has it.
+    pub fn row_moves(&self, new: &Layout, text_moves: &[TextMove]) -> Vec<(i64, i64)> {
         let mut moves: Vec<(i64, i64)> = Vec::new();
-        for ((old_first, old_rows), (new_first, new_rows)) in
-            self.text_lines().zip(new.text_lines())
-        {
+        for &TextMove { old_first, old_rows, new_first, new_rows } in text_moves {
             for row in 0..old_rows {
                 let new_row = (row * self.cols / new.cols.max(1)).min(new_rows - 1);
                 let by = new_first + new_row - (old_first + row);

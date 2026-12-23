@@ -29,6 +29,7 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub renderer: Mutex<BatchRenderer>,
     pub interceptor: Mutex<OscInterceptor>,
     tracker: Tracker,
+    shown_prompts: Mutex<Vec<(i64, u16)>>,
     pub width: u16,
     pub height: u16,
 }
@@ -66,6 +67,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             renderer: Mutex::new(BatchRenderer::new()),
             interceptor: Mutex::new(interceptor),
             tracker: Tracker::default(),
+            shown_prompts: Mutex::default(),
             width: cols,
             height: rows,
         })
@@ -297,12 +299,14 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             return None;
         }
         let start = self.renderer.lock().screen_start_line();
+        *self.shown_prompts.lock() = self.tracker.prompts.lock().between(0..i64::MAX).to_vec();
         Some(start - self.event_channel.sender().scrolled_lines())
     }
 
-    /// Where the prompts of the shell end, as (line, column).
+    /// Where the prompts of the shell ended at the last `line_origin`, as (line, column).
+    /// The buffer still shows that text when newer output waits.
     pub fn prompts(&self) -> Vec<(i64, u16)> {
-        self.tracker.prompts.lock().between(0..i64::MAX).to_vec()
+        self.shown_prompts.lock().clone()
     }
 
     /// The buffer line (1-based) of the first screen row and the links to show

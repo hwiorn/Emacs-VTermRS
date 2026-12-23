@@ -853,6 +853,12 @@ pub struct OscInterceptor {
     screen_marks: Vec<(usize, ScreenMark)>,
     /// An image was shown, so erased screen parts have to be marked.
     track_images: bool,
+    /// The shell marks its prompts, so that something follows their rows.
+    track_prompts: bool,
+    /// The prompt being printed is not where a command starts.
+    in_secondary_prompt: bool,
+    /// The end of the main prompt is still to come.
+    in_main_prompt: bool,
     /// Kitty image IDs that can be displayed again.
     kitty_ids: std::collections::HashSet<u32>,
     /// Record the marks that can invalidate links.
@@ -884,6 +890,30 @@ impl Default for OscInterceptor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The name of the machine that this runs on.
+fn host_name() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut name = [0u8; 256];
+        // SAFETY: the buffer is as long as the call is told.
+        if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+            return None;
+        }
+        let len = name.iter().position(|&byte| byte == 0)?;
+        String::from_utf8(name[..len].to_vec()).ok()
+    }
+    #[cfg(not(unix))]
+    std::env::var("COMPUTERNAME").ok()
+}
+
+/// Whether HOST, with its domain or without, is the machine that this runs on.
+fn is_this_host(host: &str) -> bool {
+    let short = |name: &str| name.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    host.is_empty()
+        || host == "localhost"
+        || host_name().is_some_and(|name| short(&name) == short(host))
 }
 
 impl OscInterceptor {
@@ -925,6 +955,9 @@ impl OscInterceptor {
             clear_scrollback_seen: false,
             screen_marks: Vec::new(),
             track_images: false,
+            track_prompts: false,
+            in_secondary_prompt: false,
+            in_main_prompt: false,
             palette_changed: false,
             kitty_ids: Default::default(),
             track_links: false,
@@ -1144,7 +1177,7 @@ impl OscInterceptor {
                 self.passthrough.push(byte);
                 self.mark_margins();
                 self.mark_for_links(ScreenMark::RowsMoved);
-                if self.track_images {
+                if self.follows_rows() {
                     self.screen_marks.push((
                         self.passthrough.len(),
                         ScreenMark::ImagesErased { whole_screen: true },
@@ -1168,7 +1201,7 @@ impl OscInterceptor {
                     b'D' | b'E' => Some(RowShift::Index),
                     _ => None,
                 }
-                .filter(|_| self.track_images);
+                .filter(|_| self.follows_rows());
                 if let Some(shift) = shift {
                     self.mark_row_shift(shift);
                 }
@@ -1923,9 +1956,14 @@ impl OscInterceptor {
         }
     }
 
-    /// How the CSI ending in FINAL_BYTE moves rows, if there may be images.
+    /// Whether there may be images or prompts that move with their rows.
+    fn follows_rows(&self) -> bool {
+        self.track_images || self.track_prompts
+    }
+
+    /// How the CSI ending in FINAL_BYTE moves rows, if something follows them.
     fn row_shift(&self, final_byte: u8) -> Option<RowShift> {
-        if !self.track_images || !self.csi_intermediate.is_empty() || self.csi_params.len() > 1 {
+        if !self.follows_rows() || !self.csi_intermediate.is_empty() || self.csi_params.len() > 1 {
             return None;
         }
         let count = self.csi_params.first().copied().unwrap_or(1).max(1);
@@ -1988,7 +2026,7 @@ impl OscInterceptor {
                 ScreenMark::ImagesErased { whole_screen: true },
             ));
         }
-        if self.track_images && final_byte == b'J' && self.csi_intermediate.is_empty() {
+        if self.follows_rows() && final_byte == b'J' && self.csi_intermediate.is_empty() {
             let whole_screen = match self.csi_params.first().copied().unwrap_or(0) {
                 0 => Some(false),
                 2 => Some(true),
@@ -2630,7 +2668,26 @@ impl OscInterceptor {
             "P" => ShellIntegrationMark::PromptStart,
             _ => return false,
         };
-        self.mark_prompt(&mark);
+        // Prompts at the right edge and those that continue a command are no place
+        // where a command starts.
+        let kind = parts[1..].iter().find_map(|part| part.strip_prefix("k="));
+        let marked = match mark {
+            ShellIntegrationMark::PromptStart => {
+                let main = !matches!(kind, Some("r" | "s" | "c"));
+                // One at the right edge can be a part of the main one.
+                self.in_main_prompt = main || (kind == Some("r") && self.in_main_prompt);
+                self.in_secondary_prompt = !self.in_main_prompt;
+                main
+            }
+            ShellIntegrationMark::PromptEnd => {
+                self.in_main_prompt = false;
+                !self.in_secondary_prompt
+            }
+            _ => false,
+        };
+        if marked {
+            self.mark_prompt(&mark);
+        }
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::ShellIntegration(mark));
@@ -2991,16 +3048,29 @@ impl OscInterceptor {
             return false;
         }
 
-        match parts[0] {
-            "A" => {
-                self.mark_prompt(&ShellIntegrationMark::PromptStart);
-                if let Some(ref sender) = self.event_sender {
-                    sender.send(TermEvent::ShellIntegration(
-                        ShellIntegrationMark::PromptStart,
-                    ));
-                    return true;
-                }
+        // The shell files of emacs-libvterm send `51;Auser@host:/directory` at the
+        // end of each prompt.
+        if let Some(place) = payload.strip_prefix('A') {
+            // After a plain `ssh` the directory is one of another machine.
+            let directory = place
+                .split_once(':')
+                .filter(|(user_host, directory)| {
+                    directory.starts_with('/')
+                        && is_this_host(user_host.rsplit('@').next().unwrap_or_default())
+                })
+                .map(|(_, directory)| directory.to_string());
+            self.mark_prompt(&ShellIntegrationMark::PromptStart);
+            let Some(ref sender) = self.event_sender else {
+                return false;
+            };
+            sender.send(TermEvent::ShellIntegration(ShellIntegrationMark::PromptStart));
+            if let Some(directory) = directory {
+                sender.send(TermEvent::DirectoryChanged(directory));
             }
+            return true;
+        }
+
+        match parts[0] {
             "B" => {
                 self.mark_prompt(&ShellIntegrationMark::PromptEnd);
                 if let Some(ref sender) = self.event_sender {
@@ -5195,6 +5265,7 @@ impl OscInterceptor {
             ShellIntegrationMark::PromptEnd => ScreenMark::PromptEnd,
             _ => return,
         };
+        self.track_prompts = true;
         self.screen_marks.push((self.passthrough.len(), mark));
     }
 
@@ -6332,6 +6403,42 @@ mod tests {
                 assert_eq!(exit_code, Some(127));
             }
             _ => panic!("Expected CommandFinished with exit code 127"),
+        }
+    }
+
+    #[test]
+    fn test_osc_133_prompt_kinds() {
+        let marks = |input: &[u8]| {
+            let (mut interceptor, _rx) = make_interceptor_with_sender();
+            interceptor.process(input);
+            interceptor.take_screen_marks().into_iter().map(|(_, mark)| mark).collect::<Vec<_>>()
+        };
+        let whole = [ScreenMark::PromptStart, ScreenMark::PromptEnd];
+        assert_eq!(marks(b"\x1b]133;A;k=i\x07$ \x1b]133;B\x07"), whole);
+        // A prompt at the right edge, printed inside the main one.
+        assert_eq!(marks(b"\x1b]133;A\x07$ \x1b]133;P;k=r\x07time\x1b]133;B\x07"), whole);
+        // Or after it: its end is not that of the main one.
+        let after = marks(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b[30G\x1b]133;P;k=r\x07time\x1b]133;B\x07");
+        assert_eq!(after, whole);
+        assert_eq!(marks(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07"), []);
+    }
+
+    #[test]
+    fn test_osc_51_directory() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        interceptor.process(b"\x1b]51;Ame@elsewhere.invalid:/etc\x1b\\");
+        interceptor.take_screen_marks();
+        assert!(matches!(rx.try_recv(), Ok(TermEvent::ShellIntegration(_))));
+        assert!(rx.try_recv().is_err());
+        interceptor.process(format!("\x1b]51;Ame@{}:/tmp/a b;c\x1b\\", host_name().unwrap()).as_bytes());
+        assert_eq!(interceptor.take_screen_marks(), [(0, ScreenMark::PromptStart)]);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TermEvent::ShellIntegration(ShellIntegrationMark::PromptStart))
+        ));
+        match rx.try_recv() {
+            Ok(TermEvent::DirectoryChanged(directory)) => assert_eq!(directory, "/tmp/a b;c"),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -246,6 +246,37 @@ mod imp {
         }
     }
 
+    /// How many of BYTES to feed at once so that each row they wrap is still on a
+    /// screen of ROWS rows afterwards. This breaks no character that is made of
+    /// several code points, so a piece can be longer than that.
+    pub fn piece_with_visible_rows(bytes: &[u8], rows: u16, cols: u16) -> usize {
+        // Each column takes a byte at least, and a wide character can leave one free.
+        let bytes_per_row = usize::from(cols).saturating_sub(1).max(1);
+        // The first character can wrap in any case.
+        let budget = usize::from(rows).saturating_sub(2) * bytes_per_row;
+        let mut used = 0;
+        let mut safe = None;
+        for (i, &byte) in bytes.iter().enumerate() {
+            // ASCII, Hangul and most Han never continue a character, except after a
+            // joiner (ZWJ).
+            // After 0xED there are also Hangul vowels, which do.
+            let starts = match byte {
+                0xED => bytes.get(i + 1).is_some_and(|&next| next < 0x9E),
+                _ => byte < 0x80 || (0xE4..=0xEC).contains(&byte),
+            };
+            if i > 0 && starts && !bytes[..i].ends_with(b"\xE2\x80\x8D") {
+                safe = Some(i);
+            }
+            used += if byte == b'\n' { bytes_per_row } else { 1 };
+            if used > budget {
+                if let Some(end) = safe {
+                    return end;
+                }
+            }
+        }
+        bytes.len()
+    }
+
     /// The end of the first REP sequence (CSI n b) in BYTES.
     fn repeat_sequence_end(bytes: &[u8]) -> Option<usize> {
         memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
@@ -820,9 +851,16 @@ mod imp {
             }
 
             let cursor_before = terminal.cursor_pos();
+            // Wide characters start with one of these in UTF-8.
+            let has_wide = data.iter().any(|&byte| byte >= 0xE1);
             let mut offset = 0;
             while offset < data.len() {
                 let max_end = (offset + max_chunk_bytes).min(data.len());
+                let max_end = if has_wide {
+                    offset + piece_with_visible_rows(&data[offset..max_end], self.rows, self.cols)
+                } else {
+                    max_end
+                };
                 let slice = &data[offset..max_end];
                 let mut nl_count = 0usize;
                 let mut end = max_end;
@@ -851,7 +889,20 @@ mod imp {
                     });
                     end = restores.min().map_or(end, |len| offset + len);
                 }
+                let seqno = terminal.current_seqno();
                 terminal.advance_bytes(&data[offset..end]);
+                if has_wide {
+                    // Rows lose the mark of their wrap when they leave the screen.
+                    let screen = terminal.screen_mut();
+                    for row in 0..self.rows {
+                        let phys = screen.scrollback_or_visible_row(row as i32);
+                        let line = screen.line_mut(phys);
+                        // A look into the cells is slow, and shorter rows do not wrap.
+                        if line.len() >= usize::from(self.cols) && line.changed_since(seqno) {
+                            Self::repair_wrap(line);
+                        }
+                    }
+                }
                 if terminal.cursor_pos().x >= self.cols as usize {
                     // wezterm restores a cursor to where it was in a wider screen.
                     terminal.advance_bytes(format!("\x1b[{}G", self.cols));
@@ -1432,6 +1483,25 @@ mod tests {
         assert!(!scanner.feed(b"\x1b]0;unterminated\x1b["));
         assert!(scanner.feed(b"6n"));
         assert!(!scanner.feed(b"\x1b]0;unterminated\x1baZ"));
+    }
+
+    #[test]
+    fn pieces_do_not_split_characters() {
+        let pieces = |text: &str, rows, cols| {
+            let mut rest = text.as_bytes();
+            let mut pieces = Vec::new();
+            while !rest.is_empty() {
+                let (piece, next) = rest.split_at(super::imp::piece_with_visible_rows(rest, rows, cols));
+                pieces.push(std::str::from_utf8(piece).unwrap().to_string());
+                rest = next;
+            }
+            pieces
+        };
+        assert_eq!(pieces("한글한글", 3, 7), ["한글", "한글"]);
+        assert_eq!(pieces("a\nb\nc\nd", 4, 10), ["a\nb", "\nc", "\nd"]);
+        // Families of emoji and Hangul from single letters stay whole.
+        assert_eq!(pieces("👨‍👩‍👧x", 1, 2), ["👨‍👩‍👧", "x"]);
+        assert_eq!(pieces("\u{1112}\u{1161}\u{11ab}가", 1, 2), ["\u{1112}\u{1161}\u{11ab}", "가"]);
     }
 
     #[test]
