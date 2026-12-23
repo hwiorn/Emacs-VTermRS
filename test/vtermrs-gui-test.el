@@ -1,0 +1,234 @@
+;;; vtermrs-gui-test.el --- Tests on a graphical frame and over ssh -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; These tests need a graphical frame, so they do not run in batch mode:
+;;
+;;   xvfb-run emacs -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run
+;;
+;; VTERMRS_TEST_MODULE is the module, VTERMRS_GUI_OUT a directory for the log and
+;; for pictures of the frame.  With VTERMRS_SSH_TEST set, `ssh localhost' has to
+;; work without a password, and ~/.local/bin/vtermrs has to be the server.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+
+(defvar vtermrs-gui-out (or (getenv "VTERMRS_GUI_OUT") temporary-file-directory))
+
+(module-load (expand-file-name (getenv "VTERMRS_TEST_MODULE")))
+(defvar vtermrs--module-loaded t)
+(require 'vtermrs)
+
+(defun vtermrs-gui--picture (name)
+  "Save a picture of the frame as NAME, if this Emacs can."
+  (when (fboundp 'x-export-frames)
+    (redisplay t)
+    (let ((data (ignore-errors (x-export-frames nil 'png)))
+          (coding-system-for-write 'binary))
+      (when data
+        (write-region data nil (expand-file-name (concat name ".png") vtermrs-gui-out) nil 'quiet)))))
+
+(defun vtermrs-gui--wait (predicate &optional seconds)
+  "Wait until PREDICATE returns non-nil, for SECONDS at most, and return that."
+  (let ((deadline (+ (float-time) (or seconds 15))) value)
+    (while (not (or (setq value (funcall predicate)) (> (float-time) deadline)))
+      (accept-process-output nil 0.05)
+      (redisplay))
+    value))
+
+(defun vtermrs-gui--shows (regexp &optional seconds)
+  "Wait until the buffer has text that matches REGEXP, for SECONDS at most."
+  (or (vtermrs-gui--wait (lambda () (string-match-p regexp (buffer-string))) seconds)
+      (progn (message "No %S in:\n%s" regexp (buffer-string)) nil)))
+
+(defmacro vtermrs-gui--with-terminal (&rest body)
+  "Run BODY in a terminal that fills the frame."
+  (declare (indent 0))
+  `(let ((vtermrs-shell "/bin/sh") (vtermrs-confirm-kill-processes nil)
+         (kill-buffer-query-functions nil))
+     (delete-other-windows)
+     (let ((buf (vtermrs-direct)))
+       (unwind-protect
+           (with-current-buffer buf
+             (vtermrs-send-string "PS1='> '; stty -echo; clear; echo ready\n")
+             (should (vtermrs-gui--shows "^ready"))
+             ,@body)
+         (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(defun vtermrs-gui--size-is-right (what)
+  "Check that the program knows the size of the window after WHAT."
+  (redisplay t)
+  (run-hooks 'window-size-change-functions)
+  (vtermrs-gui--wait (lambda () nil) 0.5)
+  (vtermrs-send-string (format "clear; echo %s $(stty size)\n" what))
+  (should (vtermrs-gui--shows (format "^%s [0-9]+ [0-9]+" what)))
+  (goto-char (point-min))
+  (re-search-forward (format "^%s \\([0-9]+\\) \\([0-9]+\\)" what))
+  (let* ((rows (string-to-number (match-string 1)))
+         (cols (string-to-number (match-string 2)))
+         (win (get-buffer-window))
+         ;; What the display engine says about a row that is as wide as the terminal.
+         (fits (progn
+                 (vtermrs-send-string
+                  (format "clear; i=1; while [ $i -lt %d ]; do printf '%%0%dd\\n' $i; i=$((i+1)); done; printf end\n"
+                          rows cols))
+                 (should (vtermrs-gui--shows "^end"))
+                 (vtermrs-gui--wait (lambda () nil) 0.3)
+                 (redisplay t)
+                 (list (count-screen-lines (window-start win) (point-max) nil win)
+                       (and (pos-visible-in-window-p (point-max) win) t)))))
+    (should (equal (list what rows fits) (list what rows (list rows t))))
+    ;; Nor is there room for much more.
+    (should (< (- (window-body-height win t)
+                  (cdr (window-text-pixel-size win (window-start win) (point-max))))
+               (* 2 (default-line-height))))
+    (list rows cols)))
+
+(ert-deftest vtermrs-gui-sizes ()
+  "The terminal has the size of the window with any font and spacing."
+  (vtermrs-gui--with-terminal
+    (let ((plain (vtermrs-gui--size-is-right "plain")))
+      (vtermrs-gui--picture "plain")
+      (text-scale-set 3)
+      (let ((large (vtermrs-gui--size-is-right "large")))
+        (vtermrs-gui--picture "large")
+        (should (and (< (car large) (car plain)) (< (cadr large) (cadr plain)))))
+      (text-scale-set 0)
+      (should (equal (vtermrs-gui--size-is-right "again") plain))
+      (buffer-face-set '(:height 2.0))
+      (should (< (car (vtermrs-gui--size-is-right "face")) (car plain)))
+      (buffer-face-mode -1)
+      (setq line-spacing 6)
+      (should (< (car (vtermrs-gui--size-is-right "spacing")) (car plain)))
+      (setq line-spacing nil)
+      (split-window-right)
+      (should (< (cadr (vtermrs-gui--size-is-right "split")) (cadr plain)))
+      (delete-other-windows)
+      (set-window-margins nil 4 4)
+      (should (< (cadr (vtermrs-gui--size-is-right "margins")) (cadr plain)))
+      (set-window-margins nil nil nil))))
+
+(defconst vtermrs-gui--png
+  (concat "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQ"
+          "AAAABJRU5ErkJggg==")
+  "A red PNG image of one pixel.")
+
+(ert-deftest vtermrs-gui-images ()
+  "Images of each protocol are shown where they belong, in the size they ask for."
+  (vtermrs-gui--with-terminal
+    (dolist (case `(("kitty" . ,(format "\\033_Ga=T,f=100,c=10,r=3;%s\\033\\\\" vtermrs-gui--png))
+                    ("iterm" . ,(format "\\033]1337;File=inline=1;width=10;height=3;preserveAspectRatio=0:%s\\007"
+                                        vtermrs-gui--png))
+                    ("sixel" . "\\033Pq#0;2;100;0;0#0!90~-!90~-!90~-!90~\\033\\\\")))
+      (vtermrs-send-string (format "clear; printf 'top\\n%s'; printf '\\n\\n\\n\\nbelow\\n'\n" (cdr case)))
+      (should (vtermrs-gui--shows "^below"))
+      (should (vtermrs-gui--wait (lambda () vtermrs--images) 5))
+      (redisplay t)
+      (let* ((overlay (caar (last vtermrs--images)))
+             (image (cl-some (lambda (prop)
+                               (let ((value (overlay-get overlay prop)))
+                                 (cond ((eq (car-safe value) 'image) value)
+                                       ((stringp value) (get-text-property 0 'display value)))))
+                             '(display before-string after-string))))
+        (should (equal (list (car case) (line-number-at-pos (overlay-start overlay)))
+                       (list (car case) (1+ (progn (goto-char (point-min))
+                                                   (re-search-forward "^top")
+                                                   (line-number-at-pos))))))
+        (should image)
+        (should (> (car (image-size image t)) 1))
+        (unless (equal (car case) "sixel")
+          (let ((size (image-size image t)))
+            (should (< (abs (- (car size) (* 10 (frame-char-width)))) (frame-char-width)))
+            (should (< (abs (- (cdr size) (* 3 (frame-char-height)))) (frame-char-height))))))
+      (vtermrs-gui--picture (concat "image-" (car case))))))
+
+(ert-deftest vtermrs-gui-mouse ()
+  "Clicks reach the program with the cell that is under the mouse."
+  (vtermrs-gui--with-terminal
+    (vtermrs-send-string "clear; printf 'one\\ntwo 한글 three\\n'; printf '\\033[?1000h\\033[?1006h'; cat -v\n")
+    (should (vtermrs-gui--shows "three"))
+    (should (vtermrs-gui--wait (lambda () (vtermrs--mouse-enabled-p)) 5))
+    (redisplay t)
+    (goto-char (point-min))
+    (search-forward "thr")
+    (let* ((xy (posn-x-y (posn-at-point (1- (point)))))
+           (posn (posn-at-x-y (+ 2 (car xy)) (+ 2 (cdr xy))))
+           (row (line-number-at-pos (point))))
+      (setq row (- row (1- (line-number-at-pos (window-start)))))
+      (vtermrs-mouse-down (list 'down-mouse-1 posn 1))
+      ;; Its line is only sent to cat with a line end.
+      (vtermrs-send-string "\n")
+      (should (vtermrs-gui--shows (format "\\[<0;%d;%dM" 12 row))))))
+
+(ert-deftest vtermrs-gui-colors-and-characters ()
+  "A screen with many kinds of text, for the picture."
+  (vtermrs-gui--with-terminal
+    (vtermrs-send-string
+     (concat "clear; printf '\\033[1mbold\\033[0m \\033[3mitalic\\033[0m \\033[4munder\\033[0m "
+             "\\033[4:3mcurly\\033[0m \\033[9mstrike\\033[0m \\033[53mover\\033[0m \\033[7mreverse\\033[0m\\n"
+             "\\033[31mred \\033[42mon green\\033[0m \\033[38;2;255;128;0mrgb\\033[0m\\n"
+             "|한글 가나다|\\n|abcdefghijk|\\n┌──────────┐\\n│ 표 table │\\n└──────────┘\\n"
+             "\\033]8;;http://example.com\\033\\\\link\\033]8;;\\033\\\\ end\\n'\n"))
+    (should (vtermrs-gui--shows "end"))
+    (vtermrs-gui--picture "characters")
+    ;; Rows of the same width end at the same place if the fonts fit.
+    (cl-flet ((width (regexp)
+                (goto-char (point-min))
+                (re-search-forward regexp)
+                (car (window-text-pixel-size nil (match-beginning 0) (match-end 0)))))
+      (message "Pixels of 11 cells: %d ASCII, %d Hangul"
+               (width "^|abcdefghijk|") (width "^|한글 가나다|")))))
+
+(ert-deftest vtermrs-gui-ssh ()
+  "Terminals on another host, with and without a session server there."
+  (skip-unless (getenv "VTERMRS_SSH_TEST"))
+  (require 'tramp)
+  (let ((default-directory "/ssh:localhost:/tmp/")
+        (vtermrs-confirm-kill-processes nil) (kill-buffer-query-functions nil))
+    ;; Direct mode: the shell runs on the other host.
+    (let* ((vtermrs-shell "/bin/sh") (buf (vtermrs-direct)))
+      (unwind-protect
+          (with-current-buffer buf
+            (vtermrs-send-string "echo \"<$SSH_CONNECTION> $(pwd) $(stty size)\"\n")
+            (should (vtermrs-gui--shows "<127\\.0\\.0\\.1 .*> /tmp [0-9]+ [0-9]+\\|<::1 .*> /tmp [0-9]+ [0-9]+" 30))
+            (vtermrs-gui--picture "ssh-direct"))
+        (when (buffer-live-p buf) (kill-buffer buf))))
+    ;; Server mode, through the tunnel.
+    (vtermrs-start-remote-server)
+    (should (vtermrs-gui--wait #'vtermrs--tramp-check-remote-server 15))
+    (let ((buf (vtermrs-remote)))
+      (setq buf (if (bufferp buf) buf (current-buffer)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should vtermrs--server-mode)
+            (should (stringp vtermrs--tramp-tunnel-port))
+            (should (= (logand (file-modes (file-name-directory vtermrs--tramp-tunnel-port)) #o077) 0))
+            (vtermrs-send-string "echo over-$((40+2)) 한글\n")
+            (should (vtermrs-gui--shows "over-42 한글" 30))
+            (vtermrs-gui--picture "ssh-server")
+            (let ((socket vtermrs--tramp-tunnel-port))
+              (kill-buffer buf)
+              ;; Nothing is left of the tunnel.
+              (should (vtermrs-gui--wait
+                       (lambda () (not (file-exists-p (file-name-directory socket)))) 10))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(defun vtermrs-gui-run ()
+  "Run the tests, write a log, and exit with their result."
+  (let ((stats nil) (result 2))
+    (condition-case err
+        (progn
+          (unless (display-graphic-p)
+            (error "This is no graphical frame"))
+          (set-frame-size nil 100 35)
+          (redisplay t)
+          (setq stats (ert-run-tests-batch "vtermrs-gui")
+                result (if (zerop (ert-stats-completed-unexpected stats)) 0 1)))
+      (error (message "Failed: %s" (error-message-string err))))
+    (with-current-buffer "*Messages*"
+      (write-region nil nil (expand-file-name "log.txt" vtermrs-gui-out) nil 'quiet))
+    (kill-emacs result)))
+
+;;; vtermrs-gui-test.el ends here
