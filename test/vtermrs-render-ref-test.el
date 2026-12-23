@@ -11878,6 +11878,35 @@ before the number that is its first row, and (answer) answers the last request."
     (should (equal vtermrs--server-ended "exited"))
     (should (equal (seq-take (lines) 5) '("line 0" "line 1" "line 2" "line 3" "vim")))))
 
+(ert-deftest vtermrs-ref-overline-and-double-underline ()
+  "Ref test: SGR 53 draws a line over the text, SGR 21 two below it."
+  (dolist (method '(normal row-diff char-diff))
+    (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+      (let ((vtermrs-backend backend))
+        (vtermrs-ref--with-link-term 3 method
+          ;; The first line goes to the scrollback.
+          (feed "\e[53mA\e[55mB\e[0;1;21mC\e[24mD\e[0m")
+          (feed "\r\n1\r\n2\r\n3")
+          (let ((faces (cl-loop for pos from 1 to 4 collect
+                                (cl-loop for face in (cons (get-text-property pos 'face)
+                                                           (mapcar (lambda (ov) (overlay-get ov 'face))
+                                                                   (overlays-at pos)))
+                                         when (and (consp face) (keywordp (car face))) return face))))
+            (should (equal (list backend method
+                                 (mapcar (lambda (face) (plist-get face :overline)) faces)
+                                 (mapcar (lambda (face) (and (plist-get face :underline) t)) faces)
+                                 (plist-get (nth 3 faces) :weight))
+                           (list backend method
+                                 ;; alacritty does not know overlines.
+                                 (list (not (eq backend 'alacritty)) nil nil nil)
+                                 '(nil nil t nil) 'bold)))))))))
+
+(ert-deftest vtermrs-ref-server-row-overline ()
+  "Ref test: server mode draws the line over the text too."
+  (should (equal (get-text-property
+                  0 'face (vtermrs--server-render-row [((c . "x") (a . ((O . t))))]))
+                 '(:overline t))))
+
 (ert-deftest vtermrs-ref-underline-color-on-every-backend ()
   "Ref test: SGR 58 colors the underline, and SGR 59 ends that."
   (dolist (backend '(libvtermrs wezterm ghostty alacritty))

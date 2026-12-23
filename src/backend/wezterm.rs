@@ -351,6 +351,9 @@ mod imp {
             if attrs.strikethrough() {
                 flags.insert(CellAttrs::STRIKE);
             }
+            if attrs.overline() {
+                flags.insert(CellAttrs::OVERLINE);
+            }
             if attrs.invisible() {
                 flags.insert(CellAttrs::CONCEAL);
             }
@@ -1096,6 +1099,7 @@ mod imp {
                 if attrs.background() != ColorAttribute::Default
                     || attrs.reverse()
                     || attrs.strikethrough()
+                    || attrs.overline()
                     || attrs.underline() != Underline::None
                 {
                     return false;

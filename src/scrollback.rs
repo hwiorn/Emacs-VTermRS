@@ -362,7 +362,7 @@ fn encode_lines(lines: &[ScrollbackLine]) -> Vec<u8> {
             out.push(cell.width);
             encode_color(&mut out, &cell.fg);
             encode_color(&mut out, &cell.bg);
-            out.push(cell.attrs.bits());
+            out.extend_from_slice(&cell.attrs.bits().to_le_bytes());
             out.push(cell.underline_style.to_sgr_param() as u8);
             match &cell.underline_color {
                 None => out.push(0),
@@ -417,7 +417,8 @@ pub(crate) fn decode_lines(input: &[u8]) -> Option<Vec<ScrollbackLine>> {
             pos += 1;
             let fg = decode_color(input, &mut pos)?;
             let bg = decode_color(input, &mut pos)?;
-            let attrs_bits = *input.get(pos)?;
+            let attrs_bits = u16::from_le_bytes([*input.get(pos)?, *input.get(pos + 1)?]);
+            pos += 1;
             pos += 1;
             let underline_param = *input.get(pos)?;
             pos += 1;
@@ -968,7 +969,7 @@ mod tests {
                 cell.chars[1] = '\u{0301}';
                 cell.char_count = 2;
                 cell.width = 1;
-                cell.attrs = CellAttrs::ITALIC | CellAttrs::STRIKE;
+                cell.attrs = CellAttrs::ITALIC | CellAttrs::STRIKE | CellAttrs::OVERLINE;
             }
             cells.push(cell);
         }

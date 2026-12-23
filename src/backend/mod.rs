@@ -506,7 +506,7 @@ impl UnderlineStyle {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CellAttrs: u8 {
+    pub struct CellAttrs: u16 {
         const BOLD      = 0b00000001;
         const ITALIC    = 0b00000010;
         const UNDERLINE = 0b00000100;
@@ -515,6 +515,7 @@ bitflags! {
         const STRIKE    = 0b00100000;
         const DIM       = 0b01000000;
         const CONCEAL   = 0b10000000;
+        const OVERLINE  = 0b1_0000_0000;
     }
 }
 

@@ -124,12 +124,58 @@ mod imp {
         AltScreen(bool),
         /// DECSTR, which leaves application cursor keys on.
         SoftReset,
+        /// SGR, where 21 is a double underline and not the end of bold.
+        Sgr(Vec<u8>),
+    }
+
+    /// The SGR parameters at the start of BODY, which follows `ESC [`, with 4:2 in
+    /// place of 21, if there is one, and the length of the sequence.
+    fn sgr_with_double_underline(body: &[u8]) -> Option<(Vec<u8>, usize)> {
+        let end = body.iter().position(|b| !matches!(b, b'0'..=b';'))?;
+        let params = &body[..end];
+        if body[end] != b'm' || memchr::memmem::find(params, b"21").is_none() {
+            return None;
+        }
+        let mut out = b"\x1b[".to_vec();
+        let mut found = false;
+        // Parameters of a color, whose values are no attributes.
+        let mut color_params = 0;
+        let mut color_starts = false;
+        for (i, param) in params.split(|&b| b == b';').enumerate() {
+            if i > 0 {
+                out.push(b';');
+            }
+            let zeros = param.iter().take_while(|&&b| b == b'0').count();
+            let value = &param[zeros..];
+            if color_starts {
+                color_starts = false;
+                color_params = match value {
+                    b"5" => 1,
+                    b"2" => 3,
+                    _ => 0,
+                };
+            } else if color_params > 0 {
+                color_params -= 1;
+            } else if value == b"21" {
+                out.extend_from_slice(b"4:2");
+                found = true;
+                continue;
+            } else {
+                color_starts = matches!(value, b"38" | b"48" | b"58");
+            }
+            out.extend_from_slice(param);
+        }
+        out.push(b'm');
+        found.then_some((out, end + 1))
     }
 
     impl Replacement {
         /// The replacement for the CSI with the given BODY, which follows
         /// `ESC [`, and the length of that sequence in BODY.
         fn for_csi(body: &[u8]) -> Option<(Self, usize)> {
+            if let Some((sgr, len)) = sgr_with_double_underline(body) {
+                return Some((Self::Sgr(sgr), len));
+            }
             let zeros = body.iter().take_while(|&&b| b == b'0').count();
             let body = &body[zeros..];
             [
@@ -922,6 +968,7 @@ mod imp {
                     Replacement::AltScreen(true) => self.process_plain_input(b"\x1b[?1049h")?,
                     Replacement::AltScreen(false) => self.process_plain_input(b"\x1b[?1049l")?,
                     Replacement::SoftReset => self.process_plain_input(b"\x1b[!p\x1b[?1l")?,
+                    Replacement::Sgr(sgr) => self.process_plain_input(&sgr)?,
                 }
                 data = &data[pos + 2 + len..];
             }
@@ -1306,7 +1353,25 @@ impl VtBackend for AlacrittyBackend {
 #[cfg(all(test, feature = "backend-alacritty"))]
 mod tests {
     use super::*;
+    use crate::backend::{CellAttrs, Color, UnderlineStyle};
     use crate::event::{EventChannel, TermEvent};
+
+    #[test]
+    fn sgr_21_is_a_double_underline_but_not_in_a_color() {
+        let mut backend = AlacrittyBackend::new(2, 20).expect("backend");
+        backend
+            .process_input(b"\x1b[1;021mA\x1b[0;38;5;21mB\x1b[0;48;2;21;21;21;21mC\x1b[0;38:5:21mD")
+            .expect("input");
+        let cell = |col| backend.get_screen_cell(0, col);
+        assert_eq!(cell(0).underline_style, UnderlineStyle::Double);
+        assert!(cell(0).attrs.contains(CellAttrs::BOLD));
+        assert_eq!((cell(1).fg, cell(1).underline_style), (Color::Indexed(21), UnderlineStyle::None));
+        assert_eq!(
+            (cell(2).bg, cell(2).underline_style),
+            (Color::Rgb(21, 21, 21), UnderlineStyle::Double)
+        );
+        assert_eq!((cell(3).fg, cell(3).underline_style), (Color::Indexed(21), UnderlineStyle::None));
+    }
 
     #[test]
     fn test_v0154_deferred_clear_scrollback_honored_on_sync_timeout_flush() {

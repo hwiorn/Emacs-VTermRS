@@ -366,6 +366,8 @@ struct SerializableCellAttrs {
     reverse: bool,
     #[serde(rename = "S", default, skip_serializing_if = "is_false")]
     strikethrough: bool,
+    #[serde(rename = "O", default, skip_serializing_if = "is_false")]
+    overline: bool,
     #[serde(rename = "H", default, skip_serializing_if = "is_false")]
     hidden: bool,
 }
@@ -391,6 +393,7 @@ impl From<CellAttrs> for SerializableCellAttrs {
             blink: attrs.contains(CellAttrs::BLINK),
             reverse: attrs.contains(CellAttrs::REVERSE),
             strikethrough: attrs.contains(CellAttrs::STRIKE),
+            overline: attrs.contains(CellAttrs::OVERLINE),
             hidden: attrs.contains(CellAttrs::CONCEAL),
         }
     }
@@ -513,6 +516,7 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
             | ((cell.attrs.dim as u8) << 6)
             | ((cell.attrs.hidden as u8) << 7);
         buf.push(attrs_byte);
+        buf.push(cell.attrs.overline as u8);
         buf.push(cell.attrs.underline_style);
         match &cell.attrs.underline_color {
             None => buf.push(0),

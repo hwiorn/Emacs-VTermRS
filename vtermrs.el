@@ -3900,6 +3900,8 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
             (push '(:underline t) face-props)))))
     (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
+    (when (eq (cdr (assoc 'O attrs)) t)
+      (push '(:overline t) face-props))
     (let ((is-hidden (eq (or (cdr (assoc 'H attrs)) (cdr (assoc 'hidden attrs))) t))
           (is-reverse (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)))
       (when is-reverse

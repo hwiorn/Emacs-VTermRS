@@ -199,6 +199,9 @@ mod imp {
         if style.strikethrough {
             attrs.insert(CellAttrs::STRIKE);
         }
+        if style.overline {
+            attrs.insert(CellAttrs::OVERLINE);
+        }
         if style.invisible {
             attrs.insert(CellAttrs::CONCEAL);
         }
@@ -999,6 +1002,7 @@ mod imp {
                                 if !matches!(style.bg_color, StyleColor::None)
                                     || style.inverse
                                     || style.strikethrough
+                                    || style.overline
                                     || !matches!(style.underline, Underline::None)
                                 {
                                     return false;

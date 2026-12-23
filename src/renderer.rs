@@ -1223,6 +1223,7 @@ impl BatchRenderer {
                 let has_visible_bg_or_line = c.bg != Color::Default
                     || c.attrs.contains(CellAttrs::REVERSE)
                     || c.attrs.contains(CellAttrs::STRIKE)
+                    || c.attrs.contains(CellAttrs::OVERLINE)
                     || c.attrs.contains(CellAttrs::UNDERLINE)
                     || c.underline_style.is_underlined();
                 if is_plain_space && !has_visible_bg_or_line {
@@ -2244,6 +2245,11 @@ impl BatchRenderer {
             props.push(env.intern("t")?);
         }
 
+        if attrs.contains(CellAttrs::OVERLINE) {
+            props.push(env.intern(":overline")?);
+            props.push(env.intern("t")?);
+        }
+
         if is_reverse && !is_conceal {
             props.push(env.intern(":inverse-video")?);
             props.push(env.intern("t")?);
@@ -2460,6 +2466,9 @@ impl BatchRenderer {
 
         if attrs.contains(CellAttrs::STRIKE) {
             parts.push(":strike-through t".to_string());
+        }
+        if attrs.contains(CellAttrs::OVERLINE) {
+            parts.push(":overline t".to_string());
         }
         if is_reverse && !is_conceal {
             parts.push(":inverse-video t".to_string());
