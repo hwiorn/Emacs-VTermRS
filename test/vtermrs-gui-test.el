@@ -84,6 +84,7 @@
                   (vtermrs-direct))))
        (unwind-protect
            (with-current-buffer buf
+             (should (eq (and vtermrs--server-mode t) (and vtermrs-gui--in-server t)))
              (vtermrs-send-string "PS1='> '; stty -echo; clear; echo ready\n")
              (should (vtermrs-gui--shows "^ready"))
              ,@body)

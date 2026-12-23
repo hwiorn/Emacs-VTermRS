@@ -845,6 +845,23 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 The name of a Unix socket, or a port on Windows.")
 
 ;;; ============================================================
+;;; Faces
+;;; ============================================================
+
+;; The module asks for these two when it makes a terminal.  They have no effect
+;; on what is shown: the colors come from the theme.
+
+(defface vtermrs-color-black
+  '((t :foreground "#3F3F3F" :background "#2B2B2B"))
+  "The background that the module takes for new terminals."
+  :group 'vtermrs)
+
+(defface vtermrs-color-white
+  '((t :foreground "#F0F0F0" :background "#F0F0F0"))
+  "The foreground that the module takes for new terminals."
+  :group 'vtermrs)
+
+;;; ============================================================
 ;;; Internal Variables
 ;;; ============================================================
 
@@ -3265,7 +3282,8 @@ Falls back to hex string FALLBACK when Emacs is headless or face has no color."
     (review_secs . ,(max 0 (truncate vtermrs-session-review-timeout)))))
 
 (defun vtermrs--server-theme-color-alist ()
-  "Return alist of active Emacs theme fg/bg/cursor RGB triples for server Create/Attach."
+  "Return an alist of the colors of the theme for the server.
+It needs them to answer programs that ask for a color."
   (let ((fg (vtermrs--theme-rgb-triple 'default :foreground "#C5C8C6"))
         (bg (vtermrs--theme-rgb-triple 'default :background "#1D1F21"))
         (cur (vtermrs--theme-rgb-triple 'cursor :background "#C5C8C6"))
@@ -3273,6 +3291,14 @@ Falls back to hex string FALLBACK when Emacs is headless or face has no color."
     (when fg (push `(fg_color . ,fg) res))
     (when bg (push `(bg_color . ,bg) res))
     (when cur (push `(cursor_color . ,cur) res))
+    (when vtermrs-server-use-theme-palette
+      (vtermrs--sync-theme-palette)
+      (push `(ansi_colors . ,(vconcat
+                              (mapcar (lambda (hex)
+                                        (vconcat (mapcar (lambda (i) (string-to-number (substring hex i (+ i 2)) 16))
+                                                         '(1 3 5))))
+                                      vtermrs--theme-palette)))
+            res))
     res))
 
 (defun vtermrs--session-server-create-session (shell args cwd env rows cols)
@@ -3850,7 +3876,8 @@ The server keeps the session until this connection closes.")
     (setq vtermrs--server-ended-process nil)))
 
 (defun vtermrs--server-request-resync ()
-  "Request a full-frame resync from the vtermrs server after a frame drop/parse error (R12-H05)."
+  "Ask the server for a full frame, and tell it the colors of the theme.
+This is for lost messages and for new themes."
   (when (and vtermrs--server-process
              (process-live-p vtermrs--server-process)
              vtermrs--session-id)
@@ -3859,8 +3886,9 @@ The server keeps the session until this connection closes.")
     (ignore-errors
       (process-send-string
        vtermrs--server-process
-       (concat (json-encode `((type . "Resync")
-                              (session_id . ,vtermrs--session-id)))
+       (concat (json-encode (append `((type . "Resync")
+                                      (session_id . ,vtermrs--session-id))
+                                    (vtermrs--server-theme-color-alist)))
                "\n")))))
 
 (defun vtermrs--server-parse-json (line)
@@ -7400,7 +7428,7 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
            ((and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
             (vtermrs--reset-render-cache vtermrs--term)
             (vtermrs--schedule-render))
-           ((and vtermrs--server-mode vtermrs-server-use-theme-palette)
+           (vtermrs--server-mode
             (when (hash-table-p vtermrs--server-row-cache)
               (clrhash vtermrs--server-row-cache))
             (when vtermrs--server-history

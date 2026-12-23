@@ -4588,6 +4588,25 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                                   (princ (format \"<%S>\" (equal first vtermrs--theme-palette))))")))
     (should (string-match-p "<t>" (buffer-string)))))
 
+(ert-deftest vtermrs-ref-new-terminals-signal-no-hidden-errors ()
+  "Ref test: with `debug-on-error', an error that the module ignores stops Emacs."
+  (dolist (backend vtermrs-ref--backends)
+    (let* ((vtermrs-backend backend) (errors nil)
+           (debugger (lambda (&rest args) (push args errors)))
+           (debug-on-error t) (debug-on-signal t))
+      (vtermrs--new 5 40 50 nil nil nil nil nil)
+      (should (equal (list backend errors) (list backend nil))))))
+
+(ert-deftest vtermrs-ref-server-knows-the-colors-of-the-theme ()
+  "Ref test: the server gets the 16 colors, to answer programs that ask for them."
+  (cl-letf (((symbol-function 'vtermrs--sync-theme-palette) #'ignore))
+    (let ((vtermrs--theme-palette (make-vector 16 "#1234FF")))
+      (let ((vtermrs-server-use-theme-palette t))
+        (should (equal (alist-get 'ansi_colors (vtermrs--server-theme-color-alist))
+                       (make-vector 16 [18 52 255]))))
+      (let ((vtermrs-server-use-theme-palette nil))
+        (should-not (assq 'ansi_colors (vtermrs--server-theme-color-alist)))))))
+
 (ert-deftest vtermrs-ref-server-mode-has-the-colors-of-direct-mode ()
   "Ref test: the 16 colors of the theme are the same in both modes."
   (let ((vtermrs--theme-palette (make-vector 16 "#123456")) (vtermrs--custom-palette nil))

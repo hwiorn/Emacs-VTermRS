@@ -153,6 +153,25 @@
                                shown)))))
           (message "[PASS] 5. Server mode shows links and images")
 
+          ;; Programs that ask for a color get that of the theme, also of a new one
+          (cl-letf (((symbol-function 'vtermrs--server-theme-color-alist)
+                     (lambda ()
+                       `((bg_color . [1 2 3])
+                         (ansi_colors . ,(make-vector 16 [239 41 42]))))))
+            (vtermrs--on-theme-change)
+            (vtermrs-send-string
+             (concat "clear; stty -echo -icanon min 0 time 20; "
+                     "printf '\\033]4;1;?\\007\\033]11;?\\007'; "
+                     "dd bs=1 count=51 2>/dev/null | cat -v; stty sane\n"))
+            (let ((deadline (+ (float-time) 8.0))
+                  (want "4;1;rgb:efef/2929/2a2a.*11;rgb:0101/0202/0303"))
+              (while (and (not (string-match-p want (buffer-string)))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05))
+              (unless (string-match-p want (buffer-string))
+                (error "Colors: want %S! Buffer:\n%s" want (buffer-string)))))
+          (message "[PASS] 5b. Programs get the colors of a new theme")
+
           ;; 2e. The scrollback, also after a resize, for a new client, and cleared
           (cl-labels ((numbers ()
                         (save-excursion
