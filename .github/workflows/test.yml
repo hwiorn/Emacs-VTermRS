@@ -75,11 +75,16 @@ jobs:
             { cat server.log; exit 1; }
 
   gui:
-    name: Emacs with windows, and ssh
+    name: Emacs with windows, and ssh (${{ matrix.emacs }})
     needs: rust
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The one of Ubuntu, and the newest release.
+        emacs: [apt, snap]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -90,6 +95,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends emacs-gtk xvfb xauth openssh-server fonts-dejavu-core fonts-nanum-coding fonts-noto-color-emoji
+          if [ ${{ matrix.emacs }} = snap ]; then
+            sudo snap install emacs --classic
+            echo EMACS=/snap/bin/emacs >> "$GITHUB_ENV"
+          else
+            echo EMACS=/usr/bin/emacs >> "$GITHUB_ENV"
+          fi
       - name: Let ssh connect to this machine
         run: |
           mkdir -p ~/.ssh ~/.local/bin
@@ -118,14 +129,14 @@ jobs:
           chmod +x "$VTERMRS_TEST_SERVER"
           status=0
           timeout 300 xvfb-run -s '-screen 0 1280x1024x24' \
-            emacs -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run || status=$?
+            "$EMACS" -Q -L "$PWD" -L "$PWD/test" -l vtermrs-gui-test.el -f vtermrs-gui-run || status=$?
           cat "$VTERMRS_GUI_OUT/log.txt"
           exit $status
       - name: Upload the pictures and the log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: gui
+          name: gui-${{ matrix.emacs }}
           path: gui-out
           retention-days: 7
 

@@ -435,6 +435,7 @@
           (redisplay t)
           (when (getenv "VTERMRS_TEST_SERVER")
             (vtermrs-gui--start-server (getenv "VTERMRS_TEST_SERVER")))
+          (message "Emacs %s on %s" emacs-version window-system)
           (setq stats (ert-run-tests-batch "vtermrs-gui")
                 result (if (zerop (ert-stats-completed-unexpected stats)) 0 1)))
       ;; ERT needs to see the errors of tests first.
