@@ -2728,9 +2728,27 @@ fn get_pwd_raw<'a>(env: &'a Env, _term_handle: Value<'a>, _linenum: i64) -> Resu
     env.intern("nil")
 }
 
+/// Move point to the cursor of the terminal, also when the last redraw left it
+/// where the user reads.  Return t.
 #[defun]
-fn reset_point(_env: &Env, _term_handle: Value<'_>) -> Result<()> {
-    Ok(())
+fn reset_point<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => reset_point_impl(env, &handle.read())?,
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => reset_point_impl(env, &handle.read())?,
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => reset_point_impl(env, &handle.read())?,
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => reset_point_impl(env, &handle.read())?,
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => reset_point_impl(env, &handle.read())?,
+    }
+    env.intern("t")
+}
+
+fn reset_point_impl<B: BackendExt + Send + Sync + 'static>(env: &Env, term: &Term<B>) -> Result<()> {
+    let backend = term.backend.read();
+    term.renderer.lock().reset_point(env, &*backend)
 }
 
 #[defun]

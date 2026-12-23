@@ -525,6 +525,11 @@ impl BatchRenderer {
         self.end_frame(env, backend)
     }
 
+    /// Move point to the cursor of BACKEND, whatever the windows show.
+    pub fn reset_point(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+        self.adjust_cursor(env, backend, backend.get_cursor())
+    }
+
     fn park_cursor_or_adjust(
         &mut self,
         env: &Env,

@@ -8951,6 +8951,38 @@ with foreground color and curly underline style preserved."
         (vterm-delete-region (+ start 10) (+ start 12))
         (should (equal keys '("<delete>" "<delete>" "<left>" "<left>")))))))
 
+(ert-deftest vtermrs-ref-compat-finds-the-cursor-from-elsewhere ()
+  "Ref test: the cursor is known while point is elsewhere, also after a redraw."
+  (require 'vtermrs-compat)
+  (dolist (backend vtermrs-ref--backends)
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 4 'normal
+        (feed "one\r\n$ 한글 x")
+        (let ((cursor (point-max)))
+          (goto-char (point-min))
+          (vtermrs--redraw vtermrs--term)
+          (goto-char (point-min))
+          (should (equal (list backend (vtermrs-compat--cursor))
+                         (list backend (save-excursion (goto-char (point-min))
+                                                       (search-forward "글 x") (point)))))
+          (should (= (point) (point-min)))
+          (should (<= (point) cursor)))))))
+
+(ert-deftest vtermrs-ref-compat-command-without-marked-prompts ()
+  "Ref test: evil-collection finds the command after a usual prompt."
+  (require 'vtermrs-compat)
+  (vtermrs-ref--with-link-term 4 'normal
+    (feed "user@host:~/a b $ echo '# x' > f")
+    (goto-char (point-min))
+    (should (equal (buffer-substring-no-properties (vterm--get-prompt-point) (vterm--get-end-of-line))
+                   "echo '# x' > f"))
+    (should (= (vterm--get-beginning-of-line) (point-min)))
+    (feed "\r\nno prompt here")
+    (vterm-reset-cursor-point)
+    (should (= (vterm--get-prompt-point) (line-beginning-position)))
+    (should (eq (indirect-variable 'vterm--process) 'vtermrs--process))
+    (should-not (vterm-check-proc))))
+
 (ert-deftest vtermrs-ref-composed-text ()
   "Ref test: text can be written with an input method of Emacs."
   (with-temp-buffer

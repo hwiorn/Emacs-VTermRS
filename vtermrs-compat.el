@@ -190,16 +190,77 @@ With prefix ARG, copy nothing."
 (unless (fboundp 'vterm--self-insert)
   (defalias 'vterm--self-insert 'vtermrs--self-insert))
 
+(defun vtermrs-compat--cursor ()
+  "Return the position of the cursor of the terminal, or nil."
+  (let ((cursor (or (and vtermrs--server-mode vtermrs--server-cursor-point)
+                    (and vtermrs--term
+                         (save-excursion
+                           (save-restriction
+                             (widen)
+                             (with-silent-modifications
+                               ;; An older module does nothing here.
+                               (and (vtermrs--reset-point vtermrs--term) (point))))))
+                    vtermrs--last-cursor-point)))
+    (and cursor (min (point-max) cursor))))
+
 (defun vterm-reset-cursor-point ()
   "Move point to the cursor of the terminal."
   (interactive)
-  (when vtermrs--last-cursor-point
-    (goto-char (min (point-max) vtermrs--last-cursor-point))))
+  (let ((cursor (vtermrs-compat--cursor)))
+    (when cursor
+      (goto-char cursor))))
+
+(defvaralias 'vterm--process 'vtermrs--process)
+(defvaralias 'vterm--term 'vtermrs--term)
 
 (defun vterm-get-prompt-point ()
-  "Return the end of the last prompt before point, or the start of the line."
+  "Return the end of the last prompt before point.
+If the shell marks no prompts, look for what is like one in the line of point,
+or return its start."
   (or (car (last (cl-remove-if (lambda (pos) (> pos (point))) (vtermrs--prompt-positions))))
-      (line-beginning-position)))
+      (save-excursion
+        (forward-line 0)
+        (if (looking-at "[^#$%>❯➜λ\n]*[#$%>❯➜λ] ")
+            (match-end 0)
+          (point)))))
+
+(defalias 'vterm--get-prompt-point 'vterm-get-prompt-point)
+
+(defun vterm--get-beginning-of-line (&optional pos)
+  "Return the start of the line of POS, or of point."
+  (save-excursion
+    (when pos (goto-char pos))
+    (line-beginning-position)))
+
+(defun vterm--get-end-of-line (&optional pos)
+  "Return the end of the text in the line of POS, or of point.
+Spaces count only up to the cursor of the terminal."
+  (save-excursion
+    (when pos (goto-char pos))
+    (let ((beg (line-beginning-position))
+          (end (line-end-position))
+          (cursor (vtermrs-compat--cursor)))
+      (goto-char end)
+      (skip-chars-backward " " beg)
+      (if (and cursor (<= (point) cursor end))
+          cursor
+        (point)))))
+
+(defun vterm-check-proc (&optional buffer)
+  "Return non-nil if the shell of BUFFER, or of the current buffer, runs."
+  (process-live-p (buffer-local-value 'vtermrs--process (or buffer (current-buffer)))))
+
+(defun vterm-yank-primary ()
+  "Send the primary selection to the terminal."
+  (interactive)
+  (let ((text (gui-get-primary-selection)))
+    (when (and text (not (string-empty-p text)))
+      (let ((kill-ring (list text)) (kill-ring-yank-pointer nil)
+            (interprogram-paste-function nil))
+        (vtermrs-yank)))))
+
+(defalias 'vterm-xterm-paste 'vtermrs-xterm-paste)
+(defalias 'vterm-send-ctrl-slash 'vtermrs-send-ctrl-slash)
 
 (defun vterm-beginning-of-line ()
   "Move point to the start of the command, or of the line."

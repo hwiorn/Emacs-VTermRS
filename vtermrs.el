@@ -553,6 +553,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--redraw "vtermrs-module")
 (declare-function vtermrs--redraw-diff "vtermrs-module")
 (declare-function vtermrs--redraw-char-diff "vtermrs-module")
+(declare-function vtermrs--reset-point "vtermrs-module")
 (declare-function vtermrs--redraw-force "vtermrs-module")
 (declare-function vtermrs--set-size "vtermrs-module")
 (declare-function vtermrs--set-channel "vtermrs-module")
@@ -895,6 +896,10 @@ Each is (WINDOW START-LINE POINT-LINE), as the server numbers lines, plus one.")
 
 (defvar-local vtermrs--last-cursor-point nil
   "Buffer position of the live terminal cursor from the previous render.")
+
+(defvar-local vtermrs--server-cursor-point nil
+  "Buffer position of the cursor in the last frame of the server.
+`vtermrs--last-cursor-point' only changes in windows that follow the cursor.")
 
 (defvar-local vtermrs--last-size nil
   "Last `(height . width)' applied to this terminal buffer.")
@@ -5064,6 +5069,7 @@ already fired when FRAME first arrived."
                     (move-to-column (min cursor-col max-col) t)
                     (when (> (line-end-position) old-end)
                       (setq vtermrs--server-padded-row cursor-row))))
+                (setq vtermrs--server-cursor-point (point))
                 (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom (or at-bottom-wins 'none))))
              ((not visible-p)
               ;; Cursor hidden: keep stationary at saved-pt across consecutive hidden frames
@@ -8620,6 +8626,13 @@ Emacs mouse window-focus, drag selection, or context menu."
 
 ;; Register global exit hook for session management
 (add-hook 'kill-emacs-query-functions #'vtermrs--query-kill-emacs)
+
+;; As evil does it for `term-mode' and `eshell-mode': keys go to the program.
+(declare-function evil-initial-state "evil-core")
+(declare-function evil-set-initial-state "evil-core")
+(with-eval-after-load 'evil
+  (unless (evil-initial-state 'vtermrs-mode)
+    (evil-set-initial-state 'vtermrs-mode 'insert)))
 
 (provide 'vtermrs)
 ;;; vtermrs.el ends here
