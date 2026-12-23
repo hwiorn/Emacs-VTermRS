@@ -176,7 +176,7 @@ jobs:
           cp "$BIN_SRC" "dist/assets/$BIN_ASSET"
           cp "$BIN_SRC" "dist/bundle/vtermrs${{ matrix.bin_ext }}"
 
-          cp vtermrs.el vtermrs-compat.el vtermrs-detached.el README.md "dist/bundle/"
+          cp vtermrs.el vtermrs-compat.el vtermrs-detached.el vtermrs-evil.el README.md "dist/bundle/"
           if [ -f LICENSE ]; then cp LICENSE "dist/bundle/"; fi
 
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then

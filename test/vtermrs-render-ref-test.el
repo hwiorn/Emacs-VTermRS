@@ -9009,7 +9009,24 @@ with foreground color and curly underline style preserved."
         (should (equal keys '("<left>" "<left>" "<left>")))
         (setq keys nil)
         (vterm-delete-region (+ start 10) (+ start 12))
-        (should (equal keys '("<delete>" "<delete>" "<left>" "<left>")))))))
+        (should (equal keys '("<backspace>" "<backspace>")))))))
+
+(ert-deftest vtermrs-ref-suggestions-are-not-the-command ()
+  "The command ends before the gray suggestion of fish or zsh-autosuggestions."
+  (dolist (case '(("\e[90mllo world\e[m\e[11D" . 6) ("\e[38;5;244mllo world\e[m\e[11D" . 6)
+                  ;; Text of another color, or that is not all gray, is typed.
+                  ("\e[36mllo world\e[m\e[11D" . 15) ("\e[90mllo\e[m world\e[11D" . 15)
+                  ("llo world\e[11D" . 15)))
+    (vtermrs-ref--with-link-term 4 'normal
+      (setq vtermrs--theme-palette (vconcat (make-list 8 "#112233") ["#5C6370"] (make-list 7 "#aabbcc")))
+      (vtermrs--set-ansi-palette (append vtermrs--theme-palette nil))
+      (unwind-protect
+          (progn
+            (feed (concat "$ he" (replace-regexp-in-string "\\[11D" "[9D" (car case))))
+            (vtermrs-goto-cursor)
+            (should (equal (cons (car case) (- (vtermrs--line-end) (point-min) -1))
+                           (cons (car case) (1- (cdr case))))))
+        (with-temp-buffer (vtermrs--sync-theme-palette))))))
 
 (ert-deftest vtermrs-ref-compat-finds-the-cursor-from-elsewhere ()
   "Ref test: the cursor is known while point is elsewhere, also after a redraw."

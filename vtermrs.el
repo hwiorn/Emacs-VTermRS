@@ -8878,12 +8878,274 @@ Emacs mouse window-focus, drag selection, or context menu."
 ;; Register global exit hook for session management
 (add-hook 'kill-emacs-query-functions #'vtermrs--query-kill-emacs)
 
-;; As evil does it for `term-mode' and `eshell-mode': keys go to the program.
+;;; ============================================================
+;;; Editing the Command Line
+;;; ============================================================
+
+(defun vtermrs--terminal-cursor ()
+  "Return the position of the cursor of the terminal, or nil."
+  (let ((cursor (or (and vtermrs--server-mode vtermrs--server-cursor-point)
+                    (and vtermrs--term
+                         (save-excursion
+                           (save-restriction
+                             (widen)
+                             (with-silent-modifications
+                               ;; An older module does nothing here.
+                               (and (vtermrs--reset-point vtermrs--term) (point))))))
+                    vtermrs--last-cursor-point)))
+    (and cursor (<= (point-min) cursor (point-max)) cursor)))
+
+(defun vtermrs-goto-cursor ()
+  "Move point to the cursor of the terminal."
+  (interactive)
+  (let ((cursor (vtermrs--terminal-cursor)))
+    (when cursor
+      (goto-char cursor))))
+
+(defun vtermrs--row-wrapped-p ()
+  "Return non-nil if the terminal wrapped the row of point into the next one."
+  (let ((line (line-number-at-pos nil t)))
+    (assq line
+          (cond (vtermrs--server-mode
+                 (vtermrs--server-wrapped-lines (line-beginning-position)
+                                                (min (point-max) (1+ (line-end-position)))))
+                ((and (user-ptrp vtermrs--term) (fboundp 'vtermrs--wrapped-lines))
+                 (vtermrs--wrapped-lines vtermrs--term line (1+ line)))))))
+
+(defun vtermrs--line-start (&optional pos)
+  "Return the start of the line of POS, or of point.
+All rows of a line that the terminal wrapped belong to it."
+  (save-excursion
+    (when pos (goto-char pos))
+    (forward-line 0)
+    (while (and (not (bobp))
+                (save-excursion (forward-line -1) (vtermrs--row-wrapped-p)))
+      (forward-line -1))
+    (point)))
+
+(defun vtermrs--command-start ()
+  "Return the end of the last prompt before point.
+If the shell marks no prompts, look for what is like one in the line of point,
+or return its start."
+  (or (car (last (cl-remove-if (lambda (pos) (> pos (point))) (vtermrs--prompt-positions))))
+      (save-excursion
+        (goto-char (vtermrs--line-start))
+        (if (looking-at "\\(?:([[:alnum:]-]+)\\|[^#$%>❯➜λ\n]*[#$%>❯➜λ]+\\) ")
+            (match-end 0)
+          (point)))))
+
+(defvar-local vtermrs--suggestion-color nil
+  "Color of a suggestion that the shell took over when the cursor moved into it.")
+
+(defun vtermrs--text-color (start end)
+  "Return the color that all the text from START to END has, or nil."
+  (let ((color nil) (same t) (pos start))
+    (while (and same (< pos end))
+      (unless (memq (char-after pos) '(?\s ?\n))
+        (let* ((face (get-char-property pos 'face))
+               (foreground (and (consp face) (ignore-errors (plist-get face :foreground)))))
+          (if color
+              (setq same (equal color foreground))
+            (setq color foreground
+                  same (stringp foreground)))))
+      (setq pos (1+ pos)))
+    (and same color)))
+
+(defun vtermrs--suggestion-p (start end)
+  "Return non-nil if the text from START to END is a suggestion of the shell.
+Such text, of fish or zsh-autosuggestions, follows the cursor and is gray, or has
+the color `vtermrs--suggestion-color'."
+  (let ((color (vtermrs--text-color start end)))
+    (and color (string-match-p "\\`#[[:xdigit:]]\\{6\\}\\'" color)
+         (or (equal color vtermrs--suggestion-color)
+             (and (vectorp vtermrs--theme-palette) (> (length vtermrs--theme-palette) 8)
+                  (equal (downcase color)
+                         (downcase (or (aref vtermrs--theme-palette 8) ""))))
+             (let ((rgb (mapcar (lambda (i) (string-to-number (substring color i (+ i 2)) 16))
+                                '(1 3 5))))
+               (and (<= (- (apply #'max rgb) (apply #'min rgb)) 24)
+                    (<= 48 (car rgb) 192)))))))
+
+(defun vtermrs--right-prompt-start (start end)
+  "Return the end of the text before a right prompt between START and END, or END.
+Such a prompt ends at the right edge of the terminal, after the longest gap."
+  (let ((width (cdr vtermrs--last-size)) (gap 1) (found end))
+    (when (and width (save-excursion (goto-char end) (>= (current-column) (- width 2))))
+      (save-excursion
+        (goto-char start)
+        (while (re-search-forward "  +" end t)
+          (when (> (- (match-end 0) (match-beginning 0)) gap)
+            (setq gap (- (match-end 0) (match-beginning 0))
+                  found (match-beginning 0))))))
+    found))
+
+(defun vtermrs--line-end (&optional pos)
+  "Return the end of the text in the line of POS, or of point.
+All rows of a line that the terminal wrapped belong to it.  Spaces count only up
+to the cursor of the terminal, and what the shell suggests after it does not."
+  (save-excursion
+    (when pos (goto-char pos))
+    (let ((start (vtermrs--line-start))
+          (cursor (vtermrs--terminal-cursor)))
+      (while (and (vtermrs--row-wrapped-p) (zerop (forward-line 1))))
+      (let ((beg (line-beginning-position))
+            (end (line-end-position)))
+        (goto-char end)
+        (skip-chars-backward " " beg)
+        (when (and cursor (<= start cursor) (< cursor (point)))
+          (goto-char (vtermrs--right-prompt-start (max beg cursor) (point))))
+        (cond ((null cursor) (point))
+              ((<= (point) cursor end) cursor)
+              ((and (<= start cursor) (< cursor (point))
+                    (vtermrs--suggestion-p cursor (point)))
+               cursor)
+              (t (point)))))))
+
+(defun vtermrs--in-command-p (&optional pos)
+  "Return non-nil if POS, or point, is in the command that is being edited."
+  (save-excursion
+    (let ((pos (or pos (point))))
+      (vtermrs-goto-cursor)
+      (<= (vtermrs--command-start) pos))))
+
+(defun vtermrs--alt-screen-p ()
+  "Return non-nil if a program shows the alternate screen in this terminal."
+  (if vtermrs--server-mode
+      (cadr vtermrs--server-image-screen)
+    (and (user-ptrp vtermrs--term)
+         (fboundp 'vtermrs--is-alt-screen)
+         (vtermrs--is-alt-screen vtermrs--term))))
+
+(defun vtermrs--terminal-characters (start end)
+  "Return how many characters the shell has between START and END.
+The ends of rows do not count, but the spaces that a wrapped row ends with do.
+Shells take marks without a width together with the character before."
+  (cl-count-if (lambda (c) (and (/= c ?\n) (> (char-width c) 0)))
+               (filter-buffer-substring start end)))
+
+(defun vtermrs--await-cursor (target &optional patience)
+  "Show the output until the cursor of the terminal is at TARGET and return t.
+Return nil if it does not get there: if it moved and stopped elsewhere, or if
+nothing happens for PATIENCE seconds, by default one."
+  (let* ((process (if vtermrs--server-mode vtermrs--server-process vtermrs--process))
+         (before (vtermrs--terminal-cursor))
+         (cursor before)
+         (start (float-time))
+         (changed nil))
+    (while (and (not (eql cursor target))
+                (process-live-p process)
+                (< (- (float-time) (or changed start)) (if changed 0.12 (or patience 1.0))))
+      (accept-process-output process 0.02)
+      (unless vtermrs--server-mode
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render))
+      (let ((now (vtermrs--terminal-cursor)))
+        (unless (eql now cursor)
+          (setq cursor now
+                changed (float-time)))))
+    (eql cursor target)))
+
+(defun vtermrs--send-keys-and-show (key count)
+  "Send KEY to the terminal COUNT times and show what that does."
+  (dotimes (_ count)
+    (vtermrs-send-key key))
+  (when (> count 0)
+    (vtermrs--await-cursor nil 0.2)))
+
+(defun vtermrs--enters-suggestion-p (cursor target)
+  "Move from CURSOR to the next character, and return t if that is no real text.
+Do so only if the text up to TARGET has a color of its own, as a suggestion does.
+The shell takes a suggestion over then: let it undo that."
+  (let ((color (vtermrs--text-color cursor target))
+        (next (save-excursion
+                (goto-char cursor)
+                (forward-char 1)
+                (skip-chars-forward "\n")
+                (point))))
+    (when (and color (< next target))
+      (vtermrs-send-key "<right>")
+      (unless (vtermrs--await-cursor next)
+        (when (> (or (vtermrs--terminal-cursor) 0) next)
+          (setq vtermrs--suggestion-color color)
+          (vtermrs-send-string "\C-_")
+          (vtermrs--await-cursor cursor)
+          t)))))
+
+(defun vtermrs--send-keys-to-reach (target)
+  "Send arrow keys until the cursor of the terminal is at TARGET.
+Shells differ in what is one character, so look where the cursor gets."
+  (let ((cursor (vtermrs--terminal-cursor)))
+    (unless (and cursor (< cursor target)
+                 (vtermrs--enters-suggestion-p cursor (max target (vtermrs--line-end cursor))))
+      (vtermrs--send-arrows-to-reach target))))
+
+(defun vtermrs--send-arrows-to-reach (target)
+  "Send arrow keys until the cursor of the terminal is at TARGET or stays."
+  (let ((tries 5) cursor last)
+    (while (and (> tries 0)
+                (setq cursor (vtermrs--terminal-cursor))
+                (/= cursor target)
+                (not (eql cursor last)))
+      (setq last cursor
+            tries (1- tries))
+      (dotimes (_ (max 1 (vtermrs--terminal-characters (min cursor target) (max cursor target))))
+        (vtermrs-send-key (if (< target cursor) "<left>" "<right>")))
+      (when (vtermrs--await-cursor target)
+        (setq tries 0)))))
+
+(defun vtermrs-goto-char (pos)
+  "Move the cursor of the terminal to POS in the command that is being edited.
+Return non-nil if that is possible."
+  (when (and (vtermrs--in-command-p pos)
+             ;; There, the keys would go to the program.
+             (not (vtermrs--alt-screen-p)))
+    (vtermrs-goto-cursor)
+    (vtermrs--send-keys-to-reach pos)
+    t))
+
+(defun vtermrs-delete-region (start end)
+  "Delete the text from START to END in the command that is being edited.
+Return how many characters the shell deleted, one by one."
+  (let ((sent 0) (tries 5) (last nil) (count 0))
+    ;; Backwards, as not every shell knows the key for the other direction.
+    (when (vtermrs-goto-char end)
+      ;; The cursor stays before what is not in the command, like a right prompt.
+      (setq last (min end (or (vtermrs--terminal-cursor) start))
+            count (vtermrs--terminal-characters (min start last) last))
+      (while (and (> tries 0) (< start last))
+        (dotimes (_ count)
+          (vtermrs-send-key "<backspace>"))
+        (setq sent (+ sent count)
+              tries (1- tries))
+        (let ((cursor (if (vtermrs--await-cursor start)
+                          start
+                        (vtermrs--terminal-cursor))))
+          (if (or (null cursor) (<= cursor start) (>= cursor last))
+              (setq tries 0)
+            (setq last cursor
+                  count (max 1 (vtermrs--terminal-characters start cursor)))))))
+    sent))
+
+;;; ============================================================
+;;; Evil
+;;; ============================================================
+
+(defcustom vtermrs-evil-bindings t
+  "Non-nil means to load `vtermrs-evil' if evil is there.
+It has bindings for terminals in the states of evil.  Set this before loading."
+  :type 'boolean
+  :group 'vtermrs)
+
+(provide 'vtermrs)
+
+;; `vtermrs-evil' requires this file, and evil may be there already.
 (declare-function evil-initial-state "evil-core")
 (declare-function evil-set-initial-state "evil-core")
 (with-eval-after-load 'evil
+  ;; As evil does it for `term-mode' and `eshell-mode': keys go to the program.
   (unless (evil-initial-state 'vtermrs-mode)
-    (evil-set-initial-state 'vtermrs-mode 'insert)))
+    (evil-set-initial-state 'vtermrs-mode 'insert))
+  (when vtermrs-evil-bindings
+    (require 'vtermrs-evil nil t)))
 
-(provide 'vtermrs)
 ;;; vtermrs.el ends here
