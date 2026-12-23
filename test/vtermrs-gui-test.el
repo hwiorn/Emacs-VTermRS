@@ -7,7 +7,9 @@
 ;;   xvfb-run emacs -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run
 ;;
 ;; VTERMRS_TEST_MODULE is the module, VTERMRS_GUI_OUT a directory for the log and
-;; for pictures of the frame.  With VTERMRS_SSH_TEST set, `ssh localhost' has to
+;; for pictures of the frame.  With VTERMRS_TEST_SERVER, the program of the session
+;; server, most tests run again in its sessions.  VTERMRS_GUI_SCREENCAPTURE makes
+;; pictures of the whole screen on macOS, where Emacs cannot export its frames.  With VTERMRS_SSH_TEST set, `ssh localhost' has to
 ;; work without a password, and ~/.local/bin/vtermrs has to be the server.
 
 ;;; Code:
@@ -21,8 +23,29 @@
 (defvar vtermrs--module-loaded t)
 (require 'vtermrs)
 
+(defvar vtermrs-gui--in-server nil
+  "Non-nil while the terminals of the tests are sessions of the server.")
+
+(defun vtermrs-gui--start-server (program)
+  "Start PROGRAM as a session server for the tests."
+  (let* ((dir (make-temp-file "/tmp/vtg" t))
+         (socket (expand-file-name "s.sock" dir)))
+    ;; Emacs looks there for the server, too.
+    (setenv "VTERMRS_SOCKET" socket)
+    (setenv "VTERMRS_SOCKET_DIR" dir)
+    (set-process-query-on-exit-flag
+     (start-process "vtermrs-gui-server" "*vtermrs-gui-server*" (expand-file-name program) "server")
+     nil)
+    (should (vtermrs-gui--wait #'vtermrs--session-server-running-p))))
+
 (defun vtermrs-gui--picture (name)
   "Save a picture of the frame as NAME, if this Emacs can."
+  (when vtermrs-gui--in-server
+    (setq name (concat "server-" name)))
+  (when (getenv "VTERMRS_GUI_SCREENCAPTURE")
+    (redisplay t)
+    (call-process "screencapture" nil nil nil "-x"
+                  (expand-file-name (concat name ".png") vtermrs-gui-out)))
   (when (fboundp 'x-export-frames)
     (redisplay t)
     (let ((data (ignore-errors (x-export-frames nil 'png)))
@@ -56,7 +79,9 @@
   `(let ((vtermrs-shell "/bin/sh") (vtermrs-confirm-kill-processes nil)
          (kill-buffer-query-functions nil))
      (delete-other-windows)
-     (let ((buf (vtermrs-direct)))
+     (let ((buf (if vtermrs-gui--in-server
+                    (vtermrs--server-mode-create (vtermrs--server-create-session))
+                  (vtermrs-direct))))
        (unwind-protect
            (with-current-buffer buf
              (vtermrs-send-string "PS1='> '; stty -echo; clear; echo ready\n")
@@ -239,6 +264,18 @@
       (message "Pixels of 11 cells: %d ASCII, %d Hangul"
                (width "^|abcdefghijk|") (width "^|한글 가나다|")))))
 
+(defmacro vtermrs-gui--also-in-server (name)
+  "Define a test that runs the test vtermrs-gui-NAME in sessions of the server."
+  `(ert-deftest ,(intern (format "vtermrs-gui-server-%s" name)) ()
+     (skip-unless (getenv "VTERMRS_TEST_SERVER"))
+     (let ((vtermrs-gui--in-server t))
+       (funcall (ert-test-body (ert-get-test ',(intern (format "vtermrs-gui-%s" name))))))))
+
+(vtermrs-gui--also-in-server sizes)
+(vtermrs-gui--also-in-server images)
+(vtermrs-gui--also-in-server mouse)
+(vtermrs-gui--also-in-server colors-and-characters)
+
 (ert-deftest vtermrs-gui-ssh ()
   "Terminals on another host, with and without a session server there."
   (skip-unless (getenv "VTERMRS_SSH_TEST"))
@@ -297,6 +334,8 @@
             (error "This is no graphical frame"))
           (set-frame-size nil 100 35)
           (redisplay t)
+          (when (getenv "VTERMRS_TEST_SERVER")
+            (vtermrs-gui--start-server (getenv "VTERMRS_TEST_SERVER")))
           (setq stats (ert-run-tests-batch "vtermrs-gui")
                 result (if (zerop (ert-stats-completed-unexpected stats)) 0 1)))
       ;; ERT needs to see the errors of tests first.

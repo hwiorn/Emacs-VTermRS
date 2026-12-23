@@ -105,11 +105,13 @@ jobs:
       - name: Test
         env:
           VTERMRS_TEST_MODULE: ${{ github.workspace }}/target/debug/libemacs_vtermrs.so
+          VTERMRS_TEST_SERVER: ${{ github.workspace }}/target/debug/vtermrs
           VTERMRS_GUI_OUT: ${{ github.workspace }}/gui-out
           VTERMRS_SSH_TEST: '1'
           LANG: C.UTF-8
         run: |
           mkdir -p "$VTERMRS_GUI_OUT"
+          chmod +x "$VTERMRS_TEST_SERVER"
           status=0
           timeout 300 xvfb-run -s '-screen 0 1280x1024x24' \
             emacs -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run || status=$?
@@ -120,5 +122,42 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: gui
+          path: gui-out
+          retention-days: 7
+
+  macos:
+    name: Emacs with windows on macOS
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --lib --bin vtermrs
+      - name: Install Emacs
+        run: brew install --cask emacs-app
+      - name: Test
+        env:
+          VTERMRS_TEST_MODULE: ${{ github.workspace }}/target/debug/libemacs_vtermrs.dylib
+          VTERMRS_TEST_SERVER: ${{ github.workspace }}/target/debug/vtermrs
+          VTERMRS_GUI_OUT: ${{ github.workspace }}/gui-out
+          VTERMRS_GUI_SCREENCAPTURE: '1'
+          LANG: en_US.UTF-8
+        run: |
+          mkdir -p "$VTERMRS_GUI_OUT"
+          status=0
+          perl -e 'alarm 300; exec @ARGV' /Applications/Emacs.app/Contents/MacOS/Emacs \
+            -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run || status=$?
+          cat "$VTERMRS_GUI_OUT/log.txt"
+          exit $status
+      - name: Upload the pictures and the log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-macos
           path: gui-out
           retention-days: 7

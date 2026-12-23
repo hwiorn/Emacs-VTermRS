@@ -29,7 +29,6 @@
 
 (defun vtermrs-server-e2e-run (sock)
   "Run live E2E verification against a running vtermrs server at SOCK."
-  (setq vtermrs-server-socket sock)
   (setq vtermrs-shell "/bin/sh")
   ;; 1. Two concurrent session creations must receive distinct session IDs (no collision on "0")
   (let* ((resp1 (vtermrs-server-e2e--rpc sock '((type . "Create") (rows . 24) (cols . 80) (shell . "/bin/sh") (cwd . "/tmp"))))
