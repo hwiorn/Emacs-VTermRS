@@ -156,7 +156,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ PTY resize support
 - ✅ VT parsing on server side (Frame protocol)
 - ✅ Server mode rendering in pure Elisp
-- ✅ Links and images in server mode (a client that attaches later does not get earlier images)
+- ✅ Links and images in server mode, also for a client that attaches later (at most 20 MB of images)
 - ✅ Scrollback in server mode, also on attach: frames say which lines the server has (at most 10,000), and Emacs asks for the ones it lacks (`GetHistory`), up to `vtermrs-max-scrollback`
 - ✅ DWIM mode selection (`M-x vtermrs` auto-detects best mode)
 

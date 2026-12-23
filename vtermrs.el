@@ -4634,8 +4634,14 @@ Hide them all while the alternate screen is shown."
   "Show the image of EVENT, or do what else it says."
   (cl-flet ((field (name) (cdr (assoc name event))))
     (let* ((place (vtermrs--server-image-event-place event))
-           ;; An image that is gone again already is not shown.
-           (gone (and place (not (assq (car place) vtermrs--server-image-places))))
+           ;; An image that is gone again already is not shown, and one that is
+           ;; here, as after a reconnect, not twice.
+           (gone (and place
+                      (or (not (assq (car place) vtermrs--server-image-places))
+                          (cl-some (lambda (image)
+                                     (eql (overlay-get (car image) 'vtermrs-server-image)
+                                          (car place)))
+                                   vtermrs--images))))
            (vtermrs--image-anchor
             (cdr (assq (car place) vtermrs--server-image-places)))
            (last-image (car (last vtermrs--images))))

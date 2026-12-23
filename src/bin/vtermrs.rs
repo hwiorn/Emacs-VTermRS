@@ -2601,6 +2601,13 @@ impl Session {
         events
     }
 
+    /// Events that show the images of the screen to a client that attaches.
+    fn image_events(&self) -> Vec<TermEvent> {
+        let channel = self.event_channel.as_ref();
+        let scrolled = channel.map_or(0, |channel| channel.sender().scrolled_lines());
+        self.tracker.all_image_updates(scrolled)
+    }
+
     fn drain_raw_events(&self) -> Vec<TermEvent> {
         let mut events = self.pending_events.lock();
         events.drain(..).collect()
@@ -3934,6 +3941,7 @@ impl Server {
                                     }
                                     ClientMode::Frame => {
                                         let mut snap = session.state_events();
+                                        snap.extend(session.image_events());
                                         if let Some(dir) = session.current_directory.lock().clone()
                                         {
                                             snap.push(TermEvent::DirectoryChanged(dir));
@@ -7445,6 +7453,77 @@ mod tests {
         // Raw clients get every byte at once, backends whole characters.
         let raw = session.process_pty_output(b"caf\xe9").expect("partial character");
         assert_eq!(raw.1, b"caf\xe9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn later_clients_get_the_images() {
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "images-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            6,
+            20,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let images = || -> Vec<(String, u64, i64, u32, usize)> {
+            let events = Session::map_serializable_events(&session.image_events());
+            let events = serde_json::to_value(&events).expect("events");
+            let events = events.as_array().expect("list").iter();
+            events
+                .map(|event| {
+                    let kind = event.get("action").unwrap_or(&event["event_type"]);
+                    let data = event.get("source_data").or(event.get("data"));
+                    (
+                        kind.as_str().expect("kind").to_string(),
+                        event["place"][0].as_u64().unwrap_or(0),
+                        event["place"][1].as_i64().unwrap_or(-1),
+                        event["id"].as_u64().unwrap_or(0) as u32,
+                        data.and_then(|data| data.as_str()).map_or(0, str::len),
+                    )
+                })
+                .collect()
+        };
+        let write = |bytes: &[u8]| {
+            session.process_pty_output(bytes).expect("output");
+        };
+        assert_eq!(images(), []);
+        // A Sixel image, a Kitty image shown twice, and one that is only sent.
+        write(b"\x1b[3;1H\x1bPq#0;2;0;0;0#0~\x1b\\");
+        write(b"\x1b[4;1H\x1b_Ga=T,f=24,s=1,v=1,i=7;AAAA\x1b\\\x1b[5;1H\x1b_Ga=p,i=7\x1b\\");
+        write(b"\x1b_Ga=t,f=24,s=1,v=1,i=8;AAAA\x1b\\");
+        let all = images();
+        let data = all[0].4;
+        let kitty = |action: &str, number, line, id, size| (action.to_string(), number, line, id, size);
+        assert!(data > 0 && all[2].4 > 0);
+        assert_eq!(
+            all,
+            [
+                kitty("Transmit", 0, -1, 7, data),
+                kitty("Transmit", 0, -1, 8, data),
+                kitty("SixelImage", 1, 2, 0, all[2].4),
+                kitty("Display", 2, 3, 7, 0),
+                kitty("Display", 3, 4, 7, 0),
+            ]
+        );
+        // They are where they are now, and those that are gone do not come.
+        write(b"\x1b[1;1H\x1b[L\x1b[5;1H\x1b[J\x1b_Ga=d,d=I,i=8\x1b\\");
+        assert_eq!(images(), [kitty("Transmit", 0, -1, 7, data), kitty("SixelImage", 1, 3, 0, all[2].4)]);
+        write(b"\x1b[H\x1b[2J\x1b_Ga=d,d=A\x1b\\");
+        assert_eq!(images(), []);
+        // Not without limit: about 3 MB each.
+        let row = format!("#0{}-", "!2000~".repeat(1));
+        for _ in 0..12 {
+            write(format!("\x1b[H\x1bPq#0;2;0;0;0{}\x1b\\\x1b[6;1H\n\n\n", row.repeat(90)).as_bytes());
+        }
+        let sizes: usize = images().iter().map(|image| image.4).sum();
+        assert!((10_000_000..=20 * 1024 * 1024).contains(&sizes), "{sizes}");
     }
 
     #[cfg(unix)]

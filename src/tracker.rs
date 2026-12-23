@@ -9,6 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::backend::VtBackend;
 use crate::event::{EventSender, ImagePlace, TermEvent};
+use crate::image_update::ImageStore;
 use crate::images::{ImageLog, ImageOp, Layout, ShownImages};
 use crate::links::Links;
 use crate::prompts::Prompts;
@@ -45,6 +46,7 @@ pub struct Tracker {
     pub images: Mutex<ImageLog>,
     pub prompts: Mutex<Prompts>,
     shown: Mutex<ShownImages>,
+    store: Mutex<ImageStore>,
     /// The start of a character whose other bytes did not arrive yet. Backends
     /// get it whole, so that they can be resized at any time.
     partial: Mutex<Vec<u8>>,
@@ -55,7 +57,15 @@ impl Tracker {
     /// updates for clients, and follow where the images are.
     pub fn image_updates(&self, events: Vec<TermEvent>) -> Vec<TermEvent> {
         let ops = self.images.lock().take();
-        crate::image_update::image_updates(events, ops, &mut self.shown.lock())
+        let mut shown = self.shown.lock();
+        crate::image_update::image_updates(events, ops, &mut shown, &mut self.store.lock())
+    }
+
+    /// Updates that show the images of `screen_images` to a client without any.
+    pub fn all_image_updates(&self, scrolled: i64) -> Vec<TermEvent> {
+        let places = self.shown.lock().places(scrolled);
+        let updates = self.store.lock().updates(&places);
+        updates.into_iter().map(|update| TermEvent::ImageUpdate(Box::new(update))).collect()
     }
 
     /// The images on the screen, whose first line is SCROLLED, or not far above.

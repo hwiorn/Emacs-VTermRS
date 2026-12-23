@@ -191,6 +191,11 @@ impl ShownImages {
         place
     }
 
+    /// Whether the image with NUMBER is still somewhere.
+    pub fn has(&self, number: u64) -> bool {
+        self.images.iter().any(|(place, _)| place.0 == number)
+    }
+
     /// Remove the Kitty image KITTY_ID everywhere, or all images without one.
     pub fn delete(&mut self, kitty_id: Option<u32>) {
         self.images

@@ -63,6 +63,33 @@ impl ImageUpdate {
         Some(update)
     }
 
+    fn place(&self) -> Option<ImagePlace> {
+        match self {
+            Self::InlineImage { place, .. }
+            | Self::SixelImage { place, .. }
+            | Self::KittyImage { place, .. } => *place,
+        }
+    }
+
+    fn at(&self, new_place: ImagePlace) -> Self {
+        let mut update = self.clone();
+        match &mut update {
+            Self::InlineImage { place, .. }
+            | Self::SixelImage { place, .. }
+            | Self::KittyImage { place, .. } => *place = Some(new_place),
+        }
+        update
+    }
+
+    fn is_rejected(&self) -> bool {
+        match self {
+            Self::InlineImage { source_type, .. } | Self::KittyImage { source_type, .. } => {
+                source_type == "rejected"
+            }
+            Self::SixelImage { data, .. } => data.is_none(),
+        }
+    }
+
     pub fn payload_bytes(&self) -> usize {
         match self {
             Self::InlineImage { source_data, .. } | Self::KittyImage { source_data, .. } => {
@@ -95,12 +122,97 @@ impl ImageUpdate {
     }
 }
 
+/// The images that are shown and the Kitty images that can be, for clients that
+/// attach later.
+#[derive(Default)]
+pub struct ImageStore {
+    /// Data without a place, by the id of the image, oldest first.
+    kitty: Vec<(u32, ImageUpdate)>,
+    /// What shows each image, oldest first.
+    shown: Vec<ImageUpdate>,
+}
+
+impl ImageStore {
+    /// More does not go into one message to a client.
+    const MAX_BYTES: usize = 20 * 1024 * 1024;
+
+    fn keep(&mut self, update: &ImageUpdate, still_shown: &ShownImages) {
+        self.shown
+            .retain(|update| update.place().is_some_and(|place| still_shown.has(place.0)));
+        if let ImageUpdate::KittyImage { action, id, .. } = update {
+            if action == "Delete" {
+                self.kitty.retain(|(other, _)| *id != 0 && other != id);
+                return;
+            }
+        }
+        if update.is_rejected() {
+            return;
+        }
+        let mut show = update.clone();
+        if let ImageUpdate::KittyImage { action, id, source_data, .. } = &mut show {
+            let transmits = action == "Transmit" || (action == "TransmitAndDisplay" && *id != 0);
+            if transmits {
+                let mut data = update.clone();
+                if let ImageUpdate::KittyImage { place, action, .. } = &mut data {
+                    *place = None;
+                    *action = "Transmit".into();
+                }
+                self.kitty.retain(|(other, _)| other != id);
+                self.kitty.push((*id, data));
+                *action = "Display".into();
+                source_data.clear();
+            }
+        }
+        if show.place().is_some() {
+            self.shown.push(show);
+        }
+        self.limit();
+    }
+
+    /// Give up the oldest, but data that nothing shows first.
+    fn limit(&mut self) {
+        let shown_bytes = self.shown.iter().map(ImageUpdate::payload_bytes);
+        let kitty_bytes = self.kitty.iter().map(|(_, update)| update.payload_bytes());
+        let mut bytes: usize = shown_bytes.chain(kitty_bytes).sum();
+        while bytes > Self::MAX_BYTES {
+            let is_shown = |id: u32| {
+                self.shown.iter().any(|update| {
+                    matches!(update, ImageUpdate::KittyImage { id: shown, .. } if *shown == id)
+                })
+            };
+            let removed = if let Some(i) = self.kitty.iter().position(|(id, _)| !is_shown(*id)) {
+                self.kitty.remove(i).1
+            } else if let Some(i) = self.shown.iter().position(|update| update.payload_bytes() > 0) {
+                self.shown.remove(i)
+            } else {
+                self.kitty.remove(0).1
+            };
+            bytes -= removed.payload_bytes();
+        }
+    }
+
+    /// What a client needs to show the images at PLACES.
+    pub(crate) fn updates(&self, places: &[ImagePlace]) -> Vec<ImageUpdate> {
+        let data = self.kitty.iter().map(|(_, update)| update.clone());
+        let shown = places.iter().filter_map(|&place| {
+            let update = self
+                .shown
+                .iter()
+                .find(|update| update.place().is_some_and(|old| old.0 == place.0))?;
+            Some(update.at(place))
+        });
+        data.chain(shown).collect()
+    }
+}
+
 /// Replace the image events in EVENTS by updates with the place of each image, and
-/// move the images SHOWN as OPS, which happened at the same time, say.
+/// move the images SHOWN as OPS, which happened at the same time, say. STORE keeps
+/// what later clients need.
 pub(crate) fn image_updates(
     events: Vec<TermEvent>,
     ops: Vec<ImageOp>,
     shown: &mut ShownImages,
+    store: &mut ImageStore,
 ) -> Vec<TermEvent> {
     let mut ops = ops.into_iter();
     let events = events
@@ -135,7 +247,10 @@ pub(crate) fn image_updates(
                 })
             });
             match ImageUpdate::from_event(&event, place) {
-                Some(update) => TermEvent::ImageUpdate(Box::new(update)),
+                Some(update) => {
+                    store.keep(&update, shown);
+                    TermEvent::ImageUpdate(Box::new(update))
+                }
                 None => event,
             }
         })
