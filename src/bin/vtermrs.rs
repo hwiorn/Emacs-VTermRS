@@ -7517,6 +7517,15 @@ mod tests {
         assert_eq!(images(), [kitty("Transmit", 0, -1, 7, data), kitty("SixelImage", 1, 3, 0, all[2].4)]);
         write(b"\x1b[H\x1b[2J\x1b_Ga=d,d=A\x1b\\");
         assert_eq!(images(), []);
+        // New data for an id: the images with the old one are gone.
+        write(b"\x1b[2;1H\x1b_Ga=T,f=24,s=1,v=1,i=1;AAAA\x1b\\\x1b_Ga=t,f=24,s=1,v=1,i=1;BBBB\x1b\\\x1b[4;1H\x1b_Ga=p,i=1\x1b\\");
+        let lines: Vec<_> = images().iter().filter(|image| image.0 == "Display").map(|image| image.2).collect();
+        assert_eq!(lines, [3]);
+        for id in 1..=1000 {
+            write(format!("\x1b_Ga=t,f=24,s=1,v=1,i={id};AAAA\x1b\\").as_bytes());
+        }
+        assert!(images().len() <= 257, "{}", images().len());
+        write(b"\x1b[2J\x1b_Ga=d,d=A\x1b\\");
         // Not without limit: about 3 MB each.
         let row = format!("#0{}-", "!2000~".repeat(1));
         for _ in 0..12 {

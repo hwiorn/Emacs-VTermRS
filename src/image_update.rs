@@ -135,6 +135,8 @@ pub struct ImageStore {
 impl ImageStore {
     /// More does not go into one message to a client.
     const MAX_BYTES: usize = 20 * 1024 * 1024;
+    /// Clients keep no more Kitty images either.
+    const MAX_KITTY_IMAGES: usize = 256;
 
     fn keep(&mut self, update: &ImageUpdate, still_shown: &ShownImages) {
         self.shown
@@ -174,7 +176,7 @@ impl ImageStore {
         let shown_bytes = self.shown.iter().map(ImageUpdate::payload_bytes);
         let kitty_bytes = self.kitty.iter().map(|(_, update)| update.payload_bytes());
         let mut bytes: usize = shown_bytes.chain(kitty_bytes).sum();
-        while bytes > Self::MAX_BYTES {
+        while bytes > Self::MAX_BYTES || self.kitty.len() > Self::MAX_KITTY_IMAGES {
             let is_shown = |id: u32| {
                 self.shown.iter().any(|update| {
                     matches!(update, ImageUpdate::KittyImage { id: shown, .. } if *shown == id)
@@ -182,6 +184,8 @@ impl ImageStore {
             };
             let removed = if let Some(i) = self.kitty.iter().position(|(id, _)| !is_shown(*id)) {
                 self.kitty.remove(i).1
+            } else if self.kitty.len() > Self::MAX_KITTY_IMAGES {
+                self.kitty.remove(0).1
             } else if let Some(i) = self.shown.iter().position(|update| update.payload_bytes() > 0) {
                 self.shown.remove(i)
             } else {
@@ -226,7 +230,11 @@ pub(crate) fn image_updates(
                     match img.action {
                         KittyImageAction::Delete => shown.delete(id),
                         // New data for an id replaces its images.
-                        KittyImageAction::TransmitAndDisplay if id.is_some() => shown.delete(id),
+                        KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay
+                            if id.is_some() =>
+                        {
+                            shown.delete(id)
+                        }
                         _ => {}
                     }
                     matches!(

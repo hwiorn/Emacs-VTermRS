@@ -796,6 +796,9 @@ pub enum ScreenMark {
     HyperlinkStart(Hyperlink),
     /// OSC 8 without a URI.
     HyperlinkEnd,
+    /// The cursor and its attributes are as they were saved. Only recorded after a
+    /// link.
+    CursorRestored,
     /// The cursor jumped; text now goes elsewhere. Like the marks below, only
     /// recorded while links are tracked.
     CursorMoved,
@@ -853,6 +856,8 @@ pub struct OscInterceptor {
     screen_marks: Vec<(usize, ScreenMark)>,
     /// An image was shown, so erased screen parts have to be marked.
     track_images: bool,
+    /// There was a link.
+    seen_links: bool,
     /// The shell marks its prompts, so that something follows their rows.
     track_prompts: bool,
     /// The prompt being printed is not where a command starts.
@@ -956,6 +961,7 @@ impl OscInterceptor {
             screen_marks: Vec::new(),
             track_images: false,
             track_prompts: false,
+            seen_links: false,
             in_secondary_prompt: false,
             in_main_prompt: false,
             palette_changed: false,
@@ -1210,6 +1216,9 @@ impl OscInterceptor {
                 if shift.is_some() {
                     self.screen_marks
                         .push((self.passthrough.len(), ScreenMark::RowsShifted));
+                }
+                if byte == b'8' {
+                    self.mark_cursor_restored();
                 }
                 match byte {
                     b'8' | b'D' | b'E' => self.mark_for_links(ScreenMark::CursorMoved),
@@ -2000,9 +2009,11 @@ impl OscInterceptor {
         if let Some(shift) = row_shift {
             self.mark_row_shift(shift);
         }
-        let switches_screen = matches!(final_byte, b'h' | b'l')
+        let switches_screen = (matches!(final_byte, b'h' | b'l')
             && self.csi_intermediate == b"?"
-            && self.csi_params.iter().any(|p| matches!(p, 47 | 1047 | 1049));
+            && self.csi_params.iter().any(|p| matches!(p, 47 | 1047 | 1049)))
+            // A soft reset shows the main screen on wezterm.
+            || (final_byte == b'p' && self.csi_intermediate == b"!");
         if switches_screen {
             self.screen_marks
                 .push((self.passthrough.len(), ScreenMark::ScreenSwitching));
@@ -2038,6 +2049,14 @@ impl OscInterceptor {
                     ScreenMark::ImagesErased { whole_screen },
                 ));
             }
+        }
+        let restores_cursor = match (final_byte, self.csi_intermediate.as_slice()) {
+            (b'u', b"") => true,
+            (b'l', b"?") => self.csi_params.contains(&1048),
+            _ => false,
+        };
+        if restores_cursor {
+            self.mark_cursor_restored();
         }
         if self.track_links {
             let param = self.csi_params.first().copied().unwrap_or(0);
@@ -3520,7 +3539,11 @@ impl OscInterceptor {
     fn handle_osc_8(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
-            Err(_) => return false,
+            Err(_) => {
+                // Not to a place that can be opened, but the one before ends.
+                self.screen_marks.push((self.passthrough.len(), ScreenMark::HyperlinkEnd));
+                return true;
+            }
         };
 
         let parts: Vec<&str> = payload.splitn(2, ';').collect();
@@ -3535,6 +3558,7 @@ impl OscInterceptor {
             ScreenMark::HyperlinkEnd
         } else {
             self.track_links = true;
+            self.seen_links = true;
             ScreenMark::HyperlinkStart(Hyperlink { id, uri })
         };
         self.screen_marks.push((self.passthrough.len(), mark));
@@ -5271,6 +5295,12 @@ impl OscInterceptor {
         };
         self.track_prompts = true;
         self.screen_marks.push((self.passthrough.len(), mark));
+    }
+
+    fn mark_cursor_restored(&mut self) {
+        if self.seen_links {
+            self.screen_marks.push((self.passthrough.len(), ScreenMark::CursorRestored));
+        }
     }
 
     fn mark_for_links(&mut self, mark: ScreenMark) {

@@ -15,7 +15,7 @@ use libvterm_rs::{
     vterm_screen_is_eol, vterm_screen_reset, vterm_screen_set_callbacks, vterm_set_size,
     vterm_set_utf8, vterm_state_get_lineinfo, vterm_state_set_default_colors, VTerm, VTermColor, VTermKey, VTermModifier,
     VTermPos, VTermProp, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell,
-    VTermScreenCellAttrs, VTermState, VTermValue, VTERM_MAX_LINK,
+    VTermScreenCellAttrs, VTermState, VTermValue,
 };
 
 use crate::event::{EventSender, TermEvent};
@@ -65,9 +65,6 @@ pub struct LibvtermrsBackend {
     rows: u16,
     cols: u16,
     output_buffer: VecDeque<u8>,
-    /// The URIs of links. A cell has the index of its one plus 1. Empty ones are
-    /// free.
-    links: Vec<String>,
     _callbacks: Box<VTermScreenCallbacks>,
 }
 
@@ -83,44 +80,6 @@ unsafe impl Sync for LibvtermrsBackend {}
 
 #[cfg(feature = "backend-libvtermrs")]
 impl LibvtermrsBackend {
-    fn cell_link(&self, row: u16, col: u16) -> u16 {
-        let pos = VTermPos { row: row as c_int, col: col as c_int };
-        vterm_screen_get_link(self.screen, pos)
-    }
-
-    /// The number for links to URI, or 0 when there are too many others.
-    fn link_number(&mut self, uri: &str) -> u16 {
-        let find = |links: &[String], uri: &str| links.iter().position(|link| link == uri);
-        let max = usize::from(VTERM_MAX_LINK);
-        if uri.is_empty() {
-            return 0;
-        }
-        if let Some(index) = find(&self.links, uri) {
-            return index as u16 + 1;
-        }
-        if self.links.len() >= max && find(&self.links, "").is_none() {
-            // Forget those that no text on the screen has any more.
-            let mut used = vec![false; max + 1];
-            for row in 0..self.rows {
-                for col in 0..self.cols {
-                    used[usize::from(self.cell_link(row, col))] = true;
-                }
-            }
-            for (link, _) in self.links.iter_mut().zip(&used[1..]).filter(|(_, &used)| !used) {
-                link.clear();
-            }
-        }
-        if let Some(index) = find(&self.links, "") {
-            self.links[index] = uri.to_string();
-            return index as u16 + 1;
-        }
-        if self.links.len() >= max {
-            return 0;
-        }
-        self.links.push(uri.to_string());
-        self.links.len() as u16
-    }
-
     #[inline]
     /// Wrap the lines in the scrollback for COLS columns. The screen does the
     /// same for its own when it is resized.
@@ -614,7 +573,6 @@ impl VtBackend for LibvtermrsBackend {
             rows: safe_rows,
             cols: safe_cols,
             output_buffer: VecDeque::new(),
-            links: Vec::new(),
             _callbacks: callbacks,
         })
     }
@@ -642,20 +600,17 @@ impl VtBackend for LibvtermrsBackend {
         Self::cell_from_vterm(&cell)
     }
 
-    fn set_link(&mut self, uri: Option<&str>) -> Result<()> {
-        let link = self.link_number(uri.unwrap_or_default());
+    fn set_link(&mut self, link: u16) -> Result<()> {
         let _guard = self.lock.lock();
         vterm_screen_set_link(self.screen, link);
         Ok(())
     }
 
-    fn row_links(&self, row: u16) -> Vec<Option<String>> {
+    fn row_links(&self, row: u16) -> Vec<u16> {
         let _guard = self.lock.lock();
         (0..self.cols)
-            .map(|col| {
-                let index = usize::from(self.cell_link(row, col)).checked_sub(1)?;
-                self.links.get(index).cloned()
-            })
+            .map(|col| VTermPos { row: row as c_int, col: col as c_int })
+            .map(|pos| vterm_screen_get_link(self.screen, pos))
             .collect()
     }
 

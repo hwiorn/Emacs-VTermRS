@@ -361,6 +361,23 @@ mod tests {
         assert_eq!(links(&term), [span(0, 0, 4, "main", "http://main")]);
         term.write_input(b"\x1b[?1049h\x1b[2J\x1b[Hplain").unwrap();
         assert_eq!(links(&term), []);
+        // One that cannot be shown ends the one before.
+        let long = format!("http://{}", "x".repeat(5000));
+        term.write_input(format!("\x1b[2J\x1b[H\x1b]8;;http://a\x1b\\a\x1b]8;;{long}\x1b\\b{}", link("http://s/;x=1;y", "c")).as_bytes())
+            .unwrap();
+        assert_eq!(links(&term), [span(0, 0, 1, "a", "http://a"), span(0, 2, 3, "c", "http://s/;x=1;y")]);
+        term.write_input(b"\x1b[2J\x1b[H\x1b]8;;http://a\x1b\\a\x1b]8;;http://\xff\x1b\\b").unwrap();
+        assert_eq!(links(&term), [span(0, 0, 1, "a", "http://a")]);
+        // A saved cursor has no link of its own.
+        for (save, restore) in [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u"), ("\x1b[?1048h", "\x1b[?1048l")] {
+            let input = format!("\x1b[2J\x1b[H\x1b]8;;http://a\x1b\\a{save}\x1b]8;;\x1b\\b{restore}\x1b[2;1Hplain");
+            term.write_input(input.as_bytes()).unwrap();
+            assert_eq!(links(&term), [span(0, 0, 1, "a", "http://a")], "{save:?}");
+            let input = format!("\x1b[2J\x1b[H{save}\x1b]8;;http://a\x1b\\a{restore}\x1b[2;1Hb\x1b]8;;\x1b\\");
+            term.write_input(input.as_bytes()).unwrap();
+            assert_eq!(links(&term), [span(0, 0, 1, "a", "http://a"), span(1, 0, 1, "b", "http://a")], "{save:?}");
+        }
+        term.write_input(b"\x1b[2J\x1b[Hplain").unwrap();
         // More links than a backend can count.
         for i in 0..3000 {
             term.write_input(format!("\x1b[H{}", link(&format!("http://{i}"), "n")).as_bytes()).unwrap();
@@ -368,6 +385,9 @@ mod tests {
         assert_eq!(links(&term), [span(0, 0, 1, "n", "http://2999")]);
         term.resize(4, 30).unwrap();
         term.write_input(b"\x1b[?1049l").unwrap();
+        // On the main screen, a link that cannot be followed ends the one before.
+        term.write_input(b"\x1bc\x1b]8;;http://a\x1b\\one\x1b[1;4r\x1b]8;;http://b\x1b\\two\x1b]8;;\x1b\\").unwrap();
+        assert!(links(&term).iter().all(|link| !link.3.contains("two")), "{:?}", links(&term));
     }
 
     macro_rules! suite {

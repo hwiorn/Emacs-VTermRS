@@ -1054,15 +1054,15 @@ mod imp {
             }
         }
 
-        fn row_links(&self, row: u16) -> Vec<Option<String>> {
-            let mut links = vec![None; self.cols as usize];
+        fn row_links(&self, row: u16) -> Vec<u16> {
+            let mut links = vec![0; self.cols as usize];
             if row < self.rows {
                 let mut terminal = self.terminal.lock();
                 let screen = terminal.screen_mut();
                 let phys_row = screen.scrollback_or_visible_row(row as i32);
                 for cell in screen.line_mut(phys_row).visible_cells() {
                     if let Some(link) = links.get_mut(cell.cell_index()) {
-                        *link = cell.attrs().hyperlink().map(|link| link.uri().to_string());
+                        *link = cell.attrs().hyperlink().map_or(0, |link| crate::backend::link_number(link.uri()));
                     }
                 }
             }

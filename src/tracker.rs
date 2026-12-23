@@ -382,21 +382,30 @@ impl<B: AsBackend> Feeder<'_, B> {
 
     /// Let the backend link the text on the alternate screen, as MARK says.
     fn link_on_alt_screen(&self, mark: &ScreenMark) -> Result<()> {
-        let alt = self.read().is_alt_screen();
-        let uri = match mark {
-            ScreenMark::HyperlinkStart(link) if alt => Some(link.uri.as_str()),
-            ScreenMark::HyperlinkEnd | ScreenMark::ScreenSwitching => None,
-            ScreenMark::ScreenSwitched if !alt => {
-                self.tracker.links.lock().left_alt_screen();
-                return Ok(());
+        let link = {
+            let backend = self.read();
+            let alt = backend.is_alt_screen();
+            let mut links = self.tracker.links.lock();
+            match mark {
+                ScreenMark::HyperlinkStart(link) if alt => {
+                    links.link_on_alt_screen(Some(&link.uri), &*backend)
+                }
+                ScreenMark::HyperlinkEnd | ScreenMark::ScreenSwitching if links.alt_link() != 0 => {
+                    links.link_on_alt_screen(None, &*backend)
+                }
+                ScreenMark::ScreenSwitched if !alt => {
+                    links.left_alt_screen();
+                    return Ok(());
+                }
+                ScreenMark::ScreenSwitched if links.were_on_alt_screen() => {
+                    links.link_on_alt_screen(None, &*backend)
+                }
+                // Backends restore the link that was there when the cursor was saved.
+                ScreenMark::CursorRestored if alt => links.alt_link(),
+                _ => return Ok(()),
             }
-            _ => return Ok(()),
         };
-        if uri.is_some() || self.tracker.links.lock().open_on_alt_screen() {
-            self.write_lock().set_link(uri)?;
-            self.tracker.links.lock().set_on_alt_screen(uri.is_some());
-        }
-        Ok(())
+        self.write_lock().set_link(link)
     }
 
     /// Update the links for MARK, which was just reached in the stream.
@@ -417,6 +426,9 @@ impl<B: AsBackend> Feeder<'_, B> {
                     && self.interceptor.lock().scroll_region().margins.is_none();
                 if followed {
                     links.start(&*backend, scrolled, link.uri);
+                } else {
+                    // The text from now on does not belong to the one before.
+                    links.cancel();
                 }
             }
             ScreenMark::HyperlinkEnd => links.finish(&*backend, scrolled),
@@ -438,6 +450,7 @@ impl<B: AsBackend> Feeder<'_, B> {
             | ScreenMark::RowsShifted
             | ScreenMark::ScreenSwitching
             | ScreenMark::ScreenSwitched
+            | ScreenMark::CursorRestored
             | ScreenMark::MarginsChanged(_) => {}
         }
     }

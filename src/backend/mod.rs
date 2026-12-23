@@ -96,6 +96,18 @@ pub fn push_bounded_title(title: &mut String, fragment: &str) {
     }
 }
 
+/// Links have numbers up to this one.
+pub const MAX_LINK: u16 = 2047;
+
+/// How backends that only know URIs keep the number of a link.
+const LINK_SCHEME: &str = "vtermrs:";
+
+/// The number in URI, as `VtBackend::set_link` made it.
+#[allow(dead_code)]
+fn link_number(uri: &str) -> u16 {
+    uri.strip_prefix(LINK_SCHEME).and_then(|number| number.parse().ok()).unwrap_or(0)
+}
+
 pub trait VtBackend: Send + Sync {
     fn new(rows: u16, cols: u16) -> Result<Self>
     where
@@ -174,13 +186,19 @@ pub trait VtBackend: Send + Sync {
         false
     }
 
-    /// Link the text that is written from now on to URI, or to nothing.
-    fn set_link(&mut self, uri: Option<&str>) -> Result<()> {
-        self.process_input(format!("\x1b]8;;{}\x1b\\", uri.unwrap_or_default()).as_bytes())
+    /// Give the text that is written from now on the link LINK, at most `MAX_LINK`,
+    /// or none with 0.
+    fn set_link(&mut self, link: u16) -> Result<()> {
+        // Always ended first: terminals can refuse to start one.
+        let mut sequences = String::from("\x1b]8;;\x1b\\");
+        if link > 0 {
+            sequences.push_str(&format!("\x1b]8;id={link};{LINK_SCHEME}{link}\x1b\\"));
+        }
+        self.process_input(sequences.as_bytes())
     }
-    /// The URI that each cell of ROW is linked to. The second half of a wide
-    /// character can lack that of the first.
-    fn row_links(&self, _row: u16) -> Vec<Option<String>> {
+    /// The link of each cell in ROW. The second half of a wide character can lack
+    /// that of the first.
+    fn row_links(&self, _row: u16) -> Vec<u16> {
         Vec::new()
     }
 

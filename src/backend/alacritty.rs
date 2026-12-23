@@ -1006,14 +1006,15 @@ mod imp {
             }
         }
 
-        fn row_links(&self, row: u16) -> Vec<Option<String>> {
+        fn row_links(&self, row: u16) -> Vec<u16> {
             if row >= self.rows {
                 return Vec::new();
             }
             let term = self.term.read();
             let cells = &term.grid()[Line(row as i32)];
             (0..self.cols as usize)
-                .map(|col| cells[Column(col)].hyperlink().map(|link| link.uri().to_string()))
+                .map(|col| cells[Column(col)].hyperlink())
+                .map(|link| link.map_or(0, |link| crate::backend::link_number(link.uri())))
                 .collect()
         }
 

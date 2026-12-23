@@ -5,7 +5,9 @@
 //! cells may have been overwritten, erased or moved in a way that cannot be
 //! followed. A missing link is harmless; a wrong URL is not.
 
-use crate::backend::{CursorPos, VtBackend};
+use crate::backend::{CursorPos, VtBackend, MAX_LINK};
+use std::collections::HashMap;
+use std::sync::Arc;
 use unicode_normalization::char::canonical_combining_class;
 
 /// Oldest spans are forgotten beyond this number.
@@ -53,41 +55,105 @@ pub struct Links {
     insert_mode: bool,
     /// Text on the alternate screen was linked since it is shown.
     on_alt_screen: bool,
-    /// The backend links what is written there now.
-    open_on_alt_screen: bool,
+    /// The link that the backend gives to what is written there now, or 0.
+    alt_link: u16,
+    uris: UriTable,
 }
 
-/// The links of the screen of BACKEND, with rows as lines.
-pub fn screen_links(backend: &dyn VtBackend) -> Vec<LinkSpan> {
+/// The URIs of the links that the cells of a backend have by number.
+#[derive(Default)]
+struct UriTable {
+    /// The URI of each link, from number 1 on.
+    uris: Vec<Arc<str>>,
+    numbers: HashMap<Arc<str>, u16>,
+    free: Vec<u16>,
+}
+
+impl UriTable {
+    /// Browsers take no longer ones either.
+    const MAX_URI_BYTES: usize = 2048;
+
+    fn uri(&self, link: u16) -> Option<&Arc<str>> {
+        self.uris.get(usize::from(link).checked_sub(1)?)
+    }
+
+    /// The number for links to URI on the screen of BACKEND, or 0 if it cannot have
+    /// one.
+    fn number(&mut self, uri: &str, backend: &dyn VtBackend) -> u16 {
+        if uri.len() > Self::MAX_URI_BYTES {
+            return 0;
+        }
+        if let Some(&number) = self.numbers.get(uri) {
+            return number;
+        }
+        if self.free.is_empty() && self.uris.len() >= usize::from(MAX_LINK) {
+            self.free_unused(backend);
+        }
+        let uri: Arc<str> = uri.into();
+        let number = if let Some(number) = self.free.pop() {
+            self.uris[usize::from(number) - 1] = uri.clone();
+            number
+        } else if self.uris.len() < usize::from(MAX_LINK) {
+            self.uris.push(uri.clone());
+            self.uris.len() as u16
+        } else {
+            return 0;
+        };
+        self.numbers.insert(uri, number);
+        number
+    }
+
+    /// Forget the links that no cell of BACKEND has any more.
+    fn free_unused(&mut self, backend: &dyn VtBackend) {
+        let mut used = vec![false; self.uris.len() + 1];
+        for link in (0..backend.get_rows()).flat_map(|row| backend.row_links(row)) {
+            if let Some(used) = used.get_mut(usize::from(link)) {
+                *used = true;
+            }
+        }
+        let free = &mut self.free;
+        self.numbers.retain(|_, &mut number| {
+            let used = used[usize::from(number)];
+            if !used {
+                free.push(number);
+            }
+            used
+        });
+    }
+}
+
+/// The links of the screen of BACKEND, with rows as lines and the URIS of their numbers.
+fn screen_links(backend: &dyn VtBackend, uris: &UriTable) -> Vec<LinkSpan> {
     let mut spans: Vec<LinkSpan> = Vec::new();
     for row in 0..backend.get_rows() {
         let links = backend.row_links(row);
-        if links.iter().all(Option::is_none) {
+        if links.iter().all(|&link| link == 0) {
             continue;
         }
-        let mut open = false;
-        for ((col, uri), cell) in (0..).zip(links).zip(backend.get_screen_line(row)) {
+        // The link of the last span, if it goes on.
+        let mut open = 0;
+        for ((col, link), cell) in (0..).zip(links).zip(backend.get_screen_line(row)) {
             if cell.width == 0 && col > 0 {
                 // The second half of a wide character.
-                if let Some(span) = spans.last_mut().filter(|_| open) {
+                if let Some(span) = spans.last_mut().filter(|_| open != 0) {
                     span.end_col = col + 1;
                 }
                 continue;
             }
-            let Some(uri) = uri else {
-                open = false;
+            let Some(uri) = uris.uri(link) else {
+                open = 0;
                 continue;
             };
-            if !open || spans.last().is_none_or(|span| span.uri != uri) {
+            if open != link {
                 spans.push(LinkSpan {
-                    uri,
+                    uri: uri.to_string(),
                     line: row.into(),
                     col,
                     end_col: col,
                     text: String::new(),
                     settled: false,
                 });
-                open = true;
+                open = link;
             }
             if let Some(span) = spans.last_mut() {
                 span.end_col = col + 1;
@@ -198,7 +264,7 @@ impl OpenLink {
 impl Links {
     /// Whether nothing on the screen can be invalidated.
     pub fn idle(&self, scrolled: i64) -> bool {
-        self.open.is_none() && !self.open_on_alt_screen && self.spans.iter().all(|s| s.line < scrolled)
+        self.open.is_none() && self.spans.iter().all(|s| s.line < scrolled)
     }
 
     /// Forget everything, e.g. because a resize reflows the text.
@@ -216,14 +282,20 @@ impl Links {
         self.insert_mode = insert_mode;
     }
 
-    /// Note whether the backend links what is written on the alternate screen now.
-    pub fn set_on_alt_screen(&mut self, open: bool) {
-        self.on_alt_screen |= open;
-        self.open_on_alt_screen = open;
+    /// The link for text on the alternate screen of BACKEND from now on, to URI or none.
+    pub fn link_on_alt_screen(&mut self, uri: Option<&str>, backend: &dyn VtBackend) -> u16 {
+        self.alt_link = uri.map_or(0, |uri| self.uris.number(uri, backend));
+        self.on_alt_screen |= self.alt_link != 0;
+        self.alt_link
     }
 
-    pub fn open_on_alt_screen(&self) -> bool {
-        self.open_on_alt_screen
+    pub fn alt_link(&self) -> u16 {
+        self.alt_link
+    }
+
+    /// Whether the backend was given a link at any time.
+    pub fn were_on_alt_screen(&self) -> bool {
+        !self.uris.uris.is_empty()
     }
 
     pub fn left_alt_screen(&mut self) {
@@ -233,7 +305,7 @@ impl Links {
     /// The links on the alternate screen, which BACKEND shows.
     pub fn on_alt_screen(&self, backend: &dyn VtBackend) -> Vec<LinkSpan> {
         match self.on_alt_screen {
-            true => screen_links(backend),
+            true => screen_links(backend, &self.uris),
             false => Vec::new(),
         }
     }
