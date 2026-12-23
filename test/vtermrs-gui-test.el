@@ -105,6 +105,11 @@
       (should (equal (vtermrs-gui--size-is-right "again") plain))
       (buffer-face-set '(:height 2.0))
       (should (< (car (vtermrs-gui--size-is-right "face")) (car plain)))
+      (let ((face (vtermrs-gui--size-is-right "face")))
+        (text-scale-set 3)
+        (should (< (car (vtermrs-gui--size-is-right "both")) (car face)))
+        (text-scale-set 0)
+        (should (equal (vtermrs-gui--size-is-right "only") face)))
       (buffer-face-mode -1)
       (setq line-spacing 6)
       (should (< (car (vtermrs-gui--size-is-right "spacing")) (car plain)))
@@ -183,6 +188,24 @@
       ;; Its line is only sent to cat with a line end.
       (vtermrs-send-string "\n")
       (should (vtermrs-gui--shows (format "\\[<0;%d;%dM" 12 row))))))
+
+(ert-deftest vtermrs-gui-mouse-after-emoji ()
+  "The cell of a click after emoji is the one that the terminal has there."
+  (vtermrs-gui--with-terminal
+    (dolist (text '("🙂" "👍🏽" "👩‍💻" "❤️" "🇰🇷" "é" "한글"))
+      (vtermrs-send-string (format "clear; printf '%sX\\nend\\n'\n" text))
+      (should (vtermrs-gui--shows "^end"))
+      (redisplay t)
+      (goto-char (point-min))
+      (search-forward "X")
+      (let* ((cells (vtermrs--debug-row-cells
+                     vtermrs--term (- (line-number-at-pos) (line-number-at-pos (window-start)))))
+             (xy (posn-x-y (posn-at-point (1- (point)))))
+             (cell (vtermrs--posn-terminal-cell (posn-at-x-y (+ 2 (car xy)) (+ 2 (cdr xy))))))
+        (message "%s: %S in %s" text cell cells)
+        (should (string-match "\\[\\([0-9]+\\):c=[^],]*X" cells))
+        (should (equal (list text (car cell))
+                       (list text (string-to-number (match-string 1 cells)))))))))
 
 (ert-deftest vtermrs-gui-colors-and-characters ()
   "A screen with many kinds of text, for the picture."

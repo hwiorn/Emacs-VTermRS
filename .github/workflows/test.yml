@@ -89,7 +89,7 @@ jobs:
       - name: Install Emacs and fonts
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends emacs-gtk xvfb xauth openssh-server fonts-dejavu-core fonts-nanum-coding
+          sudo apt-get install -qy --no-install-recommends emacs-gtk xvfb xauth openssh-server fonts-dejavu-core fonts-nanum-coding fonts-noto-color-emoji
       - name: Let ssh connect to this machine
         run: |
           mkdir -p ~/.ssh ~/.local/bin

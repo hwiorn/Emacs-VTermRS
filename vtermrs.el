@@ -6317,21 +6317,21 @@ Frames that something hides do not count."
       (with-selected-window window (floor (window-screen-lines)))
     (window-body-height window)))
 
-(defvar-local vtermrs--font nil
-  "What the size of the text depended on when it was last displayed.")
-
 (defun vtermrs--note-font (window)
   "Fit the terminal to its windows again if WINDOW shows its text in another size.
 This is for `pre-redisplay-functions'.  There is no hook for all changes of the
-font, of faces and of `line-spacing'."
+font, of faces and of `line-spacing'.  The window parameter `vtermrs--font' is
+what the size of the text depended on when WINDOW last displayed it."
   (when (windowp window)
     (let* ((frame (window-frame window))
            (font (list (frame-char-height frame) (frame-char-width frame)
                        (or line-spacing (frame-parameter frame 'line-spacing))
-                       face-remapping-alist)))
-      (unless (equal font vtermrs--font)
-        (let ((first (null vtermrs--font)) (buf (current-buffer)))
-          (setq vtermrs--font font)
+                       face-remapping-alist))
+           (old (window-parameter window 'vtermrs--font)))
+      (unless (equal font old)
+        (let ((first (null old)) (buf (current-buffer)))
+          ;; Changes of a face that is remapped already modify the list in place.
+          (set-window-parameter window 'vtermrs--font (copy-tree font))
           ;; Not now, in the middle of a redisplay.
           (unless first
             (run-at-time 0 nil (lambda ()
@@ -8144,9 +8144,12 @@ Return nil if there is no text of a terminal on a graphical frame at POS."
                         ;; Beside the text.
                         (let ((x (car (posn-x-y pos)))
                               (end (car (posn-x-y (posn-at-point point win)))))
-                          (if (and x end)
-                              (+ col (max 0 (/ (- x end) font-width)))
-                            col))
+                          (cond ((not x) col)
+                                (end (+ col (max 0 (/ (- x end) font-width))))
+                                ;; The end of the line is left of the window.
+                                (t (max col (- (+ (/ x font-width) (window-hscroll win))
+                                               (with-selected-window win
+                                                 (ceiling (line-number-display-width 'columns))))))))
                       (let ((x (car (posn-object-x-y pos)))
                             (width (car (posn-object-width-height pos))))
                         (if (and x width (> (vtermrs--cells-between point (1+ point)) 1)
@@ -8155,10 +8158,11 @@ Return nil if there is no text of a terminal on a graphical frame at POS."
                           col)))
                     (count-lines (min bol (window-start win)) bol)))))))))
 
-(defun vtermrs--posn-terminal-cell (pos)
+(defun vtermrs--posn-terminal-cell (pos &optional old)
   "Return the terminal cell (COL . ROW) at mouse position POS.
-Return nil if POS is in the scrollback."
-  (let ((cell (or (vtermrs--posn-text-cell pos) (posn-col-row pos)))
+Return nil if POS is in the scrollback.  Non-nil OLD means that the text may
+have moved since the event, so that only the pixels of POS still count."
+  (let ((cell (or (and (not old) (vtermrs--posn-text-cell pos)) (posn-col-row pos)))
         (offset (vtermrs--posn-screen-offset pos)))
     (if (not (and offset (consp cell) (integerp (car cell)) (integerp (cdr cell))))
         cell
@@ -8226,7 +8230,7 @@ Return nil if POS is in the scrollback."
          (pos (if use-end end-pos start-pos))
          (window (if is-drag start-win (posn-window pos)))
          (area (posn-area pos))
-         (col-row (vtermrs--posn-terminal-cell pos))
+         (col-row (vtermrs--posn-terminal-cell pos (and is-drag (not use-end))))
          (col (and (consp col-row) (car col-row)))
          (row (and (consp col-row) (cdr col-row)))
          (xy (vtermrs--posn-terminal-pixels pos))

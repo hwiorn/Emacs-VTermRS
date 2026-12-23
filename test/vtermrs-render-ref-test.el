@@ -4552,6 +4552,47 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; Wave 28: Mouse Edge Cases, OSC 52 Guards & Scrollback Move Hook Safety (#226-#229)
 ;;; ============================================================
 
+(ert-deftest vtermrs-ref-fit-after-font-changes-on-top-of-each-other ()
+  "Ref test: each change of a face that is remapped already fits the terminal."
+  (with-temp-buffer
+    (let ((fits 0) (win (selected-window)))
+      (cl-letf (((symbol-function 'vtermrs--fit-to-windows) (lambda (&rest _) (setq fits (1+ fits))))
+                ((symbol-function 'run-at-time) (lambda (_time _repeat fn &rest args) (apply fn args))))
+        (set-window-parameter win 'vtermrs--font nil)
+        (unwind-protect
+            (cl-flet ((fits-after (change)
+                        (setq fits 0)
+                        (funcall change)
+                        (vtermrs--note-font win)
+                        (vtermrs--note-font win)
+                        fits))
+              (should (= (fits-after #'ignore) 0))
+              (should (= (fits-after (lambda () (buffer-face-set '(:height 1.5)))) 1))
+              (should (= (fits-after (lambda () (text-scale-set 2))) 1))
+              (should (= (fits-after (lambda () (text-scale-set 4))) 1))
+              (should (= (fits-after (lambda () (text-scale-set 0))) 1))
+              (should (= (fits-after (lambda () (setq line-spacing 3))) 1))
+              (should (= (fits-after #'ignore) 0)))
+          (set-window-parameter win 'vtermrs--font nil))))))
+
+(ert-deftest vtermrs-ref-release-outside-the-window-ignores-scrolled-text ()
+  "Ref test: a drag that ends outside the window does not use text that moved since."
+  (let ((vtermrs-backend 'libvtermrs) sent text-asked)
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 10 40 50 nil nil nil nil nil))
+            (vtermrs--process 'mock-proc) (vtermrs--mouse-mode nil))
+        (vtermrs--write-input vtermrs--term "\033[?1000h\033[?1006h")
+        (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+        (cl-letf (((symbol-function 'process-send-string) (lambda (_proc s) (push s sent)))
+                  ((symbol-function 'posn-col-row) (lambda (_pos) '(5 . 2)))
+                  ((symbol-function 'vtermrs--posn-text-cell)
+                   (lambda (_pos) (setq text-asked t) '(0 . 0))))
+          (vtermrs--mouse-event-to-terminal
+           (list 'drag-mouse-1 (list (selected-window) 1 '(0 . 0) 0)
+                 (list (minibuffer-window) 1 '(0 . 0) 0)))
+          (should-not text-asked)
+          (should (equal (car sent) "\e[<0;6;3m")))))))
+
 ;; The clicks themselves are tested on a graphical frame, in vtermrs-gui-test.el.
 (ert-deftest vtermrs-ref-cells-of-text-in-any-language-environment ()
   "Ref test: the cells of text do not depend on the language environment."
