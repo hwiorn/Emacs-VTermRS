@@ -2515,6 +2515,13 @@ The shell has to mark its prompts, with OSC 133 or like for vterm."
 (defun vtermrs--filter-buffer-substring (beg end &optional delete)
   "Return the text from BEG to END with lines that the terminal wrapped joined.
 DELETE is as in `buffer-substring--filter'."
+  (let ((text (vtermrs--join-wrapped-lines beg end delete)))
+    ;; These are for the display in this buffer.
+    (remove-list-of-text-properties 0 (length text) '(display fontified) text)
+    text))
+
+(defun vtermrs--join-wrapped-lines (beg end delete)
+  "Do the work of `vtermrs--filter-buffer-substring' for BEG, END and DELETE."
   (let* ((min (min beg end))
          (max (max beg end))
          (line (line-number-at-pos min t))
@@ -2569,6 +2576,8 @@ With prefix ARG, keep the region without copying."
   (add-hook 'window-buffer-change-functions #'vtermrs--render-when-shown nil t)
   (add-hook 'display-line-numbers-mode-hook #'vtermrs--fit-to-windows nil t)
   (add-hook 'pre-redisplay-functions #'vtermrs--note-font nil t)
+  (when (>= emacs-major-version 29)
+    (setq-local fontification-functions '(vtermrs--align-wide-text)))
   (setq-local scroll-margin 0)
   (setq-local hscroll-margin 0)
   (setq-local hscroll-step 1)
@@ -6274,6 +6283,43 @@ Frames that something hides do not count."
       (with-selected-window window (floor (window-screen-lines)))
     (window-body-height window)))
 
+(defvar-local vtermrs--narrow-glyphs nil
+  "Hash table from wide characters to the pixels of two cells, or to `fits'.
+The latter are those with a glyph of that width.")
+
+(defun vtermrs--align-wide-text (start)
+  "Give the wide characters in the text at START the width of two cells.
+The fonts for Hangul, for example, are often narrower than two characters of the
+font for ASCII, so that what follows in the row would be too far left.  Emacs
+calls this through `fontification-functions' for text that it displays first."
+  (let ((end (min (point-max) (+ start 2000)))
+        (window (get-buffer-window (current-buffer) 'visible)))
+    (with-silent-modifications
+      (put-text-property start end 'fontified t)
+      (when (and window (display-graphic-p (window-frame window)))
+        (unless vtermrs--narrow-glyphs
+          (setq vtermrs--narrow-glyphs (make-hash-table)))
+        (save-excursion
+          (goto-char start)
+          (while (re-search-forward "[^\0-\u10ff]" end t)
+            (let* ((char (char-before))
+                   (pixels (or (gethash char vtermrs--narrow-glyphs)
+                               (puthash char (vtermrs--wide-glyph-pixels (1- (point)) window)
+                                        vtermrs--narrow-glyphs))))
+              (when (integerp pixels)
+                ;; Emacs takes characters with the same list as one text.
+                (put-text-property (1- (point)) (point)
+                                   'display `(min-width ((,pixels))))))))))))
+
+(defun vtermrs--wide-glyph-pixels (pos window)
+  "Return the pixels of two cells if the glyph at POS in WINDOW is narrower.
+Return `fits' if it is not, or if its character takes one cell."
+  (let* ((cells (vtermrs--cells-between pos (1+ pos)))
+         (pixels (* 2 (window-font-width window)))
+         (font (and (= cells 2) (ignore-errors (font-at pos window))))
+         (glyph (and font (aref (font-get-glyphs font pos (1+ pos)) 0))))
+    (if (and glyph (< (aref glyph 4) pixels)) pixels 'fits)))
+
 (defun vtermrs--note-font (window)
   "Fit the terminal to its windows again if WINDOW shows its text in another size.
 This is for `pre-redisplay-functions'.  There is no hook for all changes of the
@@ -6289,6 +6335,9 @@ what the size of the text depended on when WINDOW last displayed it."
         (let ((first (null old)) (buf (current-buffer)))
           ;; Changes of a face that is remapped already modify the list in place.
           (set-window-parameter window 'vtermrs--font (copy-tree font))
+          (setq vtermrs--narrow-glyphs nil)
+          (with-silent-modifications
+            (remove-text-properties (point-min) (point-max) '(fontified nil)))
           ;; Not now, in the middle of a redisplay.
           (unless first
             (run-at-time 0 nil (lambda ()

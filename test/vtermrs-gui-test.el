@@ -261,8 +261,22 @@
                 (goto-char (point-min))
                 (re-search-forward regexp)
                 (car (window-text-pixel-size nil (match-beginning 0) (match-end 0)))))
-      (message "Pixels of 11 cells: %d ASCII, %d Hangul"
-               (width "^|abcdefghijk|") (width "^|한글 가나다|")))))
+      (dolist (scale '(0 3))
+        (text-scale-set scale)
+        (vtermrs-gui--wait (lambda () nil) 0.5)
+        (redisplay t)
+        (message "Pixels of 13 cells: %d ASCII, %d Hangul"
+                 (width "^|abcdefghijk|") (width "^|한글 가나다|"))
+        (vtermrs-gui--picture (format "aligned-%d" scale))
+        (when (>= emacs-major-version 29)
+          (should (= (width "^|한글 가나다|") (width "^|abcdefghijk|")))
+          (should (= (width "^│ 표 table │") (width "^┌──────────┐"))))))
+    ;; What is only for the display is not copied.
+    (should-not (text-property-not-all
+                 0 6 'display nil
+                 (progn (goto-char (point-min))
+                        (re-search-forward "한글 가나다")
+                        (filter-buffer-substring (match-beginning 0) (match-end 0)))))))
 
 (defmacro vtermrs-gui--also-in-server (name)
   "Define a test that runs the test vtermrs-gui-NAME in sessions of the server."
