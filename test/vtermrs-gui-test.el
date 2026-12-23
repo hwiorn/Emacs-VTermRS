@@ -269,7 +269,7 @@
         (message "Pixels of 13 cells: %d ASCII, %d Hangul"
                  (width "^|abcdefghijk|") (width "^|한글 가나다|"))
         (vtermrs-gui--picture (format "aligned-%d" scale))
-        (when (>= emacs-major-version 29)
+        (when (>= emacs-major-version 30)
           (should (= (width "^|한글 가나다|") (width "^|abcdefghijk|")))
           (should (= (width "^│ 표 table │") (width "^┌──────────┐"))))))
     ;; What is only for the display is not copied.
@@ -278,6 +278,34 @@
                  (progn (goto-char (point-min))
                         (re-search-forward "한글 가나다")
                         (filter-buffer-substring (match-beginning 0) (match-end 0)))))))
+
+(ert-deftest vtermrs-gui-speed-of-hangul ()
+  "A screen full of Hangul is displayed fast enough, also with aligned columns."
+  (vtermrs-gui--with-terminal
+    (vtermrs-send-string
+     "clear; for i in $(seq 25); do for j in $(seq 5); do printf '가나다라마바사아자차'; done; echo; done; echo end\n")
+    (should (vtermrs-gui--shows "^end"))
+    (cl-flet ((ms ()
+                (garbage-collect)
+                (let ((start (float-time)))
+                  (dotimes (_ 20)
+                    (force-window-update (current-buffer))
+                    (redisplay t))
+                  (/ (- (float-time) start) 0.02)))
+              (first-ms ()
+                (with-silent-modifications
+                  (remove-text-properties (point-min) (point-max) '(fontified nil display nil)))
+                (let ((start (float-time)))
+                  (redisplay t)
+                  (* 1000 (- (float-time) start)))))
+      (let ((first (first-ms)) (aligned (ms)) plain)
+        (let ((fontification-functions nil))
+          (with-silent-modifications
+            (remove-text-properties (point-min) (point-max) '(display nil)))
+          (setq plain (ms)))
+        (message "Milliseconds of 1250 syllables: %.1f first, %.1f aligned, %.1f plain"
+                 first aligned plain)
+        (should (< aligned 50))))))
 
 (defmacro vtermrs-gui--also-in-server (name)
   "Define a test that runs the test vtermrs-gui-NAME in sessions of the server."

@@ -2593,7 +2593,8 @@ With prefix ARG, keep the region without copying."
   (add-hook 'window-buffer-change-functions #'vtermrs--render-when-shown nil t)
   (add-hook 'display-line-numbers-mode-hook #'vtermrs--fit-to-windows nil t)
   (add-hook 'pre-redisplay-functions #'vtermrs--note-font nil t)
-  (when (>= emacs-major-version 29)
+  ;; Emacs 29 leaves out this width when it looks for the text under the mouse.
+  (when (>= emacs-major-version 30)
     (setq-local fontification-functions '(vtermrs--align-wide-text)))
   (setq-local scroll-margin 0)
   (setq-local hscroll-margin 0)
@@ -8179,22 +8180,30 @@ Return nil if there is no text of a terminal on a graphical frame at POS."
             (let* ((bol (line-beginning-position))
                    (col (vtermrs--cells-between bol point))
                    (font-width (max 1 (window-font-width win))))
-              (cons (if (eolp)
-                        ;; Beside the text.
-                        (let ((x (car (posn-x-y pos)))
-                              (end (car (posn-x-y (posn-at-point point win)))))
-                          (cond ((not x) col)
-                                (end (+ col (max 0 (/ (- x end) font-width))))
-                                ;; The end of the line is left of the window.
-                                (t (max col (- (+ (/ x font-width) (window-hscroll win))
-                                               (with-selected-window win
-                                                 (ceiling (line-number-display-width 'columns))))))))
+              (cons (cond
+                     ;; In what `vtermrs--align-wide-text' added to the last one.
+                     ((and (> point bol) (get-text-property (1- point) 'display)
+                           (let ((x (car (posn-x-y pos)))
+                                 (start (car (posn-x-y (posn-at-point (1- point) win)))))
+                             (and x start (< x (+ start (* 2 font-width))))))
+                      (1- col))
+                     ((eolp)
+                      ;; Beside the text.
+                      (let ((x (car (posn-x-y pos)))
+                            (end (car (posn-x-y (posn-at-point point win)))))
+                        (cond ((not x) col)
+                              (end (+ col (max 0 (/ (- x end) font-width))))
+                              ;; The end of the line is left of the window.
+                              (t (max col (- (+ (/ x font-width) (window-hscroll win))
+                                             (with-selected-window win
+                                               (ceiling (line-number-display-width 'columns)))))))))
+                     (t
                       (let ((x (car (posn-object-x-y pos)))
                             (width (car (posn-object-width-height pos))))
                         (if (and x width (> (vtermrs--cells-between point (1+ point)) 1)
                                  (>= (* 2 x) width))
                             (1+ col)
-                          col)))
+                          col))))
                     (count-lines (min bol (window-start win)) bol)))))))))
 
 (defun vtermrs--posn-terminal-cell (pos &optional old)
