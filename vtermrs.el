@@ -1310,7 +1310,11 @@ is stale above the active screen), snaps to `(point-max)' and sets
            (viewport-at-bottom
             (and (window-live-p sel)
                  (or noninteractive
-                     (>= (window-end sel t) (point-max)))))
+                     (>= (window-end sel t) (point-max))
+                     ;; Images take room, so the empty rows below may not fit.
+                     (and vtermrs--cursor-visible live-pt
+                          (eq (window-buffer sel) (current-buffer))
+                          (pos-visible-in-window-p live-pt sel)))))
            (already-at-cursor
             (and vtermrs--cursor-visible
                  live-pt
@@ -4984,14 +4988,13 @@ Hide them all while the alternate screen is shown."
 
 (defun vtermrs--server-show-screen (windows)
   "Show the whole screen, and no scrollback, in those of WINDOWS where it fits."
-  (let ((top (vtermrs--server-screen-top)))
-    (when (> top (point-min))
-      (let ((lines (count-lines top (point-max))))
-        (dolist (win windows)
-          (when (and (window-live-p win)
-                     (/= (window-start win) top)
-                     (>= (window-body-height win) lines))
-            (set-window-start win top t)))))))
+  (let* ((top (vtermrs--server-screen-top))
+         (lines (count-lines top (point-max))))
+    (dolist (win windows)
+      (when (and (window-live-p win)
+                 (/= (window-start win) top)
+                 (>= (window-body-height win) lines))
+        (set-window-start win top t)))))
 
 (defun vtermrs--server-render-frame (frame events &optional replay)
   "Render FRAME and handle EVENTS, also while the buffer is narrowed.

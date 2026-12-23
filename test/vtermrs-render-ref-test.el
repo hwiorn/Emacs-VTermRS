@@ -13749,6 +13749,28 @@ Each input is a string to write or a new size (ROWS . COLS)."
             (should-not (local-variable-p 'vtermrs--server-bracketed-paste))))
       (kill-buffer other))))
 
+(ert-deftest vtermrs-ref-typing-stays-at-a-cursor-in-sight ()
+  "A key does not scroll when only empty rows below the cursor are out of sight."
+  (with-temp-buffer
+    (insert "top\n> \n" (make-string 30 ?\n))
+    (let ((live 7) (noninteractive nil) (visible t))
+      (save-window-excursion
+        (set-window-buffer (selected-window) (current-buffer))
+        (goto-char live)
+        (set-window-point (selected-window) live)
+        (setq vtermrs--last-cursor-point live vtermrs--cursor-visible t
+              vtermrs--scroll-to-bottom-pending nil)
+        (cl-letf (((symbol-function 'window-end) (lambda (&rest _) 20))
+                  ((symbol-function 'recenter) #'ignore)
+                  ((symbol-function 'pos-visible-in-window-p) (lambda (&rest _) visible)))
+          (vtermrs--scroll-to-bottom)
+          (should (equal (list (point) vtermrs--scroll-to-bottom-pending) (list live nil)))
+          ;; Out of sight it does.
+          (setq visible nil)
+          (vtermrs--scroll-to-bottom)
+          (should (equal (list (point) vtermrs--scroll-to-bottom-pending)
+                         (list (point-max) t))))))))
+
 (ert-deftest vtermrs-ref-a-burst-is-one-frame ()
   "A screen that comes in pieces is drawn after a pause, but not much later."
   (with-temp-buffer
