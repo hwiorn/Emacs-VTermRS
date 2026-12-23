@@ -6340,13 +6340,19 @@ Its buffer has to be current."
           (or line-spacing (frame-parameter frame 'line-spacing))
           face-remapping-alist)))
 
+(defun vtermrs--aligned-window ()
+  "Return the window whose font counts for the alignment of the current buffer.
+Return nil if none shows it."
+  (let ((windows (vtermrs--shown-windows (current-buffer))))
+    (if (memq (selected-window) windows) (selected-window) (car windows))))
+
 (defun vtermrs--note-aligned-font ()
   "Undo the alignment of wide characters if it is not for the font of the buffer.
 It is in pixels, which are columns on text frames."
-  (let* ((window (get-buffer-window (current-buffer) 'visible))
+  (let* ((window (vtermrs--aligned-window))
          (font (and window
                     (cl-every (lambda (win) (display-graphic-p (window-frame win)))
-                              (get-buffer-window-list (current-buffer) nil 'visible))
+                              (vtermrs--shown-windows (current-buffer)))
                     (vtermrs--window-font window))))
     (when (and window (not (equal font vtermrs--aligned-font)))
       (setq vtermrs--aligned-font (copy-tree font)
@@ -6368,9 +6374,10 @@ It is in pixels, which are columns on text frames."
 The fonts for Hangul, for example, are often narrower than two characters of the
 font for ASCII, so that what follows in the row would be too far left.  Jit-lock
 calls this for text that Emacs displays first."
-  (let ((window (and vtermrs--aligned-font
-                     (get-buffer-window (current-buffer) 'visible))))
-    (when window
+  (let ((window (and vtermrs--aligned-font (vtermrs--aligned-window))))
+    (if (not window)
+        ;; The next redisplay does it again.
+        (setq vtermrs--aligned-font nil)
       (save-excursion
         ;; Whole rows: the new text may continue or cut a word that was there.
         (let ((beg (progn (goto-char start) (line-beginning-position)))

@@ -4699,6 +4699,54 @@ GRAPHIC is a form that tells whether all frames are graphical."
       (vtermrs--align-wide-text (point-min) (point-max))
       (should-not (vtermrs-ref--widths)))))
 
+(ert-deftest vtermrs-ref-align-with-frames-on-several-terminals ()
+  "Ref test: windows on the terminals of other frames count, too."
+  (vtermrs-ref--with-narrow-hangul t
+    (insert "한글\n")
+    ;; What Emacs finds from a frame on another terminal.
+    (cl-letf* (((symbol-function 'get-buffer-window) #'ignore)
+               ((symbol-function 'get-buffer-window-list) #'ignore)
+               (shown (list (selected-window)))
+               ((symbol-function 'vtermrs--shown-windows) (lambda (&rest _) shown)))
+      (vtermrs--note-aligned-font)
+      (vtermrs--align-wide-text (point-min) (point-max))
+      (should (vtermrs-ref--widths))
+      ;; Text that was done while no window showed it is done again.
+      (setq shown nil)
+      (put-text-property (point-min) (point-max) 'fontified t)
+      (vtermrs--align-wide-text (point-min) (point-max))
+      (setq shown (list (selected-window)))
+      (vtermrs--note-aligned-font)
+      (should-not (text-property-any (point-min) (point-max) 'fontified t)))))
+
+(ert-deftest vtermrs-ref-glyphs-of-characters-without-a-cell ()
+  "Ref test: a character that takes no cell belongs to the one before."
+  (with-temp-buffer
+    (insert "\u200da")
+    (should (eq (vtermrs--wide-glyph-pixels 1 (selected-window)) 'joins))
+    (should (eq (vtermrs--wide-glyph-pixels 2 (selected-window)) 'fits))))
+
+(ert-deftest vtermrs-ref-redisplay-and-renders-reach-the-alignment ()
+  "Ref test: the hooks and the char-diff renders call the alignment."
+  (skip-unless (>= emacs-major-version 30))
+  (let (noted again)
+    (cl-letf (((symbol-function 'vtermrs--note-aligned-font) (lambda () (setq noted t)))
+              ((symbol-function 'vtermrs--align-screen-again) (lambda () (setq again t))))
+      (dolist (method '(normal char-diff))
+        (let ((vtermrs-render-method method))
+          (with-temp-buffer
+            (vtermrs-mode)
+            (setq vtermrs--term (vtermrs--new 5 40 50 nil nil nil nil nil)
+                  vtermrs--last-size '(5 . 40)
+                  noted nil again nil)
+            (run-hook-with-args 'pre-redisplay-functions (selected-window))
+            (should noted)
+            (vtermrs--write-input vtermrs--term "한글")
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (should (string-prefix-p "한글" (buffer-string)))
+            (should (eq again (eq method 'char-diff)))))))))
+
 (ert-deftest vtermrs-ref-align-with-and-without-the-option ()
   "Ref test: the alignment shares jit-lock with other modes, and can be off."
   (skip-unless (>= emacs-major-version 30))
