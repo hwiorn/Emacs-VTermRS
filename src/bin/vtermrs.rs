@@ -390,6 +390,24 @@ struct SerializableCellAttrs {
     hidden: bool,
 }
 
+/// The exit code of a process as shells give it: 128 + N if signal N ended it.
+/// `portable_pty` only keeps the name of the signal, and 1 as the code.
+fn exit_code_of(status: &portable_pty::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(name) = status.signal() {
+        let signal = (1..32).find(|&n| {
+            // SAFETY: n is a signal of the system, whose name is a static string.
+            let text = unsafe { libc::strsignal(n) };
+            !text.is_null()
+                && unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy() == name
+        });
+        if let Some(n) = signal {
+            return 128 + n;
+        }
+    }
+    status.exit_code() as i32
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -1583,7 +1601,7 @@ impl Session {
             for attempt in 0..max_attempts {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        let code = status.exit_code() as i32;
+                        let code = exit_code_of(&status);
                         self.exit_code = Some(code);
                         if self.ended_at.is_none() {
                             self.ended_at = Some(chrono::Utc::now());
@@ -1617,7 +1635,7 @@ impl Session {
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    self.exit_code = Some(status.exit_code() as i32);
+                    self.exit_code = Some(exit_code_of(&status));
                     if self.ended_at.is_none() {
                         self.ended_at = Some(chrono::Utc::now());
                     }
@@ -3262,7 +3280,7 @@ impl Server {
                                 for attempt in 0..15 {
                                     match child.try_wait() {
                                         Ok(Some(status)) => {
-                                            exit_code = Some(status.exit_code() as i32);
+                                            exit_code = Some(exit_code_of(&status));
                                             child_opt = None;
                                             break;
                                         }
@@ -3284,7 +3302,7 @@ impl Server {
                                     let bg_code = remaining_child
                                         .wait()
                                         .ok()
-                                        .map(|st| st.exit_code() as i32);
+                                        .map(|st| exit_code_of(&st));
                                     // Serialize exit transition + SessionExit broadcast with Attach (H-02)
                                     let pub_lock_opt = {
                                         let sl = sessions_reap.read();
@@ -3693,7 +3711,7 @@ impl Server {
                                 for attempt in 0..15 {
                                     match child.try_wait() {
                                         Ok(Some(status)) => {
-                                            exit_code = Some(status.exit_code() as i32);
+                                            exit_code = Some(exit_code_of(&status));
                                             child_opt = None;
                                             break;
                                         }
@@ -3715,7 +3733,7 @@ impl Server {
                                     let bg_code = remaining_child
                                         .wait()
                                         .ok()
-                                        .map(|st| st.exit_code() as i32);
+                                        .map(|st| exit_code_of(&st));
                                     // Serialize exit transition + SessionExit broadcast with Attach (H-02)
                                     let pub_lock_opt = {
                                         let sl = sessions_reap.read();
@@ -3808,7 +3826,7 @@ impl Server {
                 if let Err(e) = thread::Builder::new()
                     .name("vtermrs-win-child-waiter".to_string())
                     .spawn(move || {
-                        let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                        let code = child.wait().ok().map(|status| exit_code_of(&status));
                         if let Some(c) = code {
                             let mut sl = waiter_sessions.write();
                             if let Some(s) = sl.get_mut(&waiter_session_id) {
@@ -6992,6 +7010,24 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_exit_code_of_signals_and_plain_exits() {
+        for (command, code) in [
+            ("kill -TERM $$", 143),
+            ("kill -KILL $$", 137),
+            ("kill -HUP $$", 129),
+            ("exit 7", 7),
+            ("exit 0", 0),
+        ] {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", command])
+                .status()
+                .unwrap();
+            assert_eq!(exit_code_of(&status.into()), code, "{command}");
+        }
+    }
 
     #[test]
     fn test_server_event_channel_captures_osc0_osc2_osc7_and_bell() {
