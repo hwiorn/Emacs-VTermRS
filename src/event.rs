@@ -124,27 +124,14 @@ pub enum TermEvent {
     ImageUpdate(Box<ImageUpdate>),
 }
 
-/// The line and column where an image was sent, and whether the line counts from
-/// the top of the alternate screen.
-pub type ImagePlace = (i64, u16, bool);
+/// An image on the screen: its number, the line and column where it was sent, and
+/// whether the line counts from the top of the alternate screen.
+pub type ImagePlace = (u64, i64, u16, bool);
 
-/// What happens to the images on the screen, for clients of the session server. Lines are counted like in `images`.
+/// An image for clients of the session server. Frames say where it is later.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "event_type")]
 pub enum ImageUpdate {
-    ImagesMoved {
-        first: i64,
-        last: i64,
-        by: i64,
-        alt: bool,
-    },
-    ImagesErased {
-        line: i64,
-        alt: bool,
-    },
-    ImagesReflowed {
-        moves: Vec<(i64, i64)>,
-    },
     InlineImage {
         place: Option<ImagePlace>,
         name: String,

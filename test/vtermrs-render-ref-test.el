@@ -11384,41 +11384,50 @@ Each input is a string to write or a new size (ROWS . COLS)."
     (should-not (vtermrs-ref--links))))
 
 (ert-deftest vtermrs-ref-server-frame-shows-images ()
-  "Ref test: images of the session server follow its text."
-  (let ((image '((event_type . "SixelImage") (place . [3 1 :json-false])
-                 (width . 1) (height . 1) (data . "UDY="))))
-    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
-              ((symbol-function 'xw-color-values) (lambda (&rest _) '(0 0 0)))
-              ((symbol-function 'create-image) (lambda (&rest _) (list 'image :type 'pbm :data "x")))
-              ((symbol-function 'vtermrs--create-sized-image)
-               (lambda (&rest _) (list 'image :type 'pbm :data "x"))))
-      (with-temp-buffer
-        (vtermrs-mode)
-        (setq vtermrs--server-mode t)
-        (cl-flet ((shown () (mapcar #'car (vtermrs-ref--images)))
-                  (frame (rows scrolled &optional alt)
-                    (vtermrs-ref--server-frame rows `(im . [,scrolled ,(or alt :json-false)]))))
-          (vtermrs--server-render-frame (frame '("a" "b" "c") 2) (vector image))
-          (should (equal (shown) '("b")))
-          ;; One line scrolled, the row of the image moved, and vim came and went.
-          (vtermrs--server-render-frame (frame '("b" "c" "d") 3) nil)
-          (should (equal (shown) '("b")))
-          (vtermrs--server-render-frame
-           (frame '("n" "b" "c") 3)
-           [((event_type . "ImagesMoved") (first . 3) (last . 6) (by . 1) (alt . :json-false))])
-          (should (equal (shown) '("b")))
-          (vtermrs--server-render-frame (frame '("vim" "" "") 3 t) nil)
-          (should-not (shown))
-          (vtermrs--server-render-frame (frame '("n" "b" "c") 3) nil)
-          (should (equal (shown) '("b")))
-          ;; Copy mode shows neither the frame nor the change yet.
-          (vtermrs-copy-mode 1)
-          (vtermrs--server-render-frame
-           (frame '("n" "b" "c") 3)
-           [((event_type . "ImagesErased") (line . 0) (alt . :json-false))])
-          (should (equal (shown) '("b")))
-          (vtermrs-copy-mode -1)
-          (should-not (shown)))))))
+  "Ref test: images of the session server are where each frame says."
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+            ((symbol-function 'xw-color-values) (lambda (&rest _) '(0 0 0)))
+            ((symbol-function 'create-image) (lambda (&rest _) (list 'image :type 'pbm :data "x")))
+            ((symbol-function 'vtermrs--create-sized-image)
+             (lambda (&rest _) (list 'image :type 'pbm :data "x"))))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--server-mode t)
+      (cl-flet ((shown () (mapcar #'car (vtermrs-ref--images)))
+                (image (number line)
+                  `((event_type . "SixelImage") (place . [,number ,line 1 :json-false])
+                    (width . 1) (height . 1) (data . ,(make-string 4000 ?A))))
+                (frame (rows scrolled alt &rest places)
+                  (vtermrs-ref--server-frame
+                   rows `(im . [,scrolled ,alt
+                                ,(vconcat (cl-loop for (number line) in places
+                                                   collect `[,number ,line 1 :json-false]))]))))
+        (vtermrs--server-render-frame (frame '("a" "b" "c") 2 :json-false '(1 3))
+                                      (vector (image 1 3)))
+        (should (equal (shown) '("b")))
+        ;; Scrolled, moved, behind vim, above the screen and back, without events.
+        (vtermrs--server-render-frame (frame '("b" "c" "d") 3 :json-false '(1 3)) nil)
+        (should (equal (shown) '("b")))
+        (vtermrs--server-render-frame (frame '("n" "b" "c") 3 :json-false '(1 4)) nil)
+        (should (equal (shown) '("b")))
+        (vtermrs--server-render-frame (frame '("vim" "" "") 3 t '(1 4)) nil)
+        (should-not (shown))
+        (vtermrs--server-render-frame (frame '("x" "y" "z") 9 :json-false '(1 4)) nil)
+        (should-not (shown))
+        (vtermrs--server-render-frame (frame '("n" "b" "c") 3 :json-false '(1 4)) nil)
+        (should (equal (shown) '("b")))
+        ;; Copy mode shows no change yet, and keeps only what it will need.
+        (vtermrs-copy-mode 1)
+        (cl-loop for number from 2 to 50
+                 do (vtermrs--server-render-frame
+                     (frame '("n" "b" "c") 3 :json-false (list number 5))
+                     (vector (image number 5))))
+        (should (equal (shown) '("b")))
+        (should (= (length vtermrs--server-image-events) 1))
+        (vtermrs-copy-mode -1)
+        (should (equal (shown) '("c")))
+        (vtermrs--server-render-frame (frame '("n" "b" "c") 3 :json-false) nil)
+        (should-not vtermrs--images)))))
 
 (defun vtermrs-ref--text-after (rows cols &rest inputs)
   "Return the lines of a terminal of ROWS and COLS after INPUTS, without wrapping.

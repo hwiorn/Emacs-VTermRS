@@ -38,7 +38,7 @@ use emacs_vtermrs::frame_protocol::{
     BinaryCell, BinaryColor, BinaryFrameData, BinaryRowData, BinaryTermEvent,
 };
 use emacs_vtermrs::osc_interceptor::OscInterceptor;
-use emacs_vtermrs::image_update::{ImageUpdate, MAX_PAYLOAD_BYTES};
+use emacs_vtermrs::event::{ImagePlace, ImageUpdate};
 use emacs_vtermrs::scrollback::RingScrollback;
 use emacs_vtermrs::tracker::{Feeder, Tracker};
 
@@ -102,22 +102,20 @@ impl Default for BackendType {
     }
 }
 
-/// Drop the oldest image data that waits for a client beyond what fits in one
-/// message.
-fn limit_pending_images(pending: &mut Vec<TermEvent>) {
+/// Keep the image data that waits for a client small enough for one message, by
+/// giving up the oldest.
+fn limit_pending_images(pending: &mut [TermEvent]) {
+    const MAX_WAITING_BYTES: usize = 20 * 1024 * 1024;
     let mut bytes = 0;
-    let mut kept: Vec<bool> = pending
-        .iter()
-        .rev()
-        .map(|event| {
-            if let TermEvent::ImageUpdate(update) = event {
-                bytes += update.payload_bytes();
-                return update.payload_bytes() == 0 || bytes <= MAX_PAYLOAD_BYTES;
+    for event in pending.iter_mut().rev() {
+        if let TermEvent::ImageUpdate(update) = event {
+            bytes += update.payload_bytes();
+            if bytes > MAX_WAITING_BYTES {
+                bytes -= update.payload_bytes();
+                update.reject("too much image data at once");
             }
-            true
-        })
-        .collect();
-    pending.retain(|_| kept.pop().unwrap_or(true));
+        }
+    }
 }
 
 fn create_backend(
@@ -607,10 +605,10 @@ struct FrameData {
     /// Row, column, text and URI of the links on the screen, once there was one.
     #[serde(default, rename = "l", skip_serializing_if = "Option::is_none")]
     links: Option<Vec<(u16, u16, String, String)>>,
-    /// The line of the first row, as image events count lines, and whether the
-    /// alternate screen is shown, once there was an image.
+    /// The line of the first row, whether the alternate screen is shown, and the
+    /// places of all images, once there was one.
     #[serde(default, rename = "im", skip_serializing_if = "Option::is_none")]
-    images: Option<(i64, bool)>,
+    images: Option<(i64, bool, Vec<ImagePlace>)>,
 }
 
 /// Terminal events sent to clients
@@ -1474,8 +1472,7 @@ impl Session {
 
         if let Some(feeder) = self.feeder() {
             feeder.resize(rows, cols)?;
-            let moves = self.tracker.image_updates(Vec::new());
-            self.pending_events.lock().extend(moves);
+            self.tracker.image_updates(Vec::new());
         }
         self.rows = rows;
         self.cols = cols;
@@ -2298,7 +2295,7 @@ impl Session {
                 .interceptor
                 .lock()
                 .tracks_images()
-                .then_some((scrolled, alt_screen)),
+                .then(|| (scrolled, alt_screen, self.tracker.screen_images(scrolled))),
         }
     }
 
@@ -7042,13 +7039,12 @@ mod tests {
             .process_pty_output(b"a\x1bPq#0;2;0;0;0#0~\x1b\\\r\nb\r\nc\r\nd\x1b[2;1H\x1b[L")
             .expect("image");
         let frame = session.get_frame(false);
-        assert_eq!(frame.images, Some((0, false)));
+        assert_eq!(frame.images, Some((0, false, vec![(1, 2, 1, false)])));
         assert_eq!(frame.links, Some(vec![]));
         let events = Session::map_serializable_events(&session.drain_raw_events());
         let events = serde_json::to_string(&events).expect("events");
-        let image = events.find(r#"{"event_type":"SixelImage","place":[1,1,false]"#);
-        let moved = events.find(r#"{"event_type":"ImagesMoved","first":1,"last":5,"by":1,"alt":false}"#);
-        assert!(image.is_some() && image < moved, "got: {events}");
+        let image = r#"[{"event_type":"SixelImage","place":[1,1,1,false]"#;
+        assert!(events.starts_with(image), "got: {events}");
 
         // The main screen's links and images wait behind the alternate one.
         session
@@ -7056,11 +7052,22 @@ mod tests {
             .expect("alternate screen");
         let frame = session.get_frame(false);
         assert_eq!(frame.links, Some(vec![]));
-        assert_eq!(frame.images, Some((0, true)));
+        assert_eq!(frame.images, Some((0, true, vec![(1, 2, 1, false)])));
         session.process_pty_output(b"\x1b[?1049l").expect("main screen");
         assert_eq!(session.get_frame(false).links, Some(vec![link(0, 4, "open")]));
-        session.resize(5, 30).expect("resize");
-        assert_eq!(session.get_frame(false).links, Some(vec![]));
+        // A new width wraps the line above the image: the frame of the resize knows.
+        session.process_pty_output(b"\x1b[1;1H0123456789").expect("text");
+        session.resize(5, 8).expect("resize");
+        let frame = session.get_frame(true);
+        assert_eq!(frame.links, Some(vec![]));
+        assert_eq!(frame.images.map(|(scrolled, _, places)| places[0].1 - scrolled), Some(2));
+        // Erasing needs no event either.
+        session.process_pty_output(b"\x1b[H\x1b[J").expect("erase");
+        assert_eq!(session.get_frame(false).images.map(|(_, _, places)| places), Some(vec![]));
+        assert!(Session::map_serializable_events(&session.drain_raw_events()).is_empty());
+        // Raw clients get every byte at once, backends whole characters.
+        let raw = session.process_pty_output(b"caf\xe9").expect("partial character");
+        assert_eq!(raw.1, b"caf\xe9");
     }
 
     #[test]

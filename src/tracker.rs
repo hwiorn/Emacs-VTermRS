@@ -8,8 +8,8 @@ use parking_lot::{
 use unicode_normalization::UnicodeNormalization;
 
 use crate::backend::VtBackend;
-use crate::event::{EventSender, TermEvent};
-use crate::images::{ImageLog, ImageOp, Layout};
+use crate::event::{EventSender, ImagePlace, TermEvent};
+use crate::images::{ImageLog, ImageOp, Layout, ShownImages};
 use crate::links::Links;
 use crate::osc_interceptor::{OscInterceptor, RowShift, ScreenMark};
 
@@ -42,6 +42,7 @@ impl AsBackend for Box<dyn VtBackend + Send> {
 pub struct Tracker {
     pub links: Mutex<Links>,
     pub images: Mutex<ImageLog>,
+    shown: Mutex<ShownImages>,
     /// The start of a character whose other bytes did not arrive yet. Backends
     /// get it whole, so that they can be resized at any time.
     partial: Mutex<Vec<u8>>,
@@ -49,9 +50,15 @@ pub struct Tracker {
 
 impl Tracker {
     /// Replace the image events in EVENTS, which came from the last output, by
-    /// updates that say where the images are.
+    /// updates for clients, and follow where the images are.
     pub fn image_updates(&self, events: Vec<TermEvent>) -> Vec<TermEvent> {
-        crate::image_update::image_updates(events, self.images.lock().take())
+        let ops = self.images.lock().take();
+        crate::image_update::image_updates(events, ops, &mut self.shown.lock())
+    }
+
+    /// The images on the screen, whose first line is SCROLLED, or not far above.
+    pub fn screen_images(&self, scrolled: i64) -> Vec<ImagePlace> {
+        self.shown.lock().places(scrolled)
     }
 
     /// The row, column, text and URI of each link on the screen, whose first line
@@ -110,20 +117,6 @@ impl<B: AsBackend> Feeder<'_, B> {
     /// Process DATA: intercept its sequences and feed the rest, which is returned,
     /// to the backend.
     pub fn write(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let mut data = std::borrow::Cow::Borrowed(data);
-        {
-            let mut partial = self.tracker.partial.lock();
-            if !partial.is_empty() {
-                partial.extend_from_slice(&data);
-                data = std::mem::take(&mut *partial).into();
-            }
-            let whole = data.len() - partial_character_len(&data);
-            if whole < data.len() {
-                partial.extend_from_slice(&data[whole..]);
-                data = data[..whole].to_vec().into();
-            }
-        }
-        let data = &*data;
         let (filtered, marks, osc_cleared) = {
             let mut interceptor = self.interceptor.lock();
             let region = interceptor.scroll_region();
@@ -136,15 +129,30 @@ impl<B: AsBackend> Feeder<'_, B> {
             self.tracker.images.lock().region = region;
             (filtered, marks, cleared)
         };
+        // The start of a character waits for its other bytes, unless something else
+        // follows it.
+        let mut partial = std::mem::take(&mut *self.tracker.partial.lock());
+        let held = partial.len();
+        let text = if held > 0 {
+            partial.extend_from_slice(&filtered);
+            &partial
+        } else {
+            &filtered
+        };
+        let mut end = text.len() - partial_character_len(text);
+        if marks.last().is_some_and(|&(offset, _)| offset + held > end) {
+            end = text.len();
+        }
+        *self.tracker.partial.lock() = text[end..].to_vec();
         let mut start = 0;
         for (offset, mark) in marks {
-            self.feed_text(&filtered[start..offset])?;
-            start = offset;
+            self.feed_text(&text[start..offset + held])?;
+            start = offset + held;
             crate::backend::apply_screen_mark(&mut *self.write_lock(), &mark)?;
             self.track_image_mark(&mark);
             self.track_link_mark(mark);
         }
-        self.feed_text(&filtered[start..])?;
+        self.feed_text(&text[start..end])?;
         // Only now: marks later in this write may belong to a new link.
         let scrolled = self.sender.scrolled_lines();
         if self.tracker.links.lock().idle(scrolled) {

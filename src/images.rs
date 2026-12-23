@@ -3,6 +3,7 @@
 //! Emacs draws images as overlays, which redraws delete. It places them again
 //! by the lines logged here, counted like those of `links`.
 
+use crate::event::ImagePlace;
 use crate::osc_interceptor::{RowShift, ScrollRegion};
 
 const MAX_OPS: usize = 4096;
@@ -127,5 +128,67 @@ impl ImageLog {
 
     pub fn take(&mut self) -> Vec<ImageOp> {
         std::mem::take(&mut self.ops)
+    }
+}
+
+/// How far above the screen images are remembered. A wider screen can show them
+/// again.
+const REMEMBERED_LINES: i64 = 1000;
+const MAX_SHOWN: usize = 256;
+
+/// Where the images are now, for clients that only get the current screen.
+#[derive(Default)]
+pub struct ShownImages {
+    last_number: u64,
+    images: Vec<(ImagePlace, Option<u32>)>,
+}
+
+impl ShownImages {
+    /// Add an image at LINE and COL, which replaces the same Kitty image there.
+    pub fn place(&mut self, line: i64, col: u16, alt: bool, kitty_id: Option<u32>) -> ImagePlace {
+        self.images
+            .retain(|&((_, l, c, a), id)| (l, c, a, id) != (line, col, alt, kitty_id));
+        if self.images.len() >= MAX_SHOWN {
+            self.images.remove(0);
+        }
+        self.last_number += 1;
+        let place = (self.last_number, line, col, alt);
+        self.images.push((place, kitty_id));
+        place
+    }
+
+    pub fn apply(&mut self, op: &ImageOp) {
+        match op {
+            ImageOp::Place { .. } => {}
+            ImageOp::EraseFrom { line: first, alt } => self
+                .images
+                .retain(|((_, line, _, a), _)| a != alt || line < first),
+            ImageOp::Move { first, last, by, alt } => {
+                let lines = *first..*last;
+                self.images.retain_mut(|((_, line, _, a), _)| {
+                    if a != alt || !lines.contains(line) {
+                        return true;
+                    }
+                    *line += by;
+                    lines.contains(line)
+                });
+            }
+            ImageOp::Reflow(moves) => {
+                for ((_, line, _, alt), _) in &mut self.images {
+                    let shift = moves.iter().rev().find(|(first, _)| first <= line);
+                    if let (false, Some((_, by))) = (*alt, shift) {
+                        *line += by;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The images that the screen, whose first line is SCROLLED, shows or can show
+    /// again.
+    pub fn places(&mut self, scrolled: i64) -> Vec<ImagePlace> {
+        self.images
+            .retain(|&((_, line, _, alt), _)| alt || line >= scrolled - REMEMBERED_LINES);
+        self.images.iter().map(|&(place, _)| place).collect()
     }
 }

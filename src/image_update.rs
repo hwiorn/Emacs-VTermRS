@@ -4,22 +4,13 @@
 pub use crate::event::ImageUpdate;
 use crate::event::{ImagePlace, TermEvent};
 use crate::image_storage::ImageSource;
-use crate::images::ImageOp;
+use crate::images::{ImageOp, ShownImages};
 use crate::osc_interceptor::{ImageDimension, KittyImageAction};
 
 /// Payloads are kept well below what a client accepts as one message.
 pub const MAX_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 
 impl ImageUpdate {
-    fn from_op(op: ImageOp) -> Option<Self> {
-        match op {
-            ImageOp::Place { .. } => None,
-            ImageOp::EraseFrom { line, alt } => Some(Self::ImagesErased { line, alt }),
-            ImageOp::Move { first, last, by, alt } => Some(Self::ImagesMoved { first, last, by, alt }),
-            ImageOp::Reflow(moves) => Some(Self::ImagesReflowed { moves }),
-        }
-    }
-
     /// The update for EVENT, if that is about an image.
     fn from_event(event: &TermEvent, place: Option<ImagePlace>) -> Option<Self> {
         let update = match event {
@@ -78,41 +69,69 @@ impl ImageUpdate {
                 source_data.len()
             }
             Self::SixelImage { data, .. } => data.as_ref().map_or(0, String::len),
-            _ => 0,
+        }
+    }
+
+    /// Replace the data by the reason why it is not sent.
+    pub fn reject(&mut self, reason: &str) {
+        match self {
+            Self::InlineImage { source_type, source_data, .. }
+            | Self::KittyImage { source_type, source_data, .. } => {
+                *source_type = "rejected".into();
+                *source_data = reason.into();
+            }
+            Self::SixelImage { place, .. } => {
+                *self = Self::InlineImage {
+                    place: *place,
+                    name: "sixel".into(),
+                    source_type: "rejected".into(),
+                    source_data: reason.into(),
+                    width: String::new(),
+                    height: String::new(),
+                    preserve_aspect_ratio: true,
+                }
+            }
         }
     }
 }
 
-/// Replace the image events in EVENTS by updates, among those for OPS, which
-/// happened at the same time.
-pub(crate) fn image_updates(events: Vec<TermEvent>, ops: Vec<ImageOp>) -> Vec<TermEvent> {
-    let update = |update| TermEvent::ImageUpdate(Box::new(update));
+/// Replace the image events in EVENTS by updates with the place of each image, and
+/// move the images SHOWN as OPS, which happened at the same time, say.
+pub(crate) fn image_updates(
+    events: Vec<TermEvent>,
+    ops: Vec<ImageOp>,
+    shown: &mut ShownImages,
+) -> Vec<TermEvent> {
     let mut ops = ops.into_iter();
-    let mut out = Vec::with_capacity(events.len());
-    for event in events {
-        let is_shown = match &event {
-            TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => true,
-            TermEvent::KittyImage(img) => matches!(
-                img.action,
-                KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
-            ),
-            _ => false,
-        };
-        let mut place = None;
-        while is_shown && place.is_none() {
-            match ops.next() {
-                Some(ImageOp::Place { line, col, alt }) => place = Some((line, col, alt)),
-                Some(op) => out.extend(ImageUpdate::from_op(op).map(update)),
-                None => break,
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let kitty_id = match &event {
+                TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => Some(None),
+                TermEvent::KittyImage(img) => matches!(
+                    img.action,
+                    KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
+                )
+                .then_some(img.image_id),
+                _ => None,
+            };
+            let place = kitty_id.and_then(|kitty_id| {
+                ops.by_ref().find_map(|op| {
+                    if let ImageOp::Place { line, col, alt } = op {
+                        return Some(shown.place(line, col, alt, kitty_id));
+                    }
+                    shown.apply(&op);
+                    None
+                })
+            });
+            match ImageUpdate::from_event(&event, place) {
+                Some(update) => TermEvent::ImageUpdate(Box::new(update)),
+                None => event,
             }
-        }
-        out.push(match ImageUpdate::from_event(&event, place) {
-            Some(image) => update(image),
-            None => event,
-        });
-    }
-    out.extend(ops.filter_map(ImageUpdate::from_op).map(update));
-    out
+        })
+        .collect();
+    ops.for_each(|op| shown.apply(&op));
+    events
 }
 
 fn payload(source: Option<&ImageSource>, data: &[u8]) -> (String, String) {
