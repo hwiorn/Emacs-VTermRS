@@ -8910,21 +8910,47 @@ or return its start."
             (match-end 0)
           (point)))))
 
+(defun vtermrs--suggestion-p (start end)
+  "Return non-nil if the text from START to END is a suggestion of the shell.
+Such text, of fish or zsh-autosuggestions, is gray and follows the cursor."
+  (let ((color nil) (same t) (pos start))
+    (while (and same (< pos end))
+      (unless (memq (char-after pos) '(?\s ?\n))
+        (let* ((face (get-char-property pos 'face))
+               (foreground (and (consp face) (ignore-errors (plist-get face :foreground)))))
+          (if color
+              (setq same (equal color foreground))
+            (setq color foreground
+                  same (stringp foreground)))))
+      (setq pos (1+ pos)))
+    (and same (stringp color) (string-match-p "\\`#[[:xdigit:]]\\{6\\}\\'" color)
+         (or (and (vectorp vtermrs--theme-palette) (> (length vtermrs--theme-palette) 8)
+                  (equal (downcase color)
+                         (downcase (or (aref vtermrs--theme-palette 8) ""))))
+             (let ((rgb (mapcar (lambda (i) (string-to-number (substring color i (+ i 2)) 16))
+                                '(1 3 5))))
+               (and (<= (- (apply #'max rgb) (apply #'min rgb)) 24)
+                    (<= 48 (car rgb) 192)))))))
+
 (defun vtermrs--line-end (&optional pos)
   "Return the end of the text in the line of POS, or of point.
 All rows of a line that the terminal wrapped belong to it.  Spaces count only up
-to the cursor of the terminal."
+to the cursor of the terminal, and what the shell suggests after it does not."
   (save-excursion
     (when pos (goto-char pos))
-    (while (and (vtermrs--row-wrapped-p) (zerop (forward-line 1))))
-    (let ((beg (line-beginning-position))
-          (end (line-end-position))
+    (let ((start (vtermrs--line-start))
           (cursor (vtermrs--terminal-cursor)))
-      (goto-char end)
-      (skip-chars-backward " " beg)
-      (if (and cursor (<= (point) cursor end))
-          cursor
-        (point)))))
+      (while (and (vtermrs--row-wrapped-p) (zerop (forward-line 1))))
+      (let ((beg (line-beginning-position))
+            (end (line-end-position)))
+        (goto-char end)
+        (skip-chars-backward " " beg)
+        (cond ((null cursor) (point))
+              ((<= (point) cursor end) cursor)
+              ((and (<= start cursor) (< cursor (point))
+                    (vtermrs--suggestion-p cursor (point)))
+               cursor)
+              (t (point)))))))
 
 (defun vtermrs--in-command-p (&optional pos)
   "Return non-nil if POS, or point, is in the command that is being edited."
@@ -8933,47 +8959,96 @@ to the cursor of the terminal."
       (vtermrs-goto-cursor)
       (<= (vtermrs--command-start) pos))))
 
+(defun vtermrs--alt-screen-p ()
+  "Return non-nil if a program shows the alternate screen in this terminal."
+  (if vtermrs--server-mode
+      (cadr vtermrs--server-image-screen)
+    (and (user-ptrp vtermrs--term)
+         (fboundp 'vtermrs--is-alt-screen)
+         (vtermrs--is-alt-screen vtermrs--term))))
+
 (defun vtermrs--terminal-characters (start end)
-  "Return how many characters the terminal has between START and END.
-The ends of rows do not count, but the spaces that a wrapped row ends with do."
-  (let ((text (filter-buffer-substring start end)))
-    (- (length text) (cl-count ?\n text))))
+  "Return how many characters the shell has between START and END.
+The ends of rows do not count, but the spaces that a wrapped row ends with do.
+Shells take marks without a width together with the character before."
+  (cl-count-if (lambda (c) (and (/= c ?\n) (> (char-width c) 0)))
+               (filter-buffer-substring start end)))
+
+(defun vtermrs--await-cursor (target &optional patience)
+  "Show the output until the cursor of the terminal is at TARGET and return t.
+Return nil if it does not get there: if it moved and stopped elsewhere, or if
+nothing happens for PATIENCE seconds, by default one."
+  (let* ((process (if vtermrs--server-mode vtermrs--server-process vtermrs--process))
+         (before (vtermrs--terminal-cursor))
+         (cursor before)
+         (start (float-time))
+         (changed nil))
+    (while (and (not (eql cursor target))
+                (process-live-p process)
+                (< (- (float-time) (or changed start)) (if changed 0.12 (or patience 1.0))))
+      (accept-process-output process 0.02)
+      (unless vtermrs--server-mode
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render))
+      (let ((now (vtermrs--terminal-cursor)))
+        (unless (eql now cursor)
+          (setq cursor now
+                changed (float-time)))))
+    (eql cursor target)))
 
 (defun vtermrs--send-keys-and-show (key count)
   "Send KEY to the terminal COUNT times and show what that does."
   (dotimes (_ count)
     (vtermrs-send-key key))
   (when (> count 0)
-    (cond
-     (vtermrs--server-mode
-      ;; What comes next depends on the cursor, which comes with a frame.
-      (let ((before vtermrs--server-cursor-point)
-            (end (+ (float-time) 0.2)))
-        (while (and (eql before vtermrs--server-cursor-point)
-                    (process-live-p vtermrs--server-process)
-                    (< (float-time) end))
-          (accept-process-output vtermrs--server-process 0.02))))
-     ((and vtermrs--process (process-live-p vtermrs--process))
-      (accept-process-output vtermrs--process 0.1)
-      (setq vtermrs--render-pending t)
-      (vtermrs--do-render)))))
+    (vtermrs--await-cursor nil 0.2)))
+
+(defun vtermrs--send-keys-to-reach (target)
+  "Send arrow keys until the cursor of the terminal is at TARGET.
+Shells differ in what is one character, so look where the cursor gets."
+  (let ((tries 5) cursor last)
+    (while (and (> tries 0)
+                (setq cursor (vtermrs--terminal-cursor))
+                (/= cursor target)
+                (not (eql cursor last)))
+      (setq last cursor
+            tries (1- tries))
+      (dotimes (_ (max 1 (vtermrs--terminal-characters (min cursor target) (max cursor target))))
+        (vtermrs-send-key (if (< target cursor) "<left>" "<right>")))
+      (when (vtermrs--await-cursor target)
+        (setq tries 0)))))
 
 (defun vtermrs-goto-char (pos)
   "Move the cursor of the terminal to POS in the command that is being edited.
 Return non-nil if that is possible."
-  (when (vtermrs--in-command-p pos)
+  (when (and (vtermrs--in-command-p pos)
+             ;; There, the keys would go to the program.
+             (not (vtermrs--alt-screen-p)))
     (vtermrs-goto-cursor)
-    (let ((cursor (point)))
-      (if (< pos cursor)
-          (vtermrs--send-keys-and-show "<left>" (vtermrs--terminal-characters pos cursor))
-        (vtermrs--send-keys-and-show "<right>" (vtermrs--terminal-characters cursor pos))))
+    (vtermrs--send-keys-to-reach pos)
     t))
 
 (defun vtermrs-delete-region (start end)
-  "Delete the text from START to END in the command that is being edited."
-  (let ((count (vtermrs--terminal-characters start end)))
-    (when (vtermrs-goto-char start)
-      (vtermrs--send-keys-and-show "<delete>" count))))
+  "Delete the text from START to END in the command that is being edited.
+Return how many characters the shell deleted, one by one."
+  (let ((count (vtermrs--terminal-characters start end))
+        (sent 0) (tries 5) (last nil))
+    ;; Backwards, as not every shell knows the key for the other direction.
+    (when (vtermrs-goto-char end)
+      (setq last (vtermrs--terminal-cursor))
+      (while (> tries 0)
+        (dotimes (_ count)
+          (vtermrs-send-key "<backspace>"))
+        (setq sent (+ sent count)
+              tries (1- tries))
+        (let ((cursor (if (vtermrs--await-cursor start)
+                          start
+                        (vtermrs--terminal-cursor))))
+          (if (or (null cursor) (<= cursor start) (eql cursor last))
+              (setq tries 0)
+            (setq last cursor
+                  count (max 1 (vtermrs--terminal-characters start cursor)))))))
+    sent))
 
 ;;; ============================================================
 ;;; Evil

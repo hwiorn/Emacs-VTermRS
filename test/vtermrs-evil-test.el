@@ -76,6 +76,10 @@
      (unwind-protect
          (with-current-buffer buffer
            (switch-to-buffer buffer)
+           ;; In batch mode the window has a few columns in some versions of Emacs.
+           (cl-letf (((symbol-function 'vtermrs--window-columns) (lambda (_) 79))
+                     ((symbol-function 'vtermrs--window-lines) (lambda (_) 22)))
+             (vtermrs--resize-to-window))
            (vtermrs-send-string "PS1='$ '; clear\n")
            (vtermrs-evil-test--wait (lambda () (equal (vtermrs-evil-test--line) "$")))
            ,@body)
@@ -100,7 +104,7 @@
   (vtermrs-evil-test--with-shell
     (pcase-dolist
         (`(,command . ,steps)
-         '(("echo one two three"
+         `(("echo one two three"
             ("b b" "$ echo one two three" normal) ("d w" "$ echo one three")
             ("u" "$ echo one two three") ("0 w w x" "$ echo ne two three")
             ("D" "$ echo") ("p" "$ echo ne two three"))
@@ -114,10 +118,18 @@
            ("abc def" ("0 w w 3 x" "$ abc") ("0 w s Q W <escape>" "$ QWbc"))
            ("one two" ("0 w \" a d w" "$ two") ("$ \" a P" "$ twone o"))
            ("one two" ("0 w v e d" "$  two"))
+           ("one two" ("0 w v e y w v e p" "$ one one"))
            ("one two three" ("0 w w d $" "$ one"))
            ("one two three" ("0 w w v $ d" "$ one"))
            ("one two" ("S n e w <escape>" "$ new" normal))
-           ("echo 한글 단어 end" ("0 w w d w" "$ echo 단어 end") ("x" "$ echo 어 end"))))
+           ("echo 한글 단어 end" ("0 w w d w" "$ echo 단어 end") ("x" "$ echo 어 end"))
+           ;; Bash itself leaves marks behind when it moves such text to the left.
+           ("echo ภาษา ไทย ที่นี่" ("0 W W W D" "$ echo ภาษา"))
+           ;; Wezterm, also in the server, gives such text other widths than the shell.
+           ,@(unless (member (getenv "VTERMRS_TEST_BACKEND") '("wezterm" "server"))
+               '(("echo हिन्दी भाषा नमस्ते" ("0 W W W D" "$ echo हिन्दी"))))
+           ("echo مرحبا بالعالم لغة" ("0 W W W i Z <escape>" "$ echo مرحبا Zبالعالم لغة"))
+           ("echo 😀 🚀 🎉" ("0 W W W D" "$ echo 😀"))))
       (vtermrs-evil-test--fresh command)
       (dolist (step steps)
         (apply #'vtermrs-evil-test--check step)))
@@ -148,6 +160,16 @@
     (should-error (vtermrs-evil-test--check "d d" "$ one two") :type 'user-error)
     (should-error (vtermrs-evil-test--check "D" "$ one two") :type 'user-error)
     (should (equal (vtermrs-evil-test--line) "$ one two"))
+    ;; Nor below the command, where there is nothing.
+    (goto-char (point-max))
+    (dolist (keys '("d d" "c c" "D" "x"))
+      (ignore-errors (execute-kbd-macro (kbd keys)))
+      (evil-normal-state)
+      (goto-char (point-max))
+      (vtermrs-evil-test--check "0" "$ one two"))
+    (goto-char (point-min))
+    (re-search-forward "^output")
+    (forward-line 0)
     ;; There, inserting goes to the cursor.
     (vtermrs-evil-test--check "i SPC x <escape>" "$ one two x")))
 

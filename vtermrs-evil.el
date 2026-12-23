@@ -130,21 +130,27 @@ Save it in REGISTER or the kill ring with YANK-HANDLER."
                (save-excursion
                  (vtermrs-goto-cursor)
                  (cons (vtermrs--command-start) (vtermrs--line-end)))))
+    (when (vtermrs--alt-screen-p)
+      (user-error "A program shows its own screen"))
     ;; What is before the command, output or the prompt, stays.
-    (when (<= end (if (= beg end) (1- start) start))
+    (when (or (<= end (if (= beg end) (1- start) start))
+              (> beg stop))
       (user-error "This is not in the command line"))
     (if (eq type 'block)
         (progn
           (evil-yank beg end type register yank-handler)
-          (evil-apply-on-block #'vtermrs-delete-region beg end nil))
+          (let ((steps 0))
+            (evil-apply-on-block (lambda (beg end)
+                                   (setq steps (+ steps (vtermrs-delete-region beg end))))
+                                 beg end nil)
+            (push steps vtermrs-evil--undo-steps)))
       (vtermrs-goto-cursor)
       ;; A command has one line, whose rows evil takes for lines.
       (setq beg (if (eq type 'line) start (max beg start))
             end (if (eq type 'line) stop (min end stop)))
       (when (< beg end)
         (evil-yank beg end 'exclusive register yank-handler)
-        (push (vtermrs--terminal-characters beg end) vtermrs-evil--undo-steps)
-        (vtermrs-delete-region beg end)))))
+        (push (vtermrs-delete-region beg end) vtermrs-evil--undo-steps)))))
 
 (evil-define-operator vtermrs-evil-delete-line (beg end type register yank-handler)
   "Delete to the end of the command."
@@ -224,6 +230,16 @@ Save it in REGISTER or the kill ring with YANK-HANDLER."
   (interactive "<c><x>")
   (vtermrs-evil--paste count register (point)))
 
+(evil-define-command vtermrs-evil-paste-over (beg end type &optional register)
+  "Replace the text from BEG to END of TYPE by that of REGISTER or the last kill."
+  :suppress-operator t
+  (interactive "<R><x>")
+  (let ((text (if register (evil-get-register register) (current-kill 0))))
+    (evil-exit-visual-state)
+    (vtermrs-evil-delete beg end type ?_)
+    (setq vtermrs-evil--undo-steps nil)
+    (vtermrs-send-string text t)))
+
 (defun vtermrs-evil-undo ()
   "Let the shell undo the last deletion, or what it takes for the last change."
   (interactive)
@@ -297,7 +313,9 @@ These are all that `vtermrs-mode-map' sends without evil."
     "$" #'vtermrs-evil-end-of-line
     "c" #'vtermrs-evil-change
     "s" #'vtermrs-evil-change
-    "r" #'vtermrs-evil-replace)
+    "r" #'vtermrs-evil-replace
+    "p" #'vtermrs-evil-paste-over
+    "P" #'vtermrs-evil-paste-over)
   (evil-define-key* '(normal visual motion) vtermrs-copy-mode-map
     (kbd "RET") #'vtermrs-copy-mode-done
     [return] #'vtermrs-copy-mode-done
@@ -334,13 +352,18 @@ Those that evil needs to move get others: K for k, and gr for g."
   (vtermrs-evil--bind-list vtermrs-session-list-mode-map)
   (evil-normalize-keymaps))
 
+(defun vtermrs-evil--start-to-insert ()
+  "Forget what evil and this file note about the last change."
+  (setq vtermrs-evil--undo-steps nil
+        ;; Evil would delete the spaces of an empty row, which are not its own.
+        evil-maybe-remove-spaces nil))
+
 (defun vtermrs-evil--setup-buffer ()
   "Set what evil needs in a terminal."
   ;; The cursor of the terminal does not move with the state.
   (setq-local evil-move-cursor-back nil)
   ;; What is typed is another change.
-  (add-hook 'evil-insert-state-entry-hook
-            (lambda () (setq vtermrs-evil--undo-steps nil)) nil t))
+  (add-hook 'evil-insert-state-entry-hook #'vtermrs-evil--start-to-insert nil t))
 
 (vtermrs-evil--bind-insert-state)
 (vtermrs-evil--bind-other-states)
