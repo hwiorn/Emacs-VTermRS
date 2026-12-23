@@ -149,11 +149,17 @@ jobs:
           LANG: en_US.UTF-8
         run: |
           mkdir -p "$VTERMRS_GUI_OUT"
-          status=0
-          perl -e 'alarm 300; exec @ARGV' /Applications/Emacs.app/Contents/MacOS/Emacs \
-            -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run || status=$?
-          cat "$VTERMRS_GUI_OUT/log.txt"
-          exit $status
+          touch "$VTERMRS_GUI_OUT/log.txt"
+          tail -f "$VTERMRS_GUI_OUT/log.txt" &
+          /Applications/Emacs.app/Contents/MacOS/Emacs \
+            -Q -L . -L test -l vtermrs-gui-test.el -f vtermrs-gui-run &
+          emacs=$!
+          # Emacs has its own use for the signals of alarm and timeout.
+          (sleep 240
+           screencapture -x "$VTERMRS_GUI_OUT/stuck.png"
+           sample $emacs 2 -file "$VTERMRS_GUI_OUT/stuck.txt"
+           kill -9 $emacs) &
+          wait $emacs
       - name: Upload the pictures and the log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
