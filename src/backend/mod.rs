@@ -746,7 +746,13 @@ pub(crate) fn encode_xterm_key(
                 b"\x7f".to_vec()
             }
         }
-        TermKey::Escape => b"\x1b".to_vec(),
+        TermKey::Escape => {
+            if mods.contains(Modifiers::ALT) {
+                b"\x1b\x1b".to_vec()
+            } else {
+                b"\x1b".to_vec()
+            }
+        }
         TermKey::Up => csi_letter('A', app_cursor),
         TermKey::Down => csi_letter('B', app_cursor),
         TermKey::Right => csi_letter('C', app_cursor),

@@ -102,6 +102,18 @@ impl Default for BackendType {
     }
 }
 
+/// The name of TARGET for clients if it colors the whole screen. Frames carry the
+/// palette in their cells.
+fn screen_color_name(target: &emacs_vtermrs::osc_interceptor::ColorTarget) -> Option<&'static str> {
+    use emacs_vtermrs::osc_interceptor::ColorTarget;
+    match target {
+        ColorTarget::Foreground => Some("foreground"),
+        ColorTarget::Background => Some("background"),
+        ColorTarget::Cursor => Some("cursor"),
+        _ => None,
+    }
+}
+
 /// Keep the image data that waits for a client small enough for one message, by
 /// giving up the oldest.
 fn limit_pending_images(pending: &mut [TermEvent]) {
@@ -663,6 +675,32 @@ enum SerializableTermEvent {
     },
     CursorShapeChanged {
         shape: String,
+    },
+    Notification {
+        title: String,
+        body: String,
+    },
+    EmacsShellCommand {
+        command: String,
+        args: Vec<String>,
+    },
+    UserVarChanged {
+        name: String,
+        value: String,
+    },
+    IconNameChanged {
+        name: String,
+    },
+    AttentionRequest {
+        urgent: bool,
+    },
+    BadgeChanged {
+        badge: String,
+    },
+    /// COLOR is empty for the default one.
+    ColorChanged {
+        target: String,
+        color: String,
     },
     #[serde(untagged)]
     Image(ImageUpdate),
@@ -2048,6 +2086,15 @@ impl Session {
                             + st.msg.as_ref().map_or(0, |s| s.len())
                     }
                     TermEvent::ImageUpdate(_) => 64,
+                    TermEvent::Notification(n) => {
+                        64 + n.body.len() + n.title.as_ref().map_or(0, |s| s.len())
+                    }
+                    TermEvent::EmacsShellCommand { command, args } => {
+                        64 + command.len() + args.iter().map(|arg| 32 + arg.len()).sum::<usize>()
+                    }
+                    TermEvent::UserVarChanged { name, value } => 64 + name.len() + value.len(),
+                    TermEvent::IconNameChanged(s) | TermEvent::BadgeChanged(s) => 32 + s.len(),
+                    TermEvent::AttentionRequest(_) | TermEvent::ColorChanged { .. } => 32,
                     _ => 0,
                 }
             }
@@ -2071,7 +2118,14 @@ impl Session {
                         | TermEvent::CursorShapeChanged(_)
                         | TermEvent::WorkingDirectoryChanged(_)
                         | TermEvent::ImageUpdate(_)
-                );
+                        | TermEvent::Notification(_)
+                        | TermEvent::EmacsShellCommand { .. }
+                        | TermEvent::UserVarChanged { .. }
+                        | TermEvent::IconNameChanged(_)
+                        | TermEvent::AttentionRequest(_)
+                        | TermEvent::BadgeChanged(_)
+                ) || matches!(&ev, TermEvent::ColorChanged { target, .. }
+                    if screen_color_name(target).is_some());
                 if !keep {
                     ev.cleanup_owned_temp_file();
                     continue;
@@ -2365,6 +2419,40 @@ impl Session {
                     };
                     Some(SerializableTermEvent::CursorShapeChanged {
                         shape: shape_str.to_string(),
+                    })
+                }
+                TermEvent::Notification(notification) => Some(SerializableTermEvent::Notification {
+                    title: notification.title.clone().unwrap_or_default(),
+                    body: notification.body.clone(),
+                }),
+                TermEvent::EmacsShellCommand { command, args } => {
+                    Some(SerializableTermEvent::EmacsShellCommand {
+                        command: command.clone(),
+                        args: args.clone(),
+                    })
+                }
+                TermEvent::UserVarChanged { name, value } => {
+                    Some(SerializableTermEvent::UserVarChanged {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                }
+                TermEvent::IconNameChanged(name) => {
+                    Some(SerializableTermEvent::IconNameChanged { name: name.clone() })
+                }
+                TermEvent::AttentionRequest(urgent) => {
+                    Some(SerializableTermEvent::AttentionRequest { urgent: *urgent })
+                }
+                TermEvent::BadgeChanged(badge) => {
+                    Some(SerializableTermEvent::BadgeChanged { badge: badge.clone() })
+                }
+                TermEvent::ColorChanged { target, color } => {
+                    screen_color_name(target).map(|target| SerializableTermEvent::ColorChanged {
+                        target: target.to_string(),
+                        color: color
+                            .as_ref()
+                            .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+                            .unwrap_or_default(),
                     })
                 }
                 TermEvent::ImageUpdate(update) => {

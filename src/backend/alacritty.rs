@@ -122,6 +122,8 @@ mod imp {
         Erase { all: bool },
         /// Modes 47 and 1047, which alacritty does not know.
         AltScreen(bool),
+        /// DECSTR, which leaves application cursor keys on.
+        SoftReset,
     }
 
     impl Replacement {
@@ -137,6 +139,7 @@ mod imp {
                 (b"?47l", Self::AltScreen(false)),
                 (b"?1047h", Self::AltScreen(true)),
                 (b"?1047l", Self::AltScreen(false)),
+                (b"!p", Self::SoftReset),
             ]
             .into_iter()
             .find(|(sequence, _)| body.starts_with(sequence))
@@ -918,6 +921,7 @@ mod imp {
                     Replacement::Erase { all } => self.erase_screen(all)?,
                     Replacement::AltScreen(true) => self.process_plain_input(b"\x1b[?1049h")?,
                     Replacement::AltScreen(false) => self.process_plain_input(b"\x1b[?1049l")?,
+                    Replacement::SoftReset => self.process_plain_input(b"\x1b[!p\x1b[?1l")?,
                 }
                 data = &data[pos + 2 + len..];
             }

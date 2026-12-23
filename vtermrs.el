@@ -1666,7 +1666,6 @@ Returns a string suitable for sending to the terminal."
                     (t "\177"))))
      ((member key '("SPC" "<space>"))
       (setq result (cond
-                    (shift (format "\e[32;%du" mod))
                     ((and meta ctrl) "\e\0")
                     (ctrl "\0")
                     (meta "\e ")
@@ -1895,12 +1894,18 @@ Returns a list like: ((\"m\" shift meta ctrl))."
          (meta (or meta (memq 'meta modifiers)))
          (ctrl (memq 'control modifiers))
          (raw-key (event-basic-type event))
+         ;; Emacs has these keys as control characters, with or without Meta.
+         (named-key (and (integerp event)
+                         (cdr (assq (logand event (lognot ?\M-\0))
+                                    '((?\r . "<return>") (?\t . "<tab>") (?\e . "<escape>"))))))
          keys)
+    (if named-key
+        (list (list named-key nil meta nil))
     (when-let* ((key (key-description (vector raw-key))))
       (when (and (not (symbolp event)) shift (not ctrl))
         (setq key (upcase key)))
       (setq keys (list (list key shift meta ctrl))))
-    keys))
+    keys)))
 
 (defun vtermrs--self-insert ()
   "Send invoking key to terminal."
@@ -1934,6 +1939,8 @@ Returns a list like: ((\"m\" shift meta ctrl))."
         (unless (or (eq i ?O) (eq i 91))
           (unless (member (key-description key "\e") exceptions)
             (define-key esc-map key #'vtermrs--self-insert-meta)))))
+    (when (char-table-p (nth 1 esc-map))
+      (set-char-table-range (nth 1 esc-map) '(#x80 . #x3fff7f) #'vtermrs--self-insert-meta))
     (define-key map "\e" esc-map)))
 
 (defvar vtermrs--excepted-bindings nil
@@ -4339,6 +4346,26 @@ already fired when FRAME first arrived."
                    (let ((fl (cdr (assoc 'flags event))))
                      (setq vtermrs--server-kitty-keyboard-flags
                            (if (integerp fl) fl 0))))
+                  ("Notification"
+                   (vtermrs--handle-notification (cdr (assoc 'title event))
+                                                 (cdr (assoc 'body event))))
+                  ("EmacsShellCommand"
+                   (vtermrs--handle-emacs-shell-command
+                    (cdr (assoc 'command event)) (append (cdr (assoc 'args event)) nil)))
+                  ("UserVarChanged"
+                   (vtermrs--handle-user-var-changed (cdr (assoc 'name event))
+                                                     (cdr (assoc 'value event))))
+                  ("IconNameChanged"
+                   (vtermrs--handle-icon-name-changed (cdr (assoc 'name event))))
+                  ("AttentionRequest"
+                   (vtermrs--handle-attention-request (eq (cdr (assoc 'urgent event)) t)))
+                  ("BadgeChanged"
+                   (vtermrs--handle-badge-changed (cdr (assoc 'badge event))))
+                  ("ColorChanged"
+                   (pcase (cdr (assoc 'target event))
+                     ((and target (or "foreground" "background" "cursor"))
+                      (vtermrs--handle-color-changed (intern target) nil
+                                                     (cdr (assoc 'color event))))))
                   ("CursorShapeChanged"
                    (let ((shape (cdr (assoc 'shape event))))
                      (when (stringp shape)
@@ -5423,7 +5450,7 @@ This bypasses server detection and always uses the Rust module directly."
                   vtermrs-shell))
          (buf-name (format vtermrs-buffer-name-format
                            (cl-incf vtermrs--buffer-counter)))
-         (buf (get-buffer-create buf-name)))
+         (buf (generate-new-buffer buf-name)))
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)

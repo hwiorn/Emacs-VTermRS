@@ -11533,5 +11533,76 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                     (vtermrs--set-size vtermrs--term 20 40)))))))
         (should (< (seconds 4000) (+ 0.05 (* 5 (seconds 40)))))))))
 
+;;; Audit 28
+(defun vtermrs-ref--keys-sent (keys)
+  "Return what the shell gets for KEYS, a list of key sequences."
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'vtermrs--flush-output) (lambda (s) (push s sent))))
+      (mapcar (lambda (key)
+                (setq sent nil)
+                (setq last-command-event (aref key (1- (length key))))
+                (call-interactively (key-binding key))
+                (apply #'concat (nreverse sent)))
+              keys))))
+
+(ert-deftest vtermrs-ref-unmodified-protocol-keys ()
+  "Ref test: without a keyboard protocol, keys send what xterm sends."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 5 'normal
+        (should (equal (cons backend (vtermrs-ref--keys-sent
+                                      (list (kbd "M-RET") (kbd "ESC TAB") (kbd "ESC ESC")
+                                            (kbd "C-@") [?\S-\s] (kbd "M-é") (kbd "M-ㅎ"))))
+                       (list backend "\e\r" "\e\t" "\e\e" "\0" " " "\eé" "\eㅎ")))))))
+
+(ert-deftest vtermrs-ref-server-passes-shell-events ()
+  "Ref test: events that direct mode handles reach the same handlers in server mode."
+  (let ((calls nil))
+    (cl-letf* ((record (lambda (name) (lambda (&rest args) (push (cons name args) calls))))
+               ((symbol-function 'vtermrs--handle-notification) (funcall record 'notification))
+               ((symbol-function 'vtermrs--handle-emacs-shell-command) (funcall record 'command))
+               ((symbol-function 'vtermrs--handle-user-var-changed) (funcall record 'user-var))
+               ((symbol-function 'vtermrs--handle-icon-name-changed) (funcall record 'icon-name))
+               ((symbol-function 'vtermrs--handle-attention-request) (funcall record 'attention))
+               ((symbol-function 'vtermrs--handle-badge-changed) (funcall record 'badge))
+               ((symbol-function 'vtermrs--handle-color-changed) (funcall record 'color)))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--server-mode t)
+        (vtermrs--server-render-frame
+         nil [((event_type . "Notification") (title . "t") (body . "b"))
+              ((event_type . "EmacsShellCommand") (command . "probe") (args . ["x y" "z"]))
+              ((event_type . "UserVarChanged") (name . "n") (value . "v"))
+              ((event_type . "IconNameChanged") (name . "i"))
+              ((event_type . "AttentionRequest") (urgent . :json-false))
+              ((event_type . "BadgeChanged") (badge . "B"))
+              ((event_type . "ColorChanged") (target . "background") (color . "#102030"))])))
+    (should (equal (nreverse calls)
+                   '((notification "t" "b") (command "probe" ("x y" "z")) (user-var "n" "v")
+                     (icon-name "i") (attention nil) (badge "B")
+                     (color background nil "#102030"))))))
+
+(ert-deftest vtermrs-ref-buffer-name-without-number ()
+  "Ref test: a second terminal never takes over the buffer of the first."
+  (let ((vtermrs-buffer-name-format "*vtermrs-fixed*") (vtermrs-shell "/bin/cat") buffers)
+    (unwind-protect
+        (save-window-excursion
+          (dotimes (_ 2) (vtermrs-direct) (push (current-buffer) buffers))
+          (should-not (eq (car buffers) (cadr buffers)))
+          (should (cl-every #'buffer-live-p buffers)))
+      (dolist (buffer buffers)
+        (with-current-buffer buffer
+          (setq-local kill-buffer-query-functions nil)
+          (kill-buffer))))))
+
+(ert-deftest vtermrs-ref-compat-provides-vterm ()
+  "Ref test: packages that require vterm work with the compatibility layer."
+  (require 'vtermrs-compat)
+  (should (require 'vterm nil t))
+  (dolist (command '(vterm-insert vterm-send-escape vterm-send-tab vterm-send-space
+                     vterm-send-backspace vterm-send-up vterm-send-down vterm-send-left
+                     vterm-send-right vterm-send-C-c vterm-send-C-d))
+    (should (fboundp command))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

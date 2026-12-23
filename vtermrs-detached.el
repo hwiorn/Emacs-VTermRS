@@ -1152,12 +1152,16 @@ Replaces `*' or `?' placeholders with shell-quoted file names, or appends them."
     (user-error "vtermrs-detached: Not in a Dired buffer"))
   (let* ((files (dired-get-marked-files t))
          (quoted (mapconcat #'shell-quote-argument files " "))
-         (expanded (cond
-                    ((string-match-p "\\*" command)
-                     (replace-regexp-in-string "\\*" quoted command t t))
-                    ((string-match-p "\\?" command)
-                     (replace-regexp-in-string "\\?" quoted command t t))
-                    (t (concat command " " quoted)))))
+         ;; Like in Dired, only a `*' or `?' by itself stands for the files.
+         (mark "\\(\\`\\|[ \t]\\)[*?]\\([ \t]\\|\\'\\)")
+         (expanded (if (string-match-p mark command)
+                       (let ((start 0))
+                         (while (string-match mark command start)
+                           (setq start (+ (match-end 1) (length quoted))
+                                 command (concat (substring command 0 (match-end 1)) quoted
+                                                 (substring command (match-beginning 2)))))
+                         command)
+                     (concat command " " quoted))))
     (let ((session (vtermrs-detached-start-session expanded 'dired default-directory)))
       (if suppress-output
           (message "vtermrs-detached: Started dired command [%s]"

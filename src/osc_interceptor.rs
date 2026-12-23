@@ -844,6 +844,8 @@ pub struct OscInterceptor {
     application_cursor_keys: bool,
     /// Set when stateful parser completes an OSC 1337 ClearScrollback (even split across chunks).
     clear_scrollback_seen: bool,
+    /// OSC 4 changed a palette color.
+    palette_changed: bool,
     /// Marks with their byte offset in the output of the current `process` call.
     screen_marks: Vec<(usize, ScreenMark)>,
     /// An image was shown, so erased screen parts have to be marked.
@@ -920,6 +922,7 @@ impl OscInterceptor {
             clear_scrollback_seen: false,
             screen_marks: Vec::new(),
             track_images: false,
+            palette_changed: false,
             kitty_ids: Default::default(),
             track_links: false,
             alt_screen: false,
@@ -1130,6 +1133,9 @@ impl OscInterceptor {
             b'c' => {
                 // RIS (Full Terminal Reset): restore cursor visibility, clear mouse & sync_output
                 self.reset_terminal_modes();
+                if std::mem::take(&mut self.palette_changed) {
+                    self.reset_palette();
+                }
                 self.alt_screen = false;
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
@@ -2312,6 +2318,7 @@ impl OscInterceptor {
                 if color_str == "?" {
                     sender.send(TermEvent::ColorQuery(ColorTarget::Palette(index)));
                 } else if let Some(color) = ColorSpec::from_rgb_str(color_str) {
+                    self.palette_changed = true;
                     sender.send(TermEvent::ColorChanged {
                         target: ColorTarget::Palette(index),
                         color: Some(color),
@@ -2539,6 +2546,17 @@ impl OscInterceptor {
         false
     }
 
+    fn reset_palette(&self) {
+        if let Some(ref sender) = self.event_sender {
+            for i in 0..=255u8 {
+                sender.send(TermEvent::ColorChanged {
+                    target: ColorTarget::Palette(i),
+                    color: None,
+                });
+            }
+        }
+    }
+
     fn handle_osc_104(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
@@ -2547,12 +2565,7 @@ impl OscInterceptor {
 
         if let Some(ref sender) = self.event_sender {
             if payload.is_empty() {
-                for i in 0..=255u8 {
-                    sender.send(TermEvent::ColorChanged {
-                        target: ColorTarget::Palette(i),
-                        color: None,
-                    });
-                }
+                self.reset_palette();
             } else {
                 for part in payload.split(';') {
                     if let Ok(index) = part.parse::<u8>() {
@@ -7692,6 +7705,22 @@ mod tests {
         assert_eq!(flags(&rx), [2]);
         interceptor.process(b"\x1b[?1049l\x1b[?u");
         assert_eq!(flags(&rx), [2]);
+    }
+
+    #[test]
+    fn full_reset_restores_the_palette() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let palette = |rx: &crossbeam_channel::Receiver<TermEvent>| {
+            rx.try_iter()
+                .filter(|event| matches!(event, TermEvent::ColorChanged { color: None, .. }))
+                .count()
+        };
+        interceptor.process(b"\x1bc");
+        assert_eq!(palette(&rx), 0);
+        interceptor.process(b"\x1b]4;1;#102030\x07\x1bc");
+        assert_eq!(palette(&rx), 256);
+        interceptor.process(b"\x1bc");
+        assert_eq!(palette(&rx), 0);
     }
 
     #[test]

@@ -808,7 +808,16 @@ impl VtBackend for LibvtermrsBackend {
         let _guard = self.lock.lock();
         // Match traditional xterm/4-backend encoding for Ctrl+/ (\x1f, readline undo)
         // instead of libvterm's CSI 47;5u.
-        if c == '/' && mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::SHIFT) {
+        // The other keys here got a CSI u sequence without a program asking for that.
+        let ctrl = mods.contains(Modifiers::CTRL);
+        let is_plain = match c {
+            '/' => ctrl && !mods.contains(Modifiers::SHIFT),
+            ' ' | '@' => true,
+            '\r' | '\t' | '\x1b' => !ctrl,
+            // It keeps only one byte of these after Alt.
+            _ => !c.is_ascii(),
+        };
+        if is_plain {
             let mut temp = [0u8; 4096];
             loop {
                 let n = vterm_output_read(self.vt, temp.as_mut_ptr() as *mut c_char, temp.len());
@@ -817,11 +826,8 @@ impl VtBackend for LibvtermrsBackend {
                 }
                 self.output_buffer.extend(&temp[..n]);
             }
-            if mods.contains(Modifiers::ALT) {
-                self.output_buffer.extend([0x1b, 0x1f]);
-            } else {
-                self.output_buffer.push_back(0x1f);
-            }
+            self.output_buffer
+                .extend(crate::backend::encode_unichar(c, mods));
             return;
         }
         vterm_keyboard_unichar(self.vt, c as u32, Self::map_mods(mods));

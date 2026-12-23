@@ -115,6 +115,39 @@ If ARG is a string, use it as the buffer name."
 (unless (fboundp 'vterm-copy-mode-done)
   (defalias 'vterm-copy-mode-done 'vtermrs-copy-mode-done))
 
+;; Commands and functions of vterm.el that other packages call
+(unless (fboundp 'vterm-insert)
+  (defun vterm-insert (&rest contents)
+    "Send CONTENTS, strings or characters, to the terminal as pasted text."
+    (vtermrs-send-string (mapconcat (lambda (content)
+                                      (if (characterp content) (string content) content))
+                                    contents "")
+                         t)))
+
+(defmacro vtermrs-compat--define-key-commands (&rest commands)
+  "Define COMMANDS, each (NAME . ARGUMENTS of `vtermrs-send-key')."
+  `(progn
+     ,@(mapcar (lambda (command)
+                 `(unless (fboundp ',(car command))
+                    (defun ,(car command) ()
+                      ,(format "Send `%s' to the terminal." (cadr command))
+                      (interactive)
+                      (vtermrs-send-key ,@(cdr command)))))
+               commands)))
+
+(vtermrs-compat--define-key-commands
+ (vterm-send-escape "<escape>") (vterm-send-tab "<tab>") (vterm-send-space " ")
+ (vterm-send-backspace "<backspace>") (vterm-send-delete "<delete>")
+ (vterm-send-up "<up>") (vterm-send-down "<down>")
+ (vterm-send-left "<left>") (vterm-send-right "<right>")
+ (vterm-send-prior "<prior>") (vterm-send-next "<next>")
+ (vterm-send-C-c "c" nil nil t) (vterm-send-C-d "d" nil nil t)
+ (vterm-send-C-g "g" nil nil t) (vterm-send-C-l "l" nil nil t))
+
+;; Packages that require vterm get this layer instead.
+(unless (featurep 'vterm)
+  (provide 'vterm))
+
 ;; Minimal buffer helpers for benchmarks (match C vterm signatures loosely)
 (unless (fboundp 'vterm--goto-line)
   (defun vterm--goto-line (&rest args)
