@@ -1682,8 +1682,8 @@ fn visible_links<'a>(env: &'a Env, term_handle: Value<'a>, all: Value<'a>) -> Re
     env.call("list", list.as_slice())
 }
 
-/// Return `(COLUMNS LINE...)`: the terminal width and those 1-based buffer
-/// lines from FIRST to LAST whose text goes on in the next line.
+/// Return `((LINE . SPACES)...)`: the 1-based buffer lines from FIRST to LAST
+/// whose text goes on in the next line, and how many spaces it ends with.
 #[defun]
 fn wrapped_lines<'a>(
     env: &'a Env,
@@ -1691,7 +1691,7 @@ fn wrapped_lines<'a>(
     first: i64,
     last: i64,
 ) -> Result<Value<'a>> {
-    let (cols, lines) = match verify_term_handle(term_handle)? {
+    let lines = match verify_term_handle(term_handle)? {
         TermHandleEnum::Libvterm(handle) => handle.read().wrapped_lines(first, last),
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => handle.read().wrapped_lines(first, last),
@@ -1702,9 +1702,9 @@ fn wrapped_lines<'a>(
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => handle.read().wrapped_lines(first, last),
     };
-    let mut list = vec![(cols as i64).into_lisp(env)?];
-    for line in lines {
-        list.push(line.into_lisp(env)?);
+    let mut list = Vec::with_capacity(lines.len());
+    for (line, spaces) in lines {
+        list.push(env.cons(line, spaces)?);
     }
     env.call("list", list.as_slice())
 }

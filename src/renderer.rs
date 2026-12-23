@@ -141,6 +141,23 @@ pub struct CharDiff {
     pub overlay_ops: Vec<OverlayOp>,
 }
 
+/// How the wrapped row CELLS ends: whether its text reaches the last column, and
+/// how many spaces are the end of it. NEXT_IS_WIDE tells that the next row
+/// starts with a wide character, for which one column may have been left free.
+fn wrapped_end(cells: &[Cell], next_is_wide: bool) -> (bool, i64) {
+    let is_space = |cell: &&Cell| cell.width == 1 && matches!(cell.char(), ' ' | '\0');
+    let is_unwritten = |cell: &&Cell| cell.width == 1 && cell.char_count == 0;
+    let spaces = cells.iter().rev().take_while(is_space).count();
+    let unwritten = cells.iter().rev().take_while(is_unwritten).count();
+    let free = if next_is_wide && spaces > 0 {
+        unwritten.max(1)
+    } else {
+        unwritten
+    };
+    let written = unwritten == 0 || (unwritten == 1 && next_is_wide);
+    (written, (spaces - free) as i64)
+}
+
 pub struct BatchRenderer {
     last_cursor: CursorPos,
     linenum: i64,
@@ -156,8 +173,11 @@ pub struct BatchRenderer {
     buffer_lines: std::cell::Cell<Option<i64>>,
     /// `buffer-chars-modified-tick` when `buffer_lines` was last right.
     buffer_tick: Option<i64>,
-    /// Which screen rows were wrapped when they were last drawn.
-    wrapped_rows: Vec<bool>,
+    /// For each screen row that was wrapped when it was last drawn, the number
+    /// of spaces that its text ends with.
+    wrapped_rows: Vec<Option<i64>>,
+    /// The first cell of the screen was wide then.
+    wide_first_cell: bool,
     sb_window_start: usize,
     sb_window_limit: usize,
     sb_window_trimmed: bool,
@@ -241,6 +261,7 @@ impl BatchRenderer {
             buffer_lines: std::cell::Cell::new(None),
             buffer_tick: None,
             wrapped_rows: Vec::new(),
+            wide_first_cell: false,
             sb_window_start: 0,
             sb_window_limit: 0,
             sb_window_trimmed: false,
@@ -414,8 +435,16 @@ impl BatchRenderer {
 
     fn end_frame(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
         self.wrapped_rows.clear();
-        self.wrapped_rows
-            .extend((0..backend.get_rows()).map(|row| backend.is_row_wrapped(row)));
+        let is_wide = |row| backend.get_screen_cell(row, 0).width > 1;
+        self.wide_first_cell = is_wide(0);
+        self.wrapped_rows.extend((0..backend.get_rows()).map(|row| {
+            if !backend.is_row_wrapped(row) {
+                return None;
+            }
+            let (written, spaces) = wrapped_end(&backend.get_screen_line(row), is_wide(row + 1));
+            // Otherwise the flag is left over from earlier text.
+            written.then_some(spaces)
+        }));
         if self.buffer_lines.get().is_some() {
             self.buffer_tick = Some(env.call("buffer-chars-modified-tick", [])?.into_rust()?);
         }
@@ -463,22 +492,37 @@ impl BatchRenderer {
     }
 
     /// The buffer lines (1-based) in FIRST..=LAST that were wrapped, so that
-    /// the newline after them is not part of the text.
-    pub fn wrapped_lines(&self, scrollback: &RingScrollback, first: i64, last: i64) -> Vec<i64> {
+    /// the newline after them is not part of the text, each with the number of
+    /// spaces that its text ends with.
+    pub fn wrapped_lines(
+        &self,
+        scrollback: &RingScrollback,
+        first: i64,
+        last: i64,
+    ) -> Vec<(i64, i64)> {
         let first = first.max(1);
         let last_scrollback = last.min(self.sb_current);
         let mut lines = Vec::new();
         if first <= last_scrollback {
             let (start, _) = self.effective_sb_window(scrollback.len());
-            let count = (last_scrollback - first + 1) as usize;
+            // One more, to know what the last one goes on with.
+            let count = (last_scrollback - first + 2) as usize;
             let range = scrollback.get_oldest_range(start + first as usize - 1, count);
-            lines.extend((first..).zip(range).filter(|(_, l)| l.wrapped).map(|(n, _)| n));
+            for (n, line) in (first..=last_scrollback).zip(&range) {
+                if line.wrapped {
+                    let next = range.get((n - first) as usize + 1);
+                    let wide = next.map_or(self.wide_first_cell, |next| {
+                        next.cells.first().is_some_and(|cell| cell.width > 1)
+                    });
+                    lines.push((n, wrapped_end(&line.cells, wide).1));
+                }
+            }
         }
         lines.extend(
             (self.sb_current + 1..=last)
                 .zip(&self.wrapped_rows)
-                .filter(|(n, wrapped)| **wrapped && *n >= first)
-                .map(|(n, _)| n),
+                .filter(|(n, _)| *n >= first)
+                .filter_map(|(n, spaces)| Some((n, (*spaces)?))),
         );
         lines
     }

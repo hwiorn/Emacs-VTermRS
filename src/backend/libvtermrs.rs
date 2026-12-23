@@ -10,7 +10,7 @@ use anyhow::Result;
 use libvterm_rs::{
     vterm_input_write, vterm_keyboard_end_paste, vterm_keyboard_key, vterm_keyboard_start_paste,
     vterm_keyboard_unichar, vterm_obtain_screen, vterm_obtain_state, vterm_output_read,
-    vterm_screen_enable_altscreen, vterm_screen_flush_damage, vterm_screen_get_cell,
+    vterm_screen_enable_altscreen, vterm_screen_enable_reflow, vterm_screen_flush_damage, vterm_screen_get_cell,
     vterm_screen_is_eol, vterm_screen_reset, vterm_screen_set_callbacks, vterm_set_size,
     vterm_set_utf8, vterm_state_get_lineinfo, vterm_state_set_default_colors, VTerm, VTermColor, VTermKey, VTermModifier,
     VTermPos, VTermProp, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell,
@@ -80,6 +80,24 @@ unsafe impl Sync for LibvtermrsBackend {}
 #[cfg(feature = "backend-libvtermrs")]
 impl LibvtermrsBackend {
     #[inline]
+    /// Wrap the lines in the scrollback for COLS columns. The screen does the
+    /// same for its own when it is resized.
+    fn rewrap_history(&self, cols: u16) {
+        let mut state = self.ctx().state.write();
+        let old: Vec<_> = state.scrollback.drain(..).collect();
+        if old.is_empty() {
+            return;
+        }
+        let popped = TermEvent::ScrollbackPop(old.len());
+        let new = crate::scrollback::rewrap(old, cols as usize);
+        let kept = new.len().min(state.max_scrollback_cap);
+        state.scrollback.extend(new[new.len() - kept..].iter().cloned());
+        if let Some(ref tx) = *self.ctx().event_tx.read() {
+            tx.send(popped);
+            tx.send(TermEvent::ScrollbackPushBatch(new));
+        }
+    }
+
     fn ctx(&self) -> &CallbackContext {
         unsafe { &*self.ctx }
     }
@@ -362,7 +380,10 @@ unsafe extern "C" fn sb_pushline_callback(
     let cells_slice = std::slice::from_raw_parts(cells, cols as usize);
     let mut line = scrollback_line_from_libvtermrs_cells(cells_slice);
     // The line information has scrolled already.
-    line.wrapped = row_continues(ctx.vt_state, 0);
+    let unwritten = line.cells.iter().rev().take_while(|c| c.char_count == 0 && c.width == 1);
+    // One column can be free before a wide character. More means that the row
+    // was changed after it wrapped.
+    line.wrapped = unwritten.count() <= 1 && row_continues(ctx.vt_state, 0);
     let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
     drop(tx_guard);
 
@@ -494,6 +515,7 @@ impl VtBackend for LibvtermrsBackend {
         let screen = vterm_obtain_screen(vt_ptr);
 
         vterm_screen_enable_altscreen(screen, 1);
+        vterm_screen_enable_reflow(screen, true);
         vterm_screen_reset(screen, 1);
 
         let ctx = Box::new(CallbackContext {
@@ -567,10 +589,6 @@ impl VtBackend for LibvtermrsBackend {
         Self::cell_from_vterm(&cell)
     }
 
-    fn reflows(&self) -> bool {
-        false
-    }
-
     fn is_row_wrapped(&self, row: u16) -> bool {
         if row + 1 >= self.rows {
             return false;
@@ -631,22 +649,8 @@ impl VtBackend for LibvtermrsBackend {
         let safe_rows = rows.max(1);
         let safe_cols = cols.max(1);
         let _guard = self.lock.lock();
-        let (cursor, alt_screen) = {
-            let st = self.ctx().state.read();
-            (st.cursor, st.alt_screen)
-        };
-        let lost_rows = (cursor.row + 1).saturating_sub(safe_rows);
-        if lost_rows > 0 && !alt_screen {
-            // libvterm-rs cuts off the bottom rows: scroll the top ones into the
-            // scrollback first, so that the cursor row stays on the screen.
-            let scroll = format!(
-                "\x1b[r\x1b[{};1H{}\x1b[{};{}H",
-                self.rows,
-                "\n".repeat(lost_rows as usize),
-                safe_rows,
-                cursor.col + 1,
-            );
-            vterm_input_write(self.vt, scroll.as_ptr() as *const c_char, scroll.len());
+        if safe_cols != self.cols {
+            self.rewrap_history(safe_cols);
         }
         self.rows = safe_rows;
         self.cols = safe_cols;

@@ -360,7 +360,53 @@ mod tests {
     #[cfg(feature = "backend-alacritty")]
     suite!(alacritty, crate::backend::alacritty::AlacrittyBackend);
 
-    // libvterm-rs cuts rows on narrowing instead of wrapping them.
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
+    fn libvtermrs_width_change_keeps_history() {
+        run_width_change_keeps_history(
+            crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap(),
+        );
+    }
+
+    #[test]
+    fn rewrap_joins_and_splits_lines() {
+        let line = |text: &str, wrapped| {
+            let mut cells = Vec::new();
+            for c in text.chars() {
+                let mut cell = crate::backend::Cell::new(c);
+                cell.width = if c > '\u{1100}' { 2 } else { 1 };
+                let wide = cell.width == 2;
+                cells.push(cell);
+                if wide {
+                    let mut tail = crate::backend::Cell::new('\0');
+                    tail.width = 0;
+                    cells.push(tail);
+                }
+            }
+            ScrollbackLine { cells, wrapped }
+        };
+        let rewrap = |lines: Vec<ScrollbackLine>, cols| -> Vec<(String, bool)> {
+            crate::scrollback::rewrap(lines, cols)
+                .into_iter()
+                .map(|l| {
+                    let text = l.cells.iter().filter(|c| c.width > 0).map(|c| c.char());
+                    (text.collect::<String>().trim_end().to_string(), l.wrapped)
+                })
+                .collect()
+        };
+        let row = |text: &str, wrapped| (text.to_string(), wrapped);
+        assert_eq!(
+            rewrap(vec![line("abcd", true), line("ef", false), line("g", false)], 3),
+            [row("abc", true), row("def", false), row("g", false)]
+        );
+        assert_eq!(
+            rewrap(vec![line("한글", true), line("한", false), line("", false)], 5),
+            [row("한글", true), row("한", false), row("", false)]
+        );
+        assert_eq!(rewrap(vec![line("abcd", true)], 3), [row("abc", true), row("d", true)]);
+        assert_eq!(rewrap(vec![line("abcd", true)], 2), [row("ab", true), row("cd", true)]);
+    }
+
     #[cfg(feature = "backend-wezterm")]
     #[test]
     fn wezterm_width_change_keeps_history() {

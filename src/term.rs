@@ -311,19 +311,21 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             return None;
         }
         let sender = self.event_channel.sender();
-        let cursor = backend.get_cursor();
+        let rows = backend.get_rows();
         let mut wrapped = sender.wrapped_lines();
-        wrapped.extend((0..=cursor.row).map(|row| backend.is_row_wrapped(row)));
+        wrapped.extend((0..rows).map(|row| backend.is_row_wrapped(row)));
         Some(Layout {
             wrapped,
-            cursor_line: sender.scrolled_lines() + cursor.row as i64,
+            last_line: sender.scrolled_lines() + rows as i64 - 1,
             cols: cols.into(),
         })
     }
 
     /// Log which rows moved in the sequence before `ScreenMark::RowsShifted`.
-    fn log_row_shift(&self, backend: &dyn VtBackend) -> Option<ImageOp> {
-        let (shift, region, cursor_row, scrolled) = self.images.lock().shifting.take()?;
+    fn log_row_shift(&self, backend: &dyn VtBackend) {
+        let Some((shift, region, cursor_row, scrolled)) = self.images.lock().shifting.take() else {
+            return;
+        };
         let rows = backend.get_rows() as i64;
         let (top, bottom) = match region.margins {
             Some((top, bottom)) => (
@@ -339,18 +341,29 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             RowShift::Up(n) => (top, -i64::from(n)),
             RowShift::Down(n) => (top, n.into()),
             RowShift::ReverseIndex if cursor_row == top => (top, 1),
-            _ => return None,
+            _ => return,
         };
         let alt = backend.is_alt_screen();
         // Rows that went to the scrollback keep their line numbers.
         let saved = self.event_channel.sender().scrolled_lines() - scrolled;
-        let (by, base) = if alt { (by, 0) } else { (by + saved, scrolled) };
-        (by != 0).then_some(ImageOp::Move {
-            first: base + first,
-            last: base + bottom,
-            by,
-            alt,
-        })
+        let (by, below, base) = if alt {
+            (by, 0, 0)
+        } else {
+            // The rows below the region stay on the screen, one line later for
+            // each saved row.
+            (by + saved, saved, scrolled)
+        };
+        let mut images = self.images.lock();
+        for (first, last, by) in [(bottom, rows, below), (first, bottom, by)] {
+            if by != 0 && first < last {
+                images.push(ImageOp::Move {
+                    first: base + first,
+                    last: base + last,
+                    by,
+                    alt,
+                });
+            }
+        }
     }
 
     /// Log where MARK, which was just reached in the stream, affects images.
@@ -372,9 +385,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             return;
         }
         if *mark == ScreenMark::RowsShifted {
-            if let Some(op) = self.log_row_shift(&*backend) {
-                self.images.lock().push(op);
-            }
+            self.log_row_shift(&*backend);
             return;
         }
         let alt = backend.is_alt_screen();
@@ -401,11 +412,11 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         });
     }
 
-    /// The terminal width and the wrapped buffer lines in FIRST..=LAST.
-    pub fn wrapped_lines(&self, first: i64, last: i64) -> (u16, Vec<i64>) {
+    /// The wrapped buffer lines in FIRST..=LAST, each with the number of spaces
+    /// that its text ends with.
+    pub fn wrapped_lines(&self, first: i64, last: i64) -> Vec<(i64, i64)> {
         let scrollback = self.scrollback.read();
-        let lines = self.renderer.lock().wrapped_lines(&scrollback, first, last);
-        (self.width, lines)
+        self.renderer.lock().wrapped_lines(&scrollback, first, last)
     }
 
     /// The buffer line of line 0, the last buffer line, that of the first screen

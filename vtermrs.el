@@ -2213,38 +2213,31 @@ this adds the chosen kill instead of replacing the last paste."
 DELETE is as in `buffer-substring--filter'."
   (let* ((min (min beg end))
          (max (max beg end))
-         (first (line-number-at-pos min))
+         (line (line-number-at-pos min t))
          (wrapped (and (not delete)
                        (user-ptrp vtermrs--term)
                        (fboundp 'vtermrs--wrapped-lines)
-                       (vtermrs--wrapped-lines vtermrs--term first
-                                               (line-number-at-pos max))))
-         (columns (pop wrapped)))
+                       (vtermrs--wrapped-lines vtermrs--term line
+                                               (line-number-at-pos max t))))
+         (parts nil))
     (if (not wrapped)
         (buffer-substring--filter beg end delete)
       (save-excursion
         (goto-char min)
-        (let ((line first) (parts nil))
-          (while wrapped
-            (let ((next (pop wrapped)) (from (point)))
-              (forward-line (- next line))
-              (end-of-line)
-              (setq line (1+ next))
-              (if (>= (point) max)
-                  (progn (goto-char from) (setq wrapped nil))
-                (push (buffer-substring--filter from (point)) parts)
-                ;; Spaces at the end of the row are not in the buffer.  One
-                ;; column stays free if a wide character did not fit.
-                (let ((free (- columns (string-width
-                                        (buffer-substring-no-properties
-                                         (line-beginning-position) (point)))))
-                      (after (char-after (1+ (point)))))
-                  (when (and (> free 0)
-                             (not (and (= free 1) after (> (char-width after) 1))))
-                    (push (make-string free ?\s) parts)))
-                (forward-char 1))))
-          (push (buffer-substring--filter (point) max) parts)
-          (apply #'concat (nreverse parts)))))))
+        (pcase-dolist (`(,next . ,spaces) wrapped)
+          (let* ((from (point))
+                 (eol (progn (forward-line (- next line)) (line-end-position))))
+            (if (>= eol max)
+                (goto-char from)
+              ;; The buffer may hold more or fewer of the row's last spaces.
+              (skip-chars-forward "^\n")
+              (skip-chars-backward " " from)
+              (push (buffer-substring--filter from (point)) parts)
+              (push (make-string (min spaces (- (+ eol spaces) from)) ?\s) parts)
+              (goto-char (1+ eol))
+              (setq line (1+ next)))))
+        (push (buffer-substring--filter (point) max) parts)
+        (apply #'concat (nreverse parts))))))
 
 (defun vtermrs-copy-mode-done (arg)
   "Copy active region (if any) and exit `vtermrs-copy-mode'.

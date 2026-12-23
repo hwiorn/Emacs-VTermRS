@@ -443,6 +443,60 @@ pub struct RingScrollback {
     decoded_cache: Mutex<Option<(u64, Vec<ScrollbackLine>)>>,
 }
 
+/// Wrap LINES for COLS columns, joining those that were wrapped before.
+pub fn rewrap(lines: Vec<ScrollbackLine>, cols: usize) -> Vec<ScrollbackLine> {
+    let is_blank = |c: &Cell| {
+        c.char_count == 0 && c.width == 1 && c.bg == Color::Default && c.attrs.is_empty()
+    };
+    let cols = cols.max(1);
+    let mut out = Vec::with_capacity(lines.len());
+    let mut text: Vec<Cell> = Vec::new();
+    let mut lines = lines.into_iter().peekable();
+    while let Some(mut line) = lines.next() {
+        let goes_on = line.wrapped;
+        let next = lines.peek().filter(|_| goes_on);
+        if let Some(next) = next {
+            // Free because the next character was too wide.
+            let next_is_wide = next.cells.first().is_some_and(|c| c.width > 1);
+            if next_is_wide && line.cells.last().is_some_and(is_blank) {
+                line.cells.pop();
+            }
+        } else {
+            let used = line.cells.iter().rposition(|c| !is_blank(c));
+            line.cells.truncate(used.map_or(0, |i| i + 1));
+        }
+        let ends_here = next.is_none();
+        text.append(&mut line.cells);
+        if !ends_here {
+            continue;
+        }
+
+        let mut row: Vec<Cell> = Vec::with_capacity(cols);
+        for cell in text.drain(..) {
+            // A wide character is followed by an empty cell of width 0.
+            let width = usize::from(cell.width > 1 && cols > 1) + 1;
+            if cell.width == 0 && (row.is_empty() || row.len() == cols) {
+                continue;
+            }
+            if row.len() + width > cols {
+                row.resize(cols, Cell::new(' '));
+                let cells = std::mem::replace(&mut row, Vec::with_capacity(cols));
+                out.push(ScrollbackLine {
+                    cells,
+                    wrapped: true,
+                });
+            }
+            row.push(cell);
+        }
+        // The last line may go on on the screen, even from a row that is not full.
+        out.push(ScrollbackLine {
+            cells: row,
+            wrapped: goes_on,
+        });
+    }
+    out
+}
+
 impl RingScrollback {
     pub fn new(capacity: usize) -> Self {
         let initial_hot_cap = capacity.min(HOT_TIER_LINES + COLD_BLOCK_SIZE);

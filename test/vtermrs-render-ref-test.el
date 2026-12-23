@@ -11020,6 +11020,12 @@ BODY calls (feed STRING) to write input and render."
   (vtermrs-ref--image-cases
    (let ((image (vtermrs-ref--kitty "a=T,i=5")) (long (make-string 38 ?x)))
      (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n" long) '(5 . 10))
+     ;; The cursor is on an empty line, or above the text that wraps.
+     (vtermrs-ref--should-show '(("c" . 5)) (concat "a\r\nb\r\nc" image "\r\n")
+                               '(5 . 29) '(5 . 28) '(5 . 27))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\nb\r\n") '(5 . 8) '(5 . 43))
+     (vtermrs-ref--should-show '(("c" . 5)) (concat "\e[2;1Hbbbbbbbbbbbb\r\nc" image "\e[2;1H")
+                               '(5 . 10))
      (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n" long "\r\nb") '(5 . 10) '(5 . 40))
      (vtermrs-ref--should-show '(("a" . 5)) (concat "a" image "\r\n" long "\r\nb")
                                '(5 . 10) "\r\n1\r\n2\r\n3\r\n4\r\n5"))))
@@ -11031,6 +11037,9 @@ BODY calls (feed STRING) to write input and render."
      (dolist (move '("\e[H\e[L" "\e[H\eM" "\e[T" "\e[H\e[2L\e[M"))
        (vtermrs-ref--should-show '(("a" . 5)) (concat "\r\na" image "\r\nb") move))
      (vtermrs-ref--should-show nil (concat "\r\na" image "\r\nb") "\e[2;1H\e[M")
+     ;; Below a region whose top row goes to the scrollback.
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "1\r\n2\r\n3\r\na" image "\r\nb")
+                               "\e[1;3r\e[S")
      (vtermrs-ref--should-show '(("a" . 5)) (concat "\e[?1049h\e[H\r\na" image) "\e[S")
      (vtermrs-ref--should-show nil (concat "\e[?1049h\e[Ha" image) "\e[?1049l\e[?1049ha")
      ;; The row is cut off; growing again does not bring it back.
@@ -11170,6 +11179,32 @@ BODY calls (feed STRING) to write input and render."
            (search-forward "bb ccc")
            (should (equal (filter-buffer-substring 37 (point)) "aa  bb ccc"))
            (vtermrs-copy-mode -1)))))))
+
+(ert-deftest vtermrs-ref-copy-keeps-text-exact ()
+  "Ref test: joining wrapped lines adds and loses nothing."
+  (vtermrs-ref--link-cases
+   (vtermrs-ref--with-link-term 6 method
+     (let ((emoji (concat (make-string 30 ?a) "❤️/🇰🇷" (make-string 20 ?b))))
+       (feed emoji)
+       (should (equal (list backend method (string-trim-right
+                                            (filter-buffer-substring (point-min) (point-max))))
+                      (list backend method emoji)))))
+   ;; Only part of the buffer is accessible.
+   (vtermrs-ref--with-link-term 6 method
+     (feed (concat "1\r\n2\r\n" (make-string 50 ?a) "\r\nx\r\ny"))
+     (goto-char (point-min))
+     (forward-line 2)
+     (narrow-to-region (point) (point-max))
+     (should (equal (mapcar #'string-trim-right
+                            (split-string (filter-buffer-substring (point-min) (point-max)) "\n"))
+                    (list (make-string 50 ?a) "x" "y")))
+     (widen)))
+  ;; A wrapped line whose first row was replaced.
+  (let ((vtermrs-backend 'libvtermrs))
+    (vtermrs-ref--with-link-term 6 'normal
+      (feed (concat "z\r\n" (make-string 50 ?a) "\e[2;1H\e[M"))
+      (should (string-match-p "\\`z *\naaaaaaaaaa"
+                              (filter-buffer-substring (point-min) (point-max)))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

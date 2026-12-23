@@ -29,35 +29,37 @@ pub struct ImageLog {
     pub shifting: Option<(RowShift, ScrollRegion, i64, i64)>,
 }
 
-/// The rows of the main screen's text up to the cursor.
+/// The rows of the main screen and its history.
 pub struct Layout {
-    /// Whether each line goes on in the next one. The last is the cursor's.
+    /// Whether each row goes on in the next one.
     pub wrapped: Vec<bool>,
-    pub cursor_line: i64,
+    /// The line of the last row.
+    pub last_line: i64,
     pub cols: i64,
 }
 
 impl Layout {
-    /// The first line and the number of rows of each line of text, newest first.
-    fn text_lines(&self) -> Vec<(i64, i64)> {
-        let first = self.cursor_line + 1 - self.wrapped.len() as i64;
-        let mut lines = Vec::new();
-        let mut end = self.wrapped.len();
-        for i in (0..self.wrapped.len()).rev() {
-            if i == 0 || !self.wrapped[i - 1] {
-                lines.push((first + i as i64, (end - i) as i64));
-                end = i;
-            }
-        }
-        lines
+    /// The first line and the number of rows of each line of text.
+    fn text_lines(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        let mut line = self.last_line + 1 - self.wrapped.len() as i64;
+        self.wrapped
+            .split_inclusive(|wrapped| !wrapped)
+            .map(move |rows| {
+                let first = line;
+                line += rows.len() as i64;
+                (first, rows.len() as i64)
+            })
     }
 
     /// How the lines moved on the way to the layout NEW, as in `ImageOp::Reflow`.
+    ///
+    /// Both start with the same line of text. The cursor is no guide: it can
+    /// end up in another line, and blank rows below the text come and go.
     pub fn moves_to(&self, new: &Layout) -> Vec<(i64, i64)> {
         let mut moves: Vec<(i64, i64)> = Vec::new();
-        let old_lines = self.text_lines();
-        let pairs = old_lines.iter().zip(new.text_lines()).collect::<Vec<_>>();
-        for (&(old_first, old_rows), (new_first, new_rows)) in pairs.into_iter().rev() {
+        for ((old_first, old_rows), (new_first, new_rows)) in
+            self.text_lines().zip(new.text_lines())
+        {
             for row in 0..old_rows {
                 let new_row = (row * self.cols / new.cols.max(1)).min(new_rows - 1);
                 let by = new_first + new_row - (old_first + row);
@@ -65,10 +67,6 @@ impl Layout {
                     moves.push((old_first + row, by));
                 }
             }
-        }
-        let below = new.cursor_line - self.cursor_line;
-        if moves.last().map_or(below != 0, |&(_, last)| last != below) {
-            moves.push((self.cursor_line + 1, below));
         }
         moves
     }
