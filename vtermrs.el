@@ -881,6 +881,9 @@ The name of a Unix socket, or a port on Windows.")
 ;;; Internal Variables
 ;;; ============================================================
 
+(defvar vtermrs--process-filter #'vtermrs--filter
+  "The process filter of new terminals in direct mode.")
+
 (defvar-local vtermrs--term nil
   "The vtermrs terminal object.")
 
@@ -2482,7 +2485,8 @@ this adds the chosen kill instead of replacing the last paste."
       (vtermrs--finish-exit vtermrs--exit-event))
      ((and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
-      (vtermrs--do-render)))))
+      (vtermrs--do-render)
+      (vtermrs--fit-to-windows)))))
 
 (defun vtermrs--server-wrapped-lines (beg end)
   "Return the lines from BEG to END that the terminal wrapped in server mode.
@@ -6742,9 +6746,6 @@ On another host, `vtermrs-shell' stands for the shell of that host."
           (unless is-windows
             (set-process-window-size proc height width)))))))
 
-(defvar vtermrs--process-filter #'vtermrs--filter
-  "The process filter of new terminals in direct mode.")
-
 (defvar vtermrs--adjust-size-function nil
   "Function that decides about the size of terminals in direct mode, or nil.
 It gets the process and the windows that show it, and returns the size as
@@ -6767,7 +6768,10 @@ Without one, make it fit in the selected window."
             (cond
              (server-p (vtermrs--size-for-windows windows 200 400))
              (vtermrs--adjust-size-function
-              (pcase (funcall vtermrs--adjust-size-function vtermrs--process windows)
+              ;; It is asked once copy mode ends, as it may remember the windows
+              ;; that it was asked about.
+              (pcase (unless vtermrs-copy-mode
+                       (funcall vtermrs--adjust-size-function vtermrs--process windows))
                 (`(,(and width (pred integerp)) . ,(and height (pred integerp)))
                  (cons (max 1 height) (max 2 width)))))
              (t (vtermrs--size-for-windows windows 500 1000))))

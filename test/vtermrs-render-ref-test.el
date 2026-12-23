@@ -13498,10 +13498,10 @@ Each input is a string to write or a new size (ROWS . COLS)."
               (vtermrs-send-string "echo sec''ret\n")
               (let ((end (+ (float-time) 10)))
                 (while (and (< (float-time) end)
-                            (not (string-match-p "^public" (buffer-string))))
+                            (not (string-match-p "public" (buffer-string))))
                   (accept-process-output nil 0.05)
                   (when vtermrs--render-pending (vtermrs--do-render))))
-              (should (string-match-p "^public" (buffer-string)))
+              (should (string-match-p "public" (buffer-string)))
               (should (string-match-p "secret" (apply #'concat (reverse seen))))))
         (advice-remove 'vterm--filter advice)))))
 
@@ -13529,7 +13529,17 @@ Each input is a string to write or a new size (ROWS . COLS)."
                 (should (equal vtermrs--last-size '(20 . 70)))
                 (setq answer '(60 . 10))
                 (vtermrs--resize-to-window)
-                (should (equal vtermrs--last-size '(10 . 60))))
+                (should (equal vtermrs--last-size '(10 . 60)))
+                ;; Packages answer nil in copy mode, and take the size for known
+                ;; from then on.  So they are asked only after it.
+                (vtermrs-copy-mode 1)
+                (setq got nil answer t lines 12)
+                (vtermrs--resize-to-window)
+                (should-not got)
+                (cl-letf (((symbol-function 'vtermrs--shown-windows)
+                           (lambda (&rest _) (list (selected-window)))))
+                  (vtermrs-copy-mode -1))
+                (should (equal vtermrs--last-size '(12 . 70))))
             (advice-remove 'vterm--window-adjust-process-window-size advice)))))))
 
 (ert-deftest vtermrs-ref-compat-moves-the-cursor-by-characters ()

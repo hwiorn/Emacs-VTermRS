@@ -200,6 +200,7 @@ Measured via `vtermrs--redraw` across 500 full frames (all 24 rows updated with 
 - Terminals can be bookmarked (`C-x r m`).
 - Packages that advise `vterm--filter` or `vterm--window-adjust-process-window-size`, such as
   claude-code.el and claude-code-ide.el, get the output and the size of the terminals.
+  Load `vtermrs-compat` before the first terminal for that.
 
 ### Several Terminals
 
