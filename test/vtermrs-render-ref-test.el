@@ -4552,6 +4552,26 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; Wave 28: Mouse Edge Cases, OSC 52 Guards & Scrollback Move Hook Safety (#226-#229)
 ;;; ============================================================
 
+(ert-deftest vtermrs-ref-image-without-a-name-has-text-to-stand-on ()
+  "Ref test: an image that a program sends without a name is not lost."
+  (dolist (backend '(libvtermrs wezterm))
+    (dolist (name '("" "name=eA==;"))
+      (with-temp-buffer
+        (let* ((vtermrs-backend backend) (vtermrs-enable-inline-images t)
+               (vtermrs--term (vtermrs--new 10 40 50 nil nil nil nil nil)))
+          (cl-letf (((symbol-function 'vtermrs--create-sized-image)
+                     (lambda (&rest _) '(image :type png))))
+            (vtermrs--write-input vtermrs--term
+                                  (format "\e]1337;File=%sinline=1:iVBORw0KGgo=\a" name))
+            (vtermrs--redraw vtermrs--term)
+            (vtermrs--handle-events (vtermrs--poll-events vtermrs--term)))
+          (let* ((overlay (cl-find-if (lambda (ov) (overlay-get ov 'vtermrs-image))
+                                      (overlays-in (point-min) (point-max))))
+                 (string (and overlay (overlay-get overlay 'after-string))))
+            (should (equal (list backend name (and string (> (length string) 1)
+                                                   (get-text-property 1 'display string)))
+                           (list backend name '(image :type png))))))))))
+
 (ert-deftest vtermrs-ref-cells-of-composed-text ()
   "Ref test: the cells of text are those that the terminal gives it."
   (dolist (backend '(libvtermrs alacritty))

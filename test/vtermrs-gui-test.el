@@ -150,6 +150,13 @@
                                                     (line-number-at-pos))))))
          (should image)
          (should (> (car (image-size image t)) 1))
+         ;; The row below is lower than without an image.
+         (let ((below (posn-at-point (progn (goto-char (point-min))
+                                            (re-search-forward "^below-")
+                                            (point)))))
+           (should (>= (- (cdr (posn-x-y below))
+                          (* (1- (line-number-at-pos)) (default-line-height)))
+                       (cdr (image-size image t)))))
          (unless (equal (car case) "sixel")
            (let ((size (image-size image t)))
              (should (< (abs (- (car size) (* 10 (frame-char-width)))) (frame-char-width)))
