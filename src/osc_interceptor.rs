@@ -766,6 +766,8 @@ pub enum RowShift {
     Down(u32),
     /// ESC M: down by one if the cursor is on the top row.
     ReverseIndex,
+    /// A line feed, ESC D or ESC E: up by one if the cursor is on the bottom row.
+    Index,
 }
 
 /// A screen operation that needs backend state (size, cursor, contents) and so
@@ -779,6 +781,12 @@ pub enum ScreenMark {
     /// The next sequence moves rows, and has done so at `RowsShifted`.
     RowsShifting { shift: RowShift, region: ScrollRegion },
     RowsShifted,
+    /// The next sequence can show the other screen, and has done so at
+    /// `ScreenSwitched`.
+    ScreenSwitching,
+    ScreenSwitched,
+    /// The scroll margins are now these.
+    MarginsChanged(ScrollRegion),
     /// CSI 22 J: move the screen contents into scrollback, leaving it blank.
     MoveScreenToScrollback { region: ScrollRegion },
     /// OSC 8 with a URI: the text that follows is linked.
@@ -1125,6 +1133,7 @@ impl OscInterceptor {
                 self.alt_screen = false;
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
+                self.mark_margins();
                 self.mark_for_links(ScreenMark::RowsMoved);
                 if self.track_images {
                     self.screen_marks.push((
@@ -1145,13 +1154,18 @@ impl OscInterceptor {
                 self.state = ParserState::EscapeIntermediate;
             }
             _ => {
-                let reverse_index = byte == b'M' && self.track_images;
-                if reverse_index {
-                    self.mark_row_shift(RowShift::ReverseIndex);
+                let shift = match byte {
+                    b'M' => Some(RowShift::ReverseIndex),
+                    b'D' | b'E' => Some(RowShift::Index),
+                    _ => None,
+                }
+                .filter(|_| self.track_images);
+                if let Some(shift) = shift {
+                    self.mark_row_shift(shift);
                 }
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
-                if reverse_index {
+                if shift.is_some() {
                     self.screen_marks
                         .push((self.passthrough.len(), ScreenMark::RowsShifted));
                 }
@@ -1434,6 +1448,7 @@ impl OscInterceptor {
                 self.pass_through_csi(b'r');
                 // Not every backend moves the cursor home outside origin mode.
                 self.passthrough.extend_from_slice(b"\x1b[H");
+                self.mark_margins();
                 self.mark_for_links(ScreenMark::CursorMoved);
                 true
             }
@@ -1499,6 +1514,7 @@ impl OscInterceptor {
             (b'p', b"!") => {
                 self.reset_terminal_modes();
                 self.pass_through_csi(final_byte);
+                self.mark_margins();
                 // Alacritty ignores DECSTR and would stay in insert mode.
                 self.passthrough.extend_from_slice(b"\x1b[4l");
                 true
@@ -1902,6 +1918,13 @@ impl OscInterceptor {
         }
     }
 
+    fn mark_margins(&mut self) {
+        self.screen_marks.push((
+            self.passthrough.len(),
+            ScreenMark::MarginsChanged(self.scroll_region),
+        ));
+    }
+
     fn mark_row_shift(&mut self, shift: RowShift) {
         let region = self.scroll_region;
         self.screen_marks.push((
@@ -1919,6 +1942,13 @@ impl OscInterceptor {
         if let Some(shift) = row_shift {
             self.mark_row_shift(shift);
         }
+        let switches_screen = matches!(final_byte, b'h' | b'l')
+            && self.csi_intermediate == b"?"
+            && self.csi_params.iter().any(|p| matches!(p, 47 | 1047 | 1049));
+        if switches_screen {
+            self.screen_marks
+                .push((self.passthrough.len(), ScreenMark::ScreenSwitching));
+        }
         self.passthrough.push(0x1B);
         self.passthrough.push(b'[');
         self.passthrough.extend_from_slice(&self.csi_raw);
@@ -1927,11 +1957,11 @@ impl OscInterceptor {
             self.screen_marks
                 .push((self.passthrough.len(), ScreenMark::RowsShifted));
         }
-        if self.track_images
-            && final_byte == b'h'
-            && self.csi_intermediate == b"?"
-            && self.csi_params.iter().any(|p| matches!(p, 47 | 1047 | 1049))
-        {
+        if switches_screen {
+            self.screen_marks
+                .push((self.passthrough.len(), ScreenMark::ScreenSwitched));
+        }
+        if self.track_images && switches_screen && final_byte == b'h' {
             // The alternate screen starts blank.
             self.screen_marks.push((
                 self.passthrough.len(),

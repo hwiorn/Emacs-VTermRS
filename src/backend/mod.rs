@@ -174,6 +174,12 @@ pub trait VtBackend: Send + Sync {
         false
     }
 
+    /// Called before a sequence that can show the other screen.
+    fn screen_switching(&mut self) {}
+    /// Called after such a sequence. If the width changed behind the alternate
+    /// screen, the cursor goes back to where it was in the text.
+    fn screen_switched(&mut self) {}
+
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
     fn keyboard_start_paste(&mut self);
@@ -247,6 +253,57 @@ pub struct Cell {
     pub underline_color: Option<Color>,
 }
 
+/// Where the cursor is in the text, to find it again after a new width wrapped
+/// that differently. Rows are given from the oldest one, each with its length
+/// and whether its text goes on in the next row.
+#[cfg_attr(
+    not(any(feature = "backend-wezterm", feature = "backend-alacritty")),
+    allow(dead_code)
+)]
+pub(crate) struct TextCursor {
+    /// Lines of text before that of the cursor.
+    line: usize,
+    /// Columns before the cursor in its line.
+    offset: usize,
+}
+
+#[cfg_attr(
+    not(any(feature = "backend-wezterm", feature = "backend-alacritty")),
+    allow(dead_code)
+)]
+impl TextCursor {
+    /// COL is the number of columns while a wrap is pending.
+    pub(crate) fn locate(rows: &[(usize, bool)], row: usize, col: usize) -> Self {
+        let before = &rows[..row.min(rows.len())];
+        let start = before.iter().rposition(|&(_, wrapped)| !wrapped).map_or(0, |i| i + 1);
+        Self {
+            line: before.iter().filter(|&&(_, wrapped)| !wrapped).count(),
+            offset: before[start..].iter().map(|&(len, _)| len).sum::<usize>() + col,
+        }
+    }
+
+    /// The row and column now, or `None` if the text is gone. The column is COLS
+    /// if a wrap is pending.
+    pub(crate) fn place(&self, rows: &[(usize, bool)], cols: usize) -> Option<(usize, usize)> {
+        let mut line = 0;
+        let mut offset = self.offset;
+        for (row, &(len, wrapped)) in rows.iter().enumerate() {
+            if line == self.line {
+                if !wrapped {
+                    let after_text = offset == cols && len >= cols;
+                    return Some((row, if after_text { cols } else { offset.min(cols - 1) }));
+                }
+                if offset < len {
+                    return Some((row, offset));
+                }
+                offset -= len;
+            }
+            line += usize::from(!wrapped);
+        }
+        None
+    }
+}
+
 /// Lift scroll margins set before a resize. Some backends keep them and some
 /// drop them, so set the same state everywhere without moving the cursor.
 pub fn reset_margins(backend: &mut dyn VtBackend) -> Result<()> {
@@ -262,6 +319,14 @@ pub fn apply_screen_mark(
     mark: &crate::osc_interceptor::ScreenMark,
 ) -> Result<()> {
     match mark {
+        crate::osc_interceptor::ScreenMark::ScreenSwitching => {
+            backend.screen_switching();
+            Ok(())
+        }
+        crate::osc_interceptor::ScreenMark::ScreenSwitched => {
+            backend.screen_switched();
+            Ok(())
+        }
         crate::osc_interceptor::ScreenMark::MoveScreenToScrollback { region } => {
             if backend.is_alt_screen() {
                 // The alternate screen has no scrollback; only the erase applies.
@@ -312,6 +377,15 @@ pub fn apply_screen_mark(
 }
 
 impl Cell {
+    /// A cell that no text was written to.
+    pub fn unwritten() -> Self {
+        Self {
+            chars: ['\0'; 6],
+            char_count: 0,
+            ..Self::new(' ')
+        }
+    }
+
     pub fn new(c: char) -> Self {
         let mut chars = ['\0'; 6];
         chars[0] = c;

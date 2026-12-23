@@ -11206,5 +11206,158 @@ BODY calls (feed STRING) to write input and render."
       (should (string-match-p "\\`z *\naaaaaaaaaa"
                               (filter-buffer-substring (point-min) (point-max)))))))
 
+;;; Audit 26
+(ert-deftest vtermrs-ref-osc8-link-after-repeated-character ()
+  "Ref test: a link after REP on a full row covers its own text."
+  (vtermrs-ref--link-cases
+   (vtermrs-ref--with-link-term 5 method
+     (feed (concat "\e#8" (make-string 40 ?x) "\e[3b"))
+     (feed (vtermrs-ref--osc8 "u:1" "한글"))
+     (should (equal (list backend method (vtermrs-ref--links))
+                    `(,backend ,method (("한글" . "u:1"))))))))
+
+(ert-deftest vtermrs-ref-image-follows-scrolling-text ()
+  "Ref test: images scroll with the alternate screen and with a margin region."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")) (long (make-string 45 ?w)))
+     (dolist (scroll `("\e[5;1H\n" "\e[5;1H\r\nx\r\ny" "\e[5;1H\eD" "\e[5;1H\eE" ,(concat "\e[5;1H" long)
+                       ,(concat "\e[5;1H" (make-string 40 ?v) "\e[31mv")))
+       (vtermrs-ref--should-show '(("a" . 5))
+                                 (concat "\e[?1049h\e[H1\r\n2\r\n3\r\na" image) scroll))
+     (vtermrs-ref--should-show nil (concat "\e[?1049h\e[H1\r\na" image) "\e[5;1H\n\n\n")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "\e[?1049h\e[H1\r\na" image) "\e[4;1H\n\n")
+     ;; A region in the middle.
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "1\r\n2\r\n3\r\na" image "\r\n5") "\e[2;4r\e[4;1H\n")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "1\r\n2\r\n3\r\n4\r\na" image) "\e[2;4r\e[4;1H\n\n")
+     ;; A region at the top saves its rows; what is below stays in place.
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "1\r\n2\r\n3\r\n4\r\na" image) "\e[1;3r\e[3;1H\nx\ny")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "1\r\na" image "\r\n3\r\n4\r\n5") "\e[1;3r\e[3;1H\n\n\n\n\e[r"))))
+
+(defun vtermrs-ref--resized-text (rows &rest inputs)
+  "Return the copied lines of a libvtermrs terminal with ROWS rows after INPUTS.
+Each input is a string to write or a new size (ROWS . COLS)."
+  (let ((vtermrs-backend 'libvtermrs))
+    (vtermrs-ref--with-link-term rows 'normal
+      (dolist (input inputs)
+        (if (stringp input)
+            (feed input)
+          (vtermrs--set-size vtermrs--term (car input) (cdr input))
+          (feed "")))
+      (mapcar #'string-trim-right
+              (split-string (string-trim-right
+                             (filter-buffer-substring (point-min) (point-max)))
+                            "\n")))))
+
+(ert-deftest vtermrs-ref-history-is-exact-after-resizes ()
+  "Ref test: wide text in the history survives several widths unchanged."
+  (let ((line "yza나가bcdefghijk한글 끝"))
+    (dolist (sizes '(((3 . 6) (3 . 17)) ((3 . 5) (3 . 7) (3 . 6) (3 . 33))))
+      (should (equal (cons sizes (apply #'vtermrs-ref--resized-text 3
+                                        (concat line "\r\n1\r\n2\r\n3") sizes))
+                     (list sizes line "1" "2" "3"))))))
+
+(ert-deftest vtermrs-ref-resize-behind-alternate-screen ()
+  "Ref test: what the main screen shows is complete and joined after vim."
+  (let ((long (make-string 38 ?x)))
+    (pcase-dolist (`(,enter . ,leave) '(("\e[?1049h\e[H\e7ALT" . "\e[?1049l")
+                                        ("\e7\e[?47h\e[HALT" . "\e[?47l\e8")))
+      (should (equal (vtermrs-ref--resized-text
+                      5 (concat "l1\r\n" long "\r\nl3\r\nl4\r\n$ ") enter '(3 . 20) leave "ls")
+                     (list "l1" long "l3" "l4" "$ ls"))))))
+
+(ert-deftest vtermrs-ref-cursor-follows-rewrapped-text ()
+  "Ref test: the cursor is where the shell goes on after a resize."
+  (let ((vtermrs-backend 'libvtermrs) (long (make-string 38 ?x)))
+    (vtermrs-ref--with-link-term 6 'normal
+      (feed (concat long "\r\n" long "\r\n$ ls"))
+      (vtermrs--set-size vtermrs--term 6 20)
+      (feed "")
+      (should (equal (buffer-substring-no-properties (line-beginning-position) (point))
+                     "$ ls")))))
+
+(ert-deftest vtermrs-ref-single-row-history-joins ()
+  "Ref test: lines that leave a terminal of one row keep their wrapping."
+  (let ((long (make-string 90 ?x)))
+    (should (equal (vtermrs-ref--resized-text 1 (concat long "\r\ny")) (list long "y")))))
+
+(ert-deftest vtermrs-ref-copy-keeps-space-before-wide-character ()
+  "Ref test: a space that fills the row is text; a free column is not."
+  (vtermrs-ref--link-cases
+   (dolist (text (list (concat (make-string 39 ?a) " 한글")
+                       (concat (make-string 38 ?a) " 한글")
+                       (concat (make-string 39 ?a) "한글")
+                       (concat (make-string 38 ?a) "  한글")
+                       (concat (make-string 38 ?a) "한글")))
+     (vtermrs-ref--with-link-term 5 method
+       ;; The wrap can come long after the last character of the row.
+       (mapc (lambda (c) (feed (string c))) text)
+       (should (equal (list backend method (string-trim-right
+                                            (filter-buffer-substring (point-min) (point-max))))
+                      (list backend method text)))))))
+
+(ert-deftest vtermrs-ref-image-follows-resize-behind-alternate-screen ()
+  "Ref test: a new width moves the main screen's images behind vim, too."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")) (long (make-string 38 ?w)))
+     (dolist (sizes '(((5 . 20)) ((5 . 20) (5 . 40)) ((5 . 15) (5 . 25))))
+       (pcase-dolist (`(,enter . ,leave) '(("\e[?1049h\e[Hvim" . "\e[?1049l")
+                                           ("\e7\e[?47h\e[Hvim" . "\e[?47l\e8")))
+         (should (equal (list backend method sizes
+                              (apply #'images `(,(concat long "\r\na" image "\r\n$ ")
+                                                ,enter ,@sizes ,leave)))
+                        (list backend method sizes '(("a" . 5))))))))))
+
+(ert-deftest vtermrs-ref-text-goes-on-after-a-new-width ()
+  "Ref test: what is written after a resize follows the text before it."
+  (vtermrs-ref--link-cases
+   (dolist (case `((40 60) (40 20) (40 30 50) (80 40) (20 10)
+                   (39 13) (,(concat (make-string 38 ?a) "한") 60)
+                   (,(concat (make-string 38 ?a) "한") 20)
+                   (,(concat "aaaa한 글bbb") 9 5)
+                   (,(concat (make-string 30 ?a) "한글한글한글") 9 14)))
+     (let ((text (if (integerp (car case)) (make-string (car case) ?x) (car case))))
+       (vtermrs-ref--with-link-term 6 method
+         (feed (concat "1\r\n" text))
+         (dolist (cols (cdr case))
+           (vtermrs--set-size vtermrs--term 6 cols)
+           (feed ""))
+         (feed "@한")
+         (should (equal (list backend method case
+                              (string-trim-right (filter-buffer-substring (point-min) (point-max))))
+                        (list backend method case (concat "1\n" text "@한"))))))))
+  ;; Behind the alternate screen.
+  (vtermrs-ref--link-cases
+   (dolist (text (list (make-string 45 ?x) (concat (make-string 30 ?a) "한글한글한글")))
+     (dolist (sizes '((20) (13) (60) (9 33)))
+       (vtermrs-ref--with-link-term 6 method
+         (feed (concat "1\r\n" text))
+         (feed "\e[?1049h\e[Hvim")
+         (dolist (cols sizes)
+           (vtermrs--set-size vtermrs--term 6 cols)
+           (feed ""))
+         (feed "\e[?1049l")
+         (feed "@한")
+         (should (equal (list backend method sizes
+                              (string-trim-right (filter-buffer-substring (point-min) (point-max))))
+                        (list backend method sizes (concat "1\n" text "@한")))))))))
+
+(ert-deftest vtermrs-ref-image-survives-much-scrolling ()
+  "Ref test: images stay right however many rows scroll between two redraws."
+  (vtermrs-ref--image-cases
+   (let ((lines (mapconcat #'identity (make-list 5000 "x\r\n")))
+         (first (vtermrs-ref--kitty "a=T,i=1")) (second (vtermrs-ref--kitty "a=T,i=2")))
+     (vtermrs-ref--should-show '(("B" . 2))
+                               (concat "\e[?1049h\e[HA" first "\r\n" lines "B" second))
+     (vtermrs-ref--should-show '(("foot" . 1))
+                               (concat "\e[5;1Hfoot" first "\e[1;4r\e[4;1H") lines))))
+
+(ert-deftest vtermrs-ref-image-same-width-behind-alternate-screen ()
+  "Ref test: images are right when the main screen gets its old width back."
+  (vtermrs-ref--image-cases
+   (vtermrs-ref--should-show '(("<3>" . 5)) '(5 . 26)
+                             (concat "1\r\n<2>" (make-string 40 ?x) "\r\n<3>"
+                                     (vtermrs-ref--kitty "a=T,i=5") "\r\n")
+                             "\e[?1049h" '(5 . 12) '(5 . 26) "\e[?1049l")))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

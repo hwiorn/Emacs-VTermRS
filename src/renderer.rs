@@ -149,13 +149,8 @@ fn wrapped_end(cells: &[Cell], next_is_wide: bool) -> (bool, i64) {
     let is_unwritten = |cell: &&Cell| cell.width == 1 && cell.char_count == 0;
     let spaces = cells.iter().rev().take_while(is_space).count();
     let unwritten = cells.iter().rev().take_while(is_unwritten).count();
-    let free = if next_is_wide && spaces > 0 {
-        unwritten.max(1)
-    } else {
-        unwritten
-    };
     let written = unwritten == 0 || (unwritten == 1 && next_is_wide);
-    (written, (spaces - free) as i64)
+    (written, (spaces - unwritten) as i64)
 }
 
 pub struct BatchRenderer {

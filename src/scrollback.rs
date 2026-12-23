@@ -479,7 +479,7 @@ pub fn rewrap(lines: Vec<ScrollbackLine>, cols: usize) -> Vec<ScrollbackLine> {
                 continue;
             }
             if row.len() + width > cols {
-                row.resize(cols, Cell::new(' '));
+                row.resize(cols, Cell::unwritten());
                 let cells = std::mem::replace(&mut row, Vec::with_capacity(cols));
                 out.push(ScrollbackLine {
                     cells,

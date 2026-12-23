@@ -2,7 +2,7 @@
 
 use super::{
     encode_unichar, encode_xterm_key, Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers,
-    TermKey, UnderlineStyle, VtBackend,
+    TermKey, TextCursor, UnderlineStyle, VtBackend,
 };
 use crate::event::EventSender;
 use anyhow::Result;
@@ -275,6 +275,9 @@ mod imp {
         resized_in_alt_screen: std::sync::atomic::AtomicBool,
         pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool,
         alt_exit_detector: AltExitCsiDetector,
+        /// The main screen's cursor, width and lines of history when the
+        /// alternate screen was shown.
+        hidden_cursor: Option<(TextCursor, u16, usize)>,
     }
 
     impl AlacrittyBackend {
@@ -439,10 +442,8 @@ mod imp {
                 (1, false)
             };
 
-            if is_leading_spacer {
-                chars[0] = ' ';
-                char_count = 1;
-            } else if width > 0 {
+            // A leading spacer is a column left free before a wide character.
+            if width > 0 && !is_leading_spacer {
                 let c = if cell.c == '\t' { ' ' } else { cell.c };
                 if c != '\0' {
                     chars[0] = c;
@@ -752,6 +753,45 @@ mod imp {
             alt_changed
         }
 
+        fn text_rows(term: &Term<AlacrittyEventProxy>) -> Vec<(usize, bool)> {
+            let grid = term.grid();
+            let last = Column(grid.columns() - 1);
+            (grid.topmost_line().0..=grid.bottommost_line().0)
+                .map(|line| {
+                    let cell = &grid[Line(line)][last];
+                    let free = if cell.flags.contains(Flags::WRAPLINE) {
+                        cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                    } else {
+                        cell.c == ' ' && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    };
+                    let len = grid.columns() - usize::from(free);
+                    (len, cell.flags.contains(Flags::WRAPLINE))
+                })
+                .collect()
+        }
+
+        fn text_cursor(term: &Term<AlacrittyEventProxy>) -> TextCursor {
+            let cursor = &term.grid().cursor;
+            let row = cursor.point.line.0 + term.grid().history_size() as i32;
+            let col = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
+            TextCursor::locate(&Self::text_rows(term), row.max(0) as usize, col)
+        }
+
+        /// alacritty does not count the columns that wrapping leaves free before
+        /// wide characters when it moves the cursor.
+        fn place_text_cursor(term: &mut Term<AlacrittyEventProxy>, cursor: &TextCursor) {
+            let cols = term.grid().columns();
+            let Some((row, col)) = cursor.place(&Self::text_rows(term), cols) else {
+                return;
+            };
+            let line = row as i32 - term.grid().history_size() as i32;
+            if (0..term.grid().screen_lines() as i32).contains(&line) {
+                let cursor = &mut term.grid_mut().cursor;
+                cursor.point = Point::new(Line(line), Column(col.min(cols - 1)));
+                cursor.input_needs_wrap = col == cols;
+            }
+        }
+
         fn capture_scrollback_locked(
             &mut self,
             term: &mut Term<AlacrittyEventProxy>,
@@ -811,6 +851,7 @@ mod imp {
                 resized_in_alt_screen: std::sync::atomic::AtomicBool::new(false),
                 pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool::new(false),
                 alt_exit_detector: AltExitCsiDetector::default(),
+                hidden_cursor: None,
             })
         }
 
@@ -841,6 +882,31 @@ mod imp {
             let grid = term.grid();
             let point = Point::new(Line(row as i32), Column(col as usize));
             Self::cell_from_alacritty(&grid[point])
+        }
+
+        fn screen_switching(&mut self) {
+            let term = self.term.read();
+            if !term.mode().contains(TermMode::ALT_SCREEN) {
+                let history = term.grid().history_size();
+                self.hidden_cursor = Some((Self::text_cursor(&term), self.cols, history));
+            }
+        }
+
+        fn screen_switched(&mut self) {
+            let mut term = self.term.write();
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                return;
+            }
+            let Some((cursor, cols, history)) = self.hidden_cursor.take() else {
+                return;
+            };
+            // The lines cannot be counted if much history was just flushed.
+            let flushed = history > 1000 && term.grid().history_size() == 0;
+            if cols != self.cols && !flushed {
+                Self::place_text_cursor(&mut term, &cursor);
+                // Some programs restore the cursor after leaving.
+                term.grid_mut().saved_cursor = term.grid().cursor.clone();
+            }
         }
 
         fn is_row_wrapped(&self, row: u16) -> bool {
@@ -913,7 +979,13 @@ mod imp {
             };
             let term_arc = self.term.clone();
             let mut term = term_arc.write();
+            let text_cursor = (safe_cols != self.cols
+                && !term.mode().contains(TermMode::ALT_SCREEN))
+            .then(|| Self::text_cursor(&term));
             term.resize(size);
+            if let Some(text_cursor) = text_cursor {
+                Self::place_text_cursor(&mut term, &text_cursor);
+            }
             term.reset_damage();
             self.rows = safe_rows;
             self.cols = safe_cols;
@@ -1080,6 +1152,7 @@ mod imp {
                 // mid-CSI sequence.
                 self.pending_clear_scrollback_on_primary
                     .store(true, std::sync::atomic::Ordering::Release);
+                self.hidden_cursor = None;
             } else {
                 term.grid_mut().clear_history();
                 self.pending_clear_scrollback_on_primary

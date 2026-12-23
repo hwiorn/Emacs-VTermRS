@@ -389,8 +389,8 @@ mod tests {
             crate::scrollback::rewrap(lines, cols)
                 .into_iter()
                 .map(|l| {
-                    let text = l.cells.iter().filter(|c| c.width > 0).map(|c| c.char());
-                    (text.collect::<String>().trim_end().to_string(), l.wrapped)
+                    let written = l.cells.iter().filter(|c| c.width > 0 && c.char_count > 0);
+                    (written.map(|c| c.char()).collect::<String>(), l.wrapped)
                 })
                 .collect()
         };
@@ -403,6 +403,9 @@ mod tests {
             rewrap(vec![line("한글", true), line("한", false), line("", false)], 5),
             [row("한글", true), row("한", false), row("", false)]
         );
+        // Columns left free before wide characters do not become text.
+        let narrow = crate::scrollback::rewrap(vec![line("a한글한", false)], 2);
+        assert_eq!(rewrap(crate::scrollback::rewrap(narrow, 3), 8), [row("a한글한", false)]);
         assert_eq!(rewrap(vec![line("abcd", true)], 3), [row("abc", true), row("d", true)]);
         assert_eq!(rewrap(vec![line("abcd", true)], 2), [row("ab", true), row("cd", true)]);
     }

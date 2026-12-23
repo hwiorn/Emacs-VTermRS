@@ -113,7 +113,7 @@ fn first_char_end(bytes: &[u8]) -> Option<usize> {
 const MAX_CHAR_BYTES: usize = 32;
 
 /// Whether C joins the character before it, including conjoining Hangul.
-fn combines(c: char) -> bool {
+pub fn combines(c: char) -> bool {
     canonical_combining_class(c) != 0 || matches!(c, '\u{1160}'..='\u{11ff}')
 }
 

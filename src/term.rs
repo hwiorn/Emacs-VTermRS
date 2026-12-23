@@ -78,11 +78,8 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             .then(|| self.layout(self.width))
             .flatten();
         self.backend.write().resize(rows, cols)?;
-        if let (Some(old), Some(new)) = (layout, self.layout(cols)) {
-            let moves = old.moves_to(&new);
-            if !moves.is_empty() {
-                self.images.lock().push(ImageOp::Reflow(moves));
-            }
+        if let Some(old) = layout {
+            self.log_reflow(&old, cols);
         }
         let mut interceptor = self.interceptor.lock();
         interceptor.set_screen_size(rows, cols);
@@ -275,23 +272,25 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     fn write_input_chunk(&self, data: &[u8]) -> Result<()> {
         let (filtered, marks, osc_cleared) = {
             let mut interceptor = self.interceptor.lock();
+            let region = interceptor.scroll_region();
             let filtered = interceptor.process(data);
             let marks = interceptor.take_screen_marks();
             let cleared = interceptor.take_clear_scrollback_seen();
             let insert_mode = interceptor.take_insert_mode_used();
             drop(interceptor);
             self.links.lock().set_insert_mode(insert_mode);
+            self.images.lock().region = region;
             (filtered, marks, cleared)
         };
         let mut start = 0;
         for (offset, mark) in marks {
-            self.feed_tracking_links(&filtered[start..offset])?;
+            self.feed_text(&filtered[start..offset])?;
             start = offset;
             crate::backend::apply_screen_mark(&mut *self.backend.write(), &mark)?;
             self.track_image_mark(&mark);
             self.track_link_mark(mark);
         }
-        self.feed_tracking_links(&filtered[start..])?;
+        self.feed_text(&filtered[start..])?;
         // Only now: marks later in this write may belong to a new link.
         let scrolled = self.event_channel.sender().scrolled_lines();
         if self.links.lock().idle(scrolled) {
@@ -321,6 +320,31 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         })
     }
 
+    /// Log how the lines moved from the layout OLD to the one in COLS columns.
+    fn log_reflow(&self, old: &Layout, cols: u16) {
+        if let Some(new) = self.layout(cols) {
+            let moves = old.moves_to(&new);
+            if !moves.is_empty() {
+                self.images.lock().push(ImageOp::Reflow(moves));
+            }
+        }
+    }
+
+    /// Follow what a resize does to the main screen while it is not shown.
+    fn track_screen_switch(&self, mark: &ScreenMark) {
+        if *mark == ScreenMark::ScreenSwitching {
+            if let Some(layout) = self.layout(self.width) {
+                self.images.lock().hidden = Some(layout);
+            }
+        } else if !self.backend.read().is_alt_screen() {
+            let hidden = self.images.lock().hidden.take();
+            // The text can be wrapped differently even in the width it had before.
+            if let Some(old) = hidden {
+                self.log_reflow(&old, self.width);
+            }
+        }
+    }
+
     /// Log which rows moved in the sequence before `ScreenMark::RowsShifted`.
     fn log_row_shift(&self, backend: &dyn VtBackend) {
         let Some((shift, region, cursor_row, scrolled)) = self.images.lock().shifting.take() else {
@@ -341,6 +365,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             RowShift::Up(n) => (top, -i64::from(n)),
             RowShift::Down(n) => (top, n.into()),
             RowShift::ReverseIndex if cursor_row == top => (top, 1),
+            RowShift::Index if cursor_row == bottom - 1 => (top, -1),
             _ => return,
         };
         let alt = backend.is_alt_screen();
@@ -354,7 +379,8 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             (by + saved, saved, scrolled)
         };
         let mut images = self.images.lock();
-        for (first, last, by) in [(bottom, rows, below), (first, bottom, by)] {
+        // An image that moves past the last row is gone, but not one below the region.
+        for (first, last, by) in [(bottom, rows + below, below), (first, bottom, by)] {
             if by != 0 && first < last {
                 images.push(ImageOp::Move {
                     first: base + first,
@@ -368,6 +394,14 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     /// Log where MARK, which was just reached in the stream, affects images.
     fn track_image_mark(&self, mark: &ScreenMark) {
+        if let ScreenMark::MarginsChanged(region) = mark {
+            self.images.lock().region = *region;
+            return;
+        }
+        if matches!(mark, ScreenMark::ScreenSwitching | ScreenMark::ScreenSwitched) {
+            self.track_screen_switch(mark);
+            return;
+        }
         if !matches!(
             mark,
             ScreenMark::ImagePlaced
@@ -472,8 +506,75 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             | ScreenMark::ImagePlaced
             | ScreenMark::ImagesErased { .. }
             | ScreenMark::RowsShifting { .. }
-            | ScreenMark::RowsShifted => {}
+            | ScreenMark::RowsShifted
+            | ScreenMark::ScreenSwitching
+            | ScreenMark::ScreenSwitched
+            | ScreenMark::MarginsChanged(_) => {}
         }
+    }
+
+    /// Feed output between two marks to the backend.
+    fn feed_text(&self, bytes: &[u8]) -> Result<()> {
+        let scrolls_images = {
+            let alt = self.backend.read().is_alt_screen();
+            let images = self.images.lock();
+            if alt {
+                images.alt_images()
+            } else {
+                images.region.margins.is_some()
+            }
+        };
+        // Links are not followed on such screens.
+        if scrolls_images && self.interceptor.lock().tracks_images() {
+            self.feed_following_images(bytes)
+        } else {
+            self.feed_tracking_links(bytes)
+        }
+    }
+
+    /// Feed output in pieces that scroll by one row at most, and log those that
+    /// do. The scrollback, whose growth tells about scrolling otherwise, does not
+    /// get rows from the alternate screen or from the middle of the main one.
+    fn feed_following_images(&self, bytes: &[u8]) -> Result<()> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let sender = self.event_channel.sender();
+            let scrolled = sender.scrolled_lines();
+            let (before, cols, rows) = {
+                let backend = self.backend.read();
+                (backend.get_cursor(), backend.get_cols(), backend.get_rows())
+            };
+            let bottom = match self.images.lock().region.margins {
+                Some((_, bottom)) if bottom > 0 => rows.min(bottom as u16),
+                _ => rows,
+            };
+            let last_row = if before.row < bottom { bottom } else { rows } - 1;
+            let still = still_piece_len(rest, last_row.saturating_sub(before.row).into(), cols.into());
+            if still > 0 {
+                let (piece, tail) = rest.split_at(still);
+                rest = tail;
+                self.feed_backend(piece)?;
+                continue;
+            }
+            let len = scrolling_piece_len(rest, (cols as usize).saturating_sub(2).max(1));
+            let (piece, tail) = rest.split_at(len);
+            rest = tail;
+            self.feed_backend(piece)?;
+
+            let backend = self.backend.read();
+            let after = backend.get_cursor();
+            let line_feed = matches!(piece[0], 0x0a..=0x0c);
+            // Text that is shorter than the row ends further left only after a wrap.
+            let wrapped = piece[0] >= 0x20 && after.row == before.row && after.col < before.col;
+            if line_feed || wrapped {
+                let mut images = self.images.lock();
+                let region = images.region;
+                images.shifting = Some((RowShift::Index, region, before.row.into(), scrolled));
+                drop(images);
+                self.log_row_shift(&*backend);
+            }
+        }
+        Ok(())
     }
 
     /// Feed output to the backend. While a link is open or on the screen, text
@@ -833,6 +934,97 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         let mut all = std::mem::take(&mut *self.pending_render_events.lock());
         all.extend(std::mem::take(&mut *self.pending_protocol_events.lock()));
         all
+    }
+}
+
+/// The length of the longest piece at the start of BYTES that cannot scroll with
+/// ROOM rows of COLS columns below the cursor. Only what is after a sequence that
+/// can move the cursor is left out for that alone.
+fn still_piece_len(bytes: &[u8], room: usize, cols: usize) -> usize {
+    // The text can start in the last column already.
+    let Some(room) = room.checked_sub(1) else {
+        return 0;
+    };
+    let mut line_feeds = 0;
+    // A character takes at most as many columns as bytes.
+    let mut columns = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let len = match bytes[i] {
+            0x1b => {
+                let len = scrolling_piece_len(&bytes[i..], 1);
+                let sequence = &bytes[i..i + len];
+                if !(sequence.starts_with(b"\x1b[") && sequence.ends_with(b"m")) {
+                    return i + len;
+                }
+                len
+            }
+            b'\t' => {
+                columns += 8;
+                1
+            }
+            0x0a..=0x0c => {
+                line_feeds += 1;
+                1
+            }
+            b => {
+                columns += usize::from(b >= 0x20);
+                1
+            }
+        };
+        if line_feeds + columns / cols.saturating_sub(1).max(1) > room {
+            break;
+        }
+        i += len;
+    }
+    // Keep characters whole.
+    while i < bytes.len() && i > 0 && bytes[i] & 0xc0 == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+/// The length of the first piece of BYTES: an escape sequence, a control
+/// character, or text of at most LIMIT bytes, and so columns, but at least one
+/// character.
+fn scrolling_piece_len(bytes: &[u8], limit: usize) -> usize {
+    match bytes[0] {
+        0x1b => {
+            let is_csi = bytes.get(1) == Some(&b'[');
+            let body = if is_csi { 2 } else { 1 };
+            let is_final: fn(&u8) -> bool = if is_csi {
+                |b| (0x40..=0x7e).contains(b)
+            } else {
+                |b| !(0x20..=0x2f).contains(b)
+            };
+            let rest = bytes.get(body..).unwrap_or_default();
+            rest.iter()
+                .position(is_final)
+                .map_or(bytes.len(), |i| body + i + 1)
+        }
+        b if b < 0x20 => 1,
+        _ => {
+            let run = bytes.iter().position(|&b| b < 0x20).unwrap_or(bytes.len());
+            let text = String::from_utf8_lossy(&bytes[..run]);
+            if matches!(text, std::borrow::Cow::Owned(_)) {
+                // Not UTF-8, or cut in the middle of a character.
+                return run.min(limit);
+            }
+            let ends = text
+                .char_indices()
+                .skip(1)
+                .filter(|&(_, c)| !crate::links::combines(c))
+                .map(|(i, _)| i)
+                .chain([run]);
+            let mut len = 0;
+            for end in ends {
+                if len > 0 && end > limit {
+                    break;
+                }
+                len = end;
+            }
+            len
+        }
     }
 }
 

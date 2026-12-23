@@ -2,7 +2,7 @@
 
 use super::{
     encode_unichar, Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey,
-    UnderlineStyle, VtBackend,
+    TextCursor, UnderlineStyle, VtBackend,
 };
 use crate::event::EventSender;
 use anyhow::Result;
@@ -244,6 +244,15 @@ mod imp {
         }
     }
 
+    /// The end of the first REP sequence (CSI n b) in BYTES.
+    fn repeat_sequence_end(bytes: &[u8]) -> Option<usize> {
+        memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
+            let count = &bytes[start + 2..];
+            let digits = count.iter().take_while(|b| b.is_ascii_digit()).count();
+            (count.get(digits) == Some(&b'b')).then_some(start + 2 + digits + 1)
+        })
+    }
+
     pub struct WeztermBackend {
         terminal: Arc<Mutex<wezterm_term::Terminal>>,
         config: Arc<SharedConfig>,
@@ -261,6 +270,8 @@ mod imp {
         captured_cols: u16,
         prev_alt_screen: bool,
         pending_clear_scrollback_on_primary: bool,
+        /// The main screen's cursor and width when the alternate screen was shown.
+        hidden_cursor: Option<(TextCursor, u16)>,
         resized_in_alt_screen: bool,
         initial_title: String,
     }
@@ -357,7 +368,7 @@ mod imp {
         fn convert_wez_line_cells(line: &mut wezterm_term::Line, cols: usize) -> Vec<Cell> {
             let wez_cells = line.cells_mut();
             let cell_count = wez_cells.len().min(cols);
-            let mut result = vec![Cell::new(' '); cols];
+            let mut result = vec![Cell::unwritten(); cols];
 
             let mut col = 0;
             let mut last_cell_col: Option<usize> = None;
@@ -445,6 +456,81 @@ mod imp {
             }
 
             result
+        }
+
+        fn text_rows(terminal: &wezterm_term::Terminal) -> Vec<(usize, bool)> {
+            let mut rows = Vec::new();
+            terminal.screen().for_each_phys_line(|_, line| {
+                // The second half of a last wide character can be missing.
+                let len = Self::last_character(line).map_or(0, |(_, end)| end).max(line.len());
+                rows.push((len, line.last_cell_was_wrapped()));
+            });
+            rows
+        }
+
+        /// wezterm notes a wrap in the last cell, but looks for it in the last
+        /// character, which starts one cell before if it is wide.
+        fn repair_wrap(line: &mut wezterm_term::Line) {
+            if line.last_cell_was_wrapped() || Self::last_character(line).is_none_or(|(start, end)| end < start + 2) {
+                return;
+            }
+            let cells = line.cells_mut_for_attr_changes_only();
+            if let [.., character, tail] = cells {
+                if tail.attrs().wrapped() {
+                    character.attrs_mut().set_wrapped(true);
+                }
+            }
+        }
+
+        /// The columns where the last character of LINE starts and ends.
+        fn last_character(line: &wezterm_term::Line) -> Option<(usize, usize)> {
+            let cell = line.visible_cells().last()?;
+            Some((cell.cell_index(), cell.cell_index() + cell.width()))
+        }
+
+        fn text_cursor(&self, terminal: &wezterm_term::Terminal) -> TextCursor {
+            let cursor = terminal.cursor_pos();
+            let rows = Self::text_rows(terminal);
+            let row = terminal.screen().phys_row(cursor.y);
+            let cols = self.cols as usize;
+            // wezterm does not tell about a pending wrap. The cursor stays on the
+            // last character of the full row then.
+            let mut last_character = None;
+            terminal.screen().for_each_phys_line(|index, line| {
+                if index == row {
+                    last_character = Self::last_character(line);
+                }
+            });
+            let full = last_character.is_some_and(|(start, end)| end >= cols && cursor.x >= start);
+            TextCursor::locate(&rows, row, if full { cols } else { cursor.x })
+        }
+
+        /// wezterm drops a pending wrap when it is resized, and can leave the
+        /// cursor outside of the screen.
+        fn place_text_cursor(&self, terminal: &mut wezterm_term::Terminal, cursor: &TextCursor) {
+            let rows = Self::text_rows(terminal);
+            let cols = self.cols as usize;
+            let Some((row, col)) = cursor.place(&rows, cols) else {
+                return;
+            };
+            let Some(y) = (row + self.rows as usize).checked_sub(rows.len()) else {
+                return;
+            };
+            let to = |col: usize| format!("\x1b[{};{}H", y + 1, col + 1);
+            if col < cols {
+                terminal.advance_bytes(to(col));
+                return;
+            }
+            // Only writing the last column makes the next character wrap. The width
+            // must be that of the text, because the wrap is noted in its cell.
+            let line = terminal.screen_mut().line_mut(row).clone();
+            let last_is_wide = Self::last_character(&line).is_some_and(|(start, end)| end > start + 1);
+            terminal.advance_bytes(if last_is_wide {
+                to(cols - 2) + "한"
+            } else {
+                to(cols - 1) + "x"
+            });
+            *terminal.screen_mut().line_mut(row) = line;
         }
 
         fn capture_scrollback_locked(
@@ -669,6 +755,7 @@ mod imp {
                 captured_cols: safe_cols,
                 prev_alt_screen: false,
                 pending_clear_scrollback_on_primary: false,
+                hidden_cursor: None,
                 resized_in_alt_screen: false,
                 initial_title,
             })
@@ -714,7 +801,15 @@ mod imp {
                         }
                     }
                 }
+                let repeat = repeat_sequence_end(&data[offset..end]);
+                if let Some(len) = repeat {
+                    end = offset + len;
+                }
                 terminal.advance_bytes(&data[offset..end]);
+                if repeat.is_some() && terminal.cursor_pos().x > 0 {
+                    // REP moves the cursor, but keeps a wrap that was pending before.
+                    terminal.advance_bytes(b"\x1b[D\x1b[C");
+                }
                 if self.pending_clear_scrollback_on_primary && !terminal.is_alt_screen_active() {
                     terminal.erase_scrollback();
                     self.pending_clear_scrollback_on_primary = false;
@@ -742,7 +837,9 @@ mod imp {
                     let screen = terminal.screen_mut();
                     for r in 0..self.rows {
                         let phys = screen.scrollback_or_visible_row(r as i32);
-                        if screen.line_mut(phys).changed_since(prev_seqno) {
+                        let line = screen.line_mut(phys);
+                        if line.changed_since(prev_seqno) {
+                            Self::repair_wrap(line);
                             min_row = min_row.min(r);
                             max_row = max_row.max(r + 1);
                             any = true;
@@ -781,7 +878,7 @@ mod imp {
             let wez_cells = line.cells_mut();
             let col_idx = col as usize;
             if col_idx >= wez_cells.len() {
-                return Cell::new(' ');
+                return Cell::unwritten();
             }
             // Check if previous column is a wide char whose continuation lands on `col_idx`
             if col_idx > 0 && wez_cells[col_idx - 1].width() > 1 {
@@ -837,6 +934,27 @@ mod imp {
             }
         }
 
+        fn screen_switching(&mut self) {
+            let terminal_arc = self.terminal.clone();
+            let terminal = terminal_arc.lock();
+            if !terminal.is_alt_screen_active() && self.config.0.read().scrollback_size > 0 {
+                self.hidden_cursor = Some((self.text_cursor(&terminal), self.cols));
+            }
+        }
+
+        fn screen_switched(&mut self) {
+            let terminal_arc = self.terminal.clone();
+            let mut terminal = terminal_arc.lock();
+            if terminal.is_alt_screen_active() {
+                return;
+            }
+            if let Some((cursor, cols)) = self.hidden_cursor.take() {
+                if cols != self.cols {
+                    self.place_text_cursor(&mut terminal, &cursor);
+                }
+            }
+        }
+
         fn is_row_wrapped(&self, row: u16) -> bool {
             if row + 1 >= self.rows {
                 return false;
@@ -872,9 +990,14 @@ mod imp {
                 pixel_height: (safe_rows as usize) * 16,
                 dpi: 96,
             };
+            let text_cursor =
+                (!terminal.is_alt_screen_active()).then(|| self.text_cursor(&terminal));
             terminal.resize(size);
             self.rows = safe_rows;
             self.cols = safe_cols;
+            if let Some(text_cursor) = text_cursor {
+                self.place_text_cursor(&mut terminal, &text_cursor);
+            }
             if !terminal.is_alt_screen_active() {
                 // Capture lines pushed into scrollback by shrinking or popped by expanding (H8).
                 self.capture_scrollback_locked(&mut terminal, true);
@@ -1046,6 +1169,7 @@ mod imp {
                 // WezTerm's erase_scrollback() targets the active (alt) screen, leaving
                 // primary history intact. Defer clearing until alt-screen exits.
                 self.pending_clear_scrollback_on_primary = true;
+                self.hidden_cursor = None;
             } else {
                 terminal.erase_scrollback();
                 self.pending_clear_scrollback_on_primary = false;

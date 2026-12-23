@@ -48,6 +48,9 @@ mod imp {
         captured_cols: u16,
         prev_sb_len: usize,
         resized_in_alt_screen: bool,
+        /// The last character before the main screen's cursor, how far that is
+        /// from it, and the width, when the alternate screen was shown.
+        hidden_cursor: Option<(TrackedGridRef, u16, u16)>,
         max_scrollback: usize,
         was_alt_screen: bool,
         title: Option<String>,
@@ -106,10 +109,8 @@ mod imp {
         let mut chars = ['\0'; 6];
         let mut char_count: u8 = 0;
 
-        if is_spacer_head {
-            chars[0] = ' ';
-            char_count = 1;
-        } else if width > 0 {
+        // A spacer head is a column left free before a wide character.
+        if width > 0 && !is_spacer_head {
             if !graphemes.is_empty() {
                 for &ch in graphemes.iter().take(6) {
                     if ch != '\0' {
@@ -535,6 +536,7 @@ mod imp {
                     captured_cols: safe_cols,
                     prev_sb_len: 0,
                     resized_in_alt_screen: false,
+                    hidden_cursor: None,
                     max_scrollback: 1000,
                     was_alt_screen: false,
                     title: None,
@@ -630,6 +632,60 @@ mod imp {
                 0
             };
             build_cell_fast(raw_cell, style, &grapheme_buf[..g_len])
+        }
+
+        fn screen_switching(&mut self) {
+            let row = self.get_cursor().row;
+            let line = self.get_screen_line(row);
+            let mut inner = self.inner.lock();
+            if matches!(inner.terminal.active_screen(), Ok(Screen::Alternate)) {
+                return;
+            }
+            let pending = inner.terminal.is_cursor_pending_wrap().unwrap_or(false);
+            let col = inner.terminal.cursor_x().unwrap_or(0) + u16::from(pending);
+            // Only cells with text move along when it is wrapped again.
+            let character = line
+                .iter()
+                .take(col.into())
+                .rposition(|cell| cell.char_count > 0)
+                .unwrap_or(0) as u16;
+            let point = Point::Active(PointCoordinate {
+                x: character,
+                y: row.into(),
+            });
+            inner.hidden_cursor = inner
+                .terminal
+                .track_grid_ref(point)
+                .ok()
+                .map(|cell| (cell, col - character, inner.cols));
+        }
+
+        fn screen_switched(&mut self) {
+            let mut inner = self.inner.lock();
+            if matches!(inner.terminal.active_screen(), Ok(Screen::Alternate)) {
+                return;
+            }
+            let Some((character, distance, cols)) = inner.hidden_cursor.take() else {
+                return;
+            };
+            let Ok(Some(PointCoordinate { x, y })) = character.point(PointSpace::Active) else {
+                return;
+            };
+            if cols == inner.cols {
+                return;
+            }
+            let to = |col: u16| format!("\x1b[{};{}H", y + 1, col + 1);
+            let col = x + distance;
+            let mut sequence = to(col.min(inner.cols - 1));
+            if col == inner.cols {
+                drop(inner);
+                // Only writing the last character makes the next one wrap.
+                let cell = self.get_screen_cell(y as u16, x);
+                sequence = to(x);
+                sequence.extend(&cell.chars[..cell.char_count as usize]);
+                inner = self.inner.lock();
+            }
+            inner.terminal.vt_write(sequence.as_bytes());
         }
 
         fn is_row_wrapped(&self, row: u16) -> bool {

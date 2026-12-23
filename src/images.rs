@@ -27,6 +27,12 @@ pub struct ImageLog {
     /// Rows about to move: how, the margins, and the cursor row and the number
     /// of scrolled lines before.
     pub shifting: Option<(RowShift, ScrollRegion, i64, i64)>,
+    /// The margins at this point of the stream.
+    pub region: ScrollRegion,
+    /// The main screen when the alternate one was shown.
+    pub hidden: Option<Layout>,
+    /// An image was shown on the alternate screen since that was last blank.
+    alt_images: bool,
 }
 
 /// The rows of the main screen and its history.
@@ -73,7 +79,17 @@ impl Layout {
 }
 
 impl ImageLog {
+    /// Whether text that scrolls the alternate screen moves images there.
+    pub fn alt_images(&self) -> bool {
+        self.alt_images
+    }
+
     pub fn push(&mut self, op: ImageOp) {
+        match op {
+            ImageOp::Place { alt: true, .. } => self.alt_images = true,
+            ImageOp::EraseFrom { line: 0, alt: true } => self.alt_images = false,
+            _ => {}
+        }
         if let (
             Some(ImageOp::EraseFrom { line: last, alt: last_alt }),
             ImageOp::EraseFrom { line, alt },
@@ -84,8 +100,26 @@ impl ImageLog {
                 return;
             }
         }
+        if let (
+            Some(ImageOp::Move { first, last, by, alt }),
+            ImageOp::Move { first: next_first, last: next_last, by: next_by, alt: next_alt },
+        ) = (self.ops.last_mut(), &op)
+        {
+            // Scrolling moves the same rows again, for each line of output.
+            let same_rows = *first == *next_first && *last == *next_last;
+            // Below a region that saves its rows, they are one line later each time.
+            let moved_rows = *next_first == *first + next_by && *next_last == *last + next_by;
+            if *alt == *next_alt && by.signum() == next_by.signum() && (same_rows || moved_rows) {
+                *last = *next_last;
+                *by += *next_by;
+                return;
+            }
+        }
         if self.ops.len() >= MAX_OPS {
-            self.ops.remove(0);
+            // Each image event needs its place.
+            let is_place = |op: &ImageOp| matches!(op, ImageOp::Place { .. });
+            let oldest = self.ops.iter().position(|op| !is_place(op));
+            self.ops.remove(oldest.unwrap_or(0));
         }
         self.ops.push(op);
     }
