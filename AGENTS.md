@@ -413,6 +413,11 @@ The alacritty backend uses `alacritty_terminal 0.25` crate. Some terminal escape
 
 **CSI ?1048 h/l (DECSET/DECRST 1048)**: This sequence should save cursor position on `h` and restore on `l`. Alacritty's implementation does not restore the cursor to the saved position. This is a known behavioral difference in alacritty_terminal. The test `test_cursor_save_1048` is skipped for alacritty backend.
 
+### Wezterm Backend
+
+- A row that ends with a wide character and leaves the screen in the same write that wrapped it loses the mark of the wrap (`tattoy-wezterm-surface` drops it when it compresses the row for its scrollback). Copied text then has a newline there, and the row is not joined when the terminal gets wider.
+- A wide character is put into a single free last column instead of the next row.
+
 ### Performance Characteristics
 
 - **Resize**: Alacritty has significantly slower resize performance (2.2K ops/s vs 309K ops/s for wezterm, **140x slower**) due to its full grid reflow algorithm that recalculates line wrapping for all rows including history

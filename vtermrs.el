@@ -1563,7 +1563,13 @@ all but START-LINES, the lines from the start of the window, tell where point is
                                          (vtermrs--do-render))))))))))))
     (when (and vtermrs-enable-virtual-scrollback
                (buffer-live-p (current-buffer)))
-      (vtermrs--maybe-trigger-virtual-scroll))))
+      (vtermrs--maybe-trigger-virtual-scroll))
+    (vtermrs--fit-beside-line-numbers)))
+
+(defun vtermrs--fit-beside-line-numbers ()
+  "Fit the terminal to its windows if line numbers may have become wider."
+  (when (bound-and-true-p display-line-numbers)
+    (vtermrs--fit-to-windows)))
 
 (defconst vtermrs--hidden-render-delay 0.25
   "Seconds between renders of a buffer that no window shows.")
@@ -2265,8 +2271,10 @@ this adds the chosen kill instead of replacing the last paste."
                (integerp vtermrs--last-cursor-point)
                (>= vtermrs--last-cursor-point (point-min))
                (<= vtermrs--last-cursor-point (point-max)))
-      (goto-char vtermrs--last-cursor-point)
-      (vtermrs--sync-windows-to-cursor vtermrs--last-cursor-point t))
+      (let ((following (cl-remove-if-not #'vtermrs--window-at-bottom-p
+                                         (get-buffer-window-list (current-buffer) nil t))))
+        (goto-char vtermrs--last-cursor-point)
+        (vtermrs--sync-windows-to-cursor vtermrs--last-cursor-point t (or following 'none))))
     (cond
      ((and vtermrs--server-mode (buffer-live-p (current-buffer)))
       (when-let* ((frame (pop vtermrs--server-deferred-frames)))
@@ -2284,10 +2292,12 @@ this adds the chosen kill instead of replacing the last paste."
 Each is (LINE . SPACES), where SPACES of its last spaces belong to the text."
   (save-restriction
     (widen)
-    (let ((pos beg) (lines nil))
-      (while (setq pos (text-property-not-all pos end 'vtermrs-wrapped nil))
-        (push (cons (line-number-at-pos pos) (get-text-property pos 'vtermrs-wrapped)) lines)
-        (setq pos (1+ pos)))
+    (let ((pos beg) (line (line-number-at-pos beg)) (lines nil) mark)
+      ;; Each mark is on the newline that ends a line.
+      (while (setq mark (text-property-not-all pos end 'vtermrs-wrapped nil))
+        (setq line (+ line (count-lines pos (1+ mark))))
+        (push (cons (1- line) (get-text-property mark 'vtermrs-wrapped)) lines)
+        (setq pos (1+ mark)))
       (nreverse lines))))
 
 (defun vtermrs--server-mark-wrapped (start wraps)
@@ -4748,6 +4758,7 @@ already fired when FRAME first arrived."
         (vtermrs--server-mark-wrapped (vtermrs--server-screen-top) (cdr (assoc 'w frame))))))
   (when (and frame (buffer-live-p (current-buffer)) (not replay))
     (vtermrs--server-note-images frame))
+  (vtermrs--fit-beside-line-numbers)
   (when (and frame (buffer-live-p (current-buffer)))
     (vtermrs--server-request-history))
   (when (buffer-live-p (current-buffer))
@@ -5931,6 +5942,30 @@ Passes ARG to `vtermrs'."
         (pop-to-buffer buf))
       buf)))
 
+(defun vtermrs--window-columns (window)
+  "Return how many terminal columns fit in WINDOW beside its line numbers."
+  (- (window-max-chars-per-line window)
+     (if (< emacs-major-version 28)
+         ;; It does not count line numbers there.
+         (with-selected-window window (ceiling (line-number-display-width 'columns)))
+       0)))
+
+(defun vtermrs--shown-windows (&optional buffer)
+  "Return the windows that show BUFFER, or all without one, on every terminal.
+Frames that something hides do not count."
+  (cl-loop for frame in (frame-list)
+           when (and (eq (frame-visible-p frame) t)
+                     (or (not (eq (framep frame) t))
+                         ;; A daemon has a frame that is nowhere, and only one
+                         ;; frame of a tty is on its screen.
+                         (and (not (and (daemonp)
+                                        (equal (terminal-name frame) "initial_terminal")))
+                              (or (null (tty-top-frame frame))
+                                  (eq (tty-top-frame frame) frame)))))
+           nconc (cl-loop for win in (window-list frame 'nomini)
+                          when (or (null buffer) (eq (window-buffer win) buffer))
+                          collect win)))
+
 (defun vtermrs--window-lines (window)
   "Return how many terminal rows fit in WINDOW."
   (if (buffer-local-value 'face-remapping-alist (window-buffer window))
@@ -5952,7 +5987,7 @@ This bypasses server detection and always uses the Rust module directly."
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
-    (let* ((width (min 1000 (max 2 (window-max-chars-per-line))))
+    (let* ((width (min 1000 (max 2 (vtermrs--window-columns (selected-window)))))
            (height (min 500 (max 1 (vtermrs--window-lines (selected-window)))))
            (is-remote (file-remote-p default-directory))
            ;; When running over TRAMP on a Unix remote host from Windows Emacs,
@@ -6022,13 +6057,13 @@ This bypasses server detection and always uses the Rust module directly."
   "Make the terminal fit in every window that shows it.
 Without one, make it fit in the selected window."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
-    (let* ((windows (or (get-buffer-window-list (current-buffer) 'nomini 'visible)
+    (let* ((windows (or (vtermrs--shown-windows (current-buffer))
                         (list (selected-window))))
            (server-p (bound-and-true-p vtermrs--server-mode))
            (max-h (if server-p 200 500))
            (max-w (if server-p 400 1000))
            (height (min max-h (max 1 (apply #'min (mapcar #'vtermrs--window-lines windows)))))
-           (width (min max-w (max 2 (apply #'min (mapcar #'window-max-chars-per-line windows)))))
+           (width (min max-w (max 2 (apply #'min (mapcar #'vtermrs--window-columns windows)))))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
         (if server-p
@@ -6048,24 +6083,21 @@ Without one, make it fit in the selected window."
 (defun vtermrs--fit-to-windows ()
   "Resize the terminal of this buffer if a window shows it."
   (when (and (derived-mode-p 'vtermrs-mode)
-             (get-buffer-window (current-buffer) 'visible))
+             (vtermrs--shown-windows (current-buffer)))
     (vtermrs--resize-to-window)))
 
 (defun vtermrs--window-size-change (&optional _frame)
   "Resize each terminal that a window shows, after windows changed.
 The size does not depend on the selected window, so it is looked for once."
-  (let ((buffers nil))
-    (dolist (frame (visible-frame-list))
-      (dolist (win (window-list frame 'nomini))
-        (cl-pushnew (window-buffer win) buffers)))
-    (dolist (buf buffers)
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (vtermrs--fit-to-windows))))))
+  (dolist (buf (delete-dups (mapcar #'window-buffer (vtermrs--shown-windows))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (vtermrs--fit-to-windows)))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 ;; Another window may be the smallest one now.
 (add-hook 'window-buffer-change-functions #'vtermrs--window-size-change)
+(add-hook 'window-selection-change-functions #'vtermrs--window-size-change)
 (add-hook 'after-delete-frame-functions #'vtermrs--window-size-change)
 
 ;;; ============================================================

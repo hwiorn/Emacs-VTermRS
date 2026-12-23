@@ -6954,11 +6954,10 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (setq vtermrs--term (unless server 'term) vtermrs--server-mode server
             vtermrs--process 'proc vtermrs--server-attached t)
       (let ((windows '((a 30 80) (b 10 99))) (sizes nil))
-        (cl-letf (((symbol-function 'get-buffer-window-list)
+        (cl-letf (((symbol-function 'vtermrs--shown-windows)
                    (lambda (&rest _) (mapcar #'car windows)))
-                  ((symbol-function 'get-buffer-window) (lambda (&rest _) (caar windows)))
                   ((symbol-function 'vtermrs--window-lines) (lambda (win) (nth 1 (assq win windows))))
-                  ((symbol-function 'window-max-chars-per-line) (lambda (win) (nth 2 (assq win windows))))
+                  ((symbol-function 'vtermrs--window-columns) (lambda (win) (nth 2 (assq win windows))))
                   ((symbol-function 'process-live-p) (lambda (_) t))
                   ((symbol-function 'set-process-window-size) #'ignore)
                   ((symbol-function 'vtermrs--do-render) #'ignore)
@@ -6979,6 +6978,37 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (vtermrs--server-handle-message '((type . "Attached") (session_id . "s")))
             (should (equal sizes '((30 . 74) (30 . 74) (30 . 80) (10 . 80))))))
         (setq vtermrs--term nil vtermrs--process nil)))))
+
+(ert-deftest vtermrs-ref-windows-of-every-terminal-count ()
+  "Ref test: hidden frames do not limit the size, those of other terminals do."
+  (let ((frames '((gui x t) (icon x icon) (hidden x nil) (top t t) (covered t t)
+                  (other t t) (initial t t)))
+        (buffer (current-buffer)))
+    (cl-letf (((symbol-function 'frame-list) (lambda () (mapcar #'car frames)))
+              ((symbol-function 'framep) (lambda (frame) (nth 1 (assq frame frames))))
+              ((symbol-function 'frame-visible-p) (lambda (frame) (nth 2 (assq frame frames))))
+              ((symbol-function 'daemonp) (lambda () t))
+              ((symbol-function 'terminal-name)
+               (lambda (frame) (if (eq frame 'initial) "initial_terminal" "/dev/tty")))
+              ((symbol-function 'tty-top-frame) (lambda (frame) (if (eq frame 'covered) 'top frame)))
+              ((symbol-function 'window-list) (lambda (frame &rest _) (list frame)))
+              ((symbol-function 'window-buffer) (lambda (_) buffer)))
+      (should (equal (vtermrs--shown-windows buffer) '(gui top other)))
+      (should-not (vtermrs--shown-windows 'another)))))
+
+(ert-deftest vtermrs-ref-copy-mode-exit-keeps-readers ()
+  "Ref test: the end of copy mode moves only the window it was used in."
+  (vtermrs-ref--with-link-term 5 'normal
+    (save-window-excursion
+      (delete-other-windows)
+      (switch-to-buffer (current-buffer))
+      (feed (mapconcat #'number-to-string (number-sequence 1 60) "\r\n"))
+      (let ((reader (split-window-below)))
+        (set-window-start reader (point-min))
+        (set-window-point reader 5)
+        (vtermrs-copy-mode 1)
+        (vtermrs-copy-mode -1)
+        (should (= (window-point reader) 5))))))
 
 (ert-deftest vtermrs-ref-resize-keeps-readers ()
   "Ref test: a window that shows the scrollback stays there when all is redrawn."
@@ -11236,6 +11266,22 @@ BODY calls (feed STRING) to write input and render."
            (search-forward "bb ccc")
            (should (equal (filter-buffer-substring 37 (point)) "aa  bb ccc"))
            (vtermrs-copy-mode -1)))))))
+
+(ert-deftest vtermrs-ref-copy-joins-after-wide-characters ()
+  "Ref test: a row that ends with a wide character is joined, also after one write."
+  ;; wezterm drops the mark of the wrap when such a row leaves the screen.
+  (dolist (backend '(libvtermrs ghostty alacritty))
+    (let ((vtermrs-backend backend)
+          (text (concat (make-string 38 ?a) "한xyz")))
+      (vtermrs-ref--with-link-term 3 'normal
+        (feed "x\r\ny\r\nz")
+        (feed (concat "\e[H\e[2J" text "\r\n1\r\n2\r\n3\r\n4"))
+        (goto-char (point-min))
+        (search-forward "aaaa")
+        (narrow-to-region (line-beginning-position) (point-max))
+        (should (equal (list backend (car (split-string (filter-buffer-substring
+                                                         (point-min) (point-max)) "\n")))
+                       (list backend text)))))))
 
 (ert-deftest vtermrs-ref-copy-keeps-text-exact ()
   "Ref test: joining wrapped lines adds and loses nothing."
