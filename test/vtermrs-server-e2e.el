@@ -108,6 +108,46 @@
               (error "Server mode resize 30x100 failed! Buffer:\n%s" (buffer-string))))
           (message "[PASS] 4. Server mode resize (30x100) reflected in PTY stty size")
 
+          ;; 2d. Links and images, also after scrolling and behind the alternate screen
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'xw-color-values) (lambda (&rest _) '(0 0 0)))
+                    ((symbol-function 'create-image)
+                     (lambda (&rest _) (list 'image :type 'pbm :data "x"))))
+            (cl-labels ((line-of (ov)
+                          (save-excursion
+                            (goto-char (overlay-start ov))
+                            (string-trim (buffer-substring-no-properties
+                                          (line-beginning-position) (line-end-position)))))
+                        (images ()
+                          (mapcar #'line-of
+                                  (cl-remove-if-not (lambda (ov) (overlay-get ov 'vtermrs-image))
+                                                    (overlays-in (point-min) (point-max)))))
+                        (link ()
+                          (when-let* ((pos (text-property-not-all (point-min) (point-max)
+                                                                  'vtermrs-hyperlink nil)))
+                            (concat (get-text-property pos 'vtermrs-hyperlink) " "
+                                    (buffer-substring-no-properties
+                                     pos (next-single-property-change
+                                          pos 'vtermrs-hyperlink nil (point-max))))))
+                        (expect (step command want)
+                          (vtermrs-send-string (concat command "\n"))
+                          (let ((deadline (+ (float-time) 3.0)))
+                            (while (and (not (equal (list (link) (images)) want))
+                                        (< (float-time) deadline))
+                              (accept-process-output proc 0.05))
+                            (unless (equal (list (link) (images)) want)
+                              (error "%s: want %S, got %S! Buffer:\n%s"
+                                     step want (list (link) (images)) (buffer-string))))))
+              (let ((shown '("http://e2e open" ("picture"))))
+                (expect "Link and image"
+                        (concat "clear; printf '\\033]8;;http://e2e\\033\\\\open\\033]8;;\\033\\\\\\n"
+                                "picture\\033Pq#0;2;0;0;0#0~\\033\\\\\\n'")
+                        shown)
+                (expect "Alternate screen" "printf '\\033[?1049h'" '(nil nil))
+                (expect "Main screen" "printf '\\033[?1049l'" shown)
+                (expect "Scrolled away" "seq 40" '(nil nil)))))
+          (message "[PASS] 5. Server mode shows links and images")
+
           (delete-process proc)))
       (let ((kill-buffer-query-functions nil))
         (kill-buffer buf)))
@@ -118,7 +158,7 @@
            (sessions (cdr (assoc 'sessions list-resp))))
       (unless (= (length sessions) 0)
         (error "Expected 0 sessions after Kill, got %S" sessions))
-      (message "[PASS] 5. Session Kill + List verified (0 remaining)"))))
+      (message "[PASS] 6. Session Kill + List verified (0 remaining)"))))
 
 (provide 'vtermrs-server-e2e)
 ;;; vtermrs-server-e2e.el ends here

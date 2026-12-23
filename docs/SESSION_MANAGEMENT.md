@@ -310,7 +310,7 @@ cp target/release/vtermrs server ~/.local/bin/
 | Multi-client | ⏳ | ✅ | ✅ |
 | Screen restoration | ⏳ | ✅ | ✅ |
 | OSC protocols | ⏳ | ❌ | ❌ |
-| Image support | ⏳ | ❌ | ❌ |
+| Image support | ✅ | ❌ | ❌ |
 
 **Legend:**
 - ✅ Implemented

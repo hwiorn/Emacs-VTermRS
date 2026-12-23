@@ -49,8 +49,9 @@ mod imp {
         prev_sb_len: usize,
         resized_in_alt_screen: bool,
         /// The last character before the main screen's cursor, how far that is
-        /// from it, and the width, when the alternate screen was shown.
-        hidden_cursor: Option<(TrackedGridRef, u16, u16)>,
+        /// from it, when the alternate screen was shown, and whether the size
+        /// changed since.
+        hidden_cursor: Option<(TrackedGridRef, u16, bool)>,
         max_scrollback: usize,
         was_alt_screen: bool,
         title: Option<String>,
@@ -657,7 +658,7 @@ mod imp {
                 .terminal
                 .track_grid_ref(point)
                 .ok()
-                .map(|cell| (cell, col - character, inner.cols));
+                .map(|cell| (cell, col - character, false));
         }
 
         fn screen_switched(&mut self) {
@@ -665,14 +666,21 @@ mod imp {
             if matches!(inner.terminal.active_screen(), Ok(Screen::Alternate)) {
                 return;
             }
-            let Some((character, distance, cols)) = inner.hidden_cursor.take() else {
+            let Some((character, distance, true)) = inner.hidden_cursor.take() else {
                 return;
             };
-            let Ok(Some(PointCoordinate { x, y })) = character.point(PointSpace::Active) else {
+            let Ok(Some(PointCoordinate { mut x, mut y })) = character.point(PointSpace::Active)
+            else {
                 return;
             };
-            if cols == inner.cols {
-                return;
+            let is_free = |x, y| {
+                let cell = inner.terminal.grid_ref(Point::Active(PointCoordinate { x, y }));
+                let wide = cell.and_then(|cell| cell.cell()).and_then(|cell| cell.wide());
+                matches!(wide, Ok(CellWide::SpacerHead))
+            };
+            if is_free(x, y) {
+                // The wide character did not fit there and went to the next row.
+                (x, y) = (0, y + 1);
             }
             let to = |col: u16| format!("\x1b[{};{}H", y + 1, col + 1);
             let col = x + distance;
@@ -916,6 +924,9 @@ mod imp {
             // - Otherwise capture any lines pushed into scrollback by shrinking/reflow.
             if is_alt {
                 inner.resized_in_alt_screen = true;
+                if let Some((_, _, is_resized)) = &mut inner.hidden_cursor {
+                    *is_resized = true;
+                }
             } else {
                 let sb_after = inner.terminal.scrollback_rows().unwrap_or(0);
                 if inner.captured_cols == safe_cols && sb_before > sb_after {

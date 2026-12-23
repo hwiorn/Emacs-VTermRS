@@ -253,52 +253,98 @@ pub struct Cell {
     pub underline_color: Option<Color>,
 }
 
+/// A row of the main screen or its history.
+#[cfg(any(feature = "backend-wezterm", feature = "backend-alacritty"))]
+pub(crate) struct TextRow {
+    /// Columns of the row that are text of its line.
+    pub len: usize,
+    /// Whether the text goes on in the next row.
+    pub wrapped: bool,
+    pub blank: bool,
+}
+
 /// Where the cursor is in the text, to find it again after a new width wrapped
-/// that differently. Rows are given from the oldest one, each with its length
-/// and whether its text goes on in the next row.
-#[cfg_attr(
-    not(any(feature = "backend-wezterm", feature = "backend-alacritty")),
-    allow(dead_code)
-)]
+/// that differently. Lines are counted from the last one with text, because the
+/// history can be long, or cleared.
+#[cfg(any(feature = "backend-wezterm", feature = "backend-alacritty"))]
+#[derive(Clone, Copy)]
 pub(crate) struct TextCursor {
-    /// Lines of text before that of the cursor.
-    line: usize,
+    /// How many lines of text the last one is below that of the cursor.
+    below: isize,
     /// Columns before the cursor in its line.
     offset: usize,
 }
 
-#[cfg_attr(
-    not(any(feature = "backend-wezterm", feature = "backend-alacritty")),
-    allow(dead_code)
-)]
+#[cfg(any(feature = "backend-wezterm", feature = "backend-alacritty"))]
 impl TextCursor {
-    /// COL is the number of columns while a wrap is pending.
-    pub(crate) fn locate(rows: &[(usize, bool)], row: usize, col: usize) -> Self {
-        let before = &rows[..row.min(rows.len())];
-        let start = before.iter().rposition(|&(_, wrapped)| !wrapped).map_or(0, |i| i + 1);
-        Self {
-            line: before.iter().filter(|&&(_, wrapped)| !wrapped).count(),
-            offset: before[start..].iter().map(|&(len, _)| len).sum::<usize>() + col,
+    /// ROW_AT gives each of COUNT rows, oldest first. COL is the number of columns
+    /// while a wrap is pending. `None` without any text.
+    pub(crate) fn locate(
+        mut row_at: impl FnMut(usize) -> TextRow,
+        count: usize,
+        row: usize,
+        col: usize,
+    ) -> Option<Self> {
+        let last_text = (0..count).rev().find(|&row| !row_at(row).blank)?;
+        let lines = (row.min(last_text)..row.max(last_text))
+            .filter(|&row| !row_at(row).wrapped)
+            .count() as isize;
+        let mut offset = col;
+        let mut start = row;
+        while start > 0 {
+            let above = row_at(start - 1);
+            if !above.wrapped {
+                break;
+            }
+            offset += above.len;
+            start -= 1;
         }
+        Some(Self {
+            below: if row <= last_text { lines } else { -lines },
+            offset,
+        })
     }
 
     /// The row and column now, or `None` if the text is gone. The column is COLS
-    /// if a wrap is pending.
-    pub(crate) fn place(&self, rows: &[(usize, bool)], cols: usize) -> Option<(usize, usize)> {
-        let mut line = 0;
-        let mut offset = self.offset;
-        for (row, &(len, wrapped)) in rows.iter().enumerate() {
-            if line == self.line {
-                if !wrapped {
-                    let after_text = offset == cols && len >= cols;
-                    return Some((row, if after_text { cols } else { offset.min(cols - 1) }));
-                }
-                if offset < len {
-                    return Some((row, offset));
-                }
-                offset -= len;
+    /// if a wrap is pending. The row can be below the last one.
+    pub(crate) fn place(
+        &self,
+        mut row_at: impl FnMut(usize) -> TextRow,
+        count: usize,
+        cols: usize,
+    ) -> Option<(usize, usize)> {
+        let last_text = (0..count).rev().find(|&row| !row_at(row).blank)?;
+        if self.below < 0 {
+            let mut row = last_text;
+            while row + 1 < count && row_at(row).wrapped {
+                row += 1;
             }
-            line += usize::from(!wrapped);
+            return Some((row + self.below.unsigned_abs(), self.offset.min(cols - 1)));
+        }
+        // Go up to the first row of the line.
+        let mut start = last_text;
+        let mut lines = self.below;
+        loop {
+            while start > 0 && row_at(start - 1).wrapped {
+                start -= 1;
+            }
+            if lines == 0 {
+                break;
+            }
+            lines -= 1;
+            start = start.checked_sub(1)?;
+        }
+        let mut offset = self.offset;
+        for row in start..count {
+            let TextRow { len, wrapped, .. } = row_at(row);
+            if !wrapped {
+                let after_text = offset == cols && len >= cols;
+                return Some((row, if after_text { cols } else { offset.min(cols - 1) }));
+            }
+            if offset < len {
+                return Some((row, offset));
+            }
+            offset -= len;
         }
         None
     }

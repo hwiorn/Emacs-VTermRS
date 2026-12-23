@@ -3961,6 +3961,83 @@ Its size is bounded by the number of rows, however many frames are merged."
             (full . ,(if full t :json-false))
             ,@(cl-remove-if (lambda (field) (memq (car-safe field) '(r rows full))) new)))))))
 
+;; Defined below, with the code for direct mode.
+(defvar vtermrs--image-anchor)
+(defvar vtermrs--image-ops)
+(defvar vtermrs--image-screen)
+(defvar vtermrs--images)
+
+(defvar-local vtermrs--server-image-events nil
+  "Image events that arrived in copy mode, newest first.")
+
+(defun vtermrs--server-image-event-p (event)
+  "Return non-nil if EVENT from the server is about images."
+  (and (consp event)
+       (member (cdr (assoc 'event_type event))
+               '("InlineImage" "SixelImage" "KittyImage"
+                 "ImagesMoved" "ImagesErased" "ImagesReflowed"))))
+
+(defun vtermrs--server-image-events (events)
+  "Return the EVENTS to handle now, with the image events kept in copy mode.
+In copy mode the buffer does not follow the screen, so image events wait."
+  (let ((events (append events nil)))
+    (if vtermrs-copy-mode
+        (cl-loop for event in events
+                 if (vtermrs--server-image-event-p event)
+                 do (push event vtermrs--server-image-events)
+                 else collect event)
+      (prog1 (nconc (nreverse vtermrs--server-image-events) events)
+        (setq vtermrs--server-image-events nil)))))
+
+(defun vtermrs--server-place-links-and-images (frame)
+  "Set the links of FRAME, just rendered, and note which lines it shows."
+  (when-let* ((field (assoc 'l frame)))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (with-silent-modifications
+        (save-excursion
+          (remove-text-properties
+           (point-min) (point-max)
+           '(vtermrs-hyperlink nil help-echo nil mouse-face nil follow-link nil keymap nil))
+          (dolist (link (append (cdr field) nil))
+            (pcase-let ((`(,row ,col ,text ,uri) (append link nil)))
+              (goto-char (point-min))
+              (when (zerop (forward-line row))
+                (vtermrs--apply-hyperlink col text uri))))))))
+  (when-let* ((images (append (cdr (assoc 'im frame)) nil)))
+    (setq vtermrs--image-screen
+          (list (- 1 (car images)) (line-number-at-pos (point-max)) 1
+                (eq (cadr images) t)))))
+
+(defun vtermrs--server-handle-image-event (event)
+  "Show or move images as EVENT from the server says."
+  (cl-flet* ((field (name) (cdr (assoc name event)))
+             (flag (name) (eq (field name) t))
+             (change (op)
+               (setq vtermrs--image-ops (list op))
+               (vtermrs--next-image-anchor)))
+    (let ((vtermrs--image-anchor
+           (pcase (append (field 'place) nil)
+             (`(,line ,col ,alt) (list line col (eq alt t))))))
+      (pcase (field 'event_type)
+        ("ImagesMoved"
+         (change (list 'move (field 'first) (field 'last) (field 'by) (flag 'alt))))
+        ("ImagesErased" (change (list 'erase (field 'line) (flag 'alt))))
+        ("ImagesReflowed"
+         (change (cons 'reflow
+                       (mapcar (lambda (move) (cons (elt move 0) (elt move 1)))
+                               (field 'moves)))))
+        ("InlineImage"
+         (vtermrs--handle-inline-image
+          (field 'name) (field 'source_type) (field 'source_data)
+          (field 'width) (field 'height) (flag 'preserve_aspect_ratio)))
+        ("SixelImage"
+         (vtermrs--handle-sixel-image (field 'width) (field 'height) (field 'data)))
+        ("KittyImage"
+         (vtermrs--handle-kitty-image
+          (field 'action) (field 'format) (field 'source_type) (field 'source_data)
+          (field 'width) (field 'height) (field 'id) (field 'columns) (field 'rows)))))))
+
 (defvar-local vtermrs--server-frame-title nil
   "Title carried by the last rendered server frame.")
 
@@ -4029,7 +4106,6 @@ already fired when FRAME first arrived."
               (clrhash vtermrs--server-row-cache)
               (setq vtermrs--server-padded-row nil)
               (remove-overlays (point-min) (point-max) 'vtermrs t)
-              (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t)
               (erase-buffer)
               (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
@@ -4048,7 +4124,6 @@ already fired when FRAME first arrived."
              ((= (hash-table-count vtermrs--server-row-cache) 0)
               (setq vtermrs--server-padded-row nil)
               (remove-overlays (point-min) (point-max) 'vtermrs t)
-              (vtermrs--flush-and-remove-image-overlays (point-min) (point-max) 'vtermrs-image t)
               (erase-buffer)
               (dotimes (i total-rows)
                 (puthash i (make-string safe-cols ?\s) vtermrs--server-row-cache)
@@ -4078,7 +4153,6 @@ already fired when FRAME first arrived."
                 (let ((trim-start (line-end-position)))
                   (when (< trim-start (point-max))
                     (remove-overlays trim-start (point-max) 'vtermrs t)
-                    (vtermrs--flush-and-remove-image-overlays trim-start (point-max) 'vtermrs-image t)
                     (delete-region trim-start (point-max))))))
             ;; Ensure buffer has at least total-rows lines when terminal height grows
             (when (> total-rows 0)
@@ -4145,13 +4219,17 @@ already fired when FRAME first arrived."
                              (point-min))))
               (goto-char park-pt)
               (vtermrs--sync-windows-to-cursor park-pt selected-was-at-bottom (or at-bottom-wins 'none))))))))))
-  (when (and events (buffer-live-p (current-buffer)))
+  (when (and frame (buffer-live-p (current-buffer)) (not vtermrs-copy-mode))
+    (vtermrs--server-place-links-and-images frame))
+  (when (buffer-live-p (current-buffer))
     (let ((rang-bell nil))
-      (dolist (event (if (vectorp events) (append events nil) events))
+      (dolist (event (vtermrs--server-image-events events))
         (when (and (listp event) (buffer-live-p (current-buffer)))
           (condition-case err
               (let ((event-type (cdr (assoc 'event_type event))))
                 (pcase event-type
+                  ((guard (vtermrs--server-image-event-p event))
+                   (vtermrs--server-handle-image-event event))
                   ("Bell"
                    (unless rang-bell
                      (setq rang-bell t)
@@ -4250,7 +4328,9 @@ already fired when FRAME first arrived."
                         (format "\e]52;%s;%s\e\\" sel b64)))))))
             (error
              (message "vtermrs: Server event handler error: %s"
-                      (error-message-string err)))))))))
+                      (error-message-string err))))))))
+  (when (and vtermrs--images vtermrs--image-screen (not vtermrs-copy-mode))
+    (vtermrs--sync-images)))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.

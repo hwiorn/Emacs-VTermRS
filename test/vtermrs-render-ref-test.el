@@ -11359,5 +11359,156 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                      (vtermrs-ref--kitty "a=T,i=5") "\r\n")
                              "\e[?1049h" '(5 . 12) '(5 . 26) "\e[?1049l")))
 
+(defun vtermrs-ref--server-frame (rows &rest fields)
+  "Return a full frame of the session server with the texts ROWS and FIELDS."
+  `(,@fields (full . t) (nr . ,(length rows)) (nc . 20) (cr . 0) (cc . 0) (cv . t)
+    (r . ,(vconcat
+           (cl-loop for row in rows for i from 0
+                    collect `((i . ,i) (h . ,(sxhash row))
+                              (c . ,(vconcat (mapcar (lambda (c) `((c . ,(string c)))) row)))))))))
+
+(ert-deftest vtermrs-ref-server-frame-shows-links ()
+  "Ref test: links in server frames are set, replaced and removed."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--server-mode t)
+    (vtermrs--server-render-frame
+     (vtermrs-ref--server-frame '("see open" "한글") '(l . [[0 4 "open" "u:1"] [1 0 "한글" "u:2"]])) nil)
+    (should (equal (vtermrs-ref--links) '(("open" . "u:1") ("한글" . "u:2"))))
+    ;; An unchanged row keeps its link, also when it is drawn from the cache.
+    (vtermrs--server-render-frame
+     '((full . :json-false) (nr . 2) (nc . 20) (cr . 0) (cc . 0) (cv . t)
+       (r . [((i . 1) (h . 7) (c . [((c . "x"))]))]) (l . [[0 4 "open" "u:1"]])) nil)
+    (should (equal (vtermrs-ref--links) '(("open" . "u:1"))))
+    (vtermrs--server-render-frame (vtermrs-ref--server-frame '("see open" "x") '(l . [])) nil)
+    (should-not (vtermrs-ref--links))))
+
+(ert-deftest vtermrs-ref-server-frame-shows-images ()
+  "Ref test: images of the session server follow its text."
+  (let ((image '((event_type . "SixelImage") (place . [3 1 :json-false])
+                 (width . 1) (height . 1) (data . "UDY="))))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+              ((symbol-function 'xw-color-values) (lambda (&rest _) '(0 0 0)))
+              ((symbol-function 'create-image) (lambda (&rest _) (list 'image :type 'pbm :data "x")))
+              ((symbol-function 'vtermrs--create-sized-image)
+               (lambda (&rest _) (list 'image :type 'pbm :data "x"))))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--server-mode t)
+        (cl-flet ((shown () (mapcar #'car (vtermrs-ref--images)))
+                  (frame (rows scrolled &optional alt)
+                    (vtermrs-ref--server-frame rows `(im . [,scrolled ,(or alt :json-false)]))))
+          (vtermrs--server-render-frame (frame '("a" "b" "c") 2) (vector image))
+          (should (equal (shown) '("b")))
+          ;; One line scrolled, the row of the image moved, and vim came and went.
+          (vtermrs--server-render-frame (frame '("b" "c" "d") 3) nil)
+          (should (equal (shown) '("b")))
+          (vtermrs--server-render-frame
+           (frame '("n" "b" "c") 3)
+           [((event_type . "ImagesMoved") (first . 3) (last . 6) (by . 1) (alt . :json-false))])
+          (should (equal (shown) '("b")))
+          (vtermrs--server-render-frame (frame '("vim" "" "") 3 t) nil)
+          (should-not (shown))
+          (vtermrs--server-render-frame (frame '("n" "b" "c") 3) nil)
+          (should (equal (shown) '("b")))
+          ;; Copy mode shows neither the frame nor the change yet.
+          (vtermrs-copy-mode 1)
+          (vtermrs--server-render-frame
+           (frame '("n" "b" "c") 3)
+           [((event_type . "ImagesErased") (line . 0) (alt . :json-false))])
+          (should (equal (shown) '("b")))
+          (vtermrs-copy-mode -1)
+          (should-not (shown)))))))
+
+(defun vtermrs-ref--text-after (rows cols &rest inputs)
+  "Return the lines of a terminal of ROWS and COLS after INPUTS, without wrapping.
+Each input is a string to write or a new size (ROWS . COLS)."
+  (vtermrs-ref--with-link-term rows 'normal
+    (vtermrs--set-size vtermrs--term rows cols)
+    (dolist (input inputs)
+      (if (stringp input)
+          (feed input)
+        (vtermrs--set-size vtermrs--term (car input) (cdr input))
+        (feed "")))
+    (mapcar #'string-trim-right
+            (split-string (string-trim-right
+                           (buffer-substring-no-properties (point-min) (point-max)))
+                          "\n"))))
+
+(ert-deftest vtermrs-ref-cursor-stays-in-its-text ()
+  "Ref test: text after a resize goes where the cursor was in the text before."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (pcase-dolist
+          (`(,want ,rows ,cols . ,inputs)
+           `(;; On the last column of a full row, with and without a pending wrap.
+             (("abcdefghi@") 5 10 "abcdefghij\e[1;10H" (6 . 10) "@")
+             (("abcdefghij" "@") 5 10 "abcdefghij" (6 . 10) "@")
+             (("abcd@f") 5 5 "abcdef\e[1;5H" (5 . 25) "@")
+             ;; In the middle of a line that is wrapped again.
+             (("a@cdefg" "hi") 9 21 "abcdefghi\e[1;2H" (9 . 7) "@")
+             (("1" "abcdefg" "h@") 9 21 "1\r\nabcdefghi\e[2;9H" (9 . 7) "@")
+             (("abcdefghijk@mnopqrs") 5 27 "abcdefghijklmnopqrs\e[1;12H" (5 . 5) (5 . 24) "@")
+             ;; On a blank line below the text, with and without room for it.
+             (("abcdefgh" "ij" "" "@") 6 20 "abcdefghij\r\n\r\n" (6 . 8) "@")
+             (("abcdefgh" "ij" "" "@") 3 20 "abcdefghij\r\n\r\n" (3 . 8) "@")
+             ;; Behind the alternate screen: the height only, there and back.
+             (("abcdefghij" "@") 5 10 "abcdefghij" "\e[?1049hvim" (6 . 10) "\e[?1049l@")
+             (("abcdefghij" "@") 5 10 "abcdefghij" "\e[?1049hvim" (5 . 8) (5 . 10) "\e[?1049l@")
+             (("abcdefghi@") 5 10 "abcdefghij\e[1;10H" "\e[?1049hvim" (5 . 8) (5 . 10) "\e[?1049l@")
+             (("a@cdefg" "hi") 9 21 "abcdefghi\e[1;2H" "\e[?1049hvim" (9 . 7) "\e[?1049l@")
+             ;; Wide characters that move to the next row.
+             (("ab한" "글한" "글끝") 6 10 "ab한글한글" "\e[?1049hvim" (6 . 5) "\e[?1049l끝")
+             ;; A restored cursor is on the screen.
+             (("abcdefg" "hijkl@") 6 20 "abcdefghijkl\e7" (6 . 7) "\e8" "\e[2;6H@")))
+        (should (equal (list backend inputs (apply #'vtermrs-ref--text-after rows cols inputs))
+                       (list backend inputs want)))))))
+
+(ert-deftest vtermrs-ref-restored-cursor-is-on-the-screen ()
+  "Ref test: text after DECRC is visible when the screen got narrower."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (should (member "@" (split-string
+                           (string-join (vtermrs-ref--text-after
+                                         6 20 (make-string 15 ?a) "\e7" '(6 . 8) "\e8@"))
+                           "[^@]" t))))))
+
+(ert-deftest vtermrs-ref-resize-inside-a-character ()
+  "Ref test: a character that arrives in two parts around a resize is whole."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (should (equal (list backend
+                           (vtermrs-ref--text-after 5 20 (unibyte-string ?a #xed #x95) '(5 . 12)
+                                                    (concat (unibyte-string #x9c) "Z")))
+                     (list backend '("a한Z")))))))
+
+(ert-deftest vtermrs-ref-image-follows-two-regions ()
+  "Ref test: an image moves with each of two regions scrolled in one write."
+  (vtermrs-ref--image-cases
+   (let ((image (vtermrs-ref--kitty "a=T,i=5")))
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "\e[?1049h\e[5;1Ha" image)
+                               "\e[3;5r\e[S\e[2;4r\e[S")
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "\e[5;1Ha" image)
+                               "\e[3;5r\e[3;1H\e[M\e[2;4r\e[2;1H\e[M")
+     ;; REP wraps like text does.
+     (vtermrs-ref--should-show '(("a" . 5)) (concat "\e[?1049h\e[4;1Ha" image)
+                               "\e[5;1Hw\e[45b"))))
+
+(ert-deftest vtermrs-ref-switching-screens-does-not-scan-the-history ()
+  "Ref test: the alternate screen and a new height take no longer with a long history."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend))
+      (cl-flet ((seconds (lines)
+                  (vtermrs-ref--with-link-term 20 'normal
+                    (vtermrs--write-input
+                     vtermrs--term (mapconcat #'identity (make-list lines (make-string 30 ?x)) "\r\n"))
+                    (cl-loop repeat 5 minimize
+                             (car (benchmark-run 5
+                                    (vtermrs--write-input vtermrs--term "\e[?1049h")
+                                    (vtermrs--write-input vtermrs--term "\e[?1049l")
+                                    (vtermrs--set-size vtermrs--term 21 40)
+                                    (vtermrs--set-size vtermrs--term 20 40)))))))
+        (should (< (seconds 4000) (+ 0.05 (* 5 (seconds 40)))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

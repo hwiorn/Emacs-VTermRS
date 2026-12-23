@@ -38,7 +38,9 @@ use emacs_vtermrs::frame_protocol::{
     BinaryCell, BinaryColor, BinaryFrameData, BinaryRowData, BinaryTermEvent,
 };
 use emacs_vtermrs::osc_interceptor::OscInterceptor;
+use emacs_vtermrs::image_update::{ImageUpdate, MAX_PAYLOAD_BYTES};
 use emacs_vtermrs::scrollback::RingScrollback;
+use emacs_vtermrs::tracker::{Feeder, Tracker};
 
 #[cfg(feature = "backend-alacritty")]
 use emacs_vtermrs::backend::alacritty::AlacrittyBackend;
@@ -98,6 +100,24 @@ impl Default for BackendType {
         ))]
         return BackendType::Alacritty;
     }
+}
+
+/// Drop the oldest image data that waits for a client beyond what fits in one
+/// message.
+fn limit_pending_images(pending: &mut Vec<TermEvent>) {
+    let mut bytes = 0;
+    let mut kept: Vec<bool> = pending
+        .iter()
+        .rev()
+        .map(|event| {
+            if let TermEvent::ImageUpdate(update) = event {
+                bytes += update.payload_bytes();
+                return update.payload_bytes() == 0 || bytes <= MAX_PAYLOAD_BYTES;
+            }
+            true
+        })
+        .collect();
+    pending.retain(|_| kept.pop().unwrap_or(true));
 }
 
 fn create_backend(
@@ -584,6 +604,13 @@ struct FrameData {
     num_cols: u16,
     #[serde(rename = "full")]
     is_full_frame: bool,
+    /// Row, column, text and URI of the links on the screen, once there was one.
+    #[serde(default, rename = "l", skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<(u16, u16, String, String)>>,
+    /// The line of the first row, as image events count lines, and whether the
+    /// alternate screen is shown, once there was an image.
+    #[serde(default, rename = "im", skip_serializing_if = "Option::is_none")]
+    images: Option<(i64, bool)>,
 }
 
 /// Terminal events sent to clients
@@ -639,6 +666,8 @@ enum SerializableTermEvent {
     CursorShapeChanged {
         shape: String,
     },
+    #[serde(untagged)]
+    Image(ImageUpdate),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -832,6 +861,10 @@ struct Session {
     #[allow(dead_code)]
     scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
     pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
+    /// Where the links and images are.
+    tracker: Tracker,
+    /// Whether a link was on the screen in some frame.
+    links_shown: AtomicBool,
     row_hashes: Arc<RowHashCache>,
     binary_row_hashes: Arc<RowHashCache>,
     #[allow(dead_code)]
@@ -1325,6 +1358,8 @@ impl Session {
                 log_write_failed: AtomicBool::new(false),
                 scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
                 pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                tracker: Tracker::default(),
+                links_shown: AtomicBool::new(false),
                 row_hashes: Arc::new(RowHashCache::new(rows as usize)),
                 binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
                 pty_cmd_tx,
@@ -1408,6 +1443,17 @@ impl Session {
         }
     }
 
+    fn feeder(&self) -> Option<Feeder<'_, Box<dyn VtBackend + Send>>> {
+        Some(Feeder {
+            tracker: &self.tracker,
+            backend: self.backend.as_ref()?,
+            interceptor: &self.interceptor,
+            sender: self.event_channel.as_ref()?.sender(),
+            keeps_history: true,
+            cols: self.cols,
+        })
+    }
+
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         // Cap dimensions so worst-case full JSON frame stays well within the
         // Elisp client's 32 MiB receive limit (R12-H05).
@@ -1426,15 +1472,10 @@ impl Session {
                 .context("Failed to resize PTY")?;
         }
 
-        if let Some(ref backend) = self.backend {
-            let mut backend = backend.write();
-            backend.resize(rows, cols)?;
-            let mut interceptor = self.interceptor.lock();
-            interceptor.set_screen_size(rows, cols);
-            if interceptor.scroll_region().margins.is_some() {
-                emacs_vtermrs::backend::reset_margins(&mut **backend)?;
-                interceptor.forget_margins();
-            }
+        if let Some(feeder) = self.feeder() {
+            feeder.resize(rows, cols)?;
+            let moves = self.tracker.image_updates(Vec::new());
+            self.pending_events.lock().extend(moves);
         }
         self.rows = rows;
         self.cols = cols;
@@ -1652,24 +1693,16 @@ impl Session {
     fn process_pty_output_chunk(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         const MAX_PENDING_EVENTS: usize = 2048;
 
-        let (mut filtered, marks) = {
-            let mut interceptor = self.interceptor.lock();
-            let filtered = interceptor.process(data);
-            (filtered, interceptor.take_screen_marks())
+        let mut filtered = match self.feeder() {
+            Some(feeder) => feeder.write(data)?,
+            None => self.interceptor.lock().process(data),
         };
 
         let mut replies = Vec::new();
         let mut backend_replies = Vec::new();
-        if !filtered.is_empty() || !marks.is_empty() {
+        if !data.is_empty() {
             if let Some(ref backend_arc) = self.backend {
                 let mut backend = backend_arc.write();
-                let mut start = 0;
-                for (offset, mark) in marks {
-                    backend.process_input(&filtered[start..offset])?;
-                    start = offset;
-                    emacs_vtermrs::backend::apply_screen_mark(&mut **backend, &mark)?;
-                }
-                backend.process_input(&filtered[start..])?;
                 let mut reply_buf = [0u8; 4096];
                 loop {
                     let n = backend.output_read(&mut reply_buf);
@@ -1689,6 +1722,7 @@ impl Session {
             .as_ref()
             .map(|ch| ch.drain())
             .unwrap_or_default();
+        let events = self.tracker.image_updates(events);
         if !events.is_empty() {
             let mut sb_opt = None;
             for ev in &events {
@@ -2016,6 +2050,7 @@ impl Session {
                             + st.title.as_ref().map_or(0, |s| s.len())
                             + st.msg.as_ref().map_or(0, |s| s.len())
                     }
+                    TermEvent::ImageUpdate(_) => 64,
                     _ => 0,
                 }
             }
@@ -2038,6 +2073,7 @@ impl Session {
                         | TermEvent::KittyKeyboardPop(_)
                         | TermEvent::CursorShapeChanged(_)
                         | TermEvent::WorkingDirectoryChanged(_)
+                        | TermEvent::ImageUpdate(_)
                 );
                 if !keep {
                     ev.cleanup_owned_temp_file();
@@ -2106,6 +2142,7 @@ impl Session {
                 let removed = pending.remove(evict_idx);
                 total_bytes = total_bytes.saturating_sub(event_byte_size(&removed));
             }
+            limit_pending_images(&mut pending);
         }
 
         // Append backend replies (DA1/DA2/CPR) AFTER intercepted query replies
@@ -2170,10 +2207,26 @@ impl Session {
                 num_rows: self.rows,
                 num_cols: self.cols,
                 is_full_frame: true,
+                links: None,
+                images: None,
             });
         };
         let backend = backend_arc.read();
         let cursor = backend.get_cursor();
+        let alt_screen = backend.is_alt_screen();
+        let scrolled = self
+            .event_channel
+            .as_ref()
+            .map_or(0, |channel| channel.sender().scrolled_lines());
+        // Links of the main screen wait while the alternate one is shown.
+        let links = if alt_screen {
+            Vec::new()
+        } else {
+            self.tracker.screen_links(scrolled)
+        };
+        if !links.is_empty() {
+            self.links_shown.store(true, Ordering::Release);
+        }
 
         let palette_dirty = if update_hashes {
             self.json_palette_dirty.swap(false, Ordering::AcqRel)
@@ -2240,6 +2293,12 @@ impl Session {
             num_rows: self.rows,
             num_cols: self.cols,
             is_full_frame: force_full,
+            links: self.links_shown.load(Ordering::Acquire).then_some(links),
+            images: self
+                .interceptor
+                .lock()
+                .tracks_images()
+                .then_some((scrolled, alt_screen)),
         }
     }
 
@@ -2310,6 +2369,9 @@ impl Session {
                     Some(SerializableTermEvent::CursorShapeChanged {
                         shape: shape_str.to_string(),
                     })
+                }
+                TermEvent::ImageUpdate(update) => {
+                    Some(SerializableTermEvent::Image((**update).clone()))
                 }
                 _ => None,
             })
@@ -6945,6 +7007,60 @@ mod tests {
             "OSC 10/11 replies must precede DA1 barrier, got: {:?}",
             reply_str
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frames_carry_links_and_places_of_images() {
+        let (mut session, _pty_reader, _wake_rx) = Session::new(
+            "links-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            5,
+            20,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let link = |row, col, text: &str| (row, col, text.to_string(), "u:1".to_string());
+        assert_eq!(session.get_frame(true).links, None);
+        assert_eq!(session.get_frame(true).images, None);
+
+        session
+            .process_pty_output(b"see \x1b]8;;u:1\x1b\\open\x1b]8;;\x1b\\\r\n")
+            .expect("link");
+        assert_eq!(session.get_frame(false).links, Some(vec![link(0, 4, "open")]));
+        let frame = serde_json::to_string(&session.get_frame(true)).expect("frame");
+        assert!(frame.contains(r#""l":[[0,4,"open","u:1"]]"#), "got: {frame}");
+
+        // An image whose row moves. Links are not followed through that.
+        session
+            .process_pty_output(b"a\x1bPq#0;2;0;0;0#0~\x1b\\\r\nb\r\nc\r\nd\x1b[2;1H\x1b[L")
+            .expect("image");
+        let frame = session.get_frame(false);
+        assert_eq!(frame.images, Some((0, false)));
+        assert_eq!(frame.links, Some(vec![]));
+        let events = Session::map_serializable_events(&session.drain_raw_events());
+        let events = serde_json::to_string(&events).expect("events");
+        let image = events.find(r#"{"event_type":"SixelImage","place":[1,1,false]"#);
+        let moved = events.find(r#"{"event_type":"ImagesMoved","first":1,"last":5,"by":1,"alt":false}"#);
+        assert!(image.is_some() && image < moved, "got: {events}");
+
+        // The main screen's links and images wait behind the alternate one.
+        session
+            .process_pty_output(b"\x1b[1;1Hsee \x1b]8;;u:1\x1b\\open\x1b]8;;\x1b\\\x1b[?1049h")
+            .expect("alternate screen");
+        let frame = session.get_frame(false);
+        assert_eq!(frame.links, Some(vec![]));
+        assert_eq!(frame.images, Some((0, true)));
+        session.process_pty_output(b"\x1b[?1049l").expect("main screen");
+        assert_eq!(session.get_frame(false).links, Some(vec![link(0, 4, "open")]));
+        session.resize(5, 30).expect("resize");
+        assert_eq!(session.get_frame(false).links, Some(vec![]));
     }
 
     #[test]

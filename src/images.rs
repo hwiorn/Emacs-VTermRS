@@ -108,7 +108,8 @@ impl ImageLog {
             // Scrolling moves the same rows again, for each line of output.
             let same_rows = *first == *next_first && *last == *next_last;
             // Below a region that saves its rows, they are one line later each time.
-            let moved_rows = *next_first == *first + next_by && *next_last == *last + next_by;
+            let moved_rows =
+                *by > 0 && *next_first == *first + *by && *next_last == *last + next_by;
             if *alt == *next_alt && by.signum() == next_by.signum() && (same_rows || moved_rows) {
                 *last = *next_last;
                 *by += *next_by;

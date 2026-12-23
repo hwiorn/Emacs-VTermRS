@@ -52,6 +52,8 @@ emacs-vtermrs/
 │   ├── osc_interceptor.rs     # Terminal protocol handler
 │   ├── image_storage.rs       # Large image handling
 │   ├── event.rs               # TermEvent types
+│   ├── tracker.rs             # Feeds backends; follows links and images (module and server)
+│   ├── image_update.rs        # Image events for clients of the session server
 │   └── terminal_state.rs      # Thread-safe state wrapper
 ├── crates/
 │   ├── ghostty_vt/            # Zig FFI bindings
@@ -152,6 +154,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ PTY resize support
 - ✅ VT parsing on server side (Frame protocol)
 - ✅ Server mode rendering in pure Elisp
+- ✅ Links and images in server mode (a client that attaches later does not get earlier images)
 - ✅ DWIM mode selection (`M-x vtermrs` auto-detects best mode)
 
 **TRAMP Integration:**

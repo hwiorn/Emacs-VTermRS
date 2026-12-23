@@ -18,6 +18,8 @@ pub mod osc_interceptor;
 mod renderer;
 pub mod scrollback;
 mod term;
+pub mod image_update;
+pub mod tracker;
 mod terminal_state;
 #[cfg(test)]
 mod tests;
@@ -2065,15 +2067,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
             TermEvent::InlineImage(img) => {
                 use crate::image_storage::ImageSource;
-                use crate::osc_interceptor::ImageDimension;
-                let format_dim = |d: &ImageDimension| match d {
-                    ImageDimension::Pixels(n) => format!("{}px", n),
-                    ImageDimension::Cells(n) => format!("{}", n),
-                    ImageDimension::Percent(n) => format!("{}%", n),
-                    ImageDimension::Auto => "auto".to_string(),
-                };
-                let width_str = img.width.as_ref().map(format_dim).unwrap_or_default();
-                let height_str = img.height.as_ref().map(format_dim).unwrap_or_default();
+                let width_str = image_update::dimension(img.width.as_ref());
+                let height_str = image_update::dimension(img.height.as_ref());
 
                 let (source_type, source_data) = match &img.source {
                     Some(ImageSource::TempFile(path)) => {
@@ -2148,12 +2143,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
             TermEvent::KittyImage(img) => {
                 use crate::image_storage::ImageSource;
-                let action_str = match img.action {
-                    crate::osc_interceptor::KittyImageAction::Delete if !img.free_data => {
-                        "DeletePlacements".to_string()
-                    }
-                    action => format!("{action:?}"),
-                };
+                let action_str = kitty_action_name(img);
 
                 let (format_str, source_type, source_data) =
                     if let Some(converted) = prepare_kitty_image_payload(img) {
@@ -2314,25 +2304,9 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::SixelImage(img) => {
-                let w = img.width as usize;
-                let h = img.height as usize;
-                let ppm_b64: Value<'_> = if (1..=4096).contains(&w)
-                    && (1..=4096).contains(&h)
-                    && w.saturating_mul(h) <= 4_000_000
-                    && img.data.len() >= w * h * 4
-                {
-                    let header = format!("P6\n{} {}\n255\n", w, h);
-                    let mut ppm = Vec::with_capacity(header.len() + w * h * 3);
-                    ppm.extend_from_slice(header.as_bytes());
-                    for px in img.data[..w * h * 4].chunks_exact(4) {
-                        ppm.push(px[0]);
-                        ppm.push(px[1]);
-                        ppm.push(px[2]);
-                    }
-                    let encoded = base64_simd::STANDARD.encode_to_string(&ppm);
-                    encoded.as_str().into_lisp(env)?
-                } else {
-                    env.intern("nil")?
+                let ppm_b64: Value<'_> = match sixel_payload(img) {
+                    Some(encoded) => encoded.as_str().into_lisp(env)?,
+                    None => env.intern("nil")?,
                 };
                 result_events.push(env.call(
                     "list",
@@ -3953,6 +3927,35 @@ fn flock_release(fd: i64) -> Result<bool> {
         let _ = fd;
         Ok(false)
     }
+}
+
+/// The name of the action of IMG for Emacs, which has to tell apart whether a
+/// delete also frees the data.
+fn kitty_action_name(img: &crate::osc_interceptor::KittyImage) -> String {
+    match img.action {
+        crate::osc_interceptor::KittyImageAction::Delete if !img.free_data => {
+            "DeletePlacements".to_string()
+        }
+        action => format!("{action:?}"),
+    }
+}
+
+/// The pixels of IMG as a base64 PPM file, unless its size is unreasonable.
+fn sixel_payload(img: &crate::osc_interceptor::SixelImage) -> Option<String> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let is_reasonable = (1..=4096).contains(&w)
+        && (1..=4096).contains(&h)
+        && w * h <= 4_000_000
+        && img.data.len() >= w * h * 4;
+    if !is_reasonable {
+        return None;
+    }
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    ppm.reserve(w * h * 3);
+    for px in img.data[..w * h * 4].chunks_exact(4) {
+        ppm.extend_from_slice(&px[..3]);
+    }
+    Some(base64_simd::STANDARD.encode_to_string(&ppm))
 }
 
 /// Convert Kitty `f=24` (RGB), `f=32` (RGBA), or `o=z` (zlib-compressed) payloads

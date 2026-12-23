@@ -2,8 +2,10 @@
 
 use super::{
     encode_unichar, encode_xterm_key, Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers,
-    TermKey, TextCursor, UnderlineStyle, VtBackend,
+    TermKey, UnderlineStyle, VtBackend,
 };
+#[cfg(feature = "backend-alacritty")]
+use super::{TextCursor, TextRow};
 use crate::event::EventSender;
 use anyhow::Result;
 
@@ -13,7 +15,7 @@ mod imp {
     use crate::event::TermEvent;
     use crate::scrollback::ScrollbackLine;
     use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener};
-    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::grid::{Dimensions, Grid};
     use alacritty_terminal::index::{Column, Line, Point};
     use alacritty_terminal::term::cell::{Cell as AlacrittyCell, Flags};
     use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
@@ -275,9 +277,9 @@ mod imp {
         resized_in_alt_screen: std::sync::atomic::AtomicBool,
         pending_clear_scrollback_on_primary: std::sync::atomic::AtomicBool,
         alt_exit_detector: AltExitCsiDetector,
-        /// The main screen's cursor, width and lines of history when the
-        /// alternate screen was shown.
-        hidden_cursor: Option<(TextCursor, u16, usize)>,
+        /// The main screen's cursor when the alternate screen was shown, and
+        /// whether the size changed since.
+        hidden_cursor: Option<(TextCursor, bool)>,
     }
 
     impl AlacrittyBackend {
@@ -753,43 +755,91 @@ mod imp {
             alt_changed
         }
 
-        fn text_rows(term: &Term<AlacrittyEventProxy>) -> Vec<(usize, bool)> {
-            let grid = term.grid();
-            let last = Column(grid.columns() - 1);
-            (grid.topmost_line().0..=grid.bottommost_line().0)
-                .map(|line| {
-                    let cell = &grid[Line(line)][last];
-                    let free = if cell.flags.contains(Flags::WRAPLINE) {
-                        cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                    } else {
-                        cell.c == ' ' && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    };
-                    let len = grid.columns() - usize::from(free);
-                    (len, cell.flags.contains(Flags::WRAPLINE))
-                })
-                .collect()
+        /// The row of GRID with INDEX, which counts from the oldest line.
+        fn text_row(grid: &Grid<AlacrittyCell>, index: usize) -> TextRow {
+            let row = &grid[Line(index as i32 - grid.history_size() as i32)];
+            let last = &row[Column(grid.columns() - 1)];
+            let wrapped = last.flags.contains(Flags::WRAPLINE);
+            let is_free = if wrapped {
+                last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            } else {
+                last.c == ' ' && !last.flags.contains(Flags::WIDE_CHAR_SPACER)
+            };
+            TextRow {
+                len: grid.columns() - usize::from(is_free),
+                wrapped,
+                blank: (0..grid.columns()).all(|col| {
+                    let cell = &row[Column(col)];
+                    cell.c == ' ' && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                }),
+            }
         }
 
-        fn text_cursor(term: &Term<AlacrittyEventProxy>) -> TextCursor {
-            let cursor = &term.grid().cursor;
-            let row = cursor.point.line.0 + term.grid().history_size() as i32;
-            let col = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
-            TextCursor::locate(&Self::text_rows(term), row.max(0) as usize, col)
+        fn text_cursor(term: &Term<AlacrittyEventProxy>) -> Option<TextCursor> {
+            let grid = term.grid();
+            let row = grid.cursor.point.line.0 + grid.history_size() as i32;
+            let col = grid.cursor.point.column.0 + usize::from(grid.cursor.input_needs_wrap);
+            let row_at = |index| Self::text_row(grid, index);
+            TextCursor::locate(row_at, grid.total_lines(), row.max(0) as usize, col)
+        }
+
+        /// alacritty can leave a blank row in a line that it joins around the cursor,
+        /// so have that at the end of the text meanwhile.
+        fn move_to_text_end(grid: &mut Grid<AlacrittyCell>) {
+            let is_text = |cell: &AlacrittyCell| {
+                cell.c != ' ' || cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            };
+            let end = (0..grid.screen_lines() as i32).rev().find_map(|line| {
+                let row = &grid[Line(line)];
+                let col = (0..grid.columns()).rev().find(|&col| is_text(&row[Column(col)]))?;
+                Some(Point::new(Line(line), Column(col)))
+            });
+            if let Some(end) = end {
+                grid.cursor.point = end;
+                grid.cursor.input_needs_wrap = false;
+            }
         }
 
         /// alacritty does not count the columns that wrapping leaves free before
-        /// wide characters when it moves the cursor.
-        fn place_text_cursor(term: &mut Term<AlacrittyEventProxy>, cursor: &TextCursor) {
-            let cols = term.grid().columns();
-            let Some((row, col)) = cursor.place(&Self::text_rows(term), cols) else {
+        /// wide characters when it moves the cursor, and moves rows to the history
+        /// even if there are blank ones below the text. HISTORY is how many rows
+        /// that had before, if known.
+        fn place_text_cursor(
+            term: &mut Term<AlacrittyEventProxy>,
+            cursor: &TextCursor,
+            history: Option<usize>,
+        ) {
+            let grid = term.grid_mut();
+            let (lines, cols) = (grid.screen_lines(), grid.columns());
+            let total = grid.total_lines();
+            let Some((row, col)) = cursor.place(|index| Self::text_row(grid, index), total, cols)
+            else {
                 return;
             };
-            let line = row as i32 - term.grid().history_size() as i32;
-            if (0..term.grid().screen_lines() as i32).contains(&line) {
-                let cursor = &mut term.grid_mut().cursor;
-                cursor.point = Point::new(Line(line), Column(col.min(cols - 1)));
-                cursor.input_needs_wrap = col == cols;
+            let mut line = row as i32 - grid.history_size() as i32;
+            let text_end = (0..total)
+                .rev()
+                .find(|&index| !Self::text_row(grid, index).blank)
+                .unwrap_or(0);
+            let last_used = row.max(text_end);
+            if last_used >= total {
+                let missing = last_used + 1 - total;
+                grid.scroll_up(&(Line(0)..Line(lines as i32)), missing);
+                line -= missing as i32;
+            } else {
+                let moved = history.map_or(0, |before| grid.history_size().saturating_sub(before));
+                let wanted = moved.max((-line).max(0) as usize);
+                let missing = wanted.min(total - 1 - last_used);
+                if missing > 0 {
+                    // A taller screen gets rows back; the blank ones are cut again.
+                    grid.resize(false, lines + missing, cols);
+                    line += missing as i32;
+                    grid.cursor.point.line = Line(line.max(0));
+                    grid.resize(false, lines, cols);
+                }
             }
+            grid.cursor.point = Point::new(Line(line.max(0)), Column(col.min(cols - 1)));
+            grid.cursor.input_needs_wrap = col == cols;
         }
 
         fn capture_scrollback_locked(
@@ -887,25 +937,21 @@ mod imp {
         fn screen_switching(&mut self) {
             let term = self.term.read();
             if !term.mode().contains(TermMode::ALT_SCREEN) {
-                let history = term.grid().history_size();
-                self.hidden_cursor = Some((Self::text_cursor(&term), self.cols, history));
+                self.hidden_cursor = Self::text_cursor(&term).map(|cursor| (cursor, false));
             }
         }
 
         fn screen_switched(&mut self) {
-            let mut term = self.term.write();
+            let term_arc = self.term.clone();
+            let mut term = term_arc.write();
             if term.mode().contains(TermMode::ALT_SCREEN) {
                 return;
             }
-            let Some((cursor, cols, history)) = self.hidden_cursor.take() else {
-                return;
-            };
-            // The lines cannot be counted if much history was just flushed.
-            let flushed = history > 1000 && term.grid().history_size() == 0;
-            if cols != self.cols && !flushed {
-                Self::place_text_cursor(&mut term, &cursor);
+            if let Some((cursor, true)) = self.hidden_cursor.take() {
+                Self::place_text_cursor(&mut term, &cursor, None);
                 // Some programs restore the cursor after leaving.
                 term.grid_mut().saved_cursor = term.grid().cursor.clone();
+                self.capture_scrollback_locked(&mut term, true);
             }
         }
 
@@ -981,10 +1027,15 @@ mod imp {
             let mut term = term_arc.write();
             let text_cursor = (safe_cols != self.cols
                 && !term.mode().contains(TermMode::ALT_SCREEN))
-            .then(|| Self::text_cursor(&term));
+            .then(|| Self::text_cursor(&term))
+            .flatten();
+            let history = term.grid().history_size();
+            if text_cursor.is_some() {
+                Self::move_to_text_end(term.grid_mut());
+            }
             term.resize(size);
             if let Some(text_cursor) = text_cursor {
-                Self::place_text_cursor(&mut term, &text_cursor);
+                Self::place_text_cursor(&mut term, &text_cursor, Some(history));
             }
             term.reset_damage();
             self.rows = safe_rows;
@@ -995,6 +1046,9 @@ mod imp {
             } else {
                 self.resized_in_alt_screen
                     .store(true, std::sync::atomic::Ordering::Release);
+                if let Some((_, is_resized)) = &mut self.hidden_cursor {
+                    *is_resized = true;
+                }
             }
             self.damage = DamageRegion {
                 start_row: 0,
