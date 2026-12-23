@@ -1932,6 +1932,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 101. Live PTY 10KB Korean+RGB Burst Across Real OS Pipe Chunks (All 4 Backends)
 (ert-deftest vtermrs-ref-live-pty-large-korean-rgb-burst ()
   "Ref test: Real PTY process emitting >10KB colored Korean across 4KB reads renders intact."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (dolist (b vtermrs-ref--backends)
     (let* ((vtermrs-backend b)
            (vtermrs-shell "/bin/sh")
@@ -1970,6 +1972,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 102. Live PTY Raw Non-UTF8 Binary Output Does Not Crash Process Filter
 (ert-deftest vtermrs-ref-live-pty-raw-binary-resilience ()
   "Ref test: Real PTY emitting raw non-UTF8 bytes (0xFF 0xFE) + Korean never crashes filter."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (dolist (b vtermrs-ref--backends)
     (let* ((vtermrs-backend b)
            (vtermrs-shell "/bin/sh")
@@ -2717,6 +2721,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 139. Live PTY Ctrl-C (SIGINT) Interrupting Rapid Korean Loop Recovers Prompt Cleanly
 (ert-deftest vtermrs-ref-live-pty-sigint-recovery ()
   "Ref test: Sending SIGINT (C-c) during a rapid Korean output loop recovers cleanly to shell prompt."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (let* ((vtermrs-backend 'libvtermrs)
          (vtermrs-shell "/bin/sh")
          (vtermrs-use-async-channel nil)
@@ -2755,6 +2761,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 140. Live PTY Clean Exit Preserves Final Output Followed by Process Finished
 (ert-deftest vtermrs-ref-live-pty-clean-exit-no-corruption ()
   "Ref test: Exiting shell cleanly preserves final Korean output and appends Process finished."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (let* ((vtermrs-backend 'libvtermrs)
          (vtermrs-shell "/bin/sh")
          (vtermrs-use-async-channel nil)
@@ -6616,6 +6624,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 306. Resize Respects vtermrs-render-method and vtermrs-copy-mode
 (ert-deftest vtermrs-ref-resize-to-window-respects-render-method-and-copy-mode ()
   "Ref test: vtermrs--resize-to-window respects normal render method (no overlays) and skips redraw in copy-mode."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (let ((vtermrs-backend 'libvtermrs)
         (vtermrs-render-method 'normal)
         (vtermrs-enable-frame-coalescing nil)
@@ -7167,6 +7177,8 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 318. Unselected Split-Window Mouse Routing & 1003 Hover Move Encoding (cb=35)
 (ert-deftest vtermrs-ref-ratatui-mouse-unselected-split-window-and-1003-hover-code ()
   "Ref test: Wheel over an unselected vtermrs split routes to terminal; 1003 Move encodes cb=35."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (let ((vtermrs-backend 'libvtermrs)
         (other-buf (generate-new-buffer " *vtermrs-ref-other*"))
         (term-buf (generate-new-buffer " *vtermrs-ref-split-mouse*"))
@@ -8926,6 +8938,8 @@ with foreground color and curly underline style preserved."
 
 ;;; 370. v0.1.36 5th-Pass Fresh Audit Regression Suite
 (ert-deftest vtermrs-ref-v0136-fifth-pass-audit-regressions ()
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   ;; 1. vtermrs-open-hyperlink-at-point respects custom vtermrs-hyperlink-handler
   (with-temp-buffer
     (let* ((opened nil)
@@ -9234,6 +9248,8 @@ with foreground color and curly underline style preserved."
 
 ;;; 378. v0.1.44 13th-Pass Fresh Audit Regression Suite
 (ert-deftest vtermrs-ref-v0144-thirteenth-pass-audit-regressions ()
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   ;; 1. Unfocused-window mouse-2 paste targets the clicked window's buffer
   (let ((buf-a (generate-new-buffer " *vtermrs-m2-a*"))
         (buf-b (generate-new-buffer " *vtermrs-m2-b*"))
@@ -10863,6 +10879,96 @@ BODY calls (feed STRING) to write input and render."
                              (list backend method '("line 20" "line 21" "line 22" "line 23"))))
               (widen))))))))
 
+(defun vtermrs-ref--line-at (pos)
+  "Return the column of POS and its line."
+  (save-excursion
+    (goto-char pos)
+    (list (- pos (line-beginning-position)) (vtermrs--line-text))))
+
+(ert-deftest vtermrs-ref-readers-when-old-lines-go ()
+  "Ref test: old lines that leave the scrollback take no reader to other text."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-ref--link-scrollback 100))
+      (vtermrs-ref--with-link-term 5 method
+        (delete-other-windows)
+        (feed (mapconcat (lambda (i) (format "line %d\r\n" i)) (number-sequence 1 100) ""))
+        (goto-char (point-min))
+        (search-forward "line 20")
+        (push-mark (line-beginning-position) t t)
+        (search-forward "line 80")
+        (feed (mapconcat (lambda (i) (format "line %d\r\n" i)) (number-sequence 101 150) ""))
+        ;; The part of the region that is left.
+        (should (= (mark) (point-min)))
+        (should (equal (cons method (vtermrs-ref--line-at (point))) (list method 7 "line 80")))
+        ;; The text of the narrowing is gone.
+        (deactivate-mark)
+        (goto-char (point-min))
+        (forward-line 2)
+        (narrow-to-region (line-beginning-position) (line-end-position))
+        (feed (mapconcat (lambda (i) (format "line %d\r\n" i)) (number-sequence 151 200) ""))
+        (should-not (string-match-p "line" (if (buffer-narrowed-p) (buffer-string) "")))))))
+
+(ert-deftest vtermrs-ref-readers-of-wrapped-lines ()
+  "Ref test: places are found again when lines are wrapped for another width."
+  (dolist (backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((vtermrs-backend backend) (vtermrs-ref--link-scrollback 1000))
+      (vtermrs-ref--with-link-term 6 'normal
+        (delete-other-windows)
+        (vtermrs--set-size vtermrs--term 6 60)
+        (feed (mapconcat (lambda (i) (format "%04d %s end" i (make-string 40 ?x)))
+                         (number-sequence 1 60) "\r\n\r\n"))
+        (cl-flet ((number () (save-excursion (re-search-backward "\\([0-9]\\{4\\}\\) x") (match-string 1))))
+          ;; In a line, at its start, and on the blank line below.
+          (dolist (place '(("0030 xxx" 0) ("\n0030" 0) ("0029 x+ end\n" 0)))
+            (goto-char (point-min))
+            (re-search-forward (car place))
+            (when (string-prefix-p "\n" (car place)) (backward-char 4))
+            (let ((next (char-after)) (text (vtermrs--place-text (point) -1)))
+              (dolist (cols '(35 60 20 60))
+                (vtermrs--set-size vtermrs--term 6 cols)
+                (feed "")
+                (should (equal (list backend cols place (vtermrs--place-text (point) -1) (char-after))
+                               (list backend cols place text next)))))))))))
+
+(ert-deftest vtermrs-ref-selected-reader-after-the-alternate-screen ()
+  "Ref test: also the selected window returns, unless keys were typed in it."
+  (vtermrs-ref--with-link-term 6 'normal
+    (delete-other-windows)
+    (feed (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 45) "\r\n"))
+    (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p)
+               ;; As on a real frame, which shows all of the alternate screen.
+               (lambda (win) (or (null vtermrs--line-origin)
+                                 (>= (window-point win)
+                                     (save-excursion (goto-char (point-max))
+                                                     (line-beginning-position)))))))
+      (dolist (typed '(nil t))
+        (goto-char (point-min))
+        (search-forward "line 30")
+        (feed "\e[?1049h\e[H\e[2Jvim")
+        (feed "\e[2;1Hmore")
+        (when typed (vtermrs--scroll-to-bottom))
+        (feed "\e[?1049l")
+        (should (equal (list typed (vtermrs-ref--line-at (point)))
+                       (list typed (if typed '(7 "line 45") '(7 "line 30")))))))
+    ;; A window from the time of the alternate screen follows the output.
+    (goto-char (point-max))
+    (feed "\e[?1049h\e[H\e[2Jvim")
+    (let ((other (split-window)))
+      (set-window-point other (+ 2 (point-min)))
+      (feed "\e[?1049l")
+      (should (equal (cadr (vtermrs-ref--line-at (window-point other))) "line 45"))
+      (delete-window other))
+    ;; The narrowing returns too.
+    (goto-char (point-min))
+    (search-forward "line 20\n")
+    (narrow-to-region (point) (progn (forward-line 2) (point)))
+    (feed "\e[?1049h\e[H\e[2Jvim")
+    (should (string-match-p "vim" (buffer-string)))
+    (feed "\e[?1049l")
+    (should (equal (mapcar #'string-trim-right (split-string (buffer-string) "\n" t))
+                   '("line 21" "line 22")))
+    (widen)))
+
 (ert-deftest vtermrs-ref-copy-mode-loses-no-lines ()
   "Ref test: a large scrollback gets all lines that come in copy mode."
   (let ((vtermrs-backend 'libvtermrs) (vtermrs-ref--link-scrollback 50000))
@@ -11904,7 +12010,7 @@ Each input is a string to write or a new size (ROWS . COLS)."
 (ert-deftest vtermrs-ref-image-survives-much-scrolling ()
   "Ref test: images stay right however many rows scroll between two redraws."
   (vtermrs-ref--image-cases
-   (let ((lines (mapconcat #'identity (make-list 5000 "x\r\n")))
+   (let ((lines (mapconcat #'identity (make-list 5000 "x\r\n") ""))
          (first (vtermrs-ref--kitty "a=T,i=1")) (second (vtermrs-ref--kitty "a=T,i=2")))
      (vtermrs-ref--should-show '(("B" . 2))
                                (concat "\e[?1049h\e[HA" first "\r\n" lines "B" second))

@@ -1328,7 +1328,10 @@ The text before stays, with the errors that `compilation-minor-mode' found."
     (set-marker vtermrs-detached--view-tail (point-max))
     (cl-incf vtermrs-detached--view-offset length)
     ;; The last line comes again with its end, in the colors from before it.
-    (let ((context (copy-tree ansi-color-context-region)))
+    ;; `copy-tree' copies neither markers, which Emacs 28 makes point nowhere, nor
+    ;; bool-vectors.
+    (let ((context (mapcar (lambda (part) (if (markerp part) (copy-marker part) (copy-tree part)))
+                           ansi-color-context-region)))
       ;; It can start with (COLORS FOREGROUND BACKGROUND), with a bool-vector.
       (when (bool-vector-p (car-safe (car context)))
         (setcar (car context) (copy-sequence (caar context))))

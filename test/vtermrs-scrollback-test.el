@@ -101,6 +101,8 @@
 
 (ert-deftest vtermrs-scrollback-4backends-live-pty-ls-find-htop ()
   "Live PTY workload across all 4 backends: ls, find streaming scrollback, and htop alt-screen."
+  ;; Emacs 27 has a frame of 10 columns in batch mode.
+  (skip-unless (>= (frame-width) 40))
   (let ((htop-bin (executable-find "htop"))
         (root (file-name-directory (locate-library "vtermrs"))))
     (dolist (backend vtermrs-test--all-backends)
