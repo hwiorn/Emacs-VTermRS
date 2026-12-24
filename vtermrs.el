@@ -560,6 +560,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--redraw-force "vtermrs-module")
 (declare-function vtermrs--set-size "vtermrs-module")
 (declare-function vtermrs--set-channel "vtermrs-module")
+(declare-function vtermrs--server-read-message "vtermrs-module")
 (declare-function vtermrs--get-prerendered-frame "vtermrs-module")
 (declare-function vtermrs--get-scrollback-slice "vtermrs-module")
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
@@ -4040,16 +4041,22 @@ This is for lost messages and for new themes."
 
 (defun vtermrs--server-parse-json (line)
   "Parse server message LINE into alists and lists.
-JSON null reads as nil and false as `:json-false'.  The native parser is about
-ten times faster on full frames; Emacs 27 can be built without it."
-  (if (fboundp 'json-parse-string)
-      (json-parse-string line :object-type 'alist :array-type 'list
-                         :null-object nil :false-object :json-false)
+JSON null reads as nil and false as `:json-false'.  The module makes strings of
+the rows, see `vtermrs--server-render-row'.  Without a module that does so, the
+native parser is about ten times faster on full frames than that in Lisp; Emacs 27
+can be built without it."
+  (cond
+   ((fboundp 'vtermrs--server-read-message)
+    (vtermrs--server-read-message line))
+   ((fboundp 'json-parse-string)
+    (json-parse-string line :object-type 'alist :array-type 'list
+                       :null-object nil :false-object :json-false))
+   (t
     (let ((json-object-type 'alist)
           (json-array-type 'list)
           (json-key-type 'symbol)
           (json-false :json-false))
-      (json-read-from-string line))))
+      (json-read-from-string line)))))
 
 (defun vtermrs--server-filter (proc output)
   "Process filter for server connection.
@@ -4380,31 +4387,47 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
 
 (defun vtermrs--server-render-row (row-cells)
   "Render ROW-CELLS (vector or list) to a propertized string in O(N) time.
+A string is what the module already made of them.
 Handles both old format (char) and new compact format (c), skipping width-0
 continuation cells and normalizing empty cell strings to space."
+  (if (stringp row-cells)
+      row-cells
+    (vtermrs--server-render-cells row-cells)))
+
+(defun vtermrs--server-render-cells (row-cells)
+  "Return a string with faces for ROW-CELLS, a vector or list."
   (let ((segments nil)
         (current-chars nil)
         (current-face nil)
+        ;; Most cells have the colors of the cell before: do not work them out again.
+        (style 'none)
+        (face nil)
         (cells-list (cond
                      ((vectorp row-cells) (append row-cells nil))
                      ((listp row-cells) row-cells)
                      (t nil))))
     (dolist (cell cells-list)
       (when (listp cell)
-        (let* ((raw-w (or (cdr (assoc 'w cell)) (cdr (assoc 'width cell)) 1))
+        (let* ((raw-w (or (cdr (assq 'w cell)) (cdr (assq 'width cell)) 1))
                (width (if (integerp raw-w) raw-w 1))
-               (raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
+               (raw-char (or (cdr (assq 'c cell)) (cdr (assq 'char cell))))
                (first-ch (and (stringp raw-char) (> (length raw-char) 0) (aref raw-char 0)))
                (is-jamo (and first-ch
                              (or (<= #x1100 first-ch #x11FF)
                                  (<= #xA960 first-ch #xA97F)
                                  (<= #xD7B0 first-ch #xD7FF)))))
           (unless (and (= width 0) (not is-jamo))
-            (let* ((char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
-                             (replace-regexp-in-string "[\r\n\0]" " " raw-char)
-                           " "))
-                   (face (vtermrs--server-cell-to-face cell)))
-              (when (and current-chars (not (equal face current-face)))
+            (let ((char (cond ((null first-ch) " ")
+                              ((and (= (length raw-char) 1) (>= first-ch ?\s)) raw-char)
+                              (t (replace-regexp-in-string "[\r\n\0]" " " raw-char))))
+                  (cell-style (list (or (assq 'f cell) (assq 'fg cell))
+                                    (or (assq 'b cell) (assq 'bg cell))
+                                    (or (assq 'a cell) (assq 'attrs cell)))))
+              (unless (equal cell-style style)
+                (setq style cell-style
+                      face (vtermrs--server-cell-to-face cell)))
+              (when (and current-chars (not (eq face current-face))
+                         (not (equal face current-face)))
                 (let ((run (apply #'concat (nreverse current-chars))))
                   (push (if current-face (propertize run 'face current-face) run)
                         segments))

@@ -13766,6 +13766,43 @@ Each input is a string to write or a new size (ROWS . COLS)."
             (should-not (local-variable-p 'vtermrs--server-bracketed-paste))))
       (kill-buffer other))))
 
+(ert-deftest vtermrs-ref-the-module-reads-server-messages-as-lisp-does ()
+  "The module and Lisp make the same of a message, with the same rows."
+  (skip-unless (and (fboundp 'vtermrs--server-read-message) (fboundp 'json-parse-string)))
+  (random "vtermrs")
+  (cl-labels ((pick (&rest choices) (nth (random (length choices)) choices))
+              (color () (pick '((t . "D")) '((t . "I") (i . 3)) '((t . "I") (i . 200))
+                              '((t . "R") (r . 1) (g . 20) (b . 250))))
+              (attrs () (or (cl-loop for key in '(B D I U R S O H)
+                                     when (zerop (random 4)) collect (cons key t))
+                            (make-hash-table)))
+              (cell () `((c . ,(pick "a" "한" "" " " "\n" "e\u0301" "👍🏽" "ᆫ" "run of text" "\\\"" "x"))
+                         (f . ,(color)) (b . ,(color)) (a . ,(attrs)) (w . ,(pick 1 1 1 2 0))))
+              (row () (apply #'vector (cl-loop repeat (random 30) collect (cell))))
+              (same (one other)
+                (and (equal one other)
+                     (cl-loop for i below (length one)
+                              always (equal (text-properties-at i one) (text-properties-at i other))))))
+    (with-temp-buffer
+      (setq vtermrs--theme-palette (make-vector 16 "#123456"))
+      (dotimes (_ 60)
+        (let* ((rows (cl-loop for i below 5 collect `((i . ,i) (h . 18446744073709551615) (c . ,(row)))))
+               (line (json-encode `((type . "Frame") (id . "가") (gone . ,json-null) (no . :json-false)
+                                    (yes . t) (size . 1.5) (empty . []) (l . [[1 2 "a" "http://b"]])
+                                    (frame . ((r . ,(apply #'vector rows)) (cr . -3))))))
+               (module (vtermrs--server-read-message line))
+               (lisp (json-parse-string line :object-type 'alist :array-type 'list
+                                        :null-object nil :false-object :json-false)))
+          (dolist (key '(type id gone no yes size empty l))
+            (should (equal (list key (assq key module)) (list key (assq key lisp)))))
+          (should (equal (alist-get 'cr (alist-get 'frame module)) -3))
+          (cl-loop for one in (alist-get 'r (alist-get 'frame module))
+                   for other in (alist-get 'r (alist-get 'frame lisp))
+                   do (should (= (alist-get 'h one) 18446744073709551615))
+                   do (should (same (vtermrs--server-render-row (alist-get 'c one))
+                                    (vtermrs--server-render-row (alist-get 'c other))))))))
+    (should-error (vtermrs--server-read-message "{\"a\":"))))
+
 (ert-deftest vtermrs-ref-typing-stays-at-a-cursor-in-sight ()
   "A key does not scroll when only empty rows below the cursor are out of sight."
   (with-temp-buffer

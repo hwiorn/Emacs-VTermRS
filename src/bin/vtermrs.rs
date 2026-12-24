@@ -746,7 +746,7 @@ impl History {
     }
 }
 
-/// Join the CELLS of a row that look the same, and leave out the empty end.
+/// Join the CELLS of a row that look the same: a client reads one object for each run.
 fn cell_runs(cells: impl Iterator<Item = SerializableCell>) -> Vec<SerializableCell> {
     let mut runs: Vec<SerializableCell> = Vec::new();
     for mut cell in cells {
@@ -754,6 +754,9 @@ fn cell_runs(cells: impl Iterator<Item = SerializableCell>) -> Vec<SerializableC
         let jamo = |c| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{a960}'..='\u{a97f}' | '\u{d7b0}'..='\u{d7ff}');
         if cell.width == 0 && !cell.char.starts_with(jamo) {
             continue;
+        }
+        if cell.char.is_empty() {
+            cell.char.push(' ');
         }
         match runs.last_mut() {
             Some(run) if run.fg == cell.fg && run.bg == cell.bg && run.attrs == cell.attrs => {
@@ -765,6 +768,12 @@ fn cell_runs(cells: impl Iterator<Item = SerializableCell>) -> Vec<SerializableC
             }
         }
     }
+    runs
+}
+
+/// `cell_runs' without the empty end of the row.
+fn cell_runs_without_end(cells: impl Iterator<Item = SerializableCell>) -> Vec<SerializableCell> {
+    let mut runs = cell_runs(cells);
     if let Some(run) = runs.last_mut() {
         let plain = run.fg == SerializableColor::Default
             && run.bg == SerializableColor::Default
@@ -2488,7 +2497,7 @@ impl Session {
         let rows: Vec<_> = lines
             .into_iter()
             .map(|line| {
-                cell_runs(line.cells.into_iter().map(|c| self.resolve_cell_palette(c).into()))
+                cell_runs_without_end(line.cells.into_iter().map(|c| self.resolve_cell_palette(c).into()))
             })
             .take_while(|row| {
                 let more = bytes < MAX_BYTES;
@@ -2579,7 +2588,7 @@ impl Session {
                     changed_rows.push(RowData {
                         index: row_idx,
                         hash: new_hash,
-                        cells,
+                        cells: cell_runs(cells.into_iter()),
                     });
                 }
             }
@@ -7909,6 +7918,25 @@ mod tests {
         let line = emacs_vtermrs::scrollback::ScrollbackLine { cells: Vec::new(), wrapped: false };
         history.record(&vec![TermEvent::ScrollbackPush(line); 5000], 5000);
         assert_eq!((history.first(), history.end), (2000, 5000));
+    }
+
+    #[test]
+    fn cells_that_look_the_same_are_one_run() {
+        let cell = |c: &str, width: u8, bold: bool| SerializableCell {
+            char: c.to_string(),
+            fg: SerializableColor::Default,
+            bg: SerializableColor::Default,
+            attrs: if bold { CellAttrs::BOLD } else { CellAttrs::empty() }.into(),
+            width,
+        };
+        let row = vec![
+            cell("a", 1, false), cell("한", 2, false), cell("", 0, false), cell("", 1, false),
+            cell("b", 1, true), cell(" ", 1, false), cell(" ", 1, false),
+        ];
+        let text = |runs: Vec<SerializableCell>| runs.into_iter().map(|r| r.char).collect::<Vec<_>>();
+        // The screen keeps the empty end of its rows, the scrollback does not.
+        assert_eq!(text(cell_runs(row.clone().into_iter())), ["a한 ", "b", "  "]);
+        assert_eq!(text(cell_runs_without_end(row.into_iter())), ["a한 ", "b"]);
     }
 
     #[cfg(unix)]

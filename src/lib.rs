@@ -18,6 +18,7 @@ pub mod osc_interceptor;
 pub mod prompts;
 mod renderer;
 pub mod scrollback;
+mod server_message;
 mod term;
 pub mod image_update;
 pub mod tracker;
@@ -1728,6 +1729,14 @@ fn prompts<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         list.push(env.cons(line, i64::from(col))?);
     }
     env.call("list", list.as_slice())
+}
+
+/// Return the message LINE of the session server, whose rows are finished text.
+/// This is what `vtermrs--server-parse-json' returns, but Emacs makes no object
+/// for each run of cells, whose collection took most of the time.
+#[defun]
+fn server_read_message(env: &Env, line: String) -> Result<Value<'_>> {
+    server_message::read(env, &line)
 }
 
 /// Return `((LINE . SPACES)...)`: the 1-based buffer lines from FIRST to LAST

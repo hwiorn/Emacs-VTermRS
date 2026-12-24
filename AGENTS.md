@@ -55,6 +55,7 @@ emacs-vtermrs/
 │   ├── tracker.rs             # Feeds backends; follows links and images (module and server)
 │   ├── image_update.rs        # Image events for clients of the session server
 │   ├── prompts.rs             # Where the prompts of the shell are
+│   ├── server_message.rs      # Messages of the session server as Lisp, with rows as text
 │   └── terminal_state.rs      # Thread-safe state wrapper
 ├── crates/
 │   ├── ghostty_vt/            # Zig FFI bindings
@@ -156,7 +157,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ Process state tracking (alive/dead detection)
 - ✅ PTY resize support
 - ✅ VT parsing on server side (Frame protocol)
-- ✅ Server mode rendering in pure Elisp
+- ✅ The module reads the messages of the server and makes the text of the rows (`src/server_message.rs`); without it, or with an older one, Elisp does so more slowly
 - ✅ Links and images in server mode, also for a client that attaches later (at most 20 MB of images)
 - ✅ Scrollback in server mode, also on attach: frames say which lines the server has (at most 10,000), and Emacs asks for the ones it lacks (`GetHistory`), up to `vtermrs-max-scrollback`
 - ✅ DWIM mode selection (`M-x vtermrs` auto-detects best mode)
