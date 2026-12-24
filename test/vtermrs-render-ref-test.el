@@ -13834,12 +13834,49 @@ Each input is a string to write or a new size (ROWS . COLS)."
                        (lambda (&rest _) (when (= (length sent) 3) (setq quit-flag t)) nil)))
               (should (eq (funcall try process) 'quit)))
             (should (process-live-p process))
-            (should (equal (length (apply #'concat sent)) (length message)))
+            ;; What waited behind it, like a new size, is not lost.
+            (should (equal (car sent) "next"))
+            (should (equal (apply #'concat (reverse (cdr sent))) message))
             (delete-process process)))
       (setq quit-flag nil)
       (when peer (delete-process peer))
       (delete-process server)
       (ignore-errors (delete-file path)))))
+
+(ert-deftest vtermrs-ref-server-input-is-the-same-from-the-module ()
+  "The module makes the message that Lisp makes, and a paste arrives as a whole."
+  (skip-unless (fboundp 'vtermrs--server-input-message))
+  (with-temp-buffer
+    (setq vtermrs--session-id "s\"1")
+    (dolist (text (list "" "abc\r" "한글 👍🏽 é\0\e[A" (string-to-multibyte "\xff") "\xe1\x80"))
+      (should (equal (sort (json-read-from-string (vtermrs--server-input-line 7 text))
+                           (lambda (a b) (string< (car a) (car b))))
+                     (sort (json-read-from-string
+                            (vtermrs--server-input-line
+                             7 (vconcat (encode-coding-string text 'utf-8))))
+                           (lambda (a b) (string< (car a) (car b)))))))
+    (let ((lines nil) (text (concat "\e[200~" (make-string 70000 ?가) "a\e[201~")))
+      (setq vtermrs--server-process 'fake vtermrs--server-input-seq 0)
+      (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ line) (push line lines))))
+        (vtermrs--server-send-input text))
+      (let ((messages (mapcar #'json-read-from-string (reverse lines))))
+        (should (equal (mapcar (lambda (m) (alist-get 'seq m)) messages)
+                       (number-sequence 1 (length messages))))
+        (should (cl-every (lambda (m) (< (length (alist-get 'data m)) 70000)) messages))
+        (should (equal (decode-coding-string
+                        (apply #'unibyte-string
+                               (append (apply #'vconcat (mapcar (lambda (m) (alist-get 'data m)) messages)) nil))
+                        'utf-8)
+                       text)))
+      ;; Quitting ends the paste for the program too.
+      (setq lines nil vtermrs--server-in-flight-inputs nil)
+      (cl-letf (((symbol-function 'vtermrs--send-to-process)
+                 (lambda (_ line) (push line lines) (when (= (length lines) 2) (signal 'quit nil))))
+                ((symbol-function 'process-live-p) #'always))
+        (should (eq 'quit (condition-case nil (vtermrs--server-send-input text) (quit 'quit)))))
+      (should (= (length lines) 3))
+      (should (equal (append (alist-get 'data (json-read-from-string (car lines))) nil)
+                     (string-to-list "\e[201~"))))))
 
 (ert-deftest vtermrs-ref-the-module-reads-server-messages-as-lisp-does ()
   "The module and Lisp make the same of a message, with the same rows."

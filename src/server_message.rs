@@ -123,10 +123,37 @@ pub(crate) fn read<'e>(env: &'e Env, line: &str) -> Result<Value<'e>> {
     reader.plain(&json)
 }
 
+/// The line that sends BYTES as the input number SEQ to the session SESSION_ID.
+pub(crate) fn input_line(session_id: &str, seq: i64, bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let id = Json::from(session_id);
+    let mut line = String::with_capacity(bytes.len() * 4 + 96);
+    let _ = write!(line, "{{\"type\":\"Input\",\"session_id\":{id},\"data\":[");
+    for (i, byte) in bytes.iter().enumerate() {
+        if i > 0 {
+            line.push(',');
+        }
+        let _ = write!(line, "{byte}");
+    }
+    let _ = writeln!(line, "],\"seq\":{seq}}}");
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn input_is_one_line_of_json() {
+        let line = input_line("a\"b-1", 7, "x한\n".as_bytes());
+        assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
+        assert_eq!(
+            serde_json::from_str::<Json>(&line).unwrap(),
+            json!({"type": "Input", "session_id": "a\"b-1", "seq": 7, "data": [120, 237, 149, 156, 10]})
+        );
+        assert!(input_line("s", 1, b"").contains("\"data\":[]"));
+    }
 
     #[test]
     fn a_row_is_text_with_spans() {

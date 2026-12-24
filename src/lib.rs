@@ -1739,6 +1739,12 @@ fn server_read_message(env: &Env, line: String) -> Result<Value<'_>> {
     server_message::read(env, &line)
 }
 
+/// Return the message that sends TEXT as input SEQ to the session SESSION_ID.
+#[defun]
+fn server_input_message(session_id: String, seq: i64, text: String) -> Result<String> {
+    Ok(server_message::input_line(&session_id, seq, text.as_bytes()))
+}
+
 /// Return `((LINE . SPACES)...)`: the 1-based buffer lines from FIRST to LAST
 /// whose text goes on in the next line, and how many spaces it ends with.
 #[defun]

@@ -561,6 +561,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--set-size "vtermrs-module")
 (declare-function vtermrs--set-channel "vtermrs-module")
 (declare-function vtermrs--server-read-message "vtermrs-module")
+(declare-function vtermrs--server-input-message "vtermrs-module")
 (declare-function vtermrs--get-prerendered-frame "vtermrs-module")
 (declare-function vtermrs--get-scrollback-slice "vtermrs-module")
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
@@ -2117,7 +2118,7 @@ Prevents nested escape injection such as `ESC[20ESC[201~1~'."
 Emacs sleeps up to 20 ms whenever the other side has no room, as for each KB of
 a paste into a terminal on macOS.  Send pieces that fit, and let the other side
 read them; Emacs shows meanwhile what comes back."
-  (let ((real (processp process)))
+  (let ((real (processp process)) (quitting nil))
     (cond
      ;; Output that is handled below can have an answer.
      ((and real (process-get process 'vtermrs-sending))
@@ -2131,51 +2132,76 @@ read them; Emacs shows meanwhile what comes back."
       (unwind-protect
           (while string
             (if (eq (process-type process) 'network)
-                (vtermrs--send-message process string)
-              (vtermrs--send-pieces process string))
+                (when (vtermrs--send-message process string)
+                  (setq quitting t))
+              (vtermrs--send-pieces
+               process string (lambda (piece) (process-send-string process piece))))
             (let ((queue (reverse (process-get process 'vtermrs-send-queue))))
               (process-put process 'vtermrs-send-queue (reverse (cdr queue)))
               (setq string (car queue))))
         (process-put process 'vtermrs-sending nil)
-        (process-put process 'vtermrs-send-queue nil))))))
+        (process-put process 'vtermrs-send-queue nil))
+      ;; What waited behind the message, like a new size, is sent by now.
+      (when quitting
+        (if inhibit-quit
+            (setq quit-flag t)
+          (signal 'quit nil)))))))
 
 (defun vtermrs--send-size (process)
   "Return how many bytes PROCESS surely has room for."
   (if (eq (process-type process) 'network) 8192 512))
 
-(defun vtermrs--send-pieces (process string &optional before)
-  "Send STRING to PROCESS in pieces, and call BEFORE before each."
+(defun vtermrs--send-pieces (process string send)
+  "Call SEND with pieces of STRING for which PROCESS surely has room."
   (let ((start 0)
         (size (max 1 (/ (* (vtermrs--send-size process) (length string))
                         (max 1 (string-bytes string))))))
     (while (and (< start (length string)) (process-live-p process))
-      (when before (funcall before))
-      ;; This waits for room, for ever if the other side never reads.
-      (let ((inhibit-quit nil))
-        (process-send-string
-         process (substring string start (min (length string) (+ start size)))))
+      (funcall send (substring string start (min (length string) (+ start size))))
       (setq start (+ start size))
       (accept-process-output process 0.0002 nil t))))
 
+(defconst vtermrs--send-patience 1.0
+  "Seconds that a server has for the rest of a message after quitting.")
+
 (defun vtermrs--send-message (process string)
   "Send STRING, a message of the server, to PROCESS as a whole.
-Half a message would spoil the next one: quitting takes effect after it.  Only if
-the server reads nothing, quitting closes the connection."
-  (let ((quitting nil) (outer inhibit-quit) (inhibit-quit t))
-    (condition-case nil
-        (vtermrs--send-pieces
-         process string
-         (lambda ()
-           (when quit-flag
-             (setq quitting t quit-flag nil))))
-      (quit
-       (setq quitting t)
-       (delete-process process)))
-    (when quitting
-      (if outer
-          (setq quit-flag t)
-        (setq inhibit-quit nil)
-        (signal 'quit nil)))))
+Return non-nil if the user quits meanwhile.  Half a message would spoil the next
+one, so the rest is sent still.  But close the connection if the server does not
+read that within `vtermrs--send-patience' seconds, or if the user quits again."
+  (let ((deadline nil) (inhibit-quit t))
+    (vtermrs--send-pieces
+     process string
+     (lambda (piece)
+       (when (and quit-flag (not deadline))
+         (setq quit-flag nil
+               deadline (+ (float-time) vtermrs--send-patience)))
+       (condition-case nil
+           ;; Emacs waits here for room.  It keeps a piece that is interrupted,
+           ;; and sends it before the next one.
+           (let ((inhibit-quit nil))
+             (if deadline
+                 (with-timeout ((max 0.01 (- deadline (float-time)))
+                                (delete-process process))
+                   (process-send-string process piece))
+               (process-send-string process piece)))
+         (quit
+          (if deadline
+              (delete-process process)
+            (setq deadline (+ (float-time) vtermrs--send-patience)))))))
+    deadline))
+
+(defun vtermrs--send-paste (text)
+  "Send TEXT to the program of this terminal as pasted, in the direct mode.
+Quitting ends the paste for the program too."
+  (vtermrs-send-key "<start_paste>")
+  (unwind-protect
+      (let ((output (vtermrs--send-string vtermrs--term text)))
+        (when (and output (stringp output) (vtermrs--process-live-p))
+          (vtermrs--send-to-process vtermrs--process output)))
+    ;; Emacs keeps this for a program that does not read now.
+    (with-timeout (0.3)
+      (vtermrs-send-key "<end_paste>"))))
 
 (defun vtermrs-send-string (string &optional paste-p)
   "Send STRING to the terminal.
@@ -2192,11 +2218,7 @@ bracketed paste markers and neutralize embedded paste-end escapes."
                 (vtermrs--server-send-input (concat "\e[200~" safe-text "\e[201~"))
               (vtermrs--server-send-input safe-text)))
            (vtermrs--term
-            (vtermrs-send-key "<start_paste>")
-            (let ((output (vtermrs--send-string vtermrs--term safe-text)))
-              (when (and output (stringp output) (vtermrs--process-live-p))
-                (vtermrs--send-to-process vtermrs--process output)))
-            (vtermrs-send-key "<end_paste>"))))
+            (vtermrs--send-paste safe-text))))
       (if (bound-and-true-p vtermrs--server-mode)
           (vtermrs--server-send-input string)
         (when (vtermrs--process-live-p)
@@ -2497,11 +2519,7 @@ before sending to prevent paste-escape injection."
               (vtermrs--server-send-input (concat "\e[200~" safe-text "\e[201~"))
             (vtermrs--server-send-input safe-text)))
          (vtermrs--term
-          (vtermrs-send-key "<start_paste>")
-          (let ((output (vtermrs--send-string vtermrs--term safe-text)))
-            (when (and output (stringp output) (vtermrs--process-live-p))
-              (vtermrs--send-to-process vtermrs--process output)))
-          (vtermrs-send-key "<end_paste>")))))))
+          (vtermrs--send-paste safe-text)))))))
 
 (defun vtermrs-xterm-paste (event)
   "Send the text of xterm-paste EVENT, pasted into the host terminal."
@@ -5490,22 +5508,33 @@ An exit of the session that waits needs no connection."
         vtermrs--server-retry-inputs nil
         vtermrs--server-retry-attempts 0))
 
-(defun vtermrs--server-send-input-packet (seq bytes-vec)
-  "Transmit a single Input packet with SEQ and BYTES-VEC to the server."
+(defun vtermrs--server-input-line (seq bytes)
+  "Return the Input message with SEQ and BYTES, a string or a vector, for the server.
+The module does this without an object for each byte."
+  (or (and (stringp bytes)
+           (fboundp 'vtermrs--server-input-message)
+           ;; It refuses bytes that are no UTF-8.
+           (ignore-errors
+             (vtermrs--server-input-message vtermrs--session-id seq bytes)))
+      (let ((msg `((type . "Input")
+                   (session_id . ,vtermrs--session-id)
+                   (data . ,(if (stringp bytes)
+                                (vconcat (encode-coding-string bytes 'utf-8))
+                              bytes))
+                   (seq . ,seq))))
+        ;; `json-encode' takes about 0.1 s for a full packet.
+        (concat (if (fboundp 'json-serialize) (json-serialize msg) (json-encode msg))
+                "\n"))))
+
+(defun vtermrs--server-send-input-packet (seq bytes)
+  "Transmit a single Input packet with SEQ and BYTES, a string or a vector."
   (when (and vtermrs--server-process
              (or (not (processp vtermrs--server-process))
                  (process-live-p vtermrs--server-process))
              vtermrs--session-id)
-    (push (cons seq bytes-vec) vtermrs--server-in-flight-inputs)
-    (vtermrs--send-to-process
-     vtermrs--server-process
-     (let ((msg `((type . "Input")
-                  (session_id . ,vtermrs--session-id)
-                  (data . ,bytes-vec)
-                  (seq . ,seq))))
-       ;; `json-encode' takes about 0.1 s for a full packet.
-       (concat (if (fboundp 'json-serialize) (json-serialize msg) (json-encode msg))
-               "\n")))))
+    (push (cons seq bytes) vtermrs--server-in-flight-inputs)
+    (vtermrs--send-to-process vtermrs--server-process
+                              (vtermrs--server-input-line seq bytes))))
 
 (defun vtermrs--server-flush-input-retries ()
   "Flush queued server-mode retry inputs in ascending sequence order."
@@ -5572,27 +5601,25 @@ is refused as a whole."
                      " (M-x vtermrs-server-reconnect)"
                    ""))
         nil)
-    (let* ((bytes (if (stringp data)
-                      ;; Convert string to list of byte values
-                      (mapcar #'identity (encode-coding-string data 'utf-8))
-                    ;; Already a list
-                    data))
-           (bytes-vec (vconcat bytes))
-           (total (length bytes-vec))
+    (let* ((bytes (if (stringp data) data (vconcat data)))
+           (total (length bytes))
+           (size (if (stringp data) (string-bytes data) total))
+           ;; How many elements surely make a packet of about that size.
+           (step (max 1 (/ (* vtermrs--server-input-chunk-bytes total) (max 1 size))))
            (queued (length vtermrs--server-retry-inputs))
            (room (+ (if (> queued 0)
                         0
                       (max 0 (- 64 (length vtermrs--server-in-flight-inputs))))
                     (max 0 (- vtermrs--server-max-retry-inputs queued))))
            (offset 0))
-      (when (> total (* room vtermrs--server-input-chunk-bytes))
-        (message "vtermrs: Input of %d bytes does not fit in the queue; nothing sent" total)
+      (when (> total (* room step))
+        (message "vtermrs: Input of %d bytes does not fit in the queue; nothing sent" size)
         (setq offset total))
       (while (< offset total)
-        (let* ((end (min total (+ offset vtermrs--server-input-chunk-bytes)))
+        (let* ((end (min total (+ offset step)))
                (chunk (if (and (= offset 0) (= end total))
-                          bytes-vec
-                        (substring bytes-vec offset end)))
+                          bytes
+                        (substring bytes offset end)))
                (seq (setq vtermrs--server-input-seq (1+ vtermrs--server-input-seq))))
           (setq offset end)
           (if (or vtermrs--server-retry-inputs
@@ -5601,7 +5628,16 @@ is refused as a whole."
                 (setq vtermrs--server-retry-inputs
                       (append vtermrs--server-retry-inputs (list (cons seq chunk))))
                 (vtermrs--server-schedule-input-retry))
-            (vtermrs--server-send-input-packet seq chunk)))))))
+            (condition-case nil
+                (vtermrs--server-send-input-packet seq chunk)
+              (quit
+               ;; The program must not take what comes next for a part of the paste.
+               (when (and (< offset total) (stringp data)
+                          (string-suffix-p "\e[201~" data)
+                          (process-live-p vtermrs--server-process))
+                 (setq vtermrs--server-input-seq (1+ vtermrs--server-input-seq))
+                 (vtermrs--server-send-input-packet vtermrs--server-input-seq "\e[201~"))
+               (signal 'quit nil)))))))))
 
 (defun vtermrs--server-send-resize (rows cols)
   "Send resize request to server with ROWS and COLS."
