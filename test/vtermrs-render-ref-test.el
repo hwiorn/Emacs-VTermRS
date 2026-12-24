@@ -14145,6 +14145,11 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                 (decode-coding-string (apply #'concat (nreverse sent)) 'utf-8))))))
   ;; Bytes can be text in UTF-8.
   (should (equal (vtermrs--sanitize-paste-text (encode-coding-string "한" 'utf-8)) "한"))
+  ;; Many of them, as in a binary file, do not take long.
+  (let ((start (float-time)))
+    (should (equal (vtermrs--sanitize-paste-text (concat "한" (make-string 200000 #x3fffc8)))
+                   (concat "한" (make-string 200000 #xfffd))))
+    (should (< (- (float-time) start) 2)))
   ;; Other bytes are no text either.
   (should (equal (vtermrs--sanitize-paste-text (unibyte-string 97 13 10 200 98)) "a\n\ufffdb")))
 

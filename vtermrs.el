@@ -2130,7 +2130,15 @@ CR LF becomes one line end, and raw bytes, which are no characters, U+FFFD."
     (while (not (equal cur (setq next (replace-regexp-in-string
                                        "\e\\[20[01]~\\|\u009b20[01]~" "" cur))))
       (setq cur next))
-    (replace-regexp-in-string "[\x3fff80-\x3fffff]" "\ufffd" cur t t)))
+    (if (not (string-match-p "[\x3fff80-\x3fffff]" cur))
+        cur
+      ;; `replace-regexp-in-string' takes long if there are many.
+      (with-temp-buffer
+        (insert cur)
+        (goto-char (point-min))
+        (while (re-search-forward "[\x3fff80-\x3fffff]+" nil t)
+          (replace-match (make-string (- (match-end 0) (match-beginning 0)) #xfffd) t t))
+        (buffer-string)))))
 
 (defun vtermrs--send-to-process (process string)
   "Send STRING to PROCESS, after what is being sent to it already.
