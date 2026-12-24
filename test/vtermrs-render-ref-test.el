@@ -13929,6 +13929,32 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                 collect line)
                        nil))))))
 
+(ert-deftest vtermrs-ref-images-in-history-that-comes-later ()
+  "Lines of the scrollback that the server sends later show their images too."
+  (with-temp-buffer
+    (let ((cell (propertize (string #x10EEEE #x305 #x305) 'face '(:foreground "#00002a"))))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                ((symbol-function 'default-font-width) (lambda () 10))
+                ((symbol-function 'default-font-height) (lambda () 20))
+                ((symbol-function 'vtermrs--create-sized-image) (lambda (&rest _) (list 'image))))
+        (setq vtermrs--server-mode t
+              ;; The window has fewer rows already than the server knows.
+              vtermrs--last-size '(2 . 20))
+        (puthash 42 '(data . "x") (vtermrs--ensure-kitty-images))
+        (insert "old\n")
+        (setq vtermrs--server-screen-start (point-marker))
+        (insert cell "\n" cell "\nend")
+        (vtermrs--set-virtual-image 42 1 1)
+        (save-excursion
+          (goto-char vtermrs--server-screen-start)
+          (insert-before-markers cell "\n" "text\n" cell "\n"))
+        (vtermrs--show-placeholders)
+        (let ((shown nil))
+          (goto-char (point-min))
+          (while (search-forward (string #x10EEEE) nil t)
+            (push (and (consp (get-text-property (match-beginning 0) 'display)) t) shown))
+          (should (equal shown '(t t t t))))))))
+
 (ert-deftest vtermrs-ref-identify-as-another-terminal ()
   "Programs get the name that the user wants them to get."
   (let ((sent nil) (vtermrs-environment nil))

@@ -7489,9 +7489,11 @@ The value is (IMAGE COLUMNS ROWS WIDTH HEIGHT), with the size of a cell last."
 These are on the screen, or went from there to the history just now."
   (save-excursion
     (goto-char (point-max))
-    (if (not (consp vtermrs--last-size))
+    (if (not (or vtermrs--server-mode (consp vtermrs--last-size)))
         (point-min)
-      (forward-line (- 1 (car vtermrs--last-size)))
+      (if vtermrs--server-mode
+          (goto-char (vtermrs--server-screen-top))
+        (forward-line (- 1 (car vtermrs--last-size))))
       (let ((start (point)) (string (string vtermrs--placeholder)))
         (while (and (search-backward string nil t)
                     (not (get-text-property (point) 'vtermrs-placeholder)))
