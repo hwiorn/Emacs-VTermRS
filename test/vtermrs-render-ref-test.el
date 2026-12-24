@@ -13872,7 +13872,7 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (setq lines nil vtermrs--server-in-flight-inputs nil)
       (cl-letf (((symbol-function 'vtermrs--send-to-process)
                  (lambda (_ line) (push line lines) (when (= (length lines) 2) (signal 'quit nil))))
-                ((symbol-function 'process-live-p) #'always))
+                ((symbol-function 'process-live-p) (lambda (&rest _) t)))
         (should (eq 'quit (condition-case nil (vtermrs--server-send-input text) (quit 'quit)))))
       (should (= (length lines) 3))
       (should (equal (append (alist-get 'data (json-read-from-string (car lines))) nil)
