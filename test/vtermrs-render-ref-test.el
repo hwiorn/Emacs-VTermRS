@@ -13864,8 +13864,8 @@ Each input is a string to write or a new size (ROWS . COLS)."
                           (save-excursion
                             (goto-char (point-min))
                             (forward-line line)
-                            (let ((pos (text-property-any (point) (line-end-position)
-                                                          'vtermrs-placeholder t)))
+                            (let ((pos (text-property-not-all (point) (line-end-position)
+                                                              'vtermrs-placeholder nil)))
                               (and pos (get-text-property pos 'display))))))
                  (cells (lambda (row columns)
                           ;; Marks 0, 1, 2 and 3 of the protocol.
@@ -13891,13 +13891,43 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (funcall feed "\e[3;1Hplain")
         (should (equal (funcall shown 0) (funcall slice 10 20 30)))
         (should-not (string-match-p "\U0010EEEE" (filter-buffer-substring (point-min) (point-max))))
+        ;; Neither the alignment of wide characters nor another font removes it.
+        (let ((vtermrs--aligned-font '(font)))
+          (funcall feed "\e[1;8H한글\e[H")
+          (cl-letf (((symbol-function 'vtermrs--aligned-window) #'selected-window)
+                    ((symbol-function 'vtermrs--wide-glyph-pixels) (lambda (&rest _) 20)))
+            (vtermrs--align-wide-text (point-min) (point-max)))
+          (should (equal (funcall shown 0) (funcall slice 10 20 30)))
+          (should (save-excursion
+                    (goto-char (point-min))
+                    (search-forward "한글")
+                    (equal (get-text-property (match-beginning 0) 'display) '(min-width ((40))))))
+          (cl-letf (((symbol-function 'default-font-width) (lambda () 20))
+                    ((symbol-function 'default-font-height) (lambda () 40))
+                    ((symbol-function 'vtermrs--aligned-window) #'selected-window)
+                    ((symbol-function 'vtermrs--window-font) (lambda (_) '(large)))
+                    ((symbol-function 'vtermrs--shown-windows) (lambda (_) nil)))
+            (vtermrs--note-aligned-font)
+            (should (equal (car (funcall shown 0)) '(slice 20 40 60 40))))
+          (setq vtermrs--aligned-font nil)
+          (vtermrs--set-virtual-image 42 4 2))
         ;; An unknown image and a deleted one leave room.
         (funcall feed (format "\e[H\e[2J\e[38;5;43m%s\e[0m" (funcall cells 0 '(0 1))))
         (should (equal (funcall shown 0) "  "))
         (funcall feed (format "\e[H\e[2J\e[38;5;42m%s\e[0m" (funcall cells 0 '(0 1))))
         (should (equal (funcall shown 0) (funcall slice 0 0 20)))
         (funcall feed "\e_Ga=d,d=i,i=42\e\\")
-        (should-not (equal (funcall shown 0) (funcall slice 0 0 20)))))))
+        (should (equal (funcall shown 0) "  "))
+        ;; What scrolls away keeps its image, also with many of them above.
+        (funcall feed "\e_Ga=T,f=100,U=1,i=42,c=4,r=2,q=2;YWJj\e\\\e[H\e[2J")
+        (dotimes (_ 5)
+          (funcall feed (concat (mapconcat (lambda (_) (format "\e[38;5;42m%s\e[0m\r\n"
+                                                               (funcall cells 0 '(0 1))))
+                                           (number-sequence 1 9) ""))))
+        (should (equal (cl-loop for line below 45
+                                unless (equal (funcall shown line) (funcall slice 0 0 20))
+                                collect line)
+                       nil))))))
 
 (ert-deftest vtermrs-ref-identify-as-another-terminal ()
   "Programs get the name that the user wants them to get."

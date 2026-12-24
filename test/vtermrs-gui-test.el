@@ -228,7 +228,7 @@
             "echo shown\n"))
    (should (vtermrs-gui--shows "^shown"))
    (should (vtermrs-gui--wait
-            (lambda () (text-property-any (point-min) (point-max) 'vtermrs-placeholder t)) 5))
+            (lambda () (text-property-not-all (point-min) (point-max) 'vtermrs-placeholder nil)) 5))
    (redisplay t)
    (goto-char (point-min))
    (re-search-forward "^top")

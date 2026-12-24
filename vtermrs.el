@@ -2694,7 +2694,7 @@ The shell has to mark its prompts, with OSC 133 or like for vterm."
   "Return the text from BEG to END with lines that the terminal wrapped joined.
 DELETE is as in `buffer-substring--filter'."
   (let ((text (vtermrs--join-wrapped-lines beg end delete)))
-    (when (text-property-any 0 (length text) 'vtermrs-placeholder t text)
+    (when (text-property-not-all 0 (length text) 'vtermrs-placeholder nil text)
       (setq text (vtermrs--without-placeholders text)))
     ;; These are for the display in this buffer.
     (remove-list-of-text-properties 0 (length text) '(display fontified) text)
@@ -2705,7 +2705,7 @@ DELETE is as in `buffer-substring--filter'."
   (with-temp-buffer
     (insert text)
     (let ((pos (point-min)) end)
-      (while (setq pos (text-property-any pos (point-max) 'vtermrs-placeholder t))
+      (while (setq pos (text-property-not-all pos (point-max) 'vtermrs-placeholder nil))
         (setq end (next-single-property-change pos 'vtermrs-placeholder nil (point-max)))
         (let ((cells (make-string (string-width (buffer-substring-no-properties pos end)) ?\s)))
           (delete-region pos end)
@@ -6687,6 +6687,8 @@ graphical frame and Emacs 30 or later, and counts for new terminals."
   "The font for which wide characters are aligned, as `vtermrs--window-font' has it.
 This is nil while they are not.")
 
+(defvar vtermrs--virtual-images)
+
 (defvar-local vtermrs--narrow-glyphs nil
   "Hash table from wide characters to the pixels of two cells, `fits' or `joins'.
 The former two are those with a glyph that is narrower and not, the latter takes
@@ -6718,7 +6720,20 @@ It is in pixels, which are columns on text frames."
       (setq vtermrs--aligned-font (copy-tree font)
             vtermrs--narrow-glyphs nil)
       (with-silent-modifications
-        (remove-text-properties (point-min) (point-max) '(fontified nil display nil))))))
+        (remove-text-properties (point-min) (point-max) '(fontified nil))
+        (vtermrs--unalign (point-min) (point-max))
+        ;; Images have the size of cells too.
+        (when vtermrs--virtual-images
+          (remove-text-properties (point-min) (point-max) '(vtermrs-placeholder nil))
+          (vtermrs--show-placeholders t))))))
+
+(defun vtermrs--unalign (start end)
+  "Undo the alignment of wide characters from START to END, but keep images."
+  (while (< start end)
+    (let ((next (next-single-property-change start 'vtermrs-placeholder nil end)))
+      (unless (get-text-property start 'vtermrs-placeholder)
+        (remove-text-properties start next '(display nil)))
+      (setq start next))))
 
 (defun vtermrs--align-screen-again ()
   "Have the wide characters on the live screen aligned again when it is shown."
@@ -6743,13 +6758,20 @@ calls this for text that Emacs displays first."
         (let ((beg (progn (goto-char start) (line-beginning-position)))
               (end (progn (goto-char end) (line-end-position))))
           (with-silent-modifications
-            (remove-text-properties beg end '(display nil))
+            (vtermrs--unalign beg end)
             (unless vtermrs--narrow-glyphs
               (setq vtermrs--narrow-glyphs (make-hash-table)))
             (goto-char beg)
             (while (re-search-forward "[^\0-\u10ff]+" end t)
               (goto-char (match-beginning 0))
-              (let ((word-start (point)) (last (match-end 0)) (width 0))
+              (let* ((word-start (point))
+                     (change (next-single-property-change
+                              (point) 'vtermrs-placeholder nil (match-end 0)))
+                     (last (if (get-text-property (point) 'vtermrs-placeholder)
+                               ;; These cells show an image.
+                               (goto-char change)
+                             change))
+                     (width 0))
                 ;; One width for each word, as each takes time in the display.
                 (while (< (point) last)
                   (let* ((char (char-after))
@@ -6761,7 +6783,8 @@ calls this for text that Emacs displays first."
                           ((eq pixels 'fits)
                            (vtermrs--set-width word-start (1- (point)) width)
                            (setq word-start (point) width 0)))))
-                (vtermrs--set-width word-start last width)))))))))
+                (unless (get-text-property word-start 'vtermrs-placeholder)
+                  (vtermrs--set-width word-start last width))))))))))
 
 (defun vtermrs--set-width (start end pixels)
   "Display the text from START to END with a width of PIXELS at least."
@@ -7461,16 +7484,34 @@ The value is (IMAGE COLUMNS ROWS WIDTH HEIGHT), with the size of a cell last."
         ;; This leaves the height of the line as it is with text.
         (list (append image '(:ascent center)) columns rows width height)))))
 
-(defun vtermrs--show-placeholders ()
-  "Show images at the placeholders that a redraw brought."
-  (when vtermrs--virtual-images
+(defun vtermrs--placeholders-start ()
+  "Return a position with all placeholders that a redraw brought behind it.
+These are on the screen, or went from there to the history just now."
+  (save-excursion
+    (goto-char (point-max))
+    (if (not (consp vtermrs--last-size))
+        (point-min)
+      (forward-line (- 1 (car vtermrs--last-size)))
+      (let ((start (point)) (string (string vtermrs--placeholder)))
+        (while (and (search-backward string nil t)
+                    (not (get-text-property (point) 'vtermrs-placeholder)))
+          (setq start (line-beginning-position))
+          (goto-char start))
+        start))))
+
+(defun vtermrs--show-placeholders (&optional all)
+  "Show images at the placeholders that a redraw brought, or at ALL new ones."
+  (when (or all vtermrs--virtual-images)
     (let ((ids (vtermrs--placeholder-ids)) (images nil)
           (string (string vtermrs--placeholder)) (case-fold-search nil))
       (with-silent-modifications
         (save-excursion
           (save-restriction
             (widen)
-            (goto-char (point-min))
+            (goto-char (if all (point-min) (vtermrs--placeholders-start)))
+            (when (eq vtermrs-render-method 'char-diff)
+              ;; This may have replaced a part of a row.
+              (vtermrs--forget-placeholders (point) (point-max)))
             (while (search-forward string nil t)
               (goto-char (match-beginning 0))
               (if (get-text-property (point) 'vtermrs-placeholder)
@@ -7481,6 +7522,15 @@ The value is (IMAGE COLUMNS ROWS WIDTH HEIGHT), with the size of a cell last."
                        (cdr (or (assq id images)
                                 (car (push (cons id (vtermrs--placeholder-image id))
                                            images))))))))))))))
+
+(defun vtermrs--forget-placeholders (start end &optional id)
+  "Show no images from START to END, so that they are looked for again.
+With ID, this is only for the image with that id and for cells without one."
+  (while (setq start (text-property-not-all start end 'vtermrs-placeholder nil))
+    (let ((next (next-single-property-change start 'vtermrs-placeholder nil end)))
+      (when (or (null id) (memql (get-text-property start 'vtermrs-placeholder) (list id 'none)))
+        (remove-list-of-text-properties start next '(display vtermrs-placeholder)))
+      (setq start next))))
 
 (defun vtermrs--show-placeholder-run (ids image-of)
   "Show the part of an image at the placeholders after point that belong together.
@@ -7512,7 +7562,7 @@ IDS is from `vtermrs--placeholder-ids', and IMAGE-OF is called with an id."
                        (* (min count (- columns column)) width) height)
                  image)
          (make-string count ?\s)))
-      (put-text-property start end 'vtermrs-placeholder t))))
+      (put-text-property start end 'vtermrs-placeholder (or id 'none)))))
 
 (defun vtermrs--set-virtual-image (id columns rows)
   "Show the image with ID at its placeholders in COLUMNS and ROWS, or no longer.
@@ -7520,19 +7570,16 @@ ID nil is every image, COLUMNS nil is no longer."
   (setq vtermrs--virtual-images
         (and id (assq-delete-all id vtermrs--virtual-images)))
   (when columns
-    (push (cons id (cons columns rows)) vtermrs--virtual-images)
+    ;; There are marks for 297 rows and columns.
+    (push (cons id (cons (min 297 columns) (min 297 rows))) vtermrs--virtual-images)
     ;; Programs that delete nothing must not make this slower and slower.
     (when-let* ((rest (nthcdr 255 vtermrs--virtual-images)))
       (setcdr rest nil)))
   (with-silent-modifications
     (save-restriction
       (widen)
-      (let ((pos (point-min)) next)
-        (while (setq pos (text-property-any pos (point-max) 'vtermrs-placeholder t))
-          (setq next (next-single-property-change pos 'vtermrs-placeholder nil (point-max)))
-          (remove-list-of-text-properties pos next '(display vtermrs-placeholder))
-          (setq pos next)))))
-  (vtermrs--show-placeholders))
+      (vtermrs--forget-placeholders (point-min) (point-max) id)))
+  (vtermrs--show-placeholders t))
 
 (defun vtermrs--handle-sixel-image (width height ppm-b64)
   "Render decoded Sixel P6 PPM image in GUI Emacs when inline images are enabled."
