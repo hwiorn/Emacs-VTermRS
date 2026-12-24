@@ -217,6 +217,8 @@ pub struct KittyImage {
     pub free_data: bool,
     /// The program writes `U+10EEEE` where the image has to be (U=1).
     pub placeholder: bool,
+    /// Which replies the program does not want: 1 is success, 2 is errors too.
+    pub quiet: u8,
 }
 
 impl KittyImage {
@@ -894,6 +896,10 @@ pub struct OscInterceptor {
     in_main_prompt: bool,
     /// Kitty image IDs that can be displayed again.
     kitty_ids: std::collections::HashSet<u32>,
+    /// The id of the newest image with each number that a program gave (I=).
+    kitty_numbers: HashMap<u32, u32>,
+    /// How many images got an id here, as they came with a number only.
+    kitty_ids_given: u32,
     /// Record the marks that can invalidate links.
     track_links: bool,
     alt_screen: bool,
@@ -995,6 +1001,8 @@ impl OscInterceptor {
             in_main_prompt: false,
             palette_changed: false,
             kitty_ids: Default::default(),
+            kitty_numbers: Default::default(),
+            kitty_ids_given: 0,
             track_links: false,
             alt_screen: false,
             scroll_region: ScrollRegion::default(),
@@ -4229,6 +4237,7 @@ impl OscInterceptor {
             dst_y: None,
             free_data: true,
             placeholder: false,
+            quiet: 0,
         };
 
         for param in params_str.split(',') {
@@ -4250,14 +4259,13 @@ impl OscInterceptor {
             }
         }
 
-        let mut quiet: u8 = 0;
         let mut delete_selector = None;
         for param in params_str.split(',') {
             if let Some((key, value)) = param.split_once('=') {
                 match key {
                     "a" => {}
                     "d" => delete_selector = value.chars().next(),
-                    "q" => quiet = value.parse().unwrap_or(0),
+                    "q" => image.quiet = value.parse().unwrap_or(0),
                     "i" => image.image_id = value.parse().ok(),
                     "I" => image.image_number = value.parse().ok(),
                     "p" => image.placement_id = value.parse().ok(),
@@ -4355,16 +4363,31 @@ impl OscInterceptor {
             }
         }
 
+        let numbered_id = image
+            .image_number
+            .and_then(|number| self.kitty_numbers.get(&number).copied());
         if let (KittyImageAction::Delete, Some(selector)) = (image.action, delete_selector) {
+            // By number is by the id of the newest image with it.
+            let selector = match selector {
+                'n' | 'N' => {
+                    image.image_id = numbered_id;
+                    if selector == 'n' { 'i' } else { 'I' }
+                }
+                other => other,
+            };
             // Lowercase removes placements only; uppercase also frees the data,
             // which other placements still need if only one of them goes.
             let one_placement = matches!(selector, 'i' | 'I')
                 && image.placement_id.is_some_and(|placement| placement > 0);
             image.free_data = selector.is_ascii_uppercase() && !one_placement;
             match (selector, image.image_id) {
-                ('A', _) => self.kitty_ids.clear(),
+                ('A', _) => {
+                    self.kitty_ids.clear();
+                    self.kitty_numbers.clear();
+                }
                 ('I', Some(id)) if image.free_data => {
                     self.kitty_ids.remove(&id);
+                    self.kitty_numbers.retain(|_, other| *other != id);
                 }
                 _ => {}
             }
@@ -4380,6 +4403,20 @@ impl OscInterceptor {
                 // tracked here; ignoring them must not delete everything.
                 _ => return true,
             }
+        }
+        let has_id = image.image_id.is_some_and(|id| id > 0);
+        if let (KittyImageAction::Display, false, Some(number)) =
+            (image.action, has_id, image.image_number)
+        {
+            if numbered_id.is_none() {
+                if let (true, Some(sender)) = (image.quiet < 2, &self.event_sender) {
+                    sender.send(TermEvent::TerminalReply(format!(
+                        "\x1b_GI={number};ENOENT:image not found\x1b\\"
+                    )));
+                }
+                return true;
+            }
+            image.image_id = numbered_id;
         }
 
         let mut base64_error = false;
@@ -4486,6 +4523,7 @@ impl OscInterceptor {
             // Restore saved first-chunk metadata when completing a chunked transfer (m=0).
             if let Some(mut saved_meta) = self.kitty_image_meta.remove(&id) {
                 saved_meta.more_data = false;
+                saved_meta.quiet = saved_meta.quiet.max(image.quiet);
                 image = saved_meta;
             }
             self.kitty_image_chunk_times.remove(&id);
@@ -4676,8 +4714,22 @@ impl OscInterceptor {
         image.source = Some(source);
 
         if let Some(ref sender) = self.event_sender {
-            let id = image.image_id.unwrap_or(0);
             let rejected = matches!(image.source, Some(ImageSource::Rejected { .. }));
+            let has_id = image.image_id.is_some_and(|id| id > 0);
+            let new_image = matches!(
+                image.action,
+                KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay
+            );
+            if let (true, false, false, Some(number)) =
+                (new_image, has_id, rejected, image.image_number.filter(|&n| n > 0))
+            {
+                // Far from the small ids that programs choose themselves.
+                let id = 0x4000_0000 + self.kitty_ids_given;
+                self.kitty_ids_given = (self.kitty_ids_given + 1) % 0x4000_0000;
+                self.kitty_numbers.insert(number, id);
+                image.image_id = Some(id);
+            }
+            let id = image.image_id.unwrap_or(0);
             let unknown = match image.action {
                 KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay => {
                     if !rejected {
@@ -4703,7 +4755,7 @@ impl OscInterceptor {
                     ));
             let mut reply = None;
             if unknown && id > 0 {
-                if quiet < 2 {
+                if image.quiet < 2 {
                     reply = Some(format!(
                         "\x1b_Gi={id};ENOENT:image not found\x1b\\"
                     ));
@@ -4718,7 +4770,7 @@ impl OscInterceptor {
                 match &image.source {
                     Some(ImageSource::Rejected { reason }) => {
                         // Per Kitty Graphics spec, q=1 suppresses OK only; q=2 suppresses errors too.
-                        if quiet < 2 {
+                        if image.quiet < 2 {
                             reply = Some(format!(
                                 "\x1b_G{};EINVAL:{}\x1b\\",
                                 id_prefix, reason
@@ -4726,7 +4778,7 @@ impl OscInterceptor {
                         }
                     }
                     _ => {
-                        if quiet == 0 {
+                        if image.quiet == 0 {
                             reply = Some(format!(
                                 "\x1b_G{};OK\x1b\\",
                                 id_prefix
@@ -5781,6 +5833,66 @@ mod tests {
             }
             _ => panic!("Expected KittyImage event"),
         }
+    }
+
+    #[test]
+    fn test_kitty_reply_to_chunks_as_the_first_says() {
+        // The keys come with the first chunk; the others have only m, and maybe q.
+        let replies = |first: &str, last: &str, data: &str| -> Vec<String> {
+            let (mut interceptor, rx) = make_interceptor_with_sender();
+            interceptor.process(
+                format!("\x1b_Ga=T,f=100,i=7,m=1{first};YWJj\x1b\\\x1b_Gm=0{last};{data}\x1b\\").as_bytes(),
+            );
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    TermEvent::TerminalReply(reply) => Some(reply),
+                    _ => None,
+                })
+                .collect()
+        };
+        let ok = ["\x1b_Gi=7;OK\x1b\\"];
+        assert_eq!(replies("", "", "YWJj"), ok);
+        assert_eq!(replies(",q=2", "", "YWJj"), [""; 0]);
+        assert_eq!(replies(",q=1", "", "YWJj"), [""; 0]);
+        assert_eq!(replies("", ",q=2", "YWJj"), [""; 0]);
+        // An error is still told with q=1, not with q=2.
+        assert_eq!(replies(",q=1", "", "!").len(), 1);
+        assert_eq!(replies(",q=2", "", "!"), [""; 0]);
+    }
+
+    #[test]
+    fn test_kitty_images_by_number() {
+        // A program that gives a number gets an id, and the number means the newest.
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let mut run = |keys: &str| -> (Vec<(KittyImageAction, u32)>, Vec<String>) {
+            interceptor.process(format!("\x1b_G{keys}\x1b\\").as_bytes());
+            let (mut images, mut replies) = (Vec::new(), Vec::new());
+            for event in rx.try_iter() {
+                match event {
+                    TermEvent::KittyImage(img) => images.push((img.action, img.image_id.unwrap_or(0))),
+                    TermEvent::TerminalReply(reply) => replies.push(reply),
+                    _ => {}
+                }
+            }
+            (images, replies)
+        };
+        let (images, replies) = run("a=t,f=100,I=13;YWJj");
+        let first = images[0].1;
+        assert!(first > 0);
+        assert_eq!(replies, [format!("\x1b_Gi={first},I=13;OK\x1b\\")]);
+        assert_eq!(run("a=p,I=13,q=2").0, [(KittyImageAction::Display, first)]);
+        // In chunks.
+        assert_eq!(run("a=T,f=100,I=13,m=1,q=2;YWJj").0, []);
+        let second = run("m=0;YWJj").0[0].1;
+        assert!(second > 0 && second != first);
+        assert_eq!(run("a=p,I=13,q=2").0, [(KittyImageAction::Display, second)]);
+        assert_eq!(run("a=d,d=n,I=13").0, [(KittyImageAction::Delete, second)]);
+        assert_eq!(run("a=d,d=N,I=13").0, [(KittyImageAction::Delete, second)]);
+        // Nothing has the number now, and nothing else is shown or deleted for it.
+        let (images, replies) = run("a=p,I=14");
+        assert_eq!(images, []);
+        assert_eq!(replies, ["\x1b_GI=14;ENOENT:image not found\x1b\\"]);
+        assert_eq!(run("a=d,d=N,I=14").0, []);
     }
 
     #[test]

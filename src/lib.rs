@@ -4308,6 +4308,7 @@ mod protocol_unit_tests {
             dst_y: None,
             free_data: true,
             placeholder: false,
+            quiet: 0,
         };
 
         // Uncompressed 2x1 RGB24 -> PPM
