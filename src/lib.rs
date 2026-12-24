@@ -2247,6 +2247,16 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     };
 
                 let (columns, rows) = img.display_cells();
+                let source_area = match img.source_area() {
+                    Some(area) => {
+                        let mut numbers = Vec::with_capacity(area.len());
+                        for n in area {
+                            numbers.push((n as i64).into_lisp(env)?);
+                        }
+                        env.call("list", &numbers[..])?
+                    }
+                    None => ().into_lisp(env)?,
+                };
                 result_events.push(env.call(
                     "list",
                     [
@@ -2260,6 +2270,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (img.image_id.unwrap_or(0) as i64).into_lisp(env)?,
                         (columns as i64).into_lisp(env)?,
                         (rows as i64).into_lisp(env)?,
+                        (img.placement_id.unwrap_or(0) as i64).into_lisp(env)?,
+                        source_area,
                     ],
                 )?);
             }

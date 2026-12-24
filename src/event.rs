@@ -161,6 +161,12 @@ pub enum ImageUpdate {
         id: u32,
         columns: u32,
         rows: u32,
+        /// The number of the placement, or 0.
+        #[serde(default)]
+        placement: u32,
+        /// The part of the image to show, see `KittyImage::source_area`.
+        #[serde(default)]
+        source_area: Option<[u32; 4]>,
     },
 }
 

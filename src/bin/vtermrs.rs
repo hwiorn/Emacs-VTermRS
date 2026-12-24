@@ -7666,6 +7666,24 @@ mod tests {
         write(b"\x1b[2;1H\x1b_Ga=T,f=24,s=1,v=1,i=1;AAAA\x1b\\\x1b_Ga=t,f=24,s=1,v=1,i=1;BBBB\x1b\\\x1b[4;1H\x1b_Ga=p,i=1\x1b\\");
         let lines: Vec<_> = images().iter().filter(|image| image.0 == "Display").map(|image| image.2).collect();
         assert_eq!(lines, [3]);
+        // A placement with a number is only in one place, and goes alone. A client
+        // gets its number, and which part of the image it is.
+        write(b"\x1b[2;1H\x1b_Ga=p,i=1,p=5\x1b\\\x1b[5;1H\x1b_Ga=p,i=1,p=5,x=1,w=2\x1b\\");
+        write(b"\x1b[6;1H\x1b_Ga=p,i=1,p=6\x1b\\");
+        let placements = || -> Vec<_> {
+            let events = Session::map_serializable_events(&session.image_events());
+            let events = serde_json::to_value(&events).expect("events");
+            let shown = events.as_array().expect("list").iter().filter(|event| event["action"] == "Display");
+            shown
+                .map(|event| (event["place"][1].as_i64(), event["placement"].as_u64(), event["source_area"].to_string()))
+                .collect()
+        };
+        let all = |line, number, area: &str| (Some(line), Some(number), area.to_string());
+        assert_eq!(placements(), [all(3, 0, "null"), all(4, 5, "[1,0,2,0]"), all(5, 6, "null")]);
+        write(b"\x1b_Ga=d,d=I,i=1,p=6\x1b\\");
+        assert_eq!(placements(), [all(3, 0, "null"), all(4, 5, "[1,0,2,0]")]);
+        write(b"\x1b_Ga=d,d=i,i=1\x1b\\");
+        assert_eq!(placements(), []);
         for id in 1..=1000 {
             write(format!("\x1b_Ga=t,f=24,s=1,v=1,i={id};AAAA\x1b\\").as_bytes());
         }

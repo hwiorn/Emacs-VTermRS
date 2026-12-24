@@ -13843,6 +13843,59 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (delete-process server)
       (ignore-errors (delete-file path)))))
 
+(defun vtermrs-ref--kitty-placements ()
+  "Return the line, the column and what is shown of each image."
+  (mapcar (lambda (image)
+            (list (nth 1 image) (nth 2 image)
+                  (get-text-property 1 'display (overlay-get (car image) 'after-string))))
+          vtermrs--images))
+
+(ert-deftest vtermrs-ref-kitty-placements ()
+  "A program moves and deletes one placement of an image, and shows parts of it."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+          vtermrs--last-size '(6 . 40))
+    (cl-letf* (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+               ((symbol-function 'frame-char-width) (lambda (&rest _) 10))
+               ((symbol-function 'frame-char-height) (lambda (&rest _) 20))
+               ((symbol-function 'image-size) (lambda (&rest _) '(100 . 50)))
+               ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+               ((symbol-function 'window-body-height) (lambda (&rest _) 600))
+               ((symbol-function 'image-flush) #'ignore)
+               ((symbol-function 'create-image)
+                (lambda (_data _type _data-p &rest props)
+                  (list 'image :size (list (plist-get props :width) (plist-get props :height)))))
+               (feed (lambda (text)
+                       (vtermrs--write-input vtermrs--term text)
+                       (setq vtermrs--render-pending t)
+                       (vtermrs--do-render)
+                       (mapcar (lambda (image) (cl-subseq image 0 2))
+                               (vtermrs-ref--kitty-placements)))))
+      (funcall feed "\e_Ga=t,f=100,i=7,q=2;YWJj\e\\")
+      ;; Without a number each is another placement, with one it moves.
+      (should (equal (funcall feed "\e[1;1H\e_Ga=p,i=7,p=1,q=2\e\\") '((0 0))))
+      (should (equal (funcall feed "\e[2;3H\e_Ga=p,i=7,p=1,q=2\e\\") '((1 2))))
+      (should (equal (funcall feed "\e[3;1H\e_Ga=p,i=7,p=2,q=2\e\\") '((1 2) (2 0))))
+      ;; Two placements can be at the same place.
+      (should (equal (funcall feed "\e_Ga=p,i=7,p=3,q=2\e\\") '((1 2) (2 0) (2 0))))
+      (should (equal (funcall feed "\e_Ga=d,d=i,i=7,p=2,q=2\e\\") '((1 2) (2 0))))
+      ;; What others show is not freed with it.
+      (should (equal (funcall feed "\e_Ga=d,d=I,i=7,p=3,q=2\e\\") '((1 2))))
+      (should (equal (funcall feed "\e_Ga=p,i=7,q=2\e\\") '((1 2) (2 0))))
+      (should (equal (funcall feed "\e_Ga=d,d=i,i=7,q=2\e\\") nil))
+      ;; Twenty by ten pixels of the image, in four columns and one row.
+      (funcall feed "\e_Ga=p,i=7,x=50,y=20,w=20,h=10,c=4,r=1,q=2\e\\")
+      (should (equal (nth 2 (car (vtermrs-ref--kitty-placements)))
+                     '((slice 100 40 40 20) (image :size (200 100)))))
+      ;; The rest of the image from there, as large as it is.
+      (funcall feed "\e_Ga=d,d=i,i=7,q=2\e\\\e_Ga=p,i=7,x=60,y=10,q=2\e\\")
+      (should (equal (nth 2 (car (vtermrs-ref--kitty-placements)))
+                     '((slice 60 10 40 40) (image :size (100 50)))))
+      ;; Nothing of the image is there: show it all.
+      (funcall feed "\e_Ga=d,d=i,i=7,q=2\e\\\e_Ga=p,i=7,x=600,q=2\e\\")
+      (should (eq (car (nth 2 (car (vtermrs-ref--kitty-placements)))) 'image)))))
+
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

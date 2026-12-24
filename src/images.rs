@@ -3,6 +3,7 @@
 //! Emacs draws images as overlays, which redraws delete. It places them again
 //! by the lines logged here, counted like those of `links`.
 
+use crate::osc_interceptor::KittyKey;
 use crate::event::ImagePlace;
 use crate::osc_interceptor::{RowShift, ScrollRegion};
 
@@ -168,14 +169,17 @@ const MAX_SHOWN: usize = 256;
 #[derive(Default)]
 pub struct ShownImages {
     last_number: u64,
-    images: Vec<(ImagePlace, Option<u32>)>,
+    images: Vec<(ImagePlace, Option<KittyKey>)>,
 }
 
 impl ShownImages {
-    /// Add an image at LINE and COL, which replaces the same Kitty image there.
-    pub fn place(&mut self, line: i64, col: u16, alt: bool, kitty_id: Option<u32>) -> ImagePlace {
-        self.images
-            .retain(|&((_, l, c, a), id)| (l, c, a, id) != (line, col, alt, kitty_id));
+    /// Add an image at LINE and COL, which replaces the same Kitty image there, or
+    /// anywhere if its placement has a number.
+    pub fn place(&mut self, line: i64, col: u16, alt: bool, kitty: Option<KittyKey>) -> ImagePlace {
+        let numbered = kitty.is_some_and(|(_, placement)| placement > 0);
+        self.images.retain(|&((_, l, c, a), key)| {
+            key != kitty || !(numbered || (l, c, a) == (line, col, alt))
+        });
         if self.images.len() >= MAX_SHOWN {
             // Give up the main screen's topmost one, or else the oldest.
             let first = self.images.iter().enumerate().min_by_key(|(_, &((number, line, _, alt), _))| {
@@ -187,7 +191,7 @@ impl ShownImages {
         }
         self.last_number += 1;
         let place = (self.last_number, line, col, alt);
-        self.images.push((place, kitty_id));
+        self.images.push((place, kitty));
         place
     }
 
@@ -196,10 +200,14 @@ impl ShownImages {
         self.images.iter().any(|(place, _)| place.0 == number)
     }
 
-    /// Remove the Kitty image KITTY_ID everywhere, or all images without one.
-    pub fn delete(&mut self, kitty_id: Option<u32>) {
-        self.images
-            .retain(|&(_, id)| kitty_id.is_some() && id != kitty_id);
+    /// Remove the placement KITTY, which is every one of the image if it has no
+    /// number, or all images without one.
+    pub fn delete(&mut self, kitty: Option<KittyKey>) {
+        self.images.retain(|&(_, key)| match (kitty, key) {
+            (None, _) => false,
+            (Some((id, 0)), Some((other, _))) => id != other,
+            _ => key != kitty,
+        });
     }
 
     pub fn apply(&mut self, op: &ImageOp) {

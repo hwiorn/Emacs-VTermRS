@@ -5091,7 +5091,8 @@ Hide them all while the alternate screen is shown."
               (if (equal (field 'action) "TransmitAndDisplay") "Transmit" "")
             (field 'action))
           (field 'format) (field 'source_type) (field 'source_data)
-          (field 'width) (field 'height) (field 'id) (field 'columns) (field 'rows))))
+          (field 'width) (field 'height) (field 'id) (field 'columns) (field 'rows)
+          (field 'placement) (append (field 'source_area) nil))))
       (let ((image (car (last vtermrs--images))))
         (when (and place image (not (eq image last-image)))
           (overlay-put (car image) 'vtermrs-server-image (car place)))))))
@@ -6108,6 +6109,14 @@ overlay is in the scrollback, whose text keeps it in place.")
   (vtermrs--release-image-file (car image))
   (delete-overlay (car image))
   (setq vtermrs--images (delq image vtermrs--images)))
+
+(defun vtermrs--delete-kitty-placement (id placement)
+  "Remove PLACEMENT, a number, of the Kitty image ID wherever it is."
+  (dolist (ov (cl-union (mapcar #'car vtermrs--images)
+                        (overlays-in (point-min) (point-max))))
+    (when (and (eql (overlay-get ov 'vtermrs-kitty-id) id)
+               (eql (overlay-get ov 'vtermrs-kitty-placement) placement))
+      (vtermrs--delete-image (or (assq ov vtermrs--images) (list ov))))))
 
 (defun vtermrs--image-position (line alt)
   "Return the buffer position for an image at LINE, or nil if it is not shown.
@@ -7150,7 +7159,8 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
                        (vtermrs--next-image-anchor))))
              (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
                                           (nth 4 event) (nth 5 event) (nth 6 event)
-                                          (nth 7 event) (nth 8 event) (nth 9 event))))
+                                          (nth 7 event) (nth 8 event) (nth 9 event)
+                                          (nth 10 event) (nth 11 event))))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -7368,8 +7378,10 @@ palette overrides. Clamps iterations to actual stack depth (R22-H03)."
               (vtermrs--schedule-render)))
         (setq vtermrs--custom-palette popped)))))
 
-(defun vtermrs--place-image-overlay (image placeholder &optional file-path kitty-id)
+(defun vtermrs--place-image-overlay (image placeholder &optional file-path kitty-id placement)
   "Display IMAGE as a non-destructive `vtermrs-image' overlay at line end.
+IMAGE can also be (SLICE IMAGE), to show a part.  PLACEMENT is the number of the
+placement of the Kitty image KITTY-ID, or nil.
 Does not insert raw text or newlines into the terminal buffer, so buffer line
 counts stay synchronized with the VT grid and scoped `vtermrs' text redraws
 do not wipe the image."
@@ -7381,22 +7393,26 @@ do not wipe the image."
          (_ (if vtermrs--image-anchor
                 (dolist (old vtermrs--images)
                   (when (and (equal (cl-subseq (cdr old) 0 3) vtermrs--image-anchor)
-                             (equal (overlay-get (car old) 'vtermrs-kitty-id) kitty-id))
+                             (equal (overlay-get (car old) 'vtermrs-kitty-id) kitty-id)
+                             (equal (overlay-get (car old) 'vtermrs-kitty-placement) placement))
                     (vtermrs--delete-image old)))
               (dolist (old (overlays-in anchor anchor))
                 (when (and (overlay-get old 'vtermrs-image)
-                           (equal (overlay-get old 'vtermrs-kitty-id) kitty-id))
+                           (equal (overlay-get old 'vtermrs-kitty-id) kitty-id)
+                           (equal (overlay-get old 'vtermrs-kitty-placement) placement))
                   (vtermrs--delete-image (list old))))))
          (ov (make-overlay anchor anchor nil t nil))
          (str (concat "\n" (propertize (if (member placeholder '(nil "")) "[image]" placeholder)
                                        'display image))))
     (overlay-put ov 'vtermrs-image t)
-    (overlay-put ov 'vtermrs-image-spec image)
+    (overlay-put ov 'vtermrs-image-spec
+                 (if (eq (car-safe (car-safe image)) 'slice) (nth 1 image) image))
     (overlay-put ov 'after-string str)
     (when file-path
       (overlay-put ov 'vtermrs-image-file file-path))
     (when kitty-id
-      (overlay-put ov 'vtermrs-kitty-id kitty-id))
+      (overlay-put ov 'vtermrs-kitty-id kitty-id)
+      (overlay-put ov 'vtermrs-kitty-placement placement))
     (when vtermrs--image-anchor
       (setq vtermrs--images
             (append vtermrs--images
@@ -8466,6 +8482,31 @@ kept, capped to MAX-W by MAX-H."
      ((and height (not width)) (funcall make :height height))
      (t (funcall make :max-width (or width max-w) :max-height (or height max-h))))))
 
+(defun vtermrs--create-image-part (data file-path width height max-w max-h part)
+  "Create what shows PART of the image from DATA or FILE-PATH, as (SLICE IMAGE).
+PART is (X Y W H) in pixels of the image, where W or H of 0 is all that is left.
+WIDTH, HEIGHT, MAX-W and MAX-H are for the part and as in
+`vtermrs--create-sized-image'.  Return nil if the image has nothing there."
+  (let* ((native (vtermrs--create-sized-image data file-path nil nil nil nil nil))
+         (size (image-size native t))
+         (x (nth 0 part))
+         (y (nth 1 part))
+         (left (- (car size) x))
+         (above (- (cdr size) y)))
+    (image-flush native)
+    (when (and (> left 0) (> above 0))
+      (let* ((w (float (if (> (nth 2 part) 0) (min left (nth 2 part)) left)))
+             (h (float (if (> (nth 3 part) 0) (min above (nth 3 part)) above)))
+             (fit (min 1.0 (/ max-w w) (/ max-h h)))
+             (by-x (cond (width (/ width w)) (height (/ height h)) (t fit)))
+             (by-y (cond (height (/ height h)) (width (/ width w)) (t fit)))
+             (pixels (lambda (n by) (max 1 (round (* n by))))))
+        (list (list 'slice (round (* x by-x)) (round (* y by-y))
+                    (funcall pixels w by-x) (funcall pixels h by-y))
+              (vtermrs--create-sized-image
+               data file-path (funcall pixels (car size) by-x)
+               (funcall pixels (cdr size) by-y) t max-w max-h))))))
+
 (defun vtermrs--handle-inline-image (name source-type source-data width height preserve-aspect)
   "Handle inline image with NAME, SOURCE-TYPE, SOURCE-DATA, WIDTH, HEIGHT, PRESERVE-ASPECT.
 SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp file),
@@ -8584,13 +8625,15 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
   vtermrs--kitty-images)
 
 (defun vtermrs--handle-kitty-image (action _format source-type source-data width height id
-                                           &optional columns rows)
+                                           &optional columns rows placement part)
   "Handle Kitty graphics protocol image.
 ACTION is the action type,
 SOURCE-TYPE is \"inline\", \"temp-file\", \"file\", \"shm\", or \"rejected\",
 SOURCE-DATA is base64 data, file path, shm name, or error reason,
 WIDTH and HEIGHT are dimensions, ID is image id.
-COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
+COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset.
+PLACEMENT is the number of the placement, 0 or nil if it has none.
+PART is the part of the image to show, see `vtermrs--create-image-part', or nil."
   (let* ((is-temp (equal source-type "temp-file"))
          (file-path (when (and (or is-temp (equal source-type "file")) (stringp source-data))
                       source-data))
@@ -8616,6 +8659,7 @@ COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
                         (/ (window-body-height nil t) 2)))
                (area (cons (vtermrs--cells-to-image-pixels columns 'width)
                            (vtermrs--cells-to-image-pixels rows 'height)))
+               (placement (and (integerp placement) (> placement 0) placement))
                (table (vtermrs--ensure-kitty-images)))
           (pcase action
             ((or "Transmit" "TransmitVirtual")
@@ -8643,16 +8687,24 @@ COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
             ("TransmitAndDisplay"
              (when (and (or data file-path)
                         (if is-temp
-                            (vtermrs--kitty-display-image data file-path max-w max-h id t t area)
-                          (vtermrs--kitty-display-image data file-path max-w max-h id t nil area)))
+                            (vtermrs--kitty-display-image data file-path max-w max-h id t t area
+                                                         placement part)
+                          (vtermrs--kitty-display-image data file-path max-w max-h id t nil area
+                                                       placement part)))
                (setq retained t)))
             ("Display"
              (let ((stored (gethash (or id 0) table)))
                (when stored
                  (pcase stored
-                   (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil nil area))
-                   (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil nil area))
-                   ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil nil area))))))
+                   (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil nil area
+                                                               placement part))
+                   (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil nil area
+                                                               placement part))
+                   ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil nil
+                                                                 area placement part))))))
+            ((and "DeletePlacements" (guard placement))
+             (vtermrs--set-virtual-image id nil nil)
+             (vtermrs--delete-kitty-placement id placement))
             ("DeletePlacements"
              (vtermrs--set-virtual-image (and (not (equal id 0)) id) nil nil)
              (if (or (null id) (equal id 0))
@@ -8666,17 +8718,23 @@ COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
       (when (and is-temp (not retained))
         (vtermrs--delete-owned-temp-image file-path t)))))
 
-(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p &optional is-temp area)
+(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p
+                                           &optional is-temp area placement part)
   "Display a Kitty image with DATA or FILE-PATH.
 MAX-W and MAX-H are maximum dimensions, ID is image id.
 If STORE-P is non-nil, store the image data in the hash table.
 If IS-TEMP is non-nil, register FILE-PATH in `vtermrs--owned-temp-images' on success.
 AREA is a cons of explicit display pixels (WIDTH . HEIGHT), each possibly nil.
+PLACEMENT is the number of the placement, which can be only in one place, or nil.
+PART is the part of the image to show, see `vtermrs--create-image-part', or nil.
 Returns non-nil if the image was displayed successfully."
   (when (or data file-path)
     (condition-case err
-        (let ((image (vtermrs--create-sized-image
-                      data file-path (car area) (cdr area) t max-w max-h)))
+        (let ((image (or (and part (display-graphic-p)
+                              (vtermrs--create-image-part
+                               data file-path (car area) (cdr area) max-w max-h part))
+                         (vtermrs--create-sized-image
+                          data file-path (car area) (cdr area) t max-w max-h))))
           (when image
             (when (and is-temp file-path)
               (vtermrs--register-owned-temp-image file-path))
@@ -8699,8 +8757,11 @@ Returns non-nil if the image was displayed successfully."
               (when (and store-p kitty-key)
                 (vtermrs--flush-and-remove-image-overlays
                  (point-min) (point-max) 'vtermrs-kitty-id kitty-key))
+              (when (and placement kitty-key)
+                (vtermrs--delete-kitty-placement kitty-key placement))
               (vtermrs--place-image-overlay
-               image (format "[kitty:%d]" (or kitty-key 0)) file-path kitty-key))
+               image (format "[kitty:%d]" (or kitty-key 0)) file-path kitty-key
+               (and kitty-key placement)))
             t))
       (error
        (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))

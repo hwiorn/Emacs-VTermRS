@@ -213,6 +213,28 @@
              (should (< (abs (- (cdr size) (* 3 (frame-char-height)))) (frame-char-height))))))
        (vtermrs-gui--picture (concat "image-" (car case)))))))
 
+(ert-deftest vtermrs-gui-image-placements ()
+  "A placement moves, and a part of an image has the size of its cells."
+  (vtermrs-gui--with-terminal
+   (vtermrs-send-string
+    (concat "clear; printf '\\033_Ga=t,f=24,s=2,v=1,i=43,q=2;/wAAAP8A\\033\\\\'; " ; red and green
+            "echo first; printf '\\033_Ga=p,i=43,p=1,c=8,r=4,q=2\\033\\\\'; echo; "
+            "printf '\\033_Ga=p,i=43,p=1,x=1,w=1,c=4,r=2,q=2\\033\\\\'; echo; echo shown\n"))
+   (should (vtermrs-gui--shows "^shown"))
+   (should (vtermrs-gui--wait (lambda () vtermrs--images) 5))
+   (redisplay t)
+   (should (= 1 (length vtermrs--images)))
+   (pcase (get-text-property 1 'display (overlay-get (caar vtermrs--images) 'after-string))
+     (`((slice ,x ,y ,width ,height) ,image)
+      (let ((size (image-size image t)))
+        (should (equal (list y width height)
+                       (list 0 (* 4 (default-font-width)) (* 2 (default-font-height)))))
+        (should (> x 0))
+        (should (<= (+ x width) (car size)))
+        (should (= (cdr size) height))))
+     (other (ert-fail (list "No part of the image" other))))
+   (vtermrs-gui--picture "image-placements")))
+
 (ert-deftest vtermrs-gui-placeholders ()
   "An image at placeholders fills its cells, and the rows keep their height."
   (vtermrs-gui--with-terminal
@@ -409,6 +431,7 @@
 (vtermrs-gui--also-in-server sizes)
 (vtermrs-gui--also-in-server placeholders)
 (vtermrs-gui--also-in-server images)
+(vtermrs-gui--also-in-server image-placements)
 (vtermrs-gui--also-in-server mouse)
 (vtermrs-gui--also-in-server columns-after-changes-in-words)
 (vtermrs-gui--also-in-server colors-and-characters)

@@ -233,7 +233,31 @@ impl KittyImage {
             _ => (0, 0),
         }
     }
+
+    /// The id and the placement of the image, if the program gave it an id.
+    pub fn key(&self) -> Option<KittyKey> {
+        let id = self.image_id.filter(|&id| id > 0)?;
+        Some((id, self.placement_id.unwrap_or(0)))
+    }
+
+    /// The part to show as `[x, y, width, height]` in pixels of the image, where a
+    /// size of 0 means all that is left. None is the whole image.
+    pub fn source_area(&self) -> Option<[u32; 4]> {
+        if !matches!(
+            self.action,
+            KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
+        ) {
+            return None;
+        }
+        let area = [self.x_offset, self.y_offset, self.compose_width, self.compose_height]
+            .map(|n| n.unwrap_or(0));
+        (area != [0; 4]).then_some(area)
+    }
 }
+
+/// The id of a Kitty image and the number of one of its placements. A placement
+/// with number 0 has no name: showing the image again adds another.
+pub type KittyKey = (u32, u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KittyImageAction {
@@ -4332,11 +4356,14 @@ impl OscInterceptor {
         }
 
         if let (KittyImageAction::Delete, Some(selector)) = (image.action, delete_selector) {
-            // Lowercase removes placements only; uppercase also frees the data.
-            image.free_data = selector.is_ascii_uppercase();
+            // Lowercase removes placements only; uppercase also frees the data,
+            // which other placements still need if only one of them goes.
+            let one_placement = matches!(selector, 'i' | 'I')
+                && image.placement_id.is_some_and(|placement| placement > 0);
+            image.free_data = selector.is_ascii_uppercase() && !one_placement;
             match (selector, image.image_id) {
                 ('A', _) => self.kitty_ids.clear(),
-                ('I', Some(id)) => {
+                ('I', Some(id)) if image.free_data => {
                     self.kitty_ids.remove(&id);
                 }
                 _ => {}
@@ -4345,10 +4372,11 @@ impl OscInterceptor {
                 'a' | 'A' => {
                     image.image_id = None;
                     image.image_number = None;
+                    image.placement_id = None;
                 }
                 // No image has the id 0.
                 'i' | 'I' if image.image_id.is_some_and(|id| id > 0) => {}
-                // Position, z-index, placement and frame selectors are not
+                // Position, z-index and frame selectors are not
                 // tracked here; ignoring them must not delete everything.
                 _ => return true,
             }
@@ -7959,6 +7987,9 @@ mod tests {
         assert_eq!(run(",d=A,i=7"), [(None, true)]);
         assert_eq!(run(",d=i,i=7"), [(Some(7), false)]);
         assert_eq!(run(",d=I,i=7"), [(Some(7), true)]);
+        // One placement: others can still show the data.
+        assert_eq!(run(",d=i,i=7,p=2"), [(Some(7), false)]);
+        assert_eq!(run(",d=I,i=7,p=2"), [(Some(7), false)]);
         // Selectors this module cannot resolve must not delete everything.
         for keys in [",d=c", ",d=C", ",d=p,x=1,y=1", ",d=z,z=1", ",d=i"] {
             assert_eq!(run(keys), [], "{keys}");

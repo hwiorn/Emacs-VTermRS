@@ -54,6 +54,8 @@ impl ImageUpdate {
                     id: img.image_id.unwrap_or(0),
                     columns,
                     rows,
+                    placement: img.placement_id.unwrap_or(0),
+                    source_area: img.source_area(),
                 }
             }
             _ => return None,
@@ -239,18 +241,18 @@ pub(crate) fn image_updates(
     let events = events
         .into_iter()
         .map(|event| {
-            // The id of an image that is shown, if it is a Kitty image with one.
-            let kitty_id = match &event {
+            // The key of an image that is shown, if it is a Kitty image with one.
+            let kitty = match &event {
                 TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => Some(None),
                 TermEvent::KittyImage(img) => {
-                    let id = img.image_id.filter(|&id| id > 0);
+                    let key = img.key();
                     match img.action {
-                        KittyImageAction::Delete => shown.delete(id),
+                        KittyImageAction::Delete => shown.delete(key),
                         // New data for an id replaces its images.
                         KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay
-                            if id.is_some() =>
+                            if key.is_some() =>
                         {
-                            shown.delete(id)
+                            shown.delete(key.map(|(id, _)| (id, 0)))
                         }
                         _ => {}
                     }
@@ -258,14 +260,14 @@ pub(crate) fn image_updates(
                         img.action,
                         KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
                     )
-                    .then_some(id)
+                    .then_some(key)
                 }
                 _ => None,
             };
-            let place = kitty_id.and_then(|kitty_id| {
+            let place = kitty.and_then(|kitty| {
                 ops.by_ref().find_map(|op| {
                     if let ImageOp::Place { line, col, alt } = op {
-                        return Some(shown.place(line, col, alt, kitty_id));
+                        return Some(shown.place(line, col, alt, kitty));
                     }
                     shown.apply(&op);
                     None
