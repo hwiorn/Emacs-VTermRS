@@ -108,7 +108,8 @@ jobs:
     needs: rust
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Installing Emacs alone takes more than ten minutes at times.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
