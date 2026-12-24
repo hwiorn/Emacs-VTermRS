@@ -13766,6 +13766,38 @@ Each input is a string to write or a new size (ROWS . COLS)."
             (should-not (local-variable-p 'vtermrs--server-bracketed-paste))))
       (kill-buffer other))))
 
+(ert-deftest vtermrs-ref-long-input-goes-in-pieces-and-in-order ()
+  "A paste is sent in pieces, and what is sent meanwhile comes after it."
+  (let* ((file (make-temp-file "vtermrs-paste-"))
+         (paste (mapconcat #'number-to-string (number-sequence 1 9000) " 한글\n"))
+         (sizes nil) (answered nil) (send (symbol-function 'process-send-string))
+         (process (make-process :name "paste" :noquery t :coding 'utf-8-unix :connection-type 'pty
+                                :command (list "sh" "-c" (format "stty raw -echo; echo go; cat > %s" file)))))
+    (unwind-protect
+        (progn
+          (set-process-filter process (lambda (_ _) (setq answered 'ready)))
+          (while (not answered) (accept-process-output process 0.1))
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (p string)
+                       (push (string-bytes string) sizes)
+                       ;; As the answer to a query that comes during the paste.
+                       (when (= (length sizes) 3)
+                         (vtermrs--send-to-process p "<one>")
+                         (vtermrs--send-to-process p "<two>"))
+                       (funcall send p string))))
+            (vtermrs--send-to-process process paste)
+            (vtermrs--send-to-process process "<three>"))
+          ;; The terminal has room for one KB.
+          (should (<= (apply #'max sizes) 1000))
+          (let ((want (concat paste "<one><two><three>")) (end (+ (float-time) 10)) got)
+            (while (progn (setq got (with-temp-buffer (insert-file-contents file) (buffer-string)))
+                          (and (< (length got) (length want)) (< (float-time) end)))
+              (accept-process-output process 0.05))
+            (should (equal (length got) (length want)))
+            (should (equal got want))))
+      (delete-process process)
+      (delete-file file))))
+
 (ert-deftest vtermrs-ref-the-module-reads-server-messages-as-lisp-does ()
   "The module and Lisp make the same of a message, with the same rows."
   (skip-unless (and (fboundp 'vtermrs--server-read-message) (fboundp 'json-parse-string)))

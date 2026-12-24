@@ -1058,7 +1058,7 @@ ARGS is ignored (for compatibility)."
 (defun vtermrs--flush-output (output)
   "Send OUTPUT to the shell process."
   (when (and vtermrs--process (process-live-p vtermrs--process))
-    (process-send-string vtermrs--process output)))
+    (vtermrs--send-to-process vtermrs--process output)))
 
 (defun vtermrs--invalidate ()
   "Schedule a redraw of the terminal."
@@ -2097,7 +2097,7 @@ Optional _ACCEPT-PROC-OUTPUT is accepted for `vterm.el' compatibility."
             (inhibit-modification-hooks t))
         (let ((output (vtermrs--update vtermrs--term key shift meta ctrl)))
           (when (and output (stringp output) (vtermrs--process-live-p))
-            (process-send-string vtermrs--process output)))
+            (vtermrs--send-to-process vtermrs--process output)))
         (when (and (processp vtermrs--process) (process-live-p vtermrs--process))
           (accept-process-output vtermrs--process 0 nil t))
         (vtermrs--schedule-render)))))
@@ -2111,6 +2111,40 @@ Prevents nested escape injection such as `ESC[20ESC[201~1~'."
                                        "\e\\[20[01]~\\|\u009b20[01]~" "" cur))))
       (setq cur next))
     cur))
+
+(defun vtermrs--send-to-process (process string)
+  "Send STRING to PROCESS, after what is being sent to it already.
+Emacs sleeps up to 20 ms whenever the other side has no room, as for each KB of
+a paste into a terminal on macOS.  Send pieces that fit, and let the other side
+read them; Emacs shows meanwhile what comes back."
+  (let* ((real (processp process))
+         (network (and real (eq (process-type process) 'network)))
+         (bytes (if network 8192 512)))
+    (cond
+     ;; Output that is handled below can have an answer.
+     ((and real (process-get process 'vtermrs-sending))
+      (process-put process 'vtermrs-send-queue
+                   (cons string (process-get process 'vtermrs-send-queue))))
+     ((or (not real) (<= (string-bytes string) bytes))
+      (process-send-string process string))
+     (t
+      (process-put process 'vtermrs-sending t)
+      (unwind-protect
+          ;; Half a message would spoil the next one; a program may never read.
+          (let ((inhibit-quit (or inhibit-quit network)))
+            (while string
+              (let ((start 0)
+                    (size (max 1 (/ (* bytes (length string)) (max 1 (string-bytes string))))))
+                (while (and (< start (length string)) (process-live-p process))
+                  (process-send-string
+                   process (substring string start (min (length string) (+ start size))))
+                  (setq start (+ start size))
+                  (accept-process-output process 0.0002 nil t)))
+              (let ((queue (reverse (process-get process 'vtermrs-send-queue))))
+                (process-put process 'vtermrs-send-queue (reverse (cdr queue)))
+                (setq string (car queue)))))
+        (process-put process 'vtermrs-sending nil)
+        (process-put process 'vtermrs-send-queue nil))))))
 
 (defun vtermrs-send-string (string &optional paste-p)
   "Send STRING to the terminal.
@@ -2130,12 +2164,12 @@ bracketed paste markers and neutralize embedded paste-end escapes."
             (vtermrs-send-key "<start_paste>")
             (let ((output (vtermrs--send-string vtermrs--term safe-text)))
               (when (and output (stringp output) (vtermrs--process-live-p))
-                (process-send-string vtermrs--process output)))
+                (vtermrs--send-to-process vtermrs--process output)))
             (vtermrs-send-key "<end_paste>"))))
       (if (bound-and-true-p vtermrs--server-mode)
           (vtermrs--server-send-input string)
         (when (vtermrs--process-live-p)
-          (process-send-string vtermrs--process string))))))
+          (vtermrs--send-to-process vtermrs--process string))))))
 
 (defun vtermrs-send-return ()
   "Send return key."
@@ -2396,7 +2430,7 @@ These keys will not be sent to the terminal."
       (when (and vtermrs--session-id
                  vtermrs--server-process
                  (process-live-p vtermrs--server-process))
-        (process-send-string
+        (vtermrs--send-to-process
          vtermrs--server-process
          (concat (json-encode `((type . "ClearScrollback")
                                 (session_id . ,vtermrs--session-id)))
@@ -2435,7 +2469,7 @@ before sending to prevent paste-escape injection."
           (vtermrs-send-key "<start_paste>")
           (let ((output (vtermrs--send-string vtermrs--term safe-text)))
             (when (and output (stringp output) (vtermrs--process-live-p))
-              (process-send-string vtermrs--process output)))
+              (vtermrs--send-to-process vtermrs--process output)))
           (vtermrs-send-key "<end_paste>")))))))
 
 (defun vtermrs-xterm-paste (event)
@@ -4032,7 +4066,7 @@ This is for lost messages and for new themes."
     (setq vtermrs--server-history-requested nil)
     (let ((colors (ignore-errors (vtermrs--server-theme-color-alist))))
       (ignore-errors
-        (process-send-string
+        (vtermrs--send-to-process
          vtermrs--server-process
          (concat (json-encode (append `((type . "Resync")
                                         (session_id . ,vtermrs--session-id))
@@ -4781,7 +4815,7 @@ Hide them all while the alternate screen is shown."
              (process-live-p vtermrs--server-process))
     (setq vtermrs--server-history-requested
           vtermrs--server-history-range)
-    (process-send-string
+    (vtermrs--send-to-process
      vtermrs--server-process
      (concat (json-encode `((type . "GetHistory")
                             (session_id . ,vtermrs--session-id)
@@ -5432,7 +5466,7 @@ An exit of the session that waits needs no connection."
                  (process-live-p vtermrs--server-process))
              vtermrs--session-id)
     (push (cons seq bytes-vec) vtermrs--server-in-flight-inputs)
-    (process-send-string
+    (vtermrs--send-to-process
      vtermrs--server-process
      (let ((msg `((type . "Input")
                   (session_id . ,vtermrs--session-id)
@@ -5544,7 +5578,7 @@ is refused as a whole."
              (or (not (processp vtermrs--server-process))
                  (process-live-p vtermrs--server-process))
              vtermrs--session-id)
-    (process-send-string
+    (vtermrs--send-to-process
      vtermrs--server-process
      (concat (json-encode `((type . "Resize")
                             (session_id . ,vtermrs--session-id)
@@ -7082,7 +7116,7 @@ These ask for the size of the text area in pixels, of a cell, or in cells."
     (let ((cell (vtermrs--cell-pixels))
           (rows (or (car vtermrs--last-size) 24))
           (columns (or (cdr vtermrs--last-size) 80)))
-      (process-send-string
+      (vtermrs--send-to-process
        vtermrs--process
        (pcase kind
          (16 (format "\033[6;%d;%dt" (car cell) (cdr cell)))
@@ -7340,7 +7374,7 @@ Sends the clipboard content back to the terminal."
                        sel-name
                        payload)))
       (when response
-        (process-send-string vtermrs--process response)))))
+        (vtermrs--send-to-process vtermrs--process response)))))
 
 (defun vtermrs-open-hyperlink-at-point (&optional event)
   "Open the OSC 8 hyperlink at point or mouse EVENT via `browse-url'.
@@ -7588,13 +7622,13 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
 (defun vtermrs--handle-program-status-query ()
   "Reply to OSC 7501 feature-detection query (`ESC ] 7501 ; ? ST')."
   (when (and vtermrs--process (process-live-p vtermrs--process))
-    (process-send-string vtermrs--process "\e]7501;ok\e\\")))
+    (vtermrs--send-to-process vtermrs--process "\e]7501;ok\e\\")))
 
 (defun vtermrs--handle-terminal-reply (reply)
   "Write raw terminal query REPLY (e.g. DECRQM, XTVERSION) back to PTY."
   (when (and (stringp reply) (not (string-empty-p reply))
              vtermrs--process (process-live-p vtermrs--process))
-    (process-send-string vtermrs--process reply)))
+    (vtermrs--send-to-process vtermrs--process reply)))
 
 (defun vtermrs-send-focus-event (focused)
   "Send DEC 1004 focus-in (`ESC[I') or focus-out (`ESC[O') when enabled."
@@ -7605,7 +7639,7 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
        ((bound-and-true-p vtermrs--server-mode)
         (vtermrs--server-send-input seq))
        ((and vtermrs--process (process-live-p vtermrs--process))
-        (process-send-string vtermrs--process seq))))))
+        (vtermrs--send-to-process vtermrs--process seq))))))
 
 (defun vtermrs--focused-p ()
   "Return non-nil when keys go to this buffer.
@@ -7903,7 +7937,7 @@ active default theme colors so applications like Vim detect dark/light mode."
       (when color
         (let ((response (vtermrs--encode-color-response target index color)))
           (when response
-            (process-send-string vtermrs--process response)))))))
+            (vtermrs--send-to-process vtermrs--process response)))))))
 
 (defun vtermrs--encode-color-response (target index color)
   "Encode color response for TARGET (INDEX if palette) with COLOR.
@@ -8417,7 +8451,7 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                       button-num event-type row col
                       shift meta ctrl))))
       (when (and encoded (> (length encoded) 0))
-        (process-send-string vtermrs--process encoded))))
+        (vtermrs--send-to-process vtermrs--process encoded))))
    ((and vtermrs--server-mode vtermrs--server-process
          (not vtermrs-copy-mode)
          (process-live-p vtermrs--server-process)
