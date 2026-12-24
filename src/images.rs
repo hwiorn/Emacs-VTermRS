@@ -3,7 +3,7 @@
 //! Emacs draws images as overlays, which redraws delete. It places them again
 //! by the lines logged here, counted like those of `links`.
 
-use crate::osc_interceptor::KittyKey;
+use crate::osc_interceptor::{KittyKey, GIVEN_KITTY_IDS};
 use crate::event::ImagePlace;
 use crate::osc_interceptor::{RowShift, ScrollRegion};
 
@@ -174,11 +174,16 @@ pub struct ShownImages {
 
 impl ShownImages {
     /// Add an image at LINE and COL, which replaces the same Kitty image there, or
-    /// anywhere if its placement has a number.
+    /// anywhere if its placement has a number. Images that came without an id get
+    /// another each time, so that any of them counts as the same.
     pub fn place(&mut self, line: i64, col: u16, alt: bool, kitty: Option<KittyKey>) -> ImagePlace {
         let numbered = kitty.is_some_and(|(_, placement)| placement > 0);
+        let given = |key: Option<KittyKey>| {
+            key.is_some_and(|(id, placement)| id >= GIVEN_KITTY_IDS && placement == 0)
+        };
         self.images.retain(|&((_, l, c, a), key)| {
-            key != kitty || !(numbered || (l, c, a) == (line, col, alt))
+            let same = key == kitty || (given(key) && given(kitty));
+            !same || !(numbered || (l, c, a) == (line, col, alt))
         });
         if self.images.len() >= MAX_SHOWN {
             // Give up the main screen's topmost one, or else the oldest.

@@ -7378,6 +7378,15 @@ palette overrides. Clamps iterations to actual stack depth (R22-H03)."
               (vtermrs--schedule-render)))
         (setq vtermrs--custom-palette popped)))))
 
+(defun vtermrs--same-kitty-image-p (ov id placement)
+  "Whether overlay OV shows the Kitty image ID as PLACEMENT, or both are none.
+Images that came without an id get another each time, from #x40000000 on, so that
+any of them counts as the same."
+  (let ((old (overlay-get ov 'vtermrs-kitty-id)))
+    (and (equal (overlay-get ov 'vtermrs-kitty-placement) placement)
+         (or (equal old id)
+             (and old id (not placement) (<= #x40000000 (min old id)))))))
+
 (defun vtermrs--place-image-overlay (image placeholder &optional file-path kitty-id placement)
   "Display IMAGE as a non-destructive `vtermrs-image' overlay at line end.
 IMAGE can also be (SLICE IMAGE), to show a part.  PLACEMENT is the number of the
@@ -7393,13 +7402,11 @@ do not wipe the image."
          (_ (if vtermrs--image-anchor
                 (dolist (old vtermrs--images)
                   (when (and (equal (cl-subseq (cdr old) 0 3) vtermrs--image-anchor)
-                             (equal (overlay-get (car old) 'vtermrs-kitty-id) kitty-id)
-                             (equal (overlay-get (car old) 'vtermrs-kitty-placement) placement))
+                             (vtermrs--same-kitty-image-p (car old) kitty-id placement))
                     (vtermrs--delete-image old)))
               (dolist (old (overlays-in anchor anchor))
                 (when (and (overlay-get old 'vtermrs-image)
-                           (equal (overlay-get old 'vtermrs-kitty-id) kitty-id)
-                           (equal (overlay-get old 'vtermrs-kitty-placement) placement))
+                           (vtermrs--same-kitty-image-p old kitty-id placement))
                   (vtermrs--delete-image (list old))))))
          (ov (make-overlay anchor anchor nil t nil))
          (str (concat "\n" (propertize (if (member placeholder '(nil "")) "[image]" placeholder)

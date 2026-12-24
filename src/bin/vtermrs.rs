@@ -7684,6 +7684,11 @@ mod tests {
         assert_eq!(placements(), [all(3, 0, "null"), all(4, 5, "[1,0,2,0]")]);
         write(b"\x1b_Ga=d,d=i,i=1\x1b\\");
         assert_eq!(placements(), []);
+        // Images by number that are drawn again at the same place do not add up.
+        write(b"\x1b[2;1H\x1b_Ga=T,f=24,s=1,v=1,I=5;AAAA\x1b\\\x1b_Ga=T,f=24,s=1,v=1,I=5;AAAA\x1b\\");
+        write(b"\x1b[3;1H\x1b_Ga=T,f=24,s=1,v=1,I=5;AAAA\x1b\\");
+        assert_eq!(placements(), [all(1, 0, "null"), all(2, 0, "null")]);
+        write(b"\x1b[2J");
         for id in 1..=1000 {
             write(format!("\x1b_Ga=t,f=24,s=1,v=1,i={id};AAAA\x1b\\").as_bytes());
         }

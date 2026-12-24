@@ -13894,7 +13894,12 @@ Each input is a string to write or a new size (ROWS . COLS)."
                      '((slice 60 10 40 40) (image :size (100 50)))))
       ;; Nothing of the image is there: show it all.
       (funcall feed "\e_Ga=d,d=i,i=7,q=2\e\\\e_Ga=p,i=7,x=600,q=2\e\\")
-      (should (eq (car (nth 2 (car (vtermrs-ref--kitty-placements)))) 'image)))))
+      (should (eq (car (nth 2 (car (vtermrs-ref--kitty-placements)))) 'image))
+      ;; Images by number that are drawn again at the same place do not add up.
+      (funcall feed "\e_Ga=d,d=A,q=2\e\\")
+      (dotimes (_ 3)
+        (should (equal (funcall feed "\e[2;1H\e_Ga=T,f=100,I=5,q=2;YWJj\e\\") '((1 0)))))
+      (should (equal (funcall feed "\e[3;1H\e_Ga=T,f=100,I=5,q=2;YWJj\e\\") '((1 0) (2 0)))))))
 
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."

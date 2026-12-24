@@ -261,6 +261,10 @@ impl KittyImage {
 /// with number 0 has no name: showing the image again adds another.
 pub type KittyKey = (u32, u32);
 
+/// The first of the ids for images that came with a number only, far from the small
+/// ones that programs choose themselves. Emacs knows it as well.
+pub const GIVEN_KITTY_IDS: u32 = 0x4000_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KittyImageAction {
     #[default]
@@ -4723,9 +4727,13 @@ impl OscInterceptor {
             if let (true, false, false, Some(number)) =
                 (new_image, has_id, rejected, image.image_number.filter(|&n| n > 0))
             {
-                // Far from the small ids that programs choose themselves.
-                let id = 0x4000_0000 + self.kitty_ids_given;
-                self.kitty_ids_given = (self.kitty_ids_given + 1) % 0x4000_0000;
+                let id = loop {
+                    let id = GIVEN_KITTY_IDS + self.kitty_ids_given;
+                    self.kitty_ids_given = (self.kitty_ids_given + 1) % GIVEN_KITTY_IDS;
+                    if !self.kitty_ids.contains(&id) {
+                        break id;
+                    }
+                };
                 self.kitty_numbers.insert(number, id);
                 image.image_id = Some(id);
             }
@@ -4746,7 +4754,7 @@ impl OscInterceptor {
                     KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
                 );
             let wants_reply = image.action == KittyImageAction::Query
-                || (id > 0
+                || ((id > 0 || image.image_number.is_some_and(|number| number > 0))
                     && matches!(
                         image.action,
                         KittyImageAction::Transmit
@@ -5893,6 +5901,13 @@ mod tests {
         assert_eq!(images, []);
         assert_eq!(replies, ["\x1b_GI=14;ENOENT:image not found\x1b\\"]);
         assert_eq!(run("a=d,d=N,I=14").0, []);
+        // Ids of the program are not given again, and errors are told too.
+        let next = second + 1;
+        assert_eq!(run(&format!("a=t,f=100,i={next},q=2;YWJj")).0, [(KittyImageAction::Transmit, next)]);
+        assert_eq!(run("a=t,f=100,I=15,q=2;YWJj").0, [(KittyImageAction::Transmit, next + 1)]);
+        let (_, replies) = run("a=t,f=100,I=16;!");
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].starts_with("\x1b_GI=16;EINVAL:"), "{replies:?}");
     }
 
     #[test]
