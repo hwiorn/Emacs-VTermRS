@@ -13962,6 +13962,20 @@ Each input is a string to write or a new size (ROWS . COLS)."
           (should (equal unread-command-events '(?x)))
           (set-window-buffer win buffer))))))
 
+(ert-deftest vtermrs-ref-clipboard-answer-repeats-no-text ()
+  "The answer about the clipboard, which is input of the shell, has no text of the program."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+          vtermrs--process t)
+    (let ((vtermrs-enable-osc52-clipboard-read t) (kill-ring '("a")) (sent nil))
+      (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ text) (push text sent))))
+        (vtermrs--handle-clipboard-query "\ntouch x\n")
+        (vtermrs--handle-clipboard-query "s0"))
+      (setq vtermrs--process nil)
+      (should (equal (mapcar #'string-to-list (nreverse sent))
+                     (mapcar #'string-to-list '("\e]52;c;YQ==\a" "\e]52;s0;YQ==\a")))))))
+
 (ert-deftest vtermrs-ref-mouse-wheel-without-mouse-program ()
   "On the alternate screen the wheel moves by arrow keys, as in other terminals."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

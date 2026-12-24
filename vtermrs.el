@@ -7693,7 +7693,10 @@ Sends the clipboard content back to the terminal."
                      (car kill-ring)))
             (sel-name (cond
                        ((symbolp selection) (symbol-name selection))
-                       ((stringp selection) selection)
+                       ;; Any other text of the program must not become input.
+                       ((and (stringp selection)
+                             (string-match-p "\\`[cpqs0-7]+\\'" selection))
+                        selection)
                        (t "c")))
             (payload (cond
                       ((stringp data) data)

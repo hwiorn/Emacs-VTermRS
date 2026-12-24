@@ -85,12 +85,17 @@ pub enum ClipboardSelection {
 }
 
 impl ClipboardSelection {
-    fn from_str(s: &str) -> Self {
+    /// The selections that S names. The answer to a query repeats the name, so that
+    /// any other text is not kept.
+    pub fn from_str(s: &str) -> Self {
         match s {
             "p" => Self::Primary,
             "c" => Self::Clipboard,
             "pc" | "cp" | "s" | "" => Self::Both,
-            other => Self::Custom(other.to_string()),
+            other if other.len() <= 16 && other.bytes().all(|b| b"cpqs01234567".contains(&b)) => {
+                Self::Custom(other.to_string())
+            }
+            _ => Self::Clipboard,
         }
     }
 
@@ -5981,6 +5986,26 @@ mod tests {
         let (_, replies) = run("a=t,f=100,I=16;!");
         assert_eq!(replies.len(), 1);
         assert!(replies[0].starts_with("\x1b_GI=16;EINVAL:"), "{replies:?}");
+    }
+
+    #[test]
+    fn test_osc_52_answer_repeats_no_text() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        for (field, name) in [
+            ("s0", "s0"),
+            ("q", "q"),
+            ("\ntouch x\n", "c"),
+            ("c\r", "c"),
+            ("$(x)", "c"),
+            ("ccccccccccccccccc", "c"),
+        ] {
+            interceptor.process(format!("\x1b]52;{field};?\x1b\\").as_bytes());
+            let Ok(TermEvent::ClipboardQuery(selection)) = rx.try_recv() else {
+                panic!("no query for {field:?}");
+            };
+            let answer = interceptor.encode_clipboard_response(&selection, "a");
+            assert_eq!(answer, format!("\x1b]52;{name};YQ==\x07").into_bytes(), "{field:?}");
+        }
     }
 
     #[test]

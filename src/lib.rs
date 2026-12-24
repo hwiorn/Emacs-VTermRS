@@ -3738,7 +3738,7 @@ fn encode_clipboard_response<'a>(
         "clipboard" | "c" => ClipboardSelection::Clipboard,
         "primary" | "p" => ClipboardSelection::Primary,
         "both" | "pc" | "cp" | "s" => ClipboardSelection::Both,
-        other => ClipboardSelection::Custom(other.to_string()),
+        other => ClipboardSelection::from_str(other),
     };
 
     let response = match handle_enum {
