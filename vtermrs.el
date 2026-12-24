@@ -2121,14 +2121,16 @@ Optional _ACCEPT-PROC-OUTPUT is accepted for `vterm.el' compatibility."
   "Strip embedded 7-bit and 8-bit bracketed-paste markers from TEXT to a fixed point.
 Prevents nested escape injection such as `ESC[20ESC[201~1~'.
 CR LF becomes one line end, and raw bytes, which are no characters, U+FFFD."
-  (let ((cur (replace-regexp-in-string "\r\n" "\n" text t t))
+  (let ((cur (replace-regexp-in-string
+              "\r\n" "\n"
+              ;; Bytes can be text in UTF-8.
+              (if (multibyte-string-p text) text (decode-coding-string text 'utf-8-unix))
+              t t))
         (next nil))
     (while (not (equal cur (setq next (replace-regexp-in-string
                                        "\e\\[20[01]~\\|\u009b20[01]~" "" cur))))
       (setq cur next))
-    (if (multibyte-string-p cur)
-        (replace-regexp-in-string "[\x3fff80-\x3fffff]" "\ufffd" cur t t)
-      cur)))
+    (replace-regexp-in-string "[\x3fff80-\x3fffff]" "\ufffd" cur t t)))
 
 (defun vtermrs--send-to-process (process string)
   "Send STRING to PROCESS, after what is being sent to it already.
@@ -3540,6 +3542,24 @@ Falls back to hex string FALLBACK when Emacs is headless or face has no color."
   (when (memq vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
     `((backend . ,(symbol-name vtermrs-backend)))))
 
+(defun vtermrs--server-request-session (send fields)
+  "Create a session by the function SEND with the message FIELDS.
+Return its id.  An older server refuses a backend that it lacks, so that it is
+asked again to use its own."
+  (let* ((backend (vtermrs--server-backend-alist))
+         (ask (lambda (more)
+                (funcall send (append '((type . "Create")) fields more
+                                      (vtermrs--server-theme-color-alist)
+                                      (vtermrs--server-exit-policy-alist)))))
+         (response (funcall ask backend)))
+    (when (and backend
+               (equal (cdr (assoc 'type response)) "Error")
+               (string-match-p "unknown variant" (or (cdr (assoc 'message response)) "")))
+      (setq response (funcall ask nil)))
+    (if (equal (cdr (assoc 'type response)) "Created")
+        (cdr (assoc 'session_id response))
+      (error "Server returned error: %s" (cdr (assoc 'message response))))))
+
 (defun vtermrs--server-theme-color-alist ()
   "Return an alist of the colors of the theme for the server.
 It needs them to answer programs that ask for a color."
@@ -3567,21 +3587,14 @@ CWD is the working directory.
 ENV is a hash table of environment variables (can be nil for empty).
 ROWS and COLS are the terminal dimensions."
   (condition-case err
-      (let ((response (vtermrs--session-server-send-message
-                       (append
-                        `((type . "Create")
-                          (shell . ,shell)
-                          (args . ,(or (vconcat args) []))
-                          (cwd . ,cwd)
-                          (env . ,(or env (make-hash-table)))
-                          (rows . ,rows)
-                          (cols . ,cols))
-                        (vtermrs--server-backend-alist)
-                        (vtermrs--server-theme-color-alist)
-                        (vtermrs--server-exit-policy-alist)))))
-        (if (equal (cdr (assoc 'type response)) "Created")
-            (cdr (assoc 'session_id response))
-          (error "Server returned error: %s" (cdr (assoc 'message response)))))
+      (vtermrs--server-request-session
+       #'vtermrs--session-server-send-message
+       `((shell . ,shell)
+         (args . ,(or (vconcat args) []))
+         (cwd . ,cwd)
+         (env . ,(or env (make-hash-table)))
+         (rows . ,rows)
+         (cols . ,cols)))
     (error
      (message "vtermrs: Failed to create session: %s" (error-message-string err))
      nil)))
@@ -3939,21 +3952,14 @@ the existing buffer's tunnel (R14-H03)."
          (rows (max 24 (window-body-height)))
          (cols (max 80 (window-body-width))))
     (condition-case err
-        (let ((response (vtermrs--tramp-server-send-message
-                         (append
-                          `((type . "Create")
-                            (shell . ,(car command))
-                            (args . ,(vconcat (cdr command)))
-                            (cwd . ,cwd)
-                            (env . ,(vtermrs--server-session-env))
-                            (rows . ,rows)
-                            (cols . ,cols))
-                          (vtermrs--server-backend-alist)
-                          (vtermrs--server-theme-color-alist)
-                          (vtermrs--server-exit-policy-alist)))))
-          (if (equal (cdr (assoc 'type response)) "Created")
-              (cdr (assoc 'session_id response))
-            (error "Server returned error: %s" (cdr (assoc 'message response)))))
+        (vtermrs--server-request-session
+         #'vtermrs--tramp-server-send-message
+         `((shell . ,(car command))
+           (args . ,(vconcat (cdr command)))
+           (cwd . ,cwd)
+           (env . ,(vtermrs--server-session-env))
+           (rows . ,rows)
+           (cols . ,cols)))
       (error
        (message "vtermrs: Failed to create remote session: %s" (error-message-string err))
        (signal (car err) (cdr err))))))

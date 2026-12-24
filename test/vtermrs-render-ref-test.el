@@ -11081,6 +11081,27 @@ PRESERVE is the preserveAspectRatio flag."
             (should sent)
             (should (equal (list case (alist-get 'backend sent)) (list case (cdr case))))))))))
 
+(ert-deftest vtermrs-ref-server-create-without-unknown-backend ()
+  "Ref test: an older server that lacks the backend is asked again without it."
+  (dolist (create (list #'vtermrs--server-create-session #'vtermrs--tramp-create-session))
+    (let* ((sent nil) (vtermrs-backend 'ghostty) (vtermrs-shell "/bin/sh") (default-directory "/")
+           (reply (lambda (msg)
+                    (push (alist-get 'backend msg) sent)
+                    (if (alist-get 'backend msg)
+                        '((type . "Error") (message . "unknown variant `ghostty`"))
+                      '((type . "Created") (session_id . "x"))))))
+      (cl-letf (((symbol-function 'vtermrs--session-server-send-message) reply)
+                ((symbol-function 'vtermrs--tramp-server-send-message) reply))
+        (should (equal (funcall create) "x"))
+        (should (equal sent '(nil "ghostty")))
+        ;; Another error is told, not tried again.
+        (setq sent nil
+              reply (lambda (_) (push t sent) '((type . "Error") (message . "too many sessions"))))
+        (fset 'vtermrs--session-server-send-message reply)
+        (fset 'vtermrs--tramp-server-send-message reply)
+        (should-not (ignore-errors (funcall create)))
+        (should (equal sent '(t)))))))
+
 (ert-deftest vtermrs-ref-server-reopening-kept-session-shows-it ()
   "Ref test: attaching again to a session kept in its buffer does not end it."
   (let* ((buf (get-buffer-create "*vtermrs-server:kept*"))
@@ -14122,9 +14143,10 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (setq vtermrs--process nil)
         (should (string-match-p "한\ufffdb"
                                 (decode-coding-string (apply #'concat (nreverse sent)) 'utf-8))))))
-  ;; Text in UTF-8 as bytes stays as it is.
-  (let ((bytes (encode-coding-string "한" 'utf-8)))
-    (should (equal (vtermrs--sanitize-paste-text bytes) bytes))))
+  ;; Bytes can be text in UTF-8.
+  (should (equal (vtermrs--sanitize-paste-text (encode-coding-string "한" 'utf-8)) "한"))
+  ;; Other bytes are no text either.
+  (should (equal (vtermrs--sanitize-paste-text (unibyte-string 97 13 10 200 98)) "a\n\ufffdb")))
 
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
