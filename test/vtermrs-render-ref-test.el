@@ -13798,6 +13798,49 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (delete-process process)
       (delete-file file))))
 
+(ert-deftest vtermrs-ref-quit-ends-a-long-message ()
+  "Quitting leaves no half message, and ends the wait for a server that hangs."
+  (let* ((path (make-temp-name (expand-file-name "vq" "/tmp/")))
+         (peer nil) (message (make-string 4000000 ?m))
+         (server (make-network-process :name "quit-server" :server t :family 'local :service path
+                                       :noquery t :filter #'ignore
+                                       :log (lambda (_ client _) (setq peer client) (stop-process client))))
+         (connect (lambda ()
+                    (setq peer nil)
+                    (prog1 (make-network-process :name "quit-client" :family 'local :service path
+                                                 :noquery t :coding 'utf-8-unix)
+                      (while (not peer) (accept-process-output nil 0.01)))))
+         (try (lambda (process)
+                (condition-case nil
+                    (progn (vtermrs--send-to-process process message) 'sent)
+                  (quit 'quit)))))
+    (unwind-protect
+        (progn
+          ;; The server hangs.
+          (let ((process (funcall connect))
+                (timer (run-at-time 0.3 nil (lambda () (setq quit-flag t)))))
+            (should (eq (funcall try process) 'quit))
+            (cancel-timer timer)
+            (should-not (process-live-p process))
+            (should-not (process-get process 'vtermrs-sending)))
+          ;; The server reads.
+          (let ((process (funcall connect)) (sent nil))
+            (cl-letf (((symbol-function 'process-send-string)
+                       (lambda (_ string)
+                         (push string sent)
+                         (when (= (length sent) 2)
+                           (let ((inhibit-quit t)) (vtermrs--send-to-process process "next")))))
+                      ((symbol-function 'accept-process-output)
+                       (lambda (&rest _) (when (= (length sent) 3) (setq quit-flag t)) nil)))
+              (should (eq (funcall try process) 'quit)))
+            (should (process-live-p process))
+            (should (equal (length (apply #'concat sent)) (length message)))
+            (delete-process process)))
+      (setq quit-flag nil)
+      (when peer (delete-process peer))
+      (delete-process server)
+      (ignore-errors (delete-file path)))))
+
 (ert-deftest vtermrs-ref-the-module-reads-server-messages-as-lisp-does ()
   "The module and Lisp make the same of a message, with the same rows."
   (skip-unless (and (fboundp 'vtermrs--server-read-message) (fboundp 'json-parse-string)))

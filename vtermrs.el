@@ -2117,34 +2117,65 @@ Prevents nested escape injection such as `ESC[20ESC[201~1~'."
 Emacs sleeps up to 20 ms whenever the other side has no room, as for each KB of
 a paste into a terminal on macOS.  Send pieces that fit, and let the other side
 read them; Emacs shows meanwhile what comes back."
-  (let* ((real (processp process))
-         (network (and real (eq (process-type process) 'network)))
-         (bytes (if network 8192 512)))
+  (let ((real (processp process)))
     (cond
      ;; Output that is handled below can have an answer.
      ((and real (process-get process 'vtermrs-sending))
       (process-put process 'vtermrs-send-queue
                    (cons string (process-get process 'vtermrs-send-queue))))
-     ((or (not real) (<= (string-bytes string) bytes))
+     ((or (not real)
+          (<= (string-bytes string) (vtermrs--send-size process)))
       (process-send-string process string))
      (t
       (process-put process 'vtermrs-sending t)
       (unwind-protect
-          ;; Half a message would spoil the next one; a program may never read.
-          (let ((inhibit-quit (or inhibit-quit network)))
-            (while string
-              (let ((start 0)
-                    (size (max 1 (/ (* bytes (length string)) (max 1 (string-bytes string))))))
-                (while (and (< start (length string)) (process-live-p process))
-                  (process-send-string
-                   process (substring string start (min (length string) (+ start size))))
-                  (setq start (+ start size))
-                  (accept-process-output process 0.0002 nil t)))
-              (let ((queue (reverse (process-get process 'vtermrs-send-queue))))
-                (process-put process 'vtermrs-send-queue (reverse (cdr queue)))
-                (setq string (car queue)))))
+          (while string
+            (if (eq (process-type process) 'network)
+                (vtermrs--send-message process string)
+              (vtermrs--send-pieces process string))
+            (let ((queue (reverse (process-get process 'vtermrs-send-queue))))
+              (process-put process 'vtermrs-send-queue (reverse (cdr queue)))
+              (setq string (car queue))))
         (process-put process 'vtermrs-sending nil)
         (process-put process 'vtermrs-send-queue nil))))))
+
+(defun vtermrs--send-size (process)
+  "Return how many bytes PROCESS surely has room for."
+  (if (eq (process-type process) 'network) 8192 512))
+
+(defun vtermrs--send-pieces (process string &optional before)
+  "Send STRING to PROCESS in pieces, and call BEFORE before each."
+  (let ((start 0)
+        (size (max 1 (/ (* (vtermrs--send-size process) (length string))
+                        (max 1 (string-bytes string))))))
+    (while (and (< start (length string)) (process-live-p process))
+      (when before (funcall before))
+      ;; This waits for room, for ever if the other side never reads.
+      (let ((inhibit-quit nil))
+        (process-send-string
+         process (substring string start (min (length string) (+ start size)))))
+      (setq start (+ start size))
+      (accept-process-output process 0.0002 nil t))))
+
+(defun vtermrs--send-message (process string)
+  "Send STRING, a message of the server, to PROCESS as a whole.
+Half a message would spoil the next one: quitting takes effect after it.  Only if
+the server reads nothing, quitting closes the connection."
+  (let ((quitting nil) (outer inhibit-quit) (inhibit-quit t))
+    (condition-case nil
+        (vtermrs--send-pieces
+         process string
+         (lambda ()
+           (when quit-flag
+             (setq quitting t quit-flag nil))))
+      (quit
+       (setq quitting t)
+       (delete-process process)))
+    (when quitting
+      (if outer
+          (setq quit-flag t)
+        (setq inhibit-quit nil)
+        (signal 'quit nil)))))
 
 (defun vtermrs-send-string (string &optional paste-p)
   "Send STRING to the terminal.
