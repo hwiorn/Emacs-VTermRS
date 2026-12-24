@@ -15,9 +15,8 @@ struct RowText<'j> {
 /// Whether JSON is a row: a list of cells, or of runs of cells that look the same.
 fn is_row(json: &Json) -> bool {
     json.as_array().is_some_and(|cells| {
-        cells.first().is_some_and(|cell| {
-            ["c", "f", "b", "a"].iter().all(|key| cell.get(key).is_some())
-        })
+        !cells.is_empty()
+            && cells.iter().all(|cell| ["c", "f", "b", "a"].iter().all(|key| cell.get(key).is_some()))
     })
 }
 
@@ -149,7 +148,8 @@ mod tests {
 
     #[test]
     fn other_lists_are_no_rows() {
-        for json in [json!([]), json!([1, 2]), json!([{"c": "x"}]), json!([[1, "c"]]), json!({"c": []})] {
+        for json in [json!([]), json!([1, 2]), json!([{"c": "x"}]), json!([[1, "c"]]), json!({"c": []}),
+            json!([{"c": "x", "f": 1, "b": 1, "a": 1}, 2])] {
             assert!(!is_row(&json), "{json}");
         }
     }

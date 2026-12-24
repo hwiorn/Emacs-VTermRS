@@ -13771,8 +13771,8 @@ Each input is a string to write or a new size (ROWS . COLS)."
   (skip-unless (and (fboundp 'vtermrs--server-read-message) (fboundp 'json-parse-string)))
   (random "vtermrs")
   (cl-labels ((pick (&rest choices) (nth (random (length choices)) choices))
-              (color () (pick '((t . "D")) '((t . "I") (i . 3)) '((t . "I") (i . 200))
-                              '((t . "R") (r . 1) (g . 20) (b . 250))))
+              (color () (pick '(("t" . "D")) '(("t" . "I") ("i" . 3)) '(("t" . "I") ("i" . 200))
+                              '(("t" . "R") ("r" . 1) ("g" . 20) ("b" . 250))))
               (attrs () (or (cl-loop for key in '(B D I U R S O H)
                                      when (zerop (random 4)) collect (cons key t))
                             (make-hash-table)))
@@ -13786,7 +13786,7 @@ Each input is a string to write or a new size (ROWS . COLS)."
     (with-temp-buffer
       (setq vtermrs--theme-palette (make-vector 16 "#123456"))
       (dotimes (_ 60)
-        (let* ((rows (cl-loop for i below 5 collect `((i . ,i) (h . 18446744073709551615) (c . ,(row)))))
+        (let* ((rows (cl-loop for i below 5 collect `((i . ,i) (h . 4611686018427387904) (c . ,(row)))))
                (line (json-encode `((type . "Frame") (id . "가") (gone . ,json-null) (no . :json-false)
                                     (yes . t) (size . 1.5) (empty . []) (l . [[1 2 "a" "http://b"]])
                                     (frame . ((r . ,(apply #'vector rows)) (cr . -3))))))
@@ -13798,9 +13798,12 @@ Each input is a string to write or a new size (ROWS . COLS)."
           (should (equal (alist-get 'cr (alist-get 'frame module)) -3))
           (cl-loop for one in (alist-get 'r (alist-get 'frame module))
                    for other in (alist-get 'r (alist-get 'frame lisp))
-                   do (should (= (alist-get 'h one) 18446744073709551615))
+                   do (should (= (alist-get 'h one) 4611686018427387904))
                    do (should (same (vtermrs--server-render-row (alist-get 'c one))
                                     (vtermrs--server-render-row (alist-get 'c other))))))))
+    ;; The parser of older versions of Emacs refuses such a number.
+    (should (= (alist-get 'h (vtermrs--server-read-message "{\"h\":18446744073709551615}"))
+               18446744073709551615))
     (should-error (vtermrs--server-read-message "{\"a\":"))))
 
 (ert-deftest vtermrs-ref-typing-stays-at-a-cursor-in-sight ()
