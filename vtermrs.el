@@ -2134,7 +2134,7 @@ CR LF becomes one line end, and raw bytes, which are no characters, U+FFFD."
         cur
       ;; `replace-regexp-in-string' takes long if there are many.
       (with-temp-buffer
-        (insert cur)
+        (insert (substring-no-properties cur))
         (goto-char (point-min))
         (while (re-search-forward "[\x3fff80-\x3fffff]+" nil t)
           (replace-match (make-string (- (match-end 0) (match-beginning 0)) #xfffd) t t))

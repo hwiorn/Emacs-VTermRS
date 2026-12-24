@@ -14145,6 +14145,13 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                 (decode-coding-string (apply #'concat (nreverse sent)) 'utf-8))))))
   ;; Bytes can be text in UTF-8.
   (should (equal (vtermrs--sanitize-paste-text (encode-coding-string "한" 'utf-8)) "한"))
+  ;; Text copied from a prompt can be read-only, and have hooks.
+  (let* ((called nil) (hook (list (lambda (&rest _) (setq called t)))))
+    (should (equal (vtermrs--sanitize-paste-text
+                    (propertize (concat "ab" (string #x3fffc8) "c") 'read-only t
+                                'modification-hooks hook 'insert-in-front-hooks hook))
+                   "ab\ufffdc"))
+    (should-not called))
   ;; Many of them, as in a binary file, do not take long.
   (let ((start (float-time)))
     (should (equal (vtermrs--sanitize-paste-text (concat "한" (make-string 200000 #x3fffc8)))
