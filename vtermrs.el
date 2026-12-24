@@ -9191,20 +9191,18 @@ mouse events of, so that this has to read a key sequence."
          (last-col start-col)
          (last-px start-px)
          (last-py start-py)
+         (here (lambda ()
+                 (and (buffer-live-p orig-buf)
+                      (not (buffer-local-value 'vtermrs-copy-mode orig-buf))
+                      (or (not win-owned)
+                          (and (window-live-p win) (eq (window-buffer win) orig-buf))))))
          (done nil))
     (unwind-protect
         (track-mouse
-          (while (and (not done)
-                      (buffer-live-p orig-buf)
-                      (or (not win-owned)
-                          (and (window-live-p win) (eq (window-buffer win) orig-buf))))
+          (while (and (not done) (funcall here))
             (let ((ev (vtermrs--read-mouse-event)))
-              (if (or (not (buffer-live-p orig-buf))
-                      (and win-owned
-                           (not (and (window-live-p win) (eq (window-buffer win) orig-buf)))))
-                  (progn
-                    (push ev unread-command-events)
-                    (setq done t))
+              (if (not (funcall here))
+                  (push ev unread-command-events)
                 (with-current-buffer orig-buf
                   (cond
                    ((eq (car-safe ev) 'mouse-movement)
@@ -9226,7 +9224,10 @@ mouse events of, so that this has to read a key sequence."
                           (when moved
                             (setq last-row row last-col col last-px px last-py py)
                             (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl px py))))))
-                   ((mouse-event-p ev)
+                   ((or (mouse-event-p ev)
+                        ;; It does not know the wheel and the other buttons.
+                        (memq (event-basic-type ev) '(mouse-8 mouse-9))
+                        (vtermrs--mouse-wheel-p (event-basic-type ev)))
                     (let* ((ev-btn (event-basic-type ev))
                            (ev-btn-num (vtermrs--mouse-button-num ev-btn))
                            (mods (event-modifiers ev))
@@ -9267,7 +9268,9 @@ mouse events of, so that this has to read a key sequence."
                     (setq done t))))))))
       (when (and (not done) (buffer-live-p orig-buf))
         (with-current-buffer orig-buf
-          (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py))))))
+          ;; Copy mode can have started, but the program waits for the release.
+          (let ((vtermrs-copy-mode nil))
+            (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl last-px last-py)))))))
 
 (defun vtermrs-mouse-down (event)
   "Handle mouse down/click EVENT.

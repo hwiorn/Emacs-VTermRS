@@ -265,6 +265,22 @@ pub type KittyKey = (u32, u32);
 /// ones that programs choose themselves. Emacs knows it as well.
 pub const GIVEN_KITTY_IDS: u32 = 0x4000_0000;
 
+/// The parts so far of a notification of Kitty.
+#[derive(Debug, Default)]
+struct KittyNotification {
+    id: String,
+    title: Vec<u8>,
+    body: Vec<u8>,
+    urgency: NotificationUrgency,
+}
+
+/// Whether an answer can repeat ID. Answers are input of the program, and of the
+/// shell if a file is printed, which would run what comes after a line end.
+fn is_harmless_id(id: &[u8]) -> bool {
+    let harmless = |b: &u8| b.is_ascii_alphanumeric() || b"-_+.".contains(b);
+    !id.is_empty() && id.len() <= 128 && id.iter().all(harmless)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KittyImageAction {
     #[default]
@@ -923,8 +939,8 @@ pub struct OscInterceptor {
     /// The end of the main prompt is still to come.
     in_main_prompt: bool,
     /// Kitty image IDs that can be displayed again.
-    /// The id and the parts so far of a notification (OSC 99).
-    kitty_notification: Option<(String, DesktopNotification)>,
+    /// Notifications (OSC 99) of which more is to come, oldest first.
+    kitty_notifications: Vec<KittyNotification>,
     kitty_ids: std::collections::HashSet<u32>,
     /// The id of the newest image with each number that a program gave (I=).
     kitty_numbers: HashMap<u32, u32>,
@@ -1030,7 +1046,7 @@ impl OscInterceptor {
             in_secondary_prompt: false,
             in_main_prompt: false,
             palette_changed: false,
-            kitty_notification: None,
+            kitty_notifications: Vec::new(),
             kitty_ids: Default::default(),
             kitty_numbers: Default::default(),
             kitty_ids_given: 0,
@@ -3725,11 +3741,7 @@ impl OscInterceptor {
         let field = |name: &[u8]| {
             metadata.split(|&b| b == b':').find_map(|kv| {
                 let value = kv.strip_prefix(name)?;
-                let safe = value
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(b));
-                (safe && !value.is_empty() && value.len() <= 128)
-                    .then(|| String::from_utf8_lossy(value).into_owned())
+                is_harmless_id(value).then(|| String::from_utf8_lossy(value).into_owned())
             })
         };
         let request = field(b"type=").filter(|t| t == "read" || t == "write");
@@ -4036,6 +4048,7 @@ impl OscInterceptor {
     fn handle_kitty_notification(&mut self, keys: &str, text: &str) -> bool {
         // More is not shown, and must not add up.
         const MAX_TEXT_BYTES: usize = 64 * 1024;
+        const MAX_UNFINISHED: usize = 8;
         let (mut id, mut kind, mut done, mut encoded) = ("", "title", true, false);
         let mut urgency = None;
         for (key, value) in keys.split(':').filter_map(|key| key.split_once('=')) {
@@ -4056,8 +4069,9 @@ impl OscInterceptor {
         }
         if kind == "?" {
             if let Some(ref sender) = self.event_sender {
+                let id = if is_harmless_id(id.as_bytes()) { format!("i={id}:") } else { String::new() };
                 sender.send(TermEvent::TerminalReply(format!(
-                    "\x1b]99;i={id}:p=?;p=title,body:u=0,1,2\x1b\\"
+                    "\x1b]99;{id}p=?;p=title,body:u=0,1,2\x1b\\"
                 )));
             }
             return true;
@@ -4067,44 +4081,45 @@ impl OscInterceptor {
         }
         let text = if encoded {
             match BASE64.decode_to_vec(text) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Ok(bytes) => bytes,
                 Err(_) => return false,
             }
         } else {
-            text.to_string()
+            text.as_bytes().to_vec()
         };
-        let (_, mut notification) = self
-            .kitty_notification
-            .take()
-            .filter(|(other, _)| other == id)
-            .unwrap_or_else(|| {
-                let empty = DesktopNotification {
-                    title: None,
-                    body: String::new(),
-                    urgency: NotificationUrgency::Normal,
-                };
-                (id.to_string(), empty)
-            });
+        let unfinished = self.kitty_notifications.iter().position(|other| other.id == id);
+        let mut notification = match unfinished {
+            Some(index) => self.kitty_notifications.remove(index),
+            None => KittyNotification { id: id.to_string(), ..Default::default() },
+        };
         let part = match kind {
-            "title" => Some(notification.title.get_or_insert_with(String::new)),
+            "title" => Some(&mut notification.title),
             "body" => Some(&mut notification.body),
             // Icons, buttons and sounds.
             _ => None,
         };
         if let Some(part) = part.filter(|part| part.len() + text.len() <= MAX_TEXT_BYTES) {
-            part.push_str(&text);
+            part.extend_from_slice(&text);
         }
         if let Some(urgency) = urgency {
             notification.urgency = urgency;
         }
         if !done {
-            self.kitty_notification = Some((id.to_string(), notification));
+            if self.kitty_notifications.len() >= MAX_UNFINISHED {
+                self.kitty_notifications.remove(0);
+            }
+            self.kitty_notifications.push(notification);
             return true;
         }
-        notification.title = notification.title.filter(|title| !title.is_empty());
-        if notification.title.is_some() || !notification.body.is_empty() {
+        let KittyNotification { title, body, urgency, .. } = notification;
+        if !title.is_empty() || !body.is_empty() {
             if let Some(ref sender) = self.event_sender {
-                sender.send(TermEvent::Notification(notification));
+                sender.send(TermEvent::Notification(DesktopNotification {
+                    title: (!title.is_empty())
+                        .then(|| String::from_utf8_lossy(&title).into_owned()),
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                    urgency,
+                }));
             }
         }
         true
@@ -5997,6 +6012,19 @@ mod tests {
         assert_eq!(run("i=4:p=close;"), []);
         // What can be shown.
         assert_eq!(run("i=5:p=?;"), one("reply", "\x1b]99;i=5:p=?;p=title,body:u=0,1,2\x1b\\"));
+        // The answer is input of the shell: it must not repeat what would run there.
+        let long = "a".repeat(200);
+        for id in ["\ntouch x\n", "\x03", "\r", "a b", "$(x)", "é", long.as_str()] {
+            let reply = one("reply", "\x1b]99;p=?;p=title,body:u=0,1,2\x1b\\");
+            assert_eq!(run(&format!("i={id}:p=?;")), reply, "{id:?}");
+        }
+        // Two at the same time, and a character in two parts.
+        assert_eq!(run("i=6:d=0;Six"), []);
+        assert_eq!(run("i=7:d=0;Seven"), []);
+        assert_eq!(run("i=6:p=body;6"), one("Six", "6"));
+        assert_eq!(run("i=7:p=body;7"), one("Seven", "7"));
+        assert_eq!(run("i=8:d=0:e=1;7ZU="), []);
+        assert_eq!(run("i=8:e=1;nA=="), one("\u{d55c}", ""));
     }
 
     #[test]

@@ -13920,6 +13920,48 @@ Each input is a string to write or a new size (ROWS . COLS)."
   (should (keymapp (lookup-key vtermrs--any-event-map "\e")))
   (should (lookup-key vtermrs--any-event-map [drag-mouse-1] t)))
 
+(ert-deftest vtermrs-ref-mouse-other-events-during-a-drag ()
+  "The wheel does not end a drag, and a drag that Emacs ends releases the button."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--server-mode t)
+    (set-window-buffer (selected-window) (current-buffer))
+    (let* ((sent nil) (unread-command-events nil)
+           (win (selected-window)) (buffer (current-buffer)) (events nil)
+           (pos (lambda (col) (list win 1 (cons col 2) 0 nil 1 (cons col 2) nil '(0 . 0) '(1 . 1))))
+           (drag (lambda (&rest list)
+                   (setq sent nil events list)
+                   (vtermrs--track-mouse-drag win 1 2 3 nil nil nil)
+                   (nreverse sent))))
+      (cl-letf (((symbol-function 'vtermrs--read-mouse-event)
+                 (lambda () (let ((event (pop events)))
+                              (if (functionp event) (funcall event) event))))
+                ((symbol-function 'vtermrs--posn-terminal-cell)
+                 (lambda (pos &rest _) (nth 6 pos)))
+                ((symbol-function 'vtermrs--send-mouse-raw)
+                 (lambda (button type _row col &rest _)
+                   (unless vtermrs-copy-mode (push (list button type col) sent)))))
+        (should (equal (funcall drag (list 'mouse-movement (funcall pos 5))
+                                (list 'wheel-up (funcall pos 5)) (list 'mouse-5 (funcall pos 5))
+                                (list 'mouse-8 (funcall pos 5))
+                                (list 'mouse-movement (funcall pos 6))
+                                (list 'drag-mouse-1 (funcall pos 3) (funcall pos 6)))
+                       '((1 2 5) (4 0 5) (5 0 5) (1 2 6) (1 1 6))))
+        (should-not unread-command-events)
+        ;; Copy mode starts, or the window shows another buffer.
+        (should (equal (funcall drag (lambda ()
+                                       (setq vtermrs-copy-mode t)
+                                       (list 'drag-mouse-1 (funcall pos 3) (funcall pos 3))))
+                       '((1 1 3))))
+        (setq vtermrs-copy-mode nil unread-command-events nil)
+        (with-temp-buffer
+          (let ((other (current-buffer)))
+            (with-current-buffer buffer
+              (should (equal (funcall drag (lambda () (set-window-buffer win other) ?x))
+                             '((1 1 3))))))
+          (should (equal unread-command-events '(?x)))
+          (set-window-buffer win buffer))))))
+
 (ert-deftest vtermrs-ref-mouse-wheel-without-mouse-program ()
   "On the alternate screen the wheel moves by arrow keys, as in other terminals."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
