@@ -12,7 +12,7 @@ use libvterm_rs::{
     vterm_keyboard_unichar, vterm_obtain_screen, vterm_obtain_state, vterm_output_read,
     vterm_screen_enable_altscreen, vterm_screen_enable_reflow, vterm_screen_flush_damage, vterm_screen_get_cell,
     vterm_screen_get_link, vterm_screen_set_link,
-    vterm_screen_is_eol, vterm_screen_reset, vterm_screen_set_callbacks, vterm_set_size,
+    vterm_screen_is_eol, vterm_screen_reset, vterm_screen_set_callbacks, vterm_set_size, vterm_state_get_cursorpos,
     vterm_set_utf8, vterm_state_get_lineinfo, vterm_state_set_default_colors, VTerm, VTermColor, VTermKey, VTermModifier,
     VTermPos, VTermProp, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell,
     VTermScreenCellAttrs, VTermState, VTermValue,
@@ -581,6 +581,13 @@ impl VtBackend for LibvtermrsBackend {
         let _guard = self.lock.lock();
         vterm_input_write(self.vt, data.as_ptr() as *const c_char, data.len());
         vterm_screen_flush_damage(self.screen);
+        // A reset (ESC c) moves the cursor without telling.
+        let mut pos = VTermPos { row: 0, col: 0 };
+        vterm_state_get_cursorpos(vterm_obtain_state(self.vt), &mut pos);
+        self.ctx().state.write().cursor = CursorPos {
+            row: pos.row.max(0) as u16,
+            col: pos.col.max(0) as u16,
+        };
         Ok(())
     }
 

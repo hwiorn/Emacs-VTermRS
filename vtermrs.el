@@ -717,7 +717,11 @@ Available backends depend on compile-time features:
 - wezterm: Pure Rust, good performance (Unix/Windows)
 - ghostty: Zig-based, fastest (Unix only)
 - alacritty: Pure Rust, good compatibility (Unix/Windows)
-- libvterm: Original C library (Unix only)"
+- libvterm: Original C library (Unix only)
+
+New sessions of the session server use it too, if the server has it.  When nil,
+they use the server's own choice, which is wezterm unless it was started with
+another one."
   :type '(choice (const :tag "Auto-detect (recommended)" nil)
                  (const :tag "libvtermrs (Rust)" libvtermrs)
                  (const :tag "wezterm (Rust)" wezterm)
@@ -2115,13 +2119,16 @@ Optional _ACCEPT-PROC-OUTPUT is accepted for `vterm.el' compatibility."
 
 (defun vtermrs--sanitize-paste-text (text)
   "Strip embedded 7-bit and 8-bit bracketed-paste markers from TEXT to a fixed point.
-Prevents nested escape injection such as `ESC[20ESC[201~1~'."
-  (let ((cur text)
+Prevents nested escape injection such as `ESC[20ESC[201~1~'.
+CR LF becomes one line end, and raw bytes, which are no characters, U+FFFD."
+  (let ((cur (replace-regexp-in-string "\r\n" "\n" text t t))
         (next nil))
     (while (not (equal cur (setq next (replace-regexp-in-string
                                        "\e\\[20[01]~\\|\u009b20[01]~" "" cur))))
       (setq cur next))
-    cur))
+    (if (multibyte-string-p cur)
+        (replace-regexp-in-string "[\x3fff80-\x3fffff]" "\ufffd" cur t t)
+      cur)))
 
 (defun vtermrs--send-to-process (process string)
   "Send STRING to PROCESS, after what is being sent to it already.
@@ -3528,6 +3535,11 @@ Falls back to hex string FALLBACK when Emacs is headless or face has no color."
                   (_ "review")))
     (review_secs . ,(max 0 (truncate vtermrs-session-review-timeout)))))
 
+(defun vtermrs--server-backend-alist ()
+  "Return the Create field for `vtermrs-backend', if the server can have it."
+  (when (memq vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    `((backend . ,(symbol-name vtermrs-backend)))))
+
 (defun vtermrs--server-theme-color-alist ()
   "Return an alist of the colors of the theme for the server.
 It needs them to answer programs that ask for a color."
@@ -3564,6 +3576,7 @@ ROWS and COLS are the terminal dimensions."
                           (env . ,(or env (make-hash-table)))
                           (rows . ,rows)
                           (cols . ,cols))
+                        (vtermrs--server-backend-alist)
                         (vtermrs--server-theme-color-alist)
                         (vtermrs--server-exit-policy-alist)))))
         (if (equal (cdr (assoc 'type response)) "Created")
@@ -3935,6 +3948,7 @@ the existing buffer's tunnel (R14-H03)."
                             (env . ,(vtermrs--server-session-env))
                             (rows . ,rows)
                             (cols . ,cols))
+                          (vtermrs--server-backend-alist)
                           (vtermrs--server-theme-color-alist)
                           (vtermrs--server-exit-policy-alist)))))
           (if (equal (cdr (assoc 'type response)) "Created")

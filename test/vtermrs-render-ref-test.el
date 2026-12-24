@@ -11066,6 +11066,21 @@ PRESERVE is the preserveAspectRatio flag."
       (should (equal (alist-get 'on_exit sent) (cadr case)))
       (should (equal (alist-get 'review_secs sent) 7)))))
 
+(ert-deftest vtermrs-ref-server-create-sends-backend ()
+  "Ref test: sessions of the server use `vtermrs-backend' if the user set it."
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+               (lambda (msg) (setq sent msg) '((type . "Created") (session_id . "x"))))
+              ((symbol-function 'vtermrs--tramp-server-send-message)
+               (lambda (msg) (setq sent msg) '((type . "Created") (session_id . "x")))))
+      (dolist (create (list #'vtermrs--server-create-session #'vtermrs--tramp-create-session))
+        (dolist (case '((nil) (auto) (libvterm) (ghostty . "ghostty") (libvtermrs . "libvtermrs")))
+          (let ((vtermrs-backend (car case)) (vtermrs-shell "/bin/sh") (default-directory "/"))
+            (setq sent nil)
+            (funcall create)
+            (should sent)
+            (should (equal (list case (alist-get 'backend sent)) (list case (cdr case))))))))))
+
 (ert-deftest vtermrs-ref-server-reopening-kept-session-shows-it ()
   "Ref test: attaching again to a session kept in its buffer does not end it."
   (let* ((buf (get-buffer-create "*vtermrs-server:kept*"))
@@ -14071,6 +14086,45 @@ Each input is a string to write or a new size (ROWS . COLS)."
                      '((error 40) (prompt-start nil) (command-finished 3))))
       (should (equal vtermrs--progress '(error . 40)))
       (should (= vtermrs--last-command-exit-code 3)))))
+
+(ert-deftest vtermrs-ref-cursor-after-a-reset ()
+  "What follows a reset (ESC c) in the same output is at the top, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+            vtermrs--last-size '(6 . 40))
+      (vtermrs--write-input vtermrs--term "\e[4;9H")
+      (vtermrs--write-input
+       vtermrs--term "\ec\e]8;;http://a.b/c\e\\link\e]8;;\e\\\e_Ga=T,f=100,i=3,q=2;QUJD\e\\")
+      (setq vtermrs--render-pending t)
+      (cl-letf (((symbol-function 'vtermrs--create-sized-image) (lambda (&rest _) (list 'image))))
+        (vtermrs--do-render))
+      (should (equal (list vtermrs-backend
+                           (get-text-property (point-min) 'vtermrs-hyperlink)
+                           (mapcar (lambda (image) (list (nth 1 image) (nth 2 image)))
+                                   vtermrs--images))
+                     (list vtermrs-backend "http://a.b/c" '((0 4))))))))
+
+(ert-deftest vtermrs-ref-paste-of-raw-bytes-and-crlf ()
+  "Text with raw bytes can be pasted, and a line end of two characters is one."
+  (should (equal (vtermrs--sanitize-paste-text "a\r\nb\nc\rd") "a\nb\nc\rd"))
+  (let ((raw (concat "한" (string (unibyte-char-to-multibyte 233)) "b")))
+    (should (equal (vtermrs--sanitize-paste-text raw) "한\ufffdb"))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+            vtermrs--process t)
+      (let ((sent nil) (kill-ring (list raw)) (interprogram-paste-function nil))
+        (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ text) (push text sent)))
+                  ((symbol-function 'vtermrs--process-live-p) (lambda (&rest _) t)))
+          (vtermrs-yank))
+        (setq vtermrs--process nil)
+        (should (string-match-p "한\ufffdb"
+                                (decode-coding-string (apply #'concat (nreverse sent)) 'utf-8))))))
+  ;; Text in UTF-8 as bytes stays as it is.
+  (let ((bytes (encode-coding-string "한" 'utf-8)))
+    (should (equal (vtermrs--sanitize-paste-text bytes) bytes))))
 
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."

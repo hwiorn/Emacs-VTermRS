@@ -250,6 +250,15 @@ enum ExitPolicy {
 
 const DEFAULT_REVIEW_SECS: u32 = 30;
 
+/// The backend that a client asks for, or None if this server lacks it. Clients
+/// cannot know what a server, maybe on another host, was built with.
+fn known_backend<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<BackendType>, D::Error> {
+    let name = Option::<String>::deserialize(deserializer)?;
+    Ok(name.and_then(|name| BackendType::from_str(&name, true).ok()))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 enum ClientMessage {
@@ -265,7 +274,7 @@ enum ClientMessage {
         env: HashMap<String, String>,
         rows: u16,
         cols: u16,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "known_backend")]
         backend: Option<BackendType>,
         #[serde(default)]
         command: Option<String>,
@@ -7616,6 +7625,23 @@ mod tests {
         // Raw clients get every byte at once, backends whole characters.
         let raw = session.process_pty_output(b"caf\xe9").expect("partial character");
         assert_eq!(raw.1, b"caf\xe9");
+    }
+
+    #[test]
+    fn a_session_can_ask_for_a_backend() {
+        let backend = |field: &str| {
+            let message = format!(r#"{{"type":"Create","shell":"/bin/sh","rows":24,"cols":80{field}}}"#);
+            match serde_json::from_str(&message).expect("message") {
+                ClientMessage::Create { backend, .. } => backend,
+                other => panic!("not Create: {other:?}"),
+            }
+        };
+        assert_eq!(backend(""), None);
+        #[cfg(feature = "backend-libvtermrs")]
+        assert_eq!(backend(r#","backend":"libvtermrs""#), Some(BackendType::Libvtermrs));
+        // One that this server lacks: it has to use its own.
+        assert_eq!(backend(r#","backend":"none-such""#), None);
+        assert_eq!(backend(r#","backend":null"#), None);
     }
 
     #[test]
