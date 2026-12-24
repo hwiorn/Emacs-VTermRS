@@ -13843,6 +13843,86 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (delete-process server)
       (ignore-errors (delete-file path)))))
 
+(ert-deftest vtermrs-ref-images-at-placeholders ()
+  "Images that a program places by U+10EEEE are shown there, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+            vtermrs--last-size '(6 . 40))
+      (cl-letf* (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                 ((symbol-function 'default-font-width) (lambda () 10))
+                 ((symbol-function 'default-font-height) (lambda () 20))
+                 ((symbol-function 'vtermrs--create-sized-image)
+                  (lambda (data file width height &rest _)
+                    (list 'image :type 'png :data (or data file) :size (list width height))))
+                 (feed (lambda (text)
+                         (vtermrs--write-input vtermrs--term text)
+                         (setq vtermrs--render-pending t)
+                         (vtermrs--do-render)))
+                 (shown (lambda (line)
+                          (save-excursion
+                            (goto-char (point-min))
+                            (forward-line line)
+                            (let ((pos (text-property-any (point) (line-end-position)
+                                                          'vtermrs-placeholder t)))
+                              (and pos (get-text-property pos 'display))))))
+                 (cells (lambda (row columns)
+                          ;; Marks 0, 1, 2 and 3 of the protocol.
+                          (mapconcat (lambda (column)
+                                       (string #x10EEEE (aref [#x305 #x30D #x30E #x310] row)
+                                               (aref [#x305 #x30D #x30E #x310] column)))
+                                     columns "")))
+                 (slice (lambda (x y width)
+                          (list (list 'slice x y width 20)
+                                '(image :type png :data "abc" :size (40 40) :ascent center)))))
+        ;; The id is a color of 24 bits, or of the palette.
+        (pcase-dolist (`(,id ,color) '((1193046 "38;2;18;52;86") (42 "38;5;42")))
+          (funcall feed (format "\e[H\e[2J\e_Ga=T,f=100,U=1,i=%d,c=4,r=2,q=2;YWJj\e\\" id))
+          (should-not vtermrs--images)
+          (funcall feed (format "a \e[%sm%s\e[0m b\r\n  \e[%sm%s\e[0m" color
+                                (funcall cells 0 '(0 1 2 3)) color (funcall cells 1 '(1 2))))
+          (should (equal (list vtermrs-backend id (funcall shown 0) (funcall shown 1))
+                         (list vtermrs-backend id (funcall slice 0 0 40) (funcall slice 10 20 20)))))
+        ;; Marks that are left out go on from the cell before.
+        (funcall feed (format "\e[H\e[2J\e[38;5;42m%s%c%c\e[0m" (funcall cells 1 '(1)) #x10EEEE #x10EEEE))
+        (should (equal (funcall shown 0) (funcall slice 10 20 30)))
+        ;; The text around it, and what is copied, has no trace of it.
+        (funcall feed "\e[3;1Hplain")
+        (should (equal (funcall shown 0) (funcall slice 10 20 30)))
+        (should-not (string-match-p "\U0010EEEE" (filter-buffer-substring (point-min) (point-max))))
+        ;; An unknown image and a deleted one leave room.
+        (funcall feed (format "\e[H\e[2J\e[38;5;43m%s\e[0m" (funcall cells 0 '(0 1))))
+        (should (equal (funcall shown 0) "  "))
+        (funcall feed (format "\e[H\e[2J\e[38;5;42m%s\e[0m" (funcall cells 0 '(0 1))))
+        (should (equal (funcall shown 0) (funcall slice 0 0 20)))
+        (funcall feed "\e_Ga=d,d=i,i=42\e\\")
+        (should-not (equal (funcall shown 0) (funcall slice 0 0 20)))))))
+
+(ert-deftest vtermrs-ref-identify-as-another-terminal ()
+  "Programs get the name that the user wants them to get."
+  (let ((sent nil) (vtermrs-environment nil))
+    (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ text) (push text sent)))
+              ((symbol-function 'process-live-p) (lambda (&rest _) t)))
+      (with-temp-buffer
+        (setq vtermrs--process 'fake)
+        (let ((vtermrs-identify-as nil))
+          (vtermrs--handle-terminal-reply "\eP>|emacs-vtermrs 1\e\\")
+          (should-not (vtermrs--identity-environment))
+          (should-not (gethash "VTERMRS_TERMINAL_NAME" (vtermrs--server-session-env))))
+        (let ((vtermrs-identify-as 'ghostty))
+          (vtermrs--handle-terminal-reply "\eP>|emacs-vtermrs 1\e\\")
+          (vtermrs--handle-terminal-reply "\e[?1;2$y")
+          (should (member "TERM_PROGRAM=ghostty" (vtermrs--identity-environment)))
+          (should (equal (gethash "VTERMRS_TERMINAL_NAME" (vtermrs--server-session-env))
+                         "ghostty 1.2.0"))
+          (should (equal (gethash "TERM_PROGRAM" (vtermrs--server-session-env)) "ghostty")))
+        (let ((vtermrs-identify-as 'kitty))
+          (vtermrs--handle-terminal-reply "\eP>|emacs-vtermrs 1\e\\"))))
+    (should (equal (reverse sent)
+                   '("\eP>|emacs-vtermrs 1\e\\" "\eP>|ghostty 1.2.0\e\\" "\e[?1;2$y"
+                     "\eP>|kitty(0.42.0)\e\\")))))
+
 (ert-deftest vtermrs-ref-server-input-is-the-same-from-the-module ()
   "The module makes the message that Lisp makes, and a paste arrives as a whole."
   (skip-unless (fboundp 'vtermrs--server-input-message))

@@ -1245,6 +1245,7 @@ impl Session {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("INSIDE_EMACS", "vterm");
+        let terminal_name = env.get("VTERMRS_TERMINAL_NAME").cloned();
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -1328,6 +1329,9 @@ impl Session {
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
         interceptor.set_screen_size(rows, cols);
+        if let Some(name) = terminal_name {
+            interceptor.set_terminal_name(&name);
+        }
 
         let mut child = pty_pair
             .slave
@@ -7649,6 +7653,14 @@ mod tests {
         write(b"\x1b[1;1H\x1b[L\x1b[5;1H\x1b[J\x1b_Ga=d,d=I,i=8\x1b\\");
         assert_eq!(images(), [kitty("Transmit", 0, -1, 7, data), kitty("SixelImage", 1, 3, 0, all[2].4)]);
         write(b"\x1b[H\x1b[2J\x1b_Ga=d,d=A\x1b\\");
+        assert_eq!(images(), []);
+        // An image for placeholders has no place, and the last size counts.
+        write(b"\x1b[2;1H\x1b_Ga=T,U=1,c=4,r=2,f=24,s=1,v=1,i=9;AAAA\x1b\\\x1b_Ga=p,U=1,c=8,r=4,i=9\x1b\\");
+        assert_eq!(session.get_frame(false).images.map(|(_, _, places)| places), Some(vec![]));
+        assert_eq!(images(), [kitty("Transmit", 0, -1, 9, data), kitty("Virtual", 0, -1, 9, 0)]);
+        write(b"\x1b_Ga=d,d=i,i=9\x1b\\");
+        assert_eq!(images(), [kitty("Transmit", 0, -1, 9, data)]);
+        write(b"\x1b_Ga=d,d=I,i=9\x1b\\");
         assert_eq!(images(), []);
         // New data for an id: the images with the old one are gone.
         write(b"\x1b[2;1H\x1b_Ga=T,f=24,s=1,v=1,i=1;AAAA\x1b\\\x1b_Ga=t,f=24,s=1,v=1,i=1;BBBB\x1b\\\x1b[4;1H\x1b_Ga=p,i=1\x1b\\");

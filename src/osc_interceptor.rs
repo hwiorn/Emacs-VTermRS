@@ -215,6 +215,8 @@ pub struct KittyImage {
     pub dst_y: Option<u32>,
     /// For a delete: also free the stored image, not only its placements.
     pub free_data: bool,
+    /// The program writes `U+10EEEE` where the image has to be (U=1).
+    pub placeholder: bool,
 }
 
 impl KittyImage {
@@ -827,6 +829,8 @@ pub struct OscInterceptor {
     apc_overflowed: bool,
     passthrough: Vec<u8>,
     event_sender: Option<EventSender>,
+    /// Name and version to answer XTVERSION with, if not our own.
+    terminal_name: Option<String>,
     mouse_mode: MouseMode,
     kitty_keyboard_flags: KittyKeyboardFlags,
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
@@ -942,6 +946,7 @@ impl OscInterceptor {
             apc_overflowed: false,
             passthrough: Vec::with_capacity(8192),
             event_sender: None,
+            terminal_name: None,
             mouse_mode: MouseMode::default(),
             kitty_keyboard_flags: KittyKeyboardFlags::default(),
             kitty_keyboard_stack: Vec::new(),
@@ -1042,6 +1047,12 @@ impl OscInterceptor {
 
     pub fn set_event_sender(&mut self, sender: EventSender) {
         self.event_sender = Some(sender);
+    }
+
+    /// Answer programs that ask for the name of the terminal with NAME.
+    pub fn set_terminal_name(&mut self, name: &str) {
+        self.terminal_name =
+            (!name.is_empty() && !name.contains(|c: char| c.is_control())).then(|| name.to_string());
     }
 
     /// Release the cloned `EventSender` so finished sessions do not keep the
@@ -1524,10 +1535,9 @@ impl OscInterceptor {
                 if self.csi_params.is_empty() || self.csi_params.as_slice() == [0] =>
             {
                 if let Some(ref sender) = self.event_sender {
-                    sender.send(TermEvent::TerminalReply(format!(
-                        "\x1bP>|emacs-vtermrs {}\x1b\\",
-                        env!("CARGO_PKG_VERSION")
-                    )));
+                    let own = concat!("emacs-vtermrs ", env!("CARGO_PKG_VERSION"));
+                    let name = self.terminal_name.as_deref().unwrap_or(own);
+                    sender.send(TermEvent::TerminalReply(format!("\x1bP>|{name}\x1b\\")));
                 }
                 true
             }
@@ -4194,6 +4204,7 @@ impl OscInterceptor {
             dst_x: None,
             dst_y: None,
             free_data: true,
+            placeholder: false,
         };
 
         for param in params_str.split(',') {
@@ -4297,6 +4308,7 @@ impl OscInterceptor {
                         }
                     }
                     "z" => image.frame_gap = value.parse().ok(),
+                    "U" => image.placeholder = value == "1",
                     "Y" => {
                         if image.action == KittyImageAction::Compose {
                             image.dst_y = value.parse().ok();
@@ -4648,10 +4660,11 @@ impl OscInterceptor {
                 KittyImageAction::Display => !self.kitty_ids.contains(&id),
                 _ => false,
             };
-            let shown = matches!(
-                image.action,
-                KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
-            );
+            let shown = !image.placeholder
+                && matches!(
+                    image.action,
+                    KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
+                );
             let wants_reply = image.action == KittyImageAction::Query
                 || (id > 0
                     && matches!(
@@ -7706,6 +7719,27 @@ mod tests {
         let _ = interceptor.process(b"\x1b]7501;state=bogus\x07");
         let _ = interceptor.process(b"\x1b]7501;state=working:id=bad/seg/with spaces\x07");
         assert!(ch.drain().is_empty(), "invalid OSC 7501 reports must be discarded");
+    }
+
+    #[test]
+    fn programs_get_the_name_that_is_set() {
+        let ch = crate::event::EventChannel::new();
+        let mut interceptor = OscInterceptor::new();
+        interceptor.set_event_sender(ch.sender());
+        let mut answer = |name: Option<&str>| {
+            if let Some(name) = name {
+                interceptor.set_terminal_name(name);
+            }
+            let _ = interceptor.process(b"\x1b[>q");
+            match ch.drain().pop() {
+                Some(TermEvent::TerminalReply(reply)) => reply,
+                other => panic!("no reply: {other:?}"),
+            }
+        };
+        assert!(answer(None).starts_with("\x1bP>|emacs-vtermrs "));
+        assert_eq!(answer(Some("ghostty 1.2.0")), "\x1bP>|ghostty 1.2.0\x1b\\");
+        // Nothing that ends the answer and types something.
+        assert!(answer(Some("x\x1b\\rm\r")).starts_with("\x1bP>|emacs-vtermrs "));
     }
 
     #[test]

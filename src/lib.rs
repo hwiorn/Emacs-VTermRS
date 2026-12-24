@@ -4024,10 +4024,13 @@ fn flock_release(fd: i64) -> Result<bool> {
 /// The name of the action of IMG for Emacs, which has to tell apart whether a
 /// delete also frees the data.
 fn kitty_action_name(img: &crate::osc_interceptor::KittyImage) -> String {
+    use crate::osc_interceptor::KittyImageAction;
     match img.action {
         crate::osc_interceptor::KittyImageAction::Delete if !img.free_data => {
             "DeletePlacements".to_string()
         }
+        KittyImageAction::TransmitAndDisplay if img.placeholder => "TransmitVirtual".to_string(),
+        KittyImageAction::Display if img.placeholder => "Virtual".to_string(),
         action => format!("{action:?}"),
     }
 }
@@ -4292,6 +4295,7 @@ mod protocol_unit_tests {
             dst_x: None,
             dst_y: None,
             free_data: true,
+            placeholder: false,
         };
 
         // Uncompressed 2x1 RGB24 -> PPM

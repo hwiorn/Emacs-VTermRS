@@ -213,6 +213,47 @@
              (should (< (abs (- (cdr size) (* 3 (frame-char-height)))) (frame-char-height))))))
        (vtermrs-gui--picture (concat "image-" (car case)))))))
 
+(ert-deftest vtermrs-gui-placeholders ()
+  "An image at placeholders fills its cells, and the rows keep their height."
+  (vtermrs-gui--with-terminal
+   (vtermrs-send-string
+    (concat (format "clear; printf '\\033_Ga=T,f=100,U=1,i=42,c=6,r=3,q=2;%s\\033\\\\'; " vtermrs-gui--png)
+            "echo top; "
+            (mapconcat (lambda (row)
+                         (format "printf '\\033[38;5;42m%s\\033[0m|%d\\n'; "
+                                 (mapconcat (lambda (column) (string #x10EEEE row column))
+                                            '(#x305 #x30D #x30E #x310 #x312 #x33D) "")
+                                 row))
+                       '(#x305 #x30D #x30E) "")
+            "echo shown\n"))
+   (should (vtermrs-gui--shows "^shown"))
+   (should (vtermrs-gui--wait
+            (lambda () (text-property-any (point-min) (point-max) 'vtermrs-placeholder t)) 5))
+   (redisplay t)
+   (goto-char (point-min))
+   (re-search-forward "^top")
+   (dotimes (row 3)
+     (forward-line 1)
+     (pcase (get-text-property (point) 'display)
+       (`((slice ,x ,y ,width ,height) ,image)
+        (should (equal (list x y width height)
+                       (list 0 (* row (default-font-height))
+                             (* 6 (default-font-width)) (default-font-height))))
+        (should (equal (image-size image t)
+                       (cons (* 6 (default-font-width)) (* 3 (default-font-height))))))
+       (other (ert-fail (list "No image in row" row other)))))
+   (cl-flet ((y (regexp)
+               (goto-char (point-min))
+               (re-search-forward regexp)
+               (cdr (posn-x-y (posn-at-point (match-beginning 0))))))
+     (should (vtermrs-gui--wait
+              (lambda ()
+                (let ((top (y "^top")) (below (y "^shown")))
+                  (and top below (or (= (- below top) (* 4 (default-line-height)))
+                                     (vtermrs-gui--tell "Rows from %S to %S" top below)))))
+              5)))
+   (vtermrs-gui--picture "placeholders")))
+
 (ert-deftest vtermrs-gui-mouse ()
   "Clicks reach the program with the cell that is under the mouse."
   (vtermrs-gui--with-terminal
@@ -366,6 +407,7 @@
        (funcall (ert-test-body (ert-get-test ',(intern (format "vtermrs-gui-%s" name))))))))
 
 (vtermrs-gui--also-in-server sizes)
+(vtermrs-gui--also-in-server placeholders)
 (vtermrs-gui--also-in-server images)
 (vtermrs-gui--also-in-server mouse)
 (vtermrs-gui--also-in-server columns-after-changes-in-words)

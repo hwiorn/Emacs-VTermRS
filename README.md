@@ -157,7 +157,7 @@ Measured via `vtermrs--redraw` across 500 full frames (all 24 rows updated with 
 | OSC 52 | ✅ | Clipboard read/write |
 | OSC 133 | ✅ | Shell integration (prompt jumping) |
 | OSC 1337 | ✅ | iTerm2 inline images & file transfers |
-| Kitty Graphics | ✅ | APC G chunked images, shared memory, animation, composition |
+| Kitty Graphics | ✅ | APC G chunked images, shared memory, images at Unicode placeholders |
 | Sixel Graphics | ✅ | DCS Pq palette images |
 | Kitty Keyboard | ✅ | Enhanced keyboard protocol (`CSI > u` / `< u` / `? u`) |
 | Mouse Modes | ✅ | DEC 1000 / 1002 / 1003 / 1006 (SGR) |
@@ -218,6 +218,19 @@ neither evil-collection nor `vtermrs-compat`, and works with both.
 
 In the lists of sessions, `K` is for `k` and `gr` for `g`. Set `vtermrs-evil-bindings` to nil
 before loading to have none of this.
+
+### Images of Claude Code and Other Programs
+
+Graphical frames show images of the Kitty, iTerm2 and Sixel protocols, also in
+sessions of the server. Some programs show images only in terminals that they
+know by name. Claude Code, for example, shows its image thumbnails in Kitty and
+Ghostty only. Let new terminals pass for one of these:
+
+```elisp
+(setq vtermrs-identify-as 'ghostty) ; or 'kitty
+```
+
+Programs may then use other features of that terminal too, some of which vtermrs lacks.
 
 ### Several Terminals
 

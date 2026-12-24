@@ -1019,6 +1019,15 @@ Format: \"vtermrs-<uuid>\".")
 
 (defvar vtermrs--custom-palette)
 (defvar vtermrs--saved-cursor-color)
+(defcustom vtermrs-identify-as nil
+  "Name of the terminal that new terminals pass for, or nil for their own.
+Some programs show images only in terminals that they know by name, although
+others can show them too.  Claude Code shows its thumbnails in Kitty and Ghostty
+only.  Programs may also use other features of the terminal that is named here,
+some of which vtermrs lacks."
+  :type '(choice (const :tag "None" nil) (const ghostty) (const kitty))
+  :group 'vtermrs)
+
 (defvar vtermrs-enable-inline-images)
 
 (defun vtermrs--get-color (index &optional args)
@@ -1715,7 +1724,8 @@ MOVED is as in `vtermrs--find-place'."
                   (vtermrs--handle-events to-run)
                 (error
                  (message "vtermrs: Image event handler error: %s" (error-message-string err)))))
-            (vtermrs--sync-images)))
+            (vtermrs--sync-images)
+            (vtermrs--show-placeholders)))
         ;; Sync windows to live cursor point (preserving intentionally scrolled-up
         ;; selected viewports unless keyboard input requested scrolling to bottom).
         (when (buffer-live-p (current-buffer))
@@ -2684,9 +2694,25 @@ The shell has to mark its prompts, with OSC 133 or like for vterm."
   "Return the text from BEG to END with lines that the terminal wrapped joined.
 DELETE is as in `buffer-substring--filter'."
   (let ((text (vtermrs--join-wrapped-lines beg end delete)))
+    (when (text-property-any 0 (length text) 'vtermrs-placeholder t text)
+      (setq text (vtermrs--without-placeholders text)))
     ;; These are for the display in this buffer.
     (remove-list-of-text-properties 0 (length text) '(display fontified) text)
     text))
+
+(defun vtermrs--without-placeholders (text)
+  "Return TEXT with spaces for the cells that show images."
+  (with-temp-buffer
+    (insert text)
+    (let ((pos (point-min)) end)
+      (while (setq pos (text-property-any pos (point-max) 'vtermrs-placeholder t))
+        (setq end (next-single-property-change pos 'vtermrs-placeholder nil (point-max)))
+        (let ((cells (make-string (string-width (buffer-substring-no-properties pos end)) ?\s)))
+          (delete-region pos end)
+          (goto-char pos)
+          (insert cells)
+          (setq pos (point)))))
+    (buffer-string)))
 
 (defun vtermrs--join-wrapped-lines (beg end delete)
   "Do the work of `vtermrs--filter-buffer-substring' for BEG, END and DELETE."
@@ -3599,7 +3625,9 @@ Returns a list of plists with session information."
   "Return the environment to set in new server sessions."
   (let ((env (make-hash-table :test 'equal)))
     (puthash "TERM" vtermrs-term-environment-variable env)
-    (dolist (variable (reverse vtermrs-environment))
+    (when-let* ((answer (vtermrs--identity-answer)))
+      (puthash "VTERMRS_TERMINAL_NAME" answer env))
+    (dolist (variable (append (vtermrs--identity-environment) (reverse vtermrs-environment)))
       (when (string-match "=" variable)
         (puthash (substring variable 0 (match-beginning 0))
                  (substring variable (match-end 0)) env)))
@@ -4937,7 +4965,8 @@ Hide them all while the alternate screen is shown."
                                        (cdr (assoc 'wraps msg))
                                        (cdr (assoc 'prompts msg)))
         (when vtermrs--images
-          (vtermrs--server-sync-images)))
+          (vtermrs--server-sync-images))
+        (vtermrs--show-placeholders))
       ;; Without an answer, a newer frame says what to ask for.
       (cond ((or rows (not (equal asked-for vtermrs--server-history-range)))
              (vtermrs--server-request-history))
@@ -5453,7 +5482,8 @@ already fired when FRAME first arrived."
              (message "vtermrs: Server event handler error: %s"
                       (error-message-string err))))))))
   (when (and vtermrs--images vtermrs--image-screen (not vtermrs-copy-mode))
-    (vtermrs--server-sync-images)))
+    (vtermrs--server-sync-images))
+  (vtermrs--show-placeholders))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
@@ -6878,6 +6908,7 @@ On another host, `vtermrs-shell' stands for the shell of that host."
                               "INSIDE_EMACS=vterm"
                               (format "LINES=%d" height)
                               (format "COLUMNS=%d" width))
+                        (vtermrs--identity-environment)
                         process-environment))
                (proc (make-process
                       :name "vtermrs"
@@ -7349,6 +7380,160 @@ do not wipe the image."
                     (list (cons ov (append vtermrs--image-anchor (list nil)))))))
     ov))
 
+;;; Images at placeholders
+;;
+;; A program can send an image without a place (U=1) and write U+10EEEE into the
+;; cells where it has to be.  The color of such a cell is the id of the image, and
+;; marks on it tell the row and the column of the image that the cell shows.
+
+(defconst vtermrs--placeholder #x10EEEE
+  "The character of a cell that shows a part of an image.")
+
+(defconst vtermrs--placeholder-marks
+  (let ((table (make-hash-table :test 'eql)) (n -1))
+    (dolist (range '(#x305 (#x30D . #x30E) #x310 #x312 (#x33D . #x33F) #x346 (#x34A . #x34C) (#x350 .
+          #x352) #x357 #x35B (#x363 . #x36F) (#x483 . #x487) (#x592 . #x595) (#x597
+          . #x599) (#x59C . #x5A1) (#x5A8 . #x5A9) (#x5AB . #x5AC) #x5AF #x5C4
+          (#x610 . #x617) (#x657 . #x65B) (#x65D . #x65E) (#x6D6 . #x6DC) (#x6DF .
+          #x6E2) #x6E4 (#x6E7 . #x6E8) (#x6EB . #x6EC) #x730 (#x732 . #x733) (#x735
+          . #x736) #x73A #x73D (#x73F . #x741) #x743 #x745 #x747 (#x749 . #x74A)
+          (#x7EB . #x7F1) #x7F3 (#x816 . #x819) (#x81B . #x823) (#x825 . #x827)
+          (#x829 . #x82D) #x951 (#x953 . #x954) (#xF82 . #xF83) (#xF86 . #xF87)
+          (#x135D . #x135F) #x17DD #x193A #x1A17 (#x1A75 . #x1A7C) #x1B6B (#x1B6D .
+          #x1B73) (#x1CD0 . #x1CD2) (#x1CDA . #x1CDB) #x1CE0 (#x1DC0 . #x1DC1)
+          (#x1DC3 . #x1DC9) (#x1DCB . #x1DCC) (#x1DD1 . #x1DE6) #x1DFE (#x20D0 .
+          #x20D1) (#x20D4 . #x20D7) (#x20DB . #x20DC) #x20E1 #x20E7 #x20E9 #x20F0
+          (#x2CEF . #x2CF1) (#x2DE0 . #x2DFF) #xA66F (#xA67C . #xA67D) (#xA6F0 .
+          #xA6F1) (#xA8E0 . #xA8F1) #xAAB0 (#xAAB2 . #xAAB3) (#xAAB7 . #xAAB8)
+          (#xAABE . #xAABF) #xAAC1 (#xFE20 . #xFE26) #x10A0F #x10A38 (#x1D185 .
+          #x1D189) (#x1D1AA . #x1D1AD) (#x1D242 . #x1D244))
+                   table)
+      (cl-loop for mark from (or (car-safe range) range) to (or (cdr-safe range) range)
+               do (puthash mark (cl-incf n) table))))
+  "The number that each mark on a placeholder means, as Kitty defines them.")
+
+(defvar-local vtermrs--virtual-images nil
+  "Images to show at placeholders, as an alist from ids to (COLUMNS . ROWS).")
+
+(defun vtermrs--placeholder-ids ()
+  "Return an alist from colors to the ids of `vtermrs--virtual-images'."
+  (cl-loop for (id . _) in vtermrs--virtual-images
+           for low = (logand id #xFFFFFF)
+           collect (cons (format "#%06x" low) id)
+           when (< low 256)
+           collect (cons (downcase (or (vtermrs--indexed-color-to-hex low) "")) id)))
+
+(defun vtermrs--next-placeholder-cell (last)
+  "Return the cell (COLOR ROW COLUMN HIGH) at point, and move behind it.
+LAST is the cell before it in the row, or nil, which supplies what is left out."
+  (let* ((face (get-char-property (point) 'face))
+         (color (and (consp face) (ignore-errors (plist-get face :foreground))))
+         (last (and last (equal color (car last)) last))
+         (marks nil))
+    (forward-char 1)
+    (while (and (< (length marks) 3) (char-after)
+                (gethash (char-after) vtermrs--placeholder-marks))
+      (push (gethash (char-after) vtermrs--placeholder-marks) marks)
+      (forward-char 1))
+    (pcase-let* ((`(,row ,column ,high) (reverse marks))
+                 (follows (and last (or (null row) (= row (nth 1 last))))))
+      (list color
+            (or row (nth 1 last) 0)
+            (or column (if follows (1+ (nth 2 last)) 0))
+            (or high (if follows (nth 3 last) 0))))))
+
+(defun vtermrs--placeholder-image (id)
+  "Return the image with ID for its placeholders, and its COLUMNS and ROWS.
+The value is (IMAGE COLUMNS ROWS WIDTH HEIGHT), with the size of a cell last."
+  (when-let* ((size (alist-get id vtermrs--virtual-images))
+              (table (vtermrs--ensure-kitty-images))
+              (entry (gethash id table)))
+    (let* ((data (and (eq (car-safe entry) 'data) (cdr entry)))
+           (file (and (eq (car-safe entry) 'file) (cdr entry)))
+           (width (default-font-width)) (height (default-font-height))
+           ;; Without a size the image takes the cells that it needs.
+           (own (and (or (< (car size) 1) (< (cdr size) 1))
+                     (image-size (create-image (or data file) nil (and data t) :scale 1.0) t)))
+           (columns (if (> (car size) 0) (car size) (max 1 (ceiling (car own) width))))
+           (rows (if (> (cdr size) 0) (cdr size) (max 1 (ceiling (cdr own) height)))))
+      (when-let* ((image (vtermrs--create-sized-image
+                          data file (* columns width) (* rows height) t nil nil)))
+        ;; This leaves the height of the line as it is with text.
+        (list (append image '(:ascent center)) columns rows width height)))))
+
+(defun vtermrs--show-placeholders ()
+  "Show images at the placeholders that a redraw brought."
+  (when vtermrs--virtual-images
+    (let ((ids (vtermrs--placeholder-ids)) (images nil)
+          (string (string vtermrs--placeholder)) (case-fold-search nil))
+      (with-silent-modifications
+        (save-excursion
+          (save-restriction
+            (widen)
+            (goto-char (point-min))
+            (while (search-forward string nil t)
+              (goto-char (match-beginning 0))
+              (if (get-text-property (point) 'vtermrs-placeholder)
+                  (goto-char (next-single-property-change
+                              (point) 'vtermrs-placeholder nil (point-max)))
+                (vtermrs--show-placeholder-run
+                 ids (lambda (id)
+                       (cdr (or (assq id images)
+                                (car (push (cons id (vtermrs--placeholder-image id))
+                                           images))))))))))))))
+
+(defun vtermrs--show-placeholder-run (ids image-of)
+  "Show the part of an image at the placeholders after point that belong together.
+IDS is from `vtermrs--placeholder-ids', and IMAGE-OF is called with an id."
+  (let* ((start (point))
+         (first (vtermrs--next-placeholder-cell nil))
+         (last first) (count 1) (end (point)))
+    (while (and (eql (char-after) vtermrs--placeholder)
+                (let ((next (vtermrs--next-placeholder-cell last)))
+                  (and (equal (car next) (car first))
+                       (= (nth 1 next) (nth 1 first))
+                       (= (nth 2 next) (1+ (nth 2 last)))
+                       (= (nth 3 next) (nth 3 first))
+                       (setq last next))))
+      (setq count (1+ count)
+            end (point)))
+    (goto-char end)
+    (pcase-let* ((`(,color ,row ,column ,high) first)
+                 (id (cl-loop for (hex . id) in ids
+                              when (and (equal hex (and (stringp color) (downcase color)))
+                                        (= (ash id -24) high))
+                              return id))
+                 (`(,image ,columns ,rows ,width ,height)
+                  (and id (display-graphic-p) (funcall image-of id))))
+      (put-text-property
+       start end 'display
+       (if (and image (< row rows) (< column columns))
+           (list (list 'slice (* column width) (* row height)
+                       (* (min count (- columns column)) width) height)
+                 image)
+         (make-string count ?\s)))
+      (put-text-property start end 'vtermrs-placeholder t))))
+
+(defun vtermrs--set-virtual-image (id columns rows)
+  "Show the image with ID at its placeholders in COLUMNS and ROWS, or no longer.
+ID nil is every image, COLUMNS nil is no longer."
+  (setq vtermrs--virtual-images
+        (and id (assq-delete-all id vtermrs--virtual-images)))
+  (when columns
+    (push (cons id (cons columns rows)) vtermrs--virtual-images)
+    ;; Programs that delete nothing must not make this slower and slower.
+    (when-let* ((rest (nthcdr 255 vtermrs--virtual-images)))
+      (setcdr rest nil)))
+  (with-silent-modifications
+    (save-restriction
+      (widen)
+      (let ((pos (point-min)) next)
+        (while (setq pos (text-property-any pos (point-max) 'vtermrs-placeholder t))
+          (setq next (next-single-property-change pos 'vtermrs-placeholder nil (point-max)))
+          (remove-list-of-text-properties pos next '(display vtermrs-placeholder))
+          (setq pos next)))))
+  (vtermrs--show-placeholders))
+
 (defun vtermrs--handle-sixel-image (width height ppm-b64)
   "Render decoded Sixel P6 PPM image in GUI Emacs when inline images are enabled."
   (when (and vtermrs-enable-inline-images
@@ -7691,8 +7876,32 @@ STATE is one of \"idle\", \"working\", \"blocked\", \"done\", \"error\", \"clear
   (when (and vtermrs--process (process-live-p vtermrs--process))
     (vtermrs--send-to-process vtermrs--process "\e]7501;ok\e\\")))
 
+(defun vtermrs--identity ()
+  "Return (NAME VERSION) of the terminal that `vtermrs-identify-as' names, or nil."
+  (pcase vtermrs-identify-as
+    ('ghostty '("ghostty" "1.2.0"))
+    ('kitty '("kitty" "0.42.0"))))
+
+(defun vtermrs--identity-answer ()
+  "Return what that terminal answers a program that asks for its name, or nil."
+  (pcase (vtermrs--identity)
+    (`("kitty" ,version) (format "kitty(%s)" version))
+    (`(,name ,version) (format "%s %s" name version))))
+
+(defun vtermrs--identity-environment ()
+  "Return the environment by which programs know that terminal."
+  (pcase (vtermrs--identity)
+    (`(,name ,version)
+     (append (list (concat "TERM_PROGRAM=" name)
+                   (concat "TERM_PROGRAM_VERSION=" version))
+             (when (equal name "kitty")
+               (list "KITTY_WINDOW_ID=1"))))))
+
 (defun vtermrs--handle-terminal-reply (reply)
   "Write raw terminal query REPLY (e.g. DECRQM, XTVERSION) back to PTY."
+  (when-let* ((answer (and (stringp reply) (string-prefix-p "\eP>|" reply)
+                           (vtermrs--identity-answer))))
+    (setq reply (concat "\eP>|" answer "\e\\")))
   (when (and (stringp reply) (not (string-empty-p reply))
              vtermrs--process (process-live-p vtermrs--process))
     (vtermrs--send-to-process vtermrs--process reply)))
@@ -8360,7 +8569,7 @@ COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
                            (vtermrs--cells-to-image-pixels rows 'height)))
                (table (vtermrs--ensure-kitty-images)))
           (pcase action
-            ("Transmit"
+            ((or "Transmit" "TransmitVirtual")
              (when (or data file-path)
                (let* ((key (or id 0))
                       (old (gethash key table))
@@ -8374,7 +8583,14 @@ COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
                  (when is-temp
                    (vtermrs--register-owned-temp-image file-path)
                    (setq retained t))
-                 (vtermrs--kitty-store-entry table (or id 0) (cons 'file file-path))))))
+                 (vtermrs--kitty-store-entry table (or id 0) (cons 'file file-path)))))
+             (let ((size (alist-get id vtermrs--virtual-images)))
+               (cond ((equal action "TransmitVirtual")
+                      (vtermrs--set-virtual-image id (or columns 0) (or rows 0)))
+                     (size
+                      (vtermrs--set-virtual-image id (car size) (cdr size))))))
+            ("Virtual"
+             (vtermrs--set-virtual-image id (or columns 0) (or rows 0)))
             ("TransmitAndDisplay"
              (when (and (or data file-path)
                         (if is-temp
@@ -8389,11 +8605,13 @@ COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset."
                    (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil nil area))
                    ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil nil area))))))
             ("DeletePlacements"
+             (vtermrs--set-virtual-image (and (not (equal id 0)) id) nil nil)
              (if (or (null id) (equal id 0))
                  (vtermrs--flush-and-remove-image-overlays (point-min) (point-max))
                (vtermrs--flush-and-remove-image-overlays
                 (point-min) (point-max) 'vtermrs-kitty-id id)))
             ("Delete"
+             (vtermrs--set-virtual-image (and (not (equal id 0)) id) nil nil)
              (vtermrs--kitty-delete-entry table (or id 0) (or (null id) (equal id 0))))
             (_ nil)))))
       (when (and is-temp (not retained))

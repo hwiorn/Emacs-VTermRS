@@ -130,6 +130,8 @@ pub struct ImageStore {
     kitty: Vec<(u32, ImageUpdate)>,
     /// What shows each image, oldest first.
     shown: Vec<ImageUpdate>,
+    /// The size of images that show where placeholders are, by their id.
+    placeholders: Vec<(u32, ImageUpdate)>,
 }
 
 impl ImageStore {
@@ -142,6 +144,9 @@ impl ImageStore {
         self.shown
             .retain(|update| update.place().is_some_and(|place| still_shown.has(place.0)));
         if let ImageUpdate::KittyImage { action, id, .. } = update {
+            if action == "Delete" || action == "DeletePlacements" {
+                self.placeholders.retain(|(other, _)| *id != 0 && other != id);
+            }
             if action == "Delete" {
                 self.kitty.retain(|(other, _)| *id != 0 && other != id);
                 return;
@@ -152,7 +157,10 @@ impl ImageStore {
         }
         let mut show = update.clone();
         if let ImageUpdate::KittyImage { action, id, source_data, .. } = &mut show {
-            let transmits = action == "Transmit" || (action == "TransmitAndDisplay" && *id != 0);
+            let virtual_place = action == "TransmitVirtual" || action == "Virtual";
+            let transmits = action == "Transmit"
+                || action == "TransmitVirtual"
+                || (action == "TransmitAndDisplay" && *id != 0);
             if transmits {
                 let mut data = update.clone();
                 if let ImageUpdate::KittyImage { place, action, .. } = &mut data {
@@ -161,8 +169,16 @@ impl ImageStore {
                 }
                 self.kitty.retain(|(other, _)| other != id);
                 self.kitty.push((*id, data));
-                *action = "Display".into();
+                *action = if virtual_place { "Virtual" } else { "Display" }.into();
                 source_data.clear();
+            }
+            if virtual_place {
+                let id = *id;
+                self.placeholders.retain(|(other, _)| *other != id);
+                self.placeholders.push((id, show.clone()));
+                if self.placeholders.len() > Self::MAX_KITTY_IMAGES {
+                    self.placeholders.remove(0);
+                }
             }
         }
         if show.place().is_some() {
@@ -178,7 +194,7 @@ impl ImageStore {
         let mut bytes: usize = shown_bytes.chain(kitty_bytes).sum();
         while bytes > Self::MAX_BYTES || self.kitty.len() > Self::MAX_KITTY_IMAGES {
             let is_shown = |id: u32| {
-                self.shown.iter().any(|update| {
+                self.shown.iter().chain(self.placeholders.iter().map(|(_, update)| update)).any(|update| {
                     matches!(update, ImageUpdate::KittyImage { id: shown, .. } if *shown == id)
                 })
             };
@@ -205,7 +221,8 @@ impl ImageStore {
                 .find(|update| update.place().is_some_and(|old| old.0 == place.0))?;
             Some(update.at(place))
         });
-        data.chain(shown).collect()
+        let placeholders = self.placeholders.iter().map(|(_, update)| update.clone());
+        data.chain(placeholders).chain(shown).collect()
     }
 }
 
