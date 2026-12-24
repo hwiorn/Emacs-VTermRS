@@ -232,6 +232,13 @@ Ghostty only. Let new terminals pass for one of these:
 
 Programs may then use other features of that terminal too, some of which vtermrs lacks.
 
+### Mouse
+
+Programs that use the mouse get clicks, drags and the wheel, also in `emacs -nw` with
+`xterm-mouse-mode`. In programs that show a whole screen without using the mouse, such as
+`less` and `man`, the wheel sends arrow keys. With Shift, Control or Meta it scrolls the
+window; set `vtermrs-alternate-scroll` to nil to have that always.
+
 ### Several Terminals
 
 | Key | Command | |

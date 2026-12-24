@@ -115,7 +115,8 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), display size (c/r), delete by image or all (d=a/i), images at Unicode placeholders (U=1, `vtermrs--show-placeholders`). Animation (a=f/a) and composition (a=c) are parsed but not rendered |
 | Sixel Graphics | ✅ | DCS Pq sequences, palette support |
 | Kitty Keyboard | ✅ | CSI > u, < u, ? u |
-| Mouse Modes | ✅ | DEC 1000/1002/1003/1006 |
+| Mouse Modes | ✅ | DEC 1000/1002/1003 with 1005/1006/1015/1016; the wheel sends arrow keys on the alternate screen (`vtermrs-alternate-scroll`), whatever mode 1007 says |
+| OSC 99 | ✅ | Notifications of Kitty in parts; no icons, buttons or sounds |
 
 ### Rendering
 

@@ -2415,15 +2415,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::ShellIntegration(mark) => {
-                let (mark_sym, exit_code) = match mark {
-                    crate::event::ShellIntegrationMark::PromptStart => ("prompt-start", None),
-                    crate::event::ShellIntegrationMark::PromptEnd => ("prompt-end", None),
-                    crate::event::ShellIntegrationMark::CommandStart => ("command-start", None),
-                    crate::event::ShellIntegrationMark::CommandEnd => ("command-end", None),
-                    crate::event::ShellIntegrationMark::CommandFinished { exit_code } => {
-                        ("command-finished", *exit_code)
-                    }
-                };
+                let (mark_sym, exit_code) = mark.describe();
                 if let Some(code) = exit_code {
                     result_events.push(env.call(
                         "list",
@@ -2616,20 +2608,13 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::Progress(state) => {
-                use crate::osc_interceptor::ProgressState;
-                let (kind, pct) = match state {
-                    ProgressState::Hidden => ("hidden", 0i64),
-                    ProgressState::Normal(p) => ("normal", *p as i64),
-                    ProgressState::Error(p) => ("error", *p as i64),
-                    ProgressState::Indeterminate => ("indeterminate", 0i64),
-                    ProgressState::Paused(p) => ("paused", *p as i64),
-                };
+                let (kind, percent) = state.describe();
                 result_events.push(env.call(
                     "list",
                     [
                         env.intern("progress")?,
                         env.intern(kind)?,
-                        pct.into_lisp(env)?,
+                        i64::from(percent).into_lisp(env)?,
                     ],
                 )?);
             }
@@ -3455,6 +3440,8 @@ fn encode_mouse_event<'a>(
         5 => MouseButton::WheelDown,
         6 => MouseButton::WheelLeft,
         7 => MouseButton::WheelRight,
+        8 => MouseButton::Button4,
+        9 => MouseButton::Button5,
         _ => MouseButton::Left,
     };
 
@@ -3545,6 +3532,8 @@ fn encode_mouse_event_px<'a>(
         5 => MouseButton::WheelDown,
         6 => MouseButton::WheelLeft,
         7 => MouseButton::WheelRight,
+        8 => MouseButton::Button4,
+        9 => MouseButton::Button5,
         _ => MouseButton::Left,
     };
 

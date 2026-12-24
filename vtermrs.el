@@ -2433,7 +2433,7 @@ These keys will not be sent to the terminal."
     ;; Mouse events (single/double/triple click, drag, wheel, and S/C/M modifiers
     ;; for TUI frameworks such as ratatui, htop, btop, tmux, and vim)
     (dolist (mod '("" "S-" "C-" "M-" "C-S-" "M-S-" "C-M-" "C-M-S-"))
-      (dolist (btn '("mouse-1" "mouse-2" "mouse-3"))
+      (dolist (btn '("mouse-1" "mouse-2" "mouse-3" "mouse-8" "mouse-9"))
         (define-key map (kbd (format "<%s%s>" mod btn)) #'vtermrs-mouse-down)
         (define-key map (kbd (format "<%sdown-%s>" mod btn)) #'vtermrs-mouse-down)
         (define-key map (kbd (format "<%sdrag-%s>" mod btn)) #'vtermrs-mouse-drag)
@@ -5440,6 +5440,12 @@ already fired when FRAME first arrived."
                    (vtermrs--handle-icon-name-changed (cdr (assoc 'name event))))
                   ("AttentionRequest"
                    (vtermrs--handle-attention-request (eq (cdr (assoc 'urgent event)) t)))
+                  ("Progress"
+                   (vtermrs--handle-progress (intern (cdr (assoc 'state event)))
+                                             (cdr (assoc 'percent event))))
+                  ("ShellIntegration"
+                   (vtermrs--note-shell-mark (intern (cdr (assoc 'mark event)))
+                                             (cdr (assoc 'exit_code event))))
                   ("BadgeChanged"
                    (vtermrs--handle-badge-changed (cdr (assoc 'badge event))))
                   ("ColorChanged"
@@ -8339,6 +8345,14 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
 (defvar-local vtermrs--last-command-exit-code nil
   "Exit code of the last command.")
 
+(defun vtermrs--note-shell-mark (mark exit-code)
+  "Tell the user and the hooks about MARK of the shell and EXIT-CODE."
+  (when (eq mark 'command-finished)
+    (setq vtermrs--last-command-exit-code (and (integerp exit-code) exit-code))
+    (when (and (integerp exit-code) (not (zerop exit-code)))
+      (message "vtermrs: Command exited with code %d" exit-code)))
+  (run-hook-with-args 'vtermrs-shell-integration-hook mark exit-code))
+
 (defun vtermrs--handle-shell-integration (mark &optional exit-code)
   "Handle shell integration MARK with optional EXIT-CODE."
   (pcase mark
@@ -8361,11 +8375,8 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
      (setq vtermrs--osc133-seen t)
      (when (markerp vtermrs--command-start-marker)
        (set-marker vtermrs--command-start-marker nil))
-     (setq vtermrs--command-start-marker nil)  ; Clear marker when command finishes
-     (setq vtermrs--last-command-exit-code (and (integerp exit-code) exit-code))
-     (when (and (integerp exit-code) (not (zerop exit-code)))
-       (message "vtermrs: Command exited with code %d" exit-code))))
-  (run-hook-with-args 'vtermrs-shell-integration-hook mark exit-code))
+     (setq vtermrs--command-start-marker nil)))  ; Clear marker when command finishes
+  (vtermrs--note-shell-mark mark exit-code))
 
 (defvar vtermrs-context-hook nil
   "Hook called on systemd context events.
@@ -8818,7 +8829,7 @@ encoding flags like sgr/utf8 alone."
       (vtermrs-mouse-enabled-p))))
 
 (defun vtermrs--mouse-button-num (button)
-  "Map Emacs mouse BUTTON basic type to vtermrs button code (1..7)."
+  "Map Emacs mouse BUTTON basic type to vtermrs button code (1..9)."
   (pcase button
     ('mouse-1 1)
     ('mouse-2 2)
@@ -8827,6 +8838,8 @@ encoding flags like sgr/utf8 alone."
     ((or 'wheel-down 'mouse-5) 5)
     ((or 'wheel-left 'mouse-6) 6)
     ((or 'wheel-right 'mouse-7) 7)
+    ('mouse-8 8)
+    ('mouse-9 9)
     (_ 1)))
 
 (defun vtermrs--mouse-wheel-p (button)
@@ -8860,7 +8873,8 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
          vtermrs--server-mouse-enabled
          (fboundp 'vtermrs--server-send-input))
     ;; Encode mouse sequence honoring server DEC 1016/1006/1015/1005/X10 modes.
-    ;; Map vtermrs--mouse-button-num (1=L, 2=M, 3=R, 4..7=wheel) to button codes (0,1,2,64..67).
+    ;; Map vtermrs--mouse-button-num (1=L, 2=M, 3=R, 4..7=wheel, 8=back,
+    ;; 9=forward) to button codes (0,1,2,64..67,128,129).
     ;; event-type: 0=press, 1=release, 2=drag, 3=move (no button held, button code 3).
     (let* ((sgr-btn (if (= event-type 3)
                         3
@@ -8872,6 +8886,8 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
                         (5 65)
                         (6 66)
                         (7 67)
+                        (8 128)
+                        (9 129)
                         (_ 0))))
            (cb (+ sgr-btn
                   (if (or (= event-type 2) (= event-type 3)) 32 0)
@@ -8888,14 +8904,13 @@ Optional PIXEL-X and PIXEL-Y carry 0-based host pixel coordinates for DEC 1016."
            (row1 (1+ (max 0 row))))
       (cond
        (vtermrs--server-mouse-pixel
-        (let* ((cw (max 1 (or (frame-char-width) 8)))
-               (ch (max 1 (or (frame-char-height) 16)))
-               (px (if (and (integerp pixel-x) (>= pixel-x 0))
-                       (1+ pixel-x)
-                     (max 1 (+ (* (max 0 col) cw) (/ cw 2)))))
+        ;; The server tells programs that a cell has 8 by 16 pixels.
+        (let* ((px (if (and (integerp pixel-x) (>= pixel-x 0))
+                       (1+ (/ (* 8 pixel-x) (max 1 (frame-char-width))))
+                     (+ (* 8 (max 0 col)) 5)))
                (py (if (and (integerp pixel-y) (>= pixel-y 0))
-                       (1+ pixel-y)
-                     (max 1 (+ (* (max 0 row) ch) (/ ch 2)))))
+                       (1+ (/ (* 16 pixel-y) (max 1 (frame-char-height))))
+                     (+ (* 16 (max 0 row)) 9)))
                (suffix (if (= event-type 1) "m" "M")))
           (vtermrs--server-send-input (format "\e[<%d;%d;%d%s" cb px py suffix))))
        (vtermrs--server-mouse-sgr
@@ -9020,8 +9035,11 @@ have moved since the event, so that only the pixels of POS still count."
                 (min row (1- (car size)))))))))
 
 (defun vtermrs--posn-terminal-pixels (pos)
-  "Return the pixel position (X . Y) of POS relative to the live screen."
-  (let ((xy (posn-x-y pos))
+  "Return the pixel position (X . Y) of POS relative to the live screen.
+Return nil on a text frame, which only has cells."
+  (let ((xy (and (display-graphic-p (and (window-live-p (posn-window pos))
+                                         (window-frame (posn-window pos))))
+                 (posn-x-y pos)))
         (offset (vtermrs--posn-screen-offset pos)))
     (if (and offset (consp xy) (integerp (cdr xy)))
         (cons (car xy)
@@ -9115,13 +9133,16 @@ have moved since the event, so that only the pixels of POS still count."
   "Scroll by the pixels of the wheel EVENT, or send it to a program that uses the mouse.
 This is for `pixel-scroll-precision-mode'."
   (interactive "e")
-  (if (not (vtermrs--mouse-enabled-for-event-p event))
+  (if (not (or (vtermrs--mouse-enabled-for-event-p event)
+               (vtermrs--alternate-scroll event 0)))
       (pixel-scroll-precision event)
     (let* ((delta (cdr-safe (nth 4 event)))
            (window (vtermrs--mouse-event-window event))
            (height (frame-char-height (and (window-live-p window) (window-frame window)))))
       (if (not (numberp delta))
-          (vtermrs--mouse-event-to-terminal event)
+          (or (and (not (vtermrs--mouse-enabled-for-event-p event))
+                   (vtermrs--alternate-scroll event 3))
+              (vtermrs--mouse-event-to-terminal event))
         ;; The rest of a movement in the other direction does not count.
         (when (< (* delta vtermrs--pixel-scroll-rest) 0)
           (setq vtermrs--pixel-scroll-rest 0))
@@ -9129,7 +9150,9 @@ This is for `pixel-scroll-precision-mode'."
                (lines (truncate pixels height)))
           (setq vtermrs--pixel-scroll-rest (- pixels (* lines height)))
           (dotimes (_ (min 20 (abs lines)))
-            (vtermrs--mouse-event-to-terminal event)))))))
+            (if (vtermrs--mouse-enabled-for-event-p event)
+                (vtermrs--mouse-event-to-terminal event)
+              (vtermrs--alternate-scroll event 1))))))))
 
 (defun vtermrs--pixel-mouse-enabled-p ()
   "Return non-nil if DEC 1016 (SGR-Pixels) mouse reporting is active."
@@ -9137,6 +9160,28 @@ This is for `pixel-scroll-precision-mode'."
            (memq 'pixel (vtermrs--get-mouse-mode vtermrs--term)))
       (and vtermrs--server-mode
            vtermrs--server-mouse-pixel)))
+
+(defconst vtermrs--any-event-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [t] #'ignore)
+    ;; What the terminal sends for the mouse starts with it.
+    (define-key map [?\e] (make-sparse-keymap))
+    map)
+  "A keymap in which every event but ESC is a whole key sequence.")
+
+(defun vtermrs--read-mouse-event ()
+  "Read an event while a mouse button is down.
+In a text terminal `read-event' returns the bytes that `xterm-mouse-mode' makes
+mouse events of, so that this has to read a key sequence."
+  (if (or (display-graphic-p) (not (bound-and-true-p xterm-mouse-mode)))
+      (read-event)
+    (let* ((overriding-terminal-local-map vtermrs--any-event-map)
+           (events (append (read-key-sequence-vector nil nil t) nil)))
+      ;; A mouse event can come after the area where it was.
+      (or (cl-find-if #'consp events)
+          (progn
+            (setq unread-command-events (append (cdr events) unread-command-events))
+            (car events))))))
 
 (defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl &optional start-px start-py)
   "Stream live Drag (1002/1003) events via `track-mouse' until button release."
@@ -9153,7 +9198,7 @@ This is for `pixel-scroll-precision-mode'."
                       (buffer-live-p orig-buf)
                       (or (not win-owned)
                           (and (window-live-p win) (eq (window-buffer win) orig-buf))))
-            (let ((ev (read-event)))
+            (let ((ev (vtermrs--read-mouse-event)))
               (if (or (not (buffer-live-p orig-buf))
                       (and win-owned
                            (not (and (window-live-p win) (eq (window-buffer win) orig-buf)))))
@@ -9302,19 +9347,46 @@ Emacs mouse window-focus, drag selection, or context menu."
       (with-selected-window win
         (ignore-errors (funcall fn arg))))))
 
+(defcustom vtermrs-alternate-scroll t
+  "Non-nil means that the mouse wheel moves in programs like less and man.
+They show the alternate screen and do not use the mouse, so that the wheel sends
+them arrow keys, as in other terminals.  With Shift, Control or Meta it scrolls the
+window."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defun vtermrs--alternate-scroll (event lines)
+  "Send the program arrow keys for LINES of the wheel EVENT, if it wants them.
+Return non-nil if that is so."
+  (let ((key (pcase (event-basic-type event)
+               ((or 'wheel-up 'mouse-4) "<up>")
+               ((or 'wheel-down 'mouse-5) "<down>")))
+        (window (vtermrs--mouse-event-window event)))
+    (when (and vtermrs-alternate-scroll key
+               (not (cl-intersection '(shift control meta) (event-modifiers event))))
+      (with-current-buffer (if window (window-buffer window) (current-buffer))
+        (when (and (derived-mode-p 'vtermrs-mode)
+                   (not vtermrs-copy-mode)
+                   (vtermrs--alt-screen-p))
+          (dotimes (_ lines)
+            (vtermrs-send-key key))
+          t)))))
+
 (defun vtermrs-wheel-up (event)
   "Handle wheel up EVENT."
   (interactive "e")
-  (if (vtermrs--mouse-enabled-for-event-p event)
-      (vtermrs--mouse-event-to-terminal event)
-    (vtermrs--scroll-target-window event #'scroll-down 3)))
+  (cond ((vtermrs--mouse-enabled-for-event-p event)
+         (vtermrs--mouse-event-to-terminal event))
+        ((vtermrs--alternate-scroll event 3))
+        (t (vtermrs--scroll-target-window event #'scroll-down 3))))
 
 (defun vtermrs-wheel-down (event)
   "Handle wheel down EVENT."
   (interactive "e")
-  (if (vtermrs--mouse-enabled-for-event-p event)
-      (vtermrs--mouse-event-to-terminal event)
-    (vtermrs--scroll-target-window event #'scroll-up 3)))
+  (cond ((vtermrs--mouse-enabled-for-event-p event)
+         (vtermrs--mouse-event-to-terminal event))
+        ((vtermrs--alternate-scroll event 3))
+        (t (vtermrs--scroll-target-window event #'scroll-up 3))))
 
 (defun vtermrs-wheel-left (event)
   "Handle horizontal wheel left EVENT."

@@ -862,6 +862,14 @@ enum SerializableTermEvent {
     BadgeChanged {
         badge: String,
     },
+    Progress {
+        state: String,
+        percent: u8,
+    },
+    ShellIntegration {
+        mark: String,
+        exit_code: Option<i32>,
+    },
     /// COLOR is empty for the default one.
     ColorChanged {
         target: String,
@@ -2288,7 +2296,10 @@ impl Session {
                     }
                     TermEvent::UserVarChanged { name, value } => 64 + name.len() + value.len(),
                     TermEvent::IconNameChanged(s) | TermEvent::BadgeChanged(s) => 32 + s.len(),
-                    TermEvent::AttentionRequest(_) | TermEvent::ColorChanged { .. } => 32,
+                    TermEvent::AttentionRequest(_)
+                    | TermEvent::ColorChanged { .. }
+                    | TermEvent::Progress(_)
+                    | TermEvent::ShellIntegration(_) => 32,
                     _ => 0,
                 }
             }
@@ -2323,12 +2334,16 @@ impl Session {
                         | TermEvent::IconNameChanged(_)
                         | TermEvent::AttentionRequest(_)
                         | TermEvent::BadgeChanged(_)
+                        | TermEvent::Progress(_)
+                        | TermEvent::ShellIntegration(_)
                 ) || matches!(&ev, TermEvent::ColorChanged { target, .. }
                     if screen_color_name(target).is_some());
                 let missed = !watched
                     && matches!(
                         ev,
-                        TermEvent::EmacsShellCommand { .. } | TermEvent::AttentionRequest(_)
+                        TermEvent::EmacsShellCommand { .. }
+                            | TermEvent::AttentionRequest(_)
+                            | TermEvent::ShellIntegration(_)
                     );
                 if !keep || missed {
                     ev.cleanup_owned_temp_file();
@@ -2337,6 +2352,9 @@ impl Session {
                 // Coalesce older stateful events of the same kind so stateful
                 // input/title/directory modes are never crowded out (R13-H03).
                 match &ev {
+                    TermEvent::Progress(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::Progress(_)));
+                    }
                     TermEvent::TitleChanged(_) | TermEvent::WindowTitleChanged(_) => {
                         pending.retain(|e| {
                             !matches!(
@@ -2763,6 +2781,14 @@ impl Session {
                 }
                 TermEvent::AttentionRequest(urgent) => {
                     Some(SerializableTermEvent::AttentionRequest { urgent: *urgent })
+                }
+                TermEvent::Progress(state) => {
+                    let (state, percent) = state.describe();
+                    Some(SerializableTermEvent::Progress { state: state.into(), percent })
+                }
+                TermEvent::ShellIntegration(mark) => {
+                    let (mark, exit_code) = mark.describe();
+                    Some(SerializableTermEvent::ShellIntegration { mark: mark.into(), exit_code })
                 }
                 TermEvent::BadgeChanged(badge) => {
                     Some(SerializableTermEvent::BadgeChanged { badge: badge.clone() })
@@ -7590,6 +7616,27 @@ mod tests {
         // Raw clients get every byte at once, backends whole characters.
         let raw = session.process_pty_output(b"caf\xe9").expect("partial character");
         assert_eq!(raw.1, b"caf\xe9");
+    }
+
+    #[test]
+    fn clients_get_progress_and_the_marks_of_the_shell() {
+        use emacs_vtermrs::event::ShellIntegrationMark as Mark;
+        use emacs_vtermrs::osc_interceptor::ProgressState;
+        let events = Session::map_serializable_events(&[
+            TermEvent::Progress(ProgressState::Error(40)),
+            TermEvent::Progress(ProgressState::Hidden),
+            TermEvent::ShellIntegration(Mark::PromptStart),
+            TermEvent::ShellIntegration(Mark::CommandFinished { exit_code: Some(3) }),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&events).expect("events"),
+            concat!(
+                r#"[{"event_type":"Progress","state":"error","percent":40},"#,
+                r#"{"event_type":"Progress","state":"hidden","percent":0},"#,
+                r#"{"event_type":"ShellIntegration","mark":"prompt-start","exit_code":null},"#,
+                r#"{"event_type":"ShellIntegration","mark":"command-finished","exit_code":3}]"#
+            )
+        );
     }
 
     #[cfg(unix)]
