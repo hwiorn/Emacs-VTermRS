@@ -376,6 +376,16 @@ mod imp {
         })
     }
 
+    /// The end of the first sequence in BYTES that restores the cursor (ESC 8, CSI u) or
+    /// that resets the terminal (ESC c), and so can show the main screen.
+    pub fn restore_sequence_end(bytes: &[u8]) -> Option<usize> {
+        memchr::memchr_iter(b'\x1b', bytes).find_map(|start| match bytes[start + 1..] {
+            [b'8' | b'c', ..] => Some(start + 2),
+            [b'[', b'u', ..] => Some(start + 3),
+            _ => None,
+        })
+    }
+
     /// The start and the length of the first sequence in BYTES that moves cells sideways.
     fn moved_cells_sequence(bytes: &[u8]) -> Option<(usize, usize, MovedCells)> {
         memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
@@ -1124,6 +1134,8 @@ pub struct WeztermBackend {
                     .then_some(rest + 1)
                     .or_else(|| reverse_sequence_end(data))
             };
+            // In a narrowed screen, the cursor may need to move after these.
+            let mut next_restore = self.is_narrowed.then(|| restore_sequence_end(data)).flatten();
             // Pieces can end within a sequence, so that margins are looked for in DATA.
             let mut margins_from = 0;
             let mut offset = 0;
@@ -1141,6 +1153,9 @@ pub struct WeztermBackend {
                 }
                 if next_reverse.is_some_and(|end| end <= offset) {
                     next_reverse = reverse_sequence_end(&data[offset..]).map(|end| offset + end);
+                }
+                if next_restore.is_some_and(|end| end <= offset) {
+                    next_restore = restore_sequence_end(&data[offset..]).map(|end| offset + end);
                 }
                 let mut max_end = (offset + max_chunk_bytes).min(data.len());
                 let mut inserted = None;
@@ -1160,30 +1175,23 @@ pub struct WeztermBackend {
                     Some((start, ..)) => max_end = max_end.min(start),
                     None => {}
                 }
-                max_end = next_reverse.map_or(max_end, |end| max_end.min(end));
+                for end in [next_reverse, next_restore].into_iter().flatten() {
+                    max_end = max_end.min(end);
+                }
                 let max_end = if has_wide {
                     offset + piece_with_visible_rows(&data[offset..max_end], self.rows, self.cols)
                 } else {
                     max_end
                 };
-                let slice = &data[offset..max_end];
-                let mut nl_count = 0usize;
                 let mut end = max_end;
-                let watching_alt_exit =
-                    self.pending_clear_scrollback_on_primary && terminal.is_alt_screen_active();
-                for (idx, &byte) in slice.iter().enumerate() {
-                    if watching_alt_exit && (byte == b'l' || byte == b'c') {
-                        end = offset + idx + 1;
-                        break;
-                    }
-                    if byte == b'\n' {
-                        nl_count += 1;
-                        if nl_count >= MAX_NEWLINES_PER_CHUNK {
-                            end = offset + idx + 1;
-                            break;
-                        }
-                    }
+                if self.pending_clear_scrollback_on_primary && terminal.is_alt_screen_active() {
+                    // The alternate screen can end here.
+                    end = memchr::memchr2(b'l', b'c', &data[offset..end])
+                        .map_or(end, |i| offset + i + 1);
                 }
+                end = memchr::memchr_iter(b'\n', &data[offset..end])
+                    .nth(MAX_NEWLINES_PER_CHUNK - 1)
+                    .map_or(end, |i| offset + i + 1);
                 let mut letter = None;
                 match letter_without_width(&data[offset..end]) {
                     Some(0) if self.query_scanner.is_ground() => {
@@ -1196,13 +1204,6 @@ pub struct WeztermBackend {
                 let repeat = repeat_sequence_end(&data[offset..end]);
                 if let Some(len) = repeat {
                     end = offset + len;
-                }
-                if self.is_narrowed {
-                    // A reset (ESC c) shows the main screen, whose rows may need a repair.
-                    let restores = [&b"\x1b8"[..], b"\x1b[u", b"\x1bc"].into_iter().filter_map(|sequence| {
-                        memchr::memmem::find(&data[offset..end], sequence).map(|i| i + sequence.len())
-                    });
-                    end = restores.min().map_or(end, |len| offset + len);
                 }
                 if self.query_scanner.feed(&data[offset..end]) {
                     self.pending_async_write = true;
@@ -1786,6 +1787,15 @@ impl VtBackend for WeztermBackend {
 mod tests {
     use super::*;
     use crate::event::{EventChannel, TermEvent};
+
+    #[test]
+    fn restore_sequence_end_finds_the_first_one() {
+        use super::imp::restore_sequence_end;
+        assert_eq!(restore_sequence_end(b"ab\x1b[1mc\x1b8\x1bc"), Some(9));
+        assert_eq!(restore_sequence_end(b"\x1b7\x1b[ux"), Some(5));
+        assert_eq!(restore_sequence_end(b"a\x1bcb"), Some(3));
+        assert_eq!(restore_sequence_end(b"8cu\x1b[1u\x1b[8m\x1b"), None);
+    }
 
     #[test]
     fn test_wezterm_b01_sgr_output_does_not_stall_output_read() {
