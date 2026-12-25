@@ -2039,13 +2039,20 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
        (or (not (processp vtermrs--process))
            (process-live-p vtermrs--process))))
 
+(defun vtermrs--small-letter (char)
+  "Return the small letter of CHAR in Unicode, or CHAR if there is no single one."
+  (or (and (not (get-char-code-property char 'special-lowercase))
+           (get-char-code-property char 'lowercase))
+      char))
+
 (defun vtermrs--encode-kitty-key (key shift meta ctrl flags)
   "Encode KEY with modifiers using Kitty CSI-u when FLAGS requires it, or nil."
   (when (and (integerp flags) (> flags 0) (stringp key) (> (length key) 0))
     (let* ((report-all (not (zerop (logand flags 8))))
            (disambiguate (not (zerop (logand flags 1))))
            (is-backtab (member key '("<backtab>" "<iso-lefttab>")))
-           (is-upper (and (= (length key) 1) (/= (downcase (aref key 0)) (aref key 0))))
+           (is-upper (and (= (length key) 1)
+                          (/= (vtermrs--small-letter (aref key 0)) (aref key 0))))
            (eff-shift (or shift is-backtab is-upper))
            (cp (cond
                 ((member key '("RET" "<return>")) 13)
@@ -2056,7 +2063,7 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
                 ((member key '("DEL" "backspace" "<backspace>")) 127)
                 ((= (length key) 1)
                  (let ((ch (if (and ctrl (equal key "@")) ?\s (aref key 0)))) ; C-SPC is also C-@
-                   (downcase ch)))
+                   (vtermrs--small-letter ch)))
                 (t nil)))
            (mod (+ 1 (if eff-shift 1 0) (if meta 2 0) (if ctrl 4 0))))
       (cond
@@ -2075,7 +2082,7 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
         nil)
        ;; The text of the key, if it writes some.
        ((and report-all (not (zerop (logand flags 16)))
-             (not ctrl) (not meta) (/= cp 57414)
+             (not ctrl) (not meta) (not (equal key "<kp-enter>"))
              (not (eq (get-char-code-property cp 'general-category) 'Cc)))
         (format "\e[%d;%s;%du" cp (if (= mod 1) "" mod)
                 (if (= (length key) 1) (aref key 0) cp)))

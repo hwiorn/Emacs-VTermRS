@@ -2183,6 +2183,24 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                                         (vtermrs--key-to-bytes key shift meta ctrl)))
                          (list what bytes))))))))
 
+(ert-deftest vtermrs-ref-kitty-keys-do-not-depend-on-the-language ()
+  "The small letter of a key is that of Unicode, whatever the case table says."
+  (with-temp-buffer
+    (let ((table (copy-case-table (standard-case-table))))
+      ;; As in the language environment Turkish.
+      (set-case-syntax-pair ?I ?ı table)
+      (set-case-syntax-pair ?İ ?i table)
+      (set-case-table table))
+    (pcase-dolist (`(,key ,bytes) '(("I" "\e[105;2;73u")
+                                    ("i" "\e[105;;105u")
+                                    ("İ" "\e[304;;304u")
+                                    ("É" "\e[233;2;201u")
+                                    ;; Kelvin, and a character with the number of a key.
+                                    ("\u212a" "\e[107;2;8490u")
+                                    ("\ue046" "\e[57414;;57414u")))
+      (should (equal (list key (vtermrs--encode-kitty-key key nil nil nil 24))
+                     (list key bytes))))))
+
 ;;; 107. Server-Mode Cell Renderer Handles Dim (D / dim) Attribute
 (ert-deftest vtermrs-ref-server-mode-dim-attribute ()
   "Ref test: vtermrs--server-render-row renders dim (D) as :weight light and bold (B) as :weight bold."
