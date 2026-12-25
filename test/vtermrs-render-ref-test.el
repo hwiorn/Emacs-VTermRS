@@ -14504,6 +14504,24 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (should (equal (list vtermrs-backend steps (funcall shown t))
                        (list vtermrs-backend steps (funcall shown nil))))))))
 
+(ert-deftest vtermrs-ref-repeat-after-a-restored-wrap ()
+  "REP repeats the character that was written after the cursor was restored."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (sequences '(("\e7" . "\e8") ("\e[s" . "\e[u") ("\e[s" . "\e8")))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 5 8 100 nil nil nil nil nil))
+        ;; Only a narrowed screen looks for restored cursors.
+        (vtermrs--set-size vtermrs--term 5 4)
+        (setq vtermrs--last-size '(5 . 4))
+        (vtermrs--write-input
+         vtermrs--term (concat "abcd" (car sequences) (cdr sequences) "x\e[3by"))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (should (equal (list vtermrs-backend sequences
+                             (string-trim-right (buffer-string)))
+                       (list vtermrs-backend sequences "abcd\nxxxx\ny")))))))
+
 (ert-deftest vtermrs-ref-erased-cells-are-not-reversed ()
   "Reverse video is for what is written, not for what is erased, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
