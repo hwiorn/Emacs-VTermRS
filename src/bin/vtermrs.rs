@@ -253,11 +253,17 @@ fn spawn_shell(
     cmd: CommandBuilder,
 ) -> Result<Box<dyn portable_pty::Child + Send + Sync>> {
     #[cfg(unix)]
-    let tty = open_terminal(&pair.master.tty_name().context("The terminal has no name")?)?;
+    let tty = pair
+        .master
+        .tty_name()
+        .context("The terminal has no name")
+        .and_then(|tty| open_terminal(&tty));
     let child = pair.slave.spawn_command(cmd).context("Failed to spawn shell")?;
     #[cfg(unix)]
-    if let Some(pid) = child.process_id() {
-        hold_terminal(tty, pid);
+    match (tty, child.process_id()) {
+        (Ok(tty), Some(pid)) => hold_terminal(tty, pid),
+        (Err(e), _) => eprintln!("[vtermrs] The last output of a shell may be lost: {e:#}"),
+        (Ok(_), None) => {}
     }
     Ok(child)
 }
@@ -7628,6 +7634,46 @@ mod tests {
             child.wait().unwrap();
             assert_eq!(String::from_utf8_lossy(&output).trim_end(), "hello", "step {step}");
         }
+    }
+
+    /// A terminal that cannot be opened by name, as in some containers.
+    #[cfg(unix)]
+    struct NamelessTerminal(Box<dyn portable_pty::MasterPty + Send>);
+
+    #[cfg(unix)]
+    impl portable_pty::MasterPty for NamelessTerminal {
+        fn resize(&self, size: PtySize) -> Result<()> {
+            self.0.resize(size)
+        }
+        fn get_size(&self) -> Result<PtySize> {
+            self.0.get_size()
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>> {
+            self.0.try_clone_reader()
+        }
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>> {
+            self.0.take_writer()
+        }
+        fn process_group_leader(&self) -> Option<libc::pid_t> {
+            self.0.process_group_leader()
+        }
+        fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+            self.0.as_raw_fd()
+        }
+        fn tty_name(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shells_start_on_a_terminal_without_a_name() {
+        let mut pair = portable_pty::native_pty_system().openpty(PtySize::default()).unwrap();
+        pair.master = Box::new(NamelessTerminal(pair.master));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "exit 3"]);
+        let status = spawn_shell(&pair, cmd).unwrap().wait().unwrap();
+        assert_eq!(status.exit_code(), 3);
     }
 
     #[test]
