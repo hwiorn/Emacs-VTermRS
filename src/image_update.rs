@@ -56,6 +56,7 @@ impl ImageUpdate {
                     rows,
                     placement: img.placement_id.unwrap_or(0),
                     source_area: img.source_area(),
+                    given_id: img.given_id,
                 }
             }
             _ => return None,
@@ -243,7 +244,7 @@ pub(crate) fn image_updates(
         .map(|event| {
             // The key of an image that is shown, if it is a Kitty image with one.
             let kitty = match &event {
-                TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => Some(None),
+                TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => Some((None, false)),
                 TermEvent::KittyImage(img) => {
                     let key = img.key();
                     match img.action {
@@ -260,14 +261,14 @@ pub(crate) fn image_updates(
                         img.action,
                         KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
                     )
-                    .then_some(key)
+                    .then_some((key, img.given_id))
                 }
                 _ => None,
             };
-            let place = kitty.and_then(|kitty| {
+            let place = kitty.and_then(|(kitty, given)| {
                 ops.by_ref().find_map(|op| {
                     if let ImageOp::Place { line, col, alt } = op {
-                        return Some(shown.place(line, col, alt, kitty));
+                        return Some(shown.place(line, col, alt, kitty, given));
                     }
                     shown.apply(&op);
                     None

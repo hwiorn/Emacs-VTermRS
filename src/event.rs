@@ -171,6 +171,9 @@ pub enum ImageUpdate {
         /// The part of the image to show, see `KittyImage::source_area`.
         #[serde(default)]
         source_area: Option<[u32; 4]>,
+        /// The program gave the image no id.
+        #[serde(default)]
+        given_id: bool,
     },
 }
 

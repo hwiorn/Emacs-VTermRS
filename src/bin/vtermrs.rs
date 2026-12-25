@@ -290,6 +290,10 @@ enum ClientMessage {
         #[serde(default)]
         ansi_colors: Option<Vec<[u8; 3]>>,
         #[serde(default)]
+        selection_bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        selection_fg_color: Option<[u8; 3]>,
+        #[serde(default)]
         on_exit: ExitPolicy,
         #[serde(default)]
         review_secs: Option<u32>,
@@ -314,6 +318,10 @@ enum ClientMessage {
         /// The first 16 colors.
         #[serde(default)]
         ansi_colors: Option<Vec<[u8; 3]>>,
+        #[serde(default)]
+        selection_bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        selection_fg_color: Option<[u8; 3]>,
     },
     AttachBinary {
         session_id: String,
@@ -328,6 +336,10 @@ enum ClientMessage {
         /// The first 16 colors.
         #[serde(default)]
         ansi_colors: Option<Vec<[u8; 3]>>,
+        #[serde(default)]
+        selection_bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        selection_fg_color: Option<[u8; 3]>,
     },
     Detach {
         session_id: String,
@@ -354,6 +366,10 @@ enum ClientMessage {
         /// The first 16 colors.
         #[serde(default)]
         ansi_colors: Option<Vec<[u8; 3]>>,
+        #[serde(default)]
+        selection_bg_color: Option<[u8; 3]>,
+        #[serde(default)]
+        selection_fg_color: Option<[u8; 3]>,
     },
     ClearScrollback {
         session_id: String,
@@ -1065,6 +1081,8 @@ struct Session {
     default_cursor_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     /// The first 16 colors as the client shows them, if it told.
     default_ansi_colors: parking_lot::Mutex<Vec<[u8; 3]>>,
+    default_selection_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
+    default_selection_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     mouse_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     mouse_bg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
     selection_fg_color: parking_lot::Mutex<Option<(u8, u8, u8)>>,
@@ -1573,6 +1591,8 @@ impl Session {
                 default_bg_color: parking_lot::Mutex::new(None),
                 default_cursor_color: parking_lot::Mutex::new(None),
                 default_ansi_colors: parking_lot::Mutex::new(Vec::new()),
+                default_selection_bg_color: parking_lot::Mutex::new(None),
+                default_selection_fg_color: parking_lot::Mutex::new(None),
                 mouse_fg_color: parking_lot::Mutex::new(None),
                 mouse_bg_color: parking_lot::Mutex::new(None),
                 selection_fg_color: parking_lot::Mutex::new(None),
@@ -1781,10 +1801,12 @@ impl Session {
                 ("14".to_string(), self.mouse_bg_color.lock().unwrap_or(default_bg))
             }
             ColorTarget::SelectionBackground => {
-                ("17".to_string(), self.selection_bg_color.lock().unwrap_or(default_fg))
+                let theme = self.default_selection_bg_color.lock().unwrap_or(default_fg);
+                ("17".to_string(), self.selection_bg_color.lock().unwrap_or(theme))
             }
             ColorTarget::SelectionForeground => {
-                ("19".to_string(), self.selection_fg_color.lock().unwrap_or(default_bg))
+                let theme = self.default_selection_fg_color.lock().unwrap_or(default_bg);
+                ("19".to_string(), self.selection_fg_color.lock().unwrap_or(theme))
             }
             ColorTarget::Palette(idx) => {
                 let default = self
@@ -1846,6 +1868,15 @@ impl Session {
                     eprintln!("[vtermrs] Session {} does not read, not told of the theme", self.id);
                 }
             }
+        }
+    }
+
+    fn set_default_selection_colors(&self, bg: Option<[u8; 3]>, fg: Option<[u8; 3]>) {
+        if let Some([r, g, b]) = bg {
+            *self.default_selection_bg_color.lock() = Some((r, g, b));
+        }
+        if let Some([r, g, b]) = fg {
+            *self.default_selection_fg_color.lock() = Some((r, g, b));
         }
     }
 
@@ -2079,6 +2110,7 @@ impl Session {
                         // The server does not know the font of its clients.
                         let reply = match kind {
                             16 => "\x1b[6;16;8t".to_string(),
+                            1337 => "\x1b]1337;ReportCellSize=16.0;8.0;1.0\x1b\\".to_string(),
                             18 => format!("\x1b[8;{rows};{cols}t"),
                             _ => format!("\x1b[4;{};{}t", u32::from(rows) * 16, u32::from(cols) * 8),
                         };
@@ -4290,6 +4322,8 @@ impl Server {
                 bg_color,
                 cursor_color,
                 ansi_colors,
+                selection_bg_color,
+                selection_fg_color,
             } => {
                 // Send a fresh full-frame snapshot serialized under frame_publish_lock
                 // so clients can recover from oversized/corrupted frame drops (R12-H05).
@@ -4306,6 +4340,7 @@ impl Server {
                             cursor_color.map(|c| (c[0], c[1], c[2])),
                         );
                         s.set_default_ansi_colors(ansi_colors.unwrap_or_default());
+                        s.set_default_selection_colors(selection_bg_color, selection_fg_color);
                         Arc::clone(&s.frame_publish_lock)
                     })
                 };
@@ -4334,6 +4369,8 @@ impl Server {
                 bg_color,
                 cursor_color,
                 ansi_colors,
+                selection_bg_color,
+                selection_fg_color,
                 on_exit,
                 review_secs,
             } => {
@@ -4385,6 +4422,7 @@ impl Server {
                     cursor_color.map(|c| (c[0], c[1], c[2])),
                 );
                 session.set_default_ansi_colors(ansi_colors.unwrap_or_default());
+                session.set_default_selection_colors(selection_bg_color, selection_fg_color);
 
                 let shutdown_flag = Arc::clone(&session.shutdown);
                 let log_writer = session.log_writer.clone();
@@ -4480,6 +4518,8 @@ impl Server {
                 bg_color,
                 cursor_color,
                 ansi_colors,
+                selection_bg_color,
+                selection_fg_color,
             } => {
                 if fg_color.is_some()
                     || bg_color.is_some()
@@ -4494,6 +4534,7 @@ impl Server {
                                 cursor_color.map(|c| (c[0], c[1], c[2])),
                             );
                             session.set_default_ansi_colors(ansi_colors.unwrap_or_default());
+                            session.set_default_selection_colors(selection_bg_color, selection_fg_color);
                         }
                     }
                 }
@@ -4518,6 +4559,8 @@ impl Server {
                 bg_color,
                 cursor_color,
                 ansi_colors,
+                selection_bg_color,
+                selection_fg_color,
             } => {
                 if fg_color.is_some()
                     || bg_color.is_some()
@@ -4532,6 +4575,7 @@ impl Server {
                                 cursor_color.map(|c| (c[0], c[1], c[2])),
                             );
                             session.set_default_ansi_colors(ansi_colors.unwrap_or_default());
+                            session.set_default_selection_colors(selection_bg_color, selection_fg_color);
                         }
                     }
                 }
@@ -5746,6 +5790,8 @@ fn cmd_new(
         bg_color: None,
         cursor_color: None,
         ansi_colors: None,
+        selection_bg_color: None,
+        selection_fg_color: None,
         on_exit: ExitPolicy::default(),
         review_secs: None,
     })?;
@@ -5812,6 +5858,8 @@ fn cmd_attach(
         bg_color: None,
         cursor_color: None,
         ansi_colors: None,
+        selection_bg_color: None,
+        selection_fg_color: None,
     })?;
 
     let (session_id, rows, cols) = match response {
@@ -7776,6 +7824,11 @@ mod tests {
         write(b"\x1b[3;1H\x1b_Ga=T,f=24,s=1,v=1,I=5;AAAA\x1b\\");
         assert_eq!(placements(), [all(1, 0, "null"), all(2, 0, "null")]);
         write(b"\x1b[2J");
+        // Large ids that a program chose stay beside each other, those without one do not.
+        write(b"\x1b[2;1H\x1b_Ga=T,f=100,i=2000000001,C=1;YWJj\x1b\\\x1b_Ga=T,f=100,i=2000000002,C=1;YWJj\x1b\\");
+        write(b"\x1b_Ga=T,f=100,I=7,C=1;YWJj\x1b\\\x1b_Ga=T,f=100,I=7,C=1;YWJj\x1b\\");
+        assert_eq!(session.tracker.screen_images(0).len(), 3);
+        write(b"\x1b_Ga=d,d=A\x1b\\");
         for id in 1..=1000 {
             write(format!("\x1b_Ga=t,f=24,s=1,v=1,i={id};AAAA\x1b\\").as_bytes());
         }
@@ -8116,6 +8169,11 @@ mod tests {
         assert_eq!(
             ask(b"\x1b]21;background=?;foreground=red;foreground=?;visual_bell=?;x=?\x07"),
             "\x1b]21;background=rgb:2020/2020/2020;foreground=rgb:ffff/0000/0000;visual_bell=;unknown=eA\x1b\\"
+        );
+        session.set_default_selection_colors(Some([1, 2, 3]), None);
+        assert_eq!(
+            ask(b"\x1b]10;red\x07\x1b]21;selection_background=?\x07\x1b]110\x07\x1b]1337;ReportCellSize\x07"),
+            "\x1b]21;selection_background=rgb:0101/0202/0303\x1b\\\x1b]1337;ReportCellSize=16.0;8.0;1.0\x1b\\"
         );
         // A program with a background of its own sees that one.
         assert_eq!(ask(b"\x1b]11;#ffffff\x07\x1b[?996n\x1b]111\x07"), "\x1b[?997;2n");

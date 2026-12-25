@@ -3581,6 +3581,11 @@ It needs them to answer programs that ask for a color."
     (when fg (push `(fg_color . ,fg) res))
     (when bg (push `(bg_color . ,bg) res))
     (when cur (push `(cursor_color . ,cur) res))
+    ;; Without them the server takes the other colors.
+    (when (vtermrs--color-to-hex (face-background 'region nil t))
+      (push `(selection_bg_color . ,(vtermrs--theme-rgb-triple 'region :background "#C5C8C6")) res))
+    (when (vtermrs--color-to-hex (face-foreground 'region nil t))
+      (push `(selection_fg_color . ,(vtermrs--theme-rgb-triple 'region :foreground "#1D1F21")) res))
     (vtermrs--sync-theme-palette)
     (let ((vtermrs--custom-palette nil)
           (rgb (lambda (index)
@@ -5123,7 +5128,8 @@ Hide them all while the alternate screen is shown."
             (field 'action))
           (field 'format) (field 'source_type) (field 'source_data)
           (field 'width) (field 'height) (field 'id) (field 'columns) (field 'rows)
-          (field 'placement) (append (field 'source_area) nil))))
+          (field 'placement) (append (field 'source_area) nil)
+          (eq (field 'given_id) t))))
       (let ((image (car (last vtermrs--images))))
         (when (and place image (not (eq image last-image)))
           (overlay-put (car image) 'vtermrs-server-image (car place)))))))
@@ -7197,7 +7203,8 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
              (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
                                           (nth 4 event) (nth 5 event) (nth 6 event)
                                           (nth 7 event) (nth 8 event) (nth 9 event)
-                                          (nth 10 event) (nth 11 event))))
+                                          (nth 10 event) (nth 11 event)
+                                          (nth 12 event))))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -7282,7 +7289,7 @@ Without a graphical frame that shows it, this is a common size."
       '(16 . 8))))
 
 (defun vtermrs--handle-window-size-query (&optional kind)
-  "Reply to CSI KIND t, for 14, 16 or 18.
+  "Reply to CSI KIND t, for 14, 16 or 18, or to ReportCellSize of OSC 1337.
 These ask for the size of the text area in pixels, of a cell, or in cells."
   (when (vtermrs--process-live-p)
     (let ((cell (vtermrs--cell-pixels))
@@ -7293,6 +7300,7 @@ These ask for the size of the text area in pixels, of a cell, or in cells."
        (pcase kind
          (16 (format "\033[6;%d;%dt" (car cell) (cdr cell)))
          (18 (format "\033[8;%d;%dt" rows columns))
+         (1337 (format "\033]1337;ReportCellSize=%.1f;%.1f;1.0\033\\" (car cell) (cdr cell)))
          (_ (format "\033[4;%d;%dt" (* rows (car cell)) (* columns (cdr cell)))))))))
 
 (defun vtermrs--handle-emacs-shell-command (command args)
@@ -7419,14 +7427,17 @@ palette overrides. Clamps iterations to actual stack depth (R22-H03)."
               (vtermrs--schedule-render)))
         (setq vtermrs--custom-palette popped)))))
 
+(defvar vtermrs--kitty-id-given nil
+  "Non-nil while showing a Kitty image for which the program gave no id.")
+
 (defun vtermrs--same-kitty-image-p (ov id placement)
   "Whether overlay OV shows the Kitty image ID as PLACEMENT, or both are none.
-Images that came without an id get another each time, from #x40000000 on, so that
-any of them counts as the same."
+Images that came without an id get another each time, so that any of them counts
+as the same, see `vtermrs--kitty-id-given'."
   (let ((old (overlay-get ov 'vtermrs-kitty-id)))
     (and (equal (overlay-get ov 'vtermrs-kitty-placement) placement)
          (or (equal old id)
-             (and old id (not placement) (<= #x40000000 (min old id)))))))
+             (and (not placement) vtermrs--kitty-id-given (overlay-get ov 'vtermrs-kitty-id-given))))))
 
 (defun vtermrs--place-image-overlay (image placeholder &optional file-path kitty-id placement)
   "Display IMAGE as a non-destructive `vtermrs-image' overlay at line end.
@@ -7460,7 +7471,8 @@ do not wipe the image."
       (overlay-put ov 'vtermrs-image-file file-path))
     (when kitty-id
       (overlay-put ov 'vtermrs-kitty-id kitty-id)
-      (overlay-put ov 'vtermrs-kitty-placement placement))
+      (overlay-put ov 'vtermrs-kitty-placement placement)
+      (overlay-put ov 'vtermrs-kitty-id-given vtermrs--kitty-id-given))
     (when vtermrs--image-anchor
       (setq vtermrs--images
             (append vtermrs--images
@@ -8311,6 +8323,20 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
 (when (boundp 'enable-theme-functions)
   (add-hook 'enable-theme-functions #'vtermrs--on-theme-change))
 
+(defvar vtermrs--theme-timer nil
+  "The timer for terminals to follow a theme that was disabled, or nil.")
+
+(defun vtermrs--on-theme-disabled (&rest _args)
+  "Let the terminals follow soon, as mostly another theme comes at once."
+  (unless vtermrs--theme-timer
+    (setq vtermrs--theme-timer
+          (run-with-timer 0 nil (lambda ()
+                                  (setq vtermrs--theme-timer nil)
+                                  (vtermrs--on-theme-change))))))
+
+(when (boundp 'disable-theme-functions)
+  (add-hook 'disable-theme-functions #'vtermrs--on-theme-disabled))
+
 (defun vtermrs--handle-kitty-keyboard-query (&optional flags)
   "Reply to CSI ? u (Kitty keyboard protocol query) with FLAGS snapshot."
   (when vtermrs--term
@@ -8372,11 +8398,11 @@ detect dark/light mode."
                                   "#1D1F21"))
                    ('selection-bg (or (vtermrs--color-to-hex vtermrs--selection-bg-color)
                                       (vtermrs--color-to-hex (face-background 'region nil t))
-                                      (vtermrs--color-to-hex vtermrs--foreground-color)
+                                      (vtermrs--color-to-hex (face-foreground 'default nil t))
                                       "#C5C8C6"))
                    ('selection-fg (or (vtermrs--color-to-hex vtermrs--selection-fg-color)
                                       (vtermrs--color-to-hex (face-foreground 'region nil t))
-                                      (vtermrs--color-to-hex vtermrs--background-color)
+                                      (vtermrs--color-to-hex (face-background 'default nil t))
                                       "#1D1F21"))
                    ((or 'bold 'underline 'blink 'reverse-video 'italic)
                     (or (vtermrs--color-to-hex (cdr (assq target vtermrs--special-colors)))
@@ -8736,7 +8762,7 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
   vtermrs--kitty-images)
 
 (defun vtermrs--handle-kitty-image (action _format source-type source-data width height id
-                                           &optional columns rows placement part)
+                                           &optional columns rows placement part given-id)
   "Handle Kitty graphics protocol image.
 ACTION is the action type,
 SOURCE-TYPE is \"inline\", \"temp-file\", \"file\", \"shm\", or \"rejected\",
@@ -8744,8 +8770,10 @@ SOURCE-DATA is base64 data, file path, shm name, or error reason,
 WIDTH and HEIGHT are dimensions, ID is image id.
 COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset.
 PLACEMENT is the number of the placement, 0 or nil if it has none.
-PART is the part of the image to show, see `vtermrs--create-image-part', or nil."
-  (let* ((is-temp (equal source-type "temp-file"))
+PART is the part of the image to show, see `vtermrs--create-image-part', or nil.
+GIVEN-ID is `vtermrs--kitty-id-given'."
+  (let* ((vtermrs--kitty-id-given given-id)
+         (is-temp (equal source-type "temp-file"))
          (file-path (when (and (or is-temp (equal source-type "file")) (stringp source-data))
                       source-data))
          (retained nil))

@@ -14226,6 +14226,62 @@ Each input is a string to write or a new size (ROWS . COLS)."
                          '("\e]11;rgb:0000/0000/8080\e\\")))))
       (setq vtermrs--process nil))))
 
+(ert-deftest vtermrs-ref-disabled-theme ()
+  "Terminals follow a theme that is disabled, once if another comes at once."
+  (skip-unless (boundp 'disable-theme-functions))
+  (let ((calls 0))
+    (cl-letf (((symbol-function 'vtermrs--on-theme-change) (lambda (&rest _) (cl-incf calls))))
+      (run-hook-with-args 'disable-theme-functions 'one)
+      (run-hook-with-args 'disable-theme-functions 'two)
+      (should (= calls 0))
+      (let ((end (+ (float-time) 2)))
+        (while (and (= calls 0) (< (float-time) end))
+          (accept-process-output nil 0.01)))
+      (accept-process-output nil 0.05)
+      (should (= calls 1)))))
+
+(ert-deftest vtermrs-ref-iterm-cell-size-and-selection-colors ()
+  "Every backend answers with the cell of the font and the selection of the theme."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+            vtermrs--process t)
+      (let* ((sent nil)
+             (feed (lambda (text)
+                     (setq sent nil)
+                     (vtermrs--write-input vtermrs--term text)
+                     (vtermrs--poll-and-handle-pre-events t)
+                     (nreverse sent))))
+        (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ text) (push text sent)))
+                  ((symbol-function 'vtermrs--cell-pixels) (lambda () '(20 . 10)))
+                  ((symbol-function 'face-foreground) (lambda (face &rest _) (and (eq face 'default) "#aabbcc")))
+                  ((symbol-function 'face-background) (lambda (&rest _) nil)))
+          (should (equal (funcall feed "\e]1337;ReportCellSize\a")
+                         '("\e]1337;ReportCellSize=20.0;10.0;1.0\e\\")))
+          ;; A foreground of the program is not the selection of the theme.
+          (should (equal (funcall feed "\e]10;red\a\e]21;selection_background=?\a")
+                         '("\e]21;selection_background=rgb:aaaa/bbbb/cccc\e\\")))))
+      (setq vtermrs--process nil))))
+
+(ert-deftest vtermrs-ref-kitty-ids-of-programs ()
+  "Images with large ids that a program chose stay, unlike those without an id."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+          vtermrs--last-size '(6 . 40))
+    (cl-letf* (((symbol-function 'vtermrs--create-sized-image) (lambda (&rest _) (list 'image)))
+               ((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+               (feed (lambda (text)
+                       (vtermrs--write-input vtermrs--term text)
+                       (setq vtermrs--render-pending t)
+                       (vtermrs--do-render)
+                       (length vtermrs--images))))
+      (should (= 1 (funcall feed "\e_Ga=T,f=100,i=2000000001,q=2;QUJD\e\\")))
+      (should (= 2 (funcall feed "\e_Ga=T,f=100,i=2000000002,q=2;QUJD\e\\")))
+      (should (= 3 (funcall feed "\e_Ga=T,f=100,I=5,q=2;QUJD\e\\")))
+      (should (= 3 (funcall feed "\e_Ga=T,f=100,I=5,q=2;QUJD\e\\"))))))
+
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

@@ -2260,7 +2260,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 };
                 result_events.push(env.call(
                     "list",
-                    [
+                    &[
                         env.intern("kitty-image")?,
                         action_str.into_lisp(env)?,
                         format_str.into_lisp(env)?,
@@ -2273,7 +2273,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (rows as i64).into_lisp(env)?,
                         (img.placement_id.unwrap_or(0) as i64).into_lisp(env)?,
                         source_area,
-                    ],
+                        img.given_id.into_lisp(env)?,
+                    ][..],
                 )?);
             }
             TermEvent::IconNameChanged(name) => {
@@ -4323,6 +4324,7 @@ mod protocol_unit_tests {
             free_data: true,
             placeholder: false,
             quiet: 0,
+            given_id: false,
         };
 
         // Uncompressed 2x1 RGB24 -> PPM

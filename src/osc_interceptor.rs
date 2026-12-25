@@ -224,6 +224,8 @@ pub struct KittyImage {
     pub placeholder: bool,
     /// Which replies the program does not want: 1 is success, 2 is errors too.
     pub quiet: u8,
+    /// The program gave no id, so that `image_id` is from here.
+    pub given_id: bool,
 }
 
 impl KittyImage {
@@ -267,7 +269,7 @@ impl KittyImage {
 pub type KittyKey = (u32, u32);
 
 /// The first of the ids for images that came with a number only, far from the small
-/// ones that programs choose themselves. Emacs knows it as well.
+/// ones that programs mostly choose.
 pub const GIVEN_KITTY_IDS: u32 = 0x4000_0000;
 
 /// The parts so far of a notification of Kitty.
@@ -970,10 +972,10 @@ pub struct OscInterceptor {
     in_secondary_prompt: bool,
     /// The end of the main prompt is still to come.
     in_main_prompt: bool,
-    /// Kitty image IDs that can be displayed again.
     /// Notifications (OSC 99) of which more is to come, oldest first.
     kitty_notifications: Vec<KittyNotification>,
-    kitty_ids: std::collections::HashSet<u32>,
+    /// Kitty image IDs that can be displayed again, and whether they are from here.
+    kitty_ids: HashMap<u32, bool>,
     /// The id of the newest image with each number that a program gave (I=).
     kitty_numbers: HashMap<u32, u32>,
     /// How many images got an id here, as they came with a number only.
@@ -2673,6 +2675,10 @@ impl OscInterceptor {
             if matches!(target, ColorTarget::Palette(_)) && color.is_some() {
                 self.palette_changed = true;
             }
+            // What was asked for before is not the new color.
+            if answers.iter().any(|(_, asked)| *asked == Some(target)) {
+                sender.send(TermEvent::KittyColorQuery(std::mem::take(&mut answers)));
+            }
             sender.send(TermEvent::ColorChanged { target, color });
         }
         if !answers.is_empty() {
@@ -3918,6 +3924,14 @@ impl OscInterceptor {
             return self.handle_iterm2_badge(rest);
         }
 
+        // Backends do not know the font.
+        if payload == "ReportCellSize" {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::WindowSizeQuery(1337));
+            }
+            return true;
+        }
+
         if payload == "ClearScrollback" {
             self.clear_scrollback_seen = true;
             if let Some(ref sender) = self.event_sender {
@@ -4407,6 +4421,7 @@ impl OscInterceptor {
             free_data: true,
             placeholder: false,
             quiet: 0,
+            given_id: false,
         };
 
         for param in params_str.split(',') {
@@ -4895,22 +4910,26 @@ impl OscInterceptor {
                 let id = loop {
                     let id = GIVEN_KITTY_IDS + self.kitty_ids_given;
                     self.kitty_ids_given = (self.kitty_ids_given + 1) % GIVEN_KITTY_IDS;
-                    if !self.kitty_ids.contains(&id) {
+                    if !self.kitty_ids.contains_key(&id) {
                         break id;
                     }
                 };
                 self.kitty_numbers.insert(number, id);
+                image.given_id = true;
                 image.image_id = Some(id);
             }
             let id = image.image_id.unwrap_or(0);
+            if !new_image {
+                image.given_id = self.kitty_ids.get(&id).is_some_and(|&given| given);
+            }
             let unknown = match image.action {
                 KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay => {
                     if !rejected {
-                        self.kitty_ids.insert(id);
+                        self.kitty_ids.insert(id, image.given_id);
                     }
                     false
                 }
-                KittyImageAction::Display => !self.kitty_ids.contains(&id),
+                KittyImageAction::Display => !self.kitty_ids.contains_key(&id),
                 _ => false,
             };
             let shown = !image.placeholder
@@ -7493,6 +7512,11 @@ mod tests {
                 "selection_background=Some(SelectionBackground) 3=Some(Palette(3)) \
                  cursor_text=None unknown=bm9uc2Vuc2UNone"
             ]
+        );
+        // What is asked for before a change is answered before it.
+        assert_eq!(
+            run("cursor=?;3=?;cursor=red"),
+            ["cursor=Some(Cursor) 3=Some(Palette(3))", "Cursor #ff0000"]
         );
         // The answer is input of the shell: no text of the program as it is.
         assert_eq!(run("\ntouch x\n=?"), ["unknown=dG91Y2ggeANone"]);

@@ -3,7 +3,7 @@
 //! Emacs draws images as overlays, which redraws delete. It places them again
 //! by the lines logged here, counted like those of `links`.
 
-use crate::osc_interceptor::{KittyKey, GIVEN_KITTY_IDS};
+use crate::osc_interceptor::KittyKey;
 use crate::event::ImagePlace;
 use crate::osc_interceptor::{RowShift, ScrollRegion};
 
@@ -170,16 +170,32 @@ const MAX_SHOWN: usize = 256;
 pub struct ShownImages {
     last_number: u64,
     images: Vec<(ImagePlace, Option<KittyKey>)>,
+    /// The ids of shown images for which the program gave none.
+    given_ids: Vec<u32>,
 }
 
 impl ShownImages {
     /// Add an image at LINE and COL, which replaces the same Kitty image there, or
     /// anywhere if its placement has a number. Images that came without an id get
-    /// another each time, so that any of them counts as the same.
-    pub fn place(&mut self, line: i64, col: u16, alt: bool, kitty: Option<KittyKey>) -> ImagePlace {
+    /// another each time, and GIVEN, so that any of them counts as the same.
+    pub fn place(
+        &mut self,
+        line: i64,
+        col: u16,
+        alt: bool,
+        kitty: Option<KittyKey>,
+        given: bool,
+    ) -> ImagePlace {
+        let images = &self.images;
+        self.given_ids
+            .retain(|&id| images.iter().any(|(_, key)| key.is_some_and(|key| key.0 == id)));
+        if let Some((id, _)) = kitty.filter(|&(id, _)| given && !self.given_ids.contains(&id)) {
+            self.given_ids.push(id);
+        }
         let numbered = kitty.is_some_and(|(_, placement)| placement > 0);
+        let given_ids = &self.given_ids;
         let given = |key: Option<KittyKey>| {
-            key.is_some_and(|(id, placement)| id >= GIVEN_KITTY_IDS && placement == 0)
+            key.is_some_and(|(id, placement)| placement == 0 && given_ids.contains(&id))
         };
         self.images.retain(|&((_, l, c, a), key)| {
             let same = key == kitty || (given(key) && given(kitty));
