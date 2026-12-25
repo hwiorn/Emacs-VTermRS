@@ -680,7 +680,11 @@ fn encode_kitty_key(
     };
     // A key that writes TEXT.
     let format_text = |codepoint: u32, effective_mod_bits: u32, text: char| -> Vec<u8> {
-        if !flags.report_associated_text || !report_all || effective_mod_bits & (2 | 4) != 0 {
+        if !flags.report_associated_text
+            || !report_all
+            || effective_mod_bits & (2 | 4) != 0
+            || text.is_control()
+        {
             return format_csi_u(codepoint, effective_mod_bits);
         }
         let modifiers = match effective_mod_bits {
@@ -723,7 +727,8 @@ fn encode_kitty_key(
         // C-SPC is also C-@.
         "@" if mod_bits & 4 != 0 => Some(format_csi_u(32, mod_bits)),
         "SPC" => {
-            if mod_bits != 0 || report_all {
+            // With Shift alone it is still text.
+            if mod_bits & (2 | 4) != 0 || report_all {
                 Some(format_text(32, mod_bits, ' '))
             } else {
                 None
@@ -744,10 +749,10 @@ fn encode_kitty_key(
             }
             let has_ctrl_or_alt = (mod_bits & (2 | 4)) != 0;
             if has_ctrl_or_alt || report_all {
-                let (base_c, effective_bits) = if c.is_ascii_uppercase() {
-                    (c.to_ascii_lowercase(), mod_bits | 1)
-                } else {
-                    (c, mod_bits)
+                let mut lower = c.to_lowercase();
+                let (base_c, effective_bits) = match (lower.next(), lower.next()) {
+                    (Some(small), None) if small != c => (small, mod_bits | 1),
+                    _ => (c, mod_bits),
                 };
                 Some(format_text(base_c as u32, effective_bits, c))
             } else {

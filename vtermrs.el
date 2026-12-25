@@ -2045,17 +2045,18 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
     (let* ((report-all (not (zerop (logand flags 8))))
            (disambiguate (not (zerop (logand flags 1))))
            (is-backtab (member key '("<backtab>" "<iso-lefttab>")))
-           (is-upper (and (= (length key) 1) (<= ?A (aref key 0) ?Z)))
+           (is-upper (and (= (length key) 1) (/= (downcase (aref key 0)) (aref key 0))))
            (eff-shift (or shift is-backtab is-upper))
            (cp (cond
                 ((member key '("RET" "<return>")) 13)
+                ((equal key "<kp-enter>") 57414)
                 ((member key '("TAB" "<tab>" "<backtab>" "<iso-lefttab>")) 9)
                 ((member key '("SPC" "<space>")) 32)
                 ((member key '("ESC" "<escape>")) 27)
                 ((member key '("DEL" "backspace" "<backspace>")) 127)
                 ((= (length key) 1)
                  (let ((ch (if (and ctrl (equal key "@")) ?\s (aref key 0)))) ; C-SPC is also C-@
-                   (if is-upper (+ ch 32) ch)))
+                   (downcase ch)))
                 (t nil)))
            (mod (+ 1 (if eff-shift 1 0) (if meta 2 0) (if ctrl 4 0))))
       (cond
@@ -2069,11 +2070,13 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
                            (or (= cp 27)
                                ctrl
                                meta
-                               (and (> mod 1) (memq cp '(9 13 32 127))))))))
+                               ;; Space with Shift alone is still text.
+                               (and (> mod 1) (memq cp '(9 13 127 57414))))))))
         nil)
        ;; The text of the key, if it writes some.
        ((and report-all (not (zerop (logand flags 16)))
-             (not ctrl) (not meta) (not (memq cp '(9 13 27 127))))
+             (not ctrl) (not meta) (/= cp 57414)
+             (not (eq (get-char-code-property cp 'general-category) 'Cc)))
         (format "\e[%d;%s;%du" cp (if (= mod 1) "" mod)
                 (if (= (length key) 1) (aref key 0) cp)))
        ((= mod 1) (format "\e[%du" cp))
