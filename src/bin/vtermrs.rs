@@ -247,6 +247,8 @@ fn spawn_in_directory(
 ) -> Result<std::process::Child> {
     use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
     let cwd = std::path::absolute(cwd).with_context(|| format!("Bad directory {cwd}"))?;
+    // Emacs sends a slash at the end, which PWD has only for the root.
+    let cwd: PathBuf = cwd.components().collect();
     let tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -263,7 +265,7 @@ fn spawn_in_directory(
         .env_remove("OLDPWD")
         .stdin(tty.try_clone()?)
         .stdout(tty.try_clone()?)
-        .stderr(tty);
+        .stderr(tty.try_clone()?);
     // SAFETY: only reads a limit.
     let max_files = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(3, 4096) as libc::c_int;
     // SAFETY: only calls that are allowed between fork and exec.
@@ -292,9 +294,31 @@ fn spawn_in_directory(
             Ok(())
         });
     }
-    command
+    let child = command
         .spawn()
-        .with_context(|| format!("Failed to run {program} in {}", cwd.display()))
+        .with_context(|| format!("Failed to run {program} in {}", cwd.display()))?;
+    hold_terminal(tty, child.id());
+    Ok(child)
+}
+
+/// Keep the terminal TTY open until the child PID has ended. When the server closes
+/// it and starts to read just as a quick command ends, macOS drops the output.
+#[cfg(unix)]
+fn hold_terminal(tty: std::fs::File, pid: libc::id_t) {
+    let hold = move || {
+        // SAFETY: a zeroed siginfo_t is valid, and waitid only fills it in.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // Leaves the child to be waited for; other errors mean that this was done.
+        while unsafe {
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+        } == -1
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+        drop(tty);
+    };
+    if let Err(e) = thread::Builder::new().name("vtermrs-hold-tty".to_string()).spawn(hold) {
+        eprintln!("[vtermrs] The output of a command may be lost: {e}");
+    }
 }
 
 /// What happens to an interactive session once its shell has exited.
@@ -7549,7 +7573,33 @@ mod tests {
         let script = r#"exec awk 'BEGIN { print ENVIRON["PWD"] "|" ENVIRON["OLDPWD"] "|" }'"#;
         let given = run(&root, "/bin/sh", script).unwrap();
         assert_eq!(given, (0, format!("{}||\n", root.display())));
+        for (cwd, name) in [(root.join(""), root.file_name().unwrap().to_str().unwrap()), ("/".into(), "")] {
+            let shown = run(&cwd, "/bin/sh", "echo \"${PWD##*/}\"").unwrap();
+            assert_eq!(shown, (0, format!("{name}\n")), "{}", cwd.display());
+        }
         std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn output_of_short_commands_is_not_lost() {
+        // A program that ends at once; shells often take too long to start.
+        let args = ["hello".to_string()];
+        for step in 0..60 {
+            let pair = portable_pty::native_pty_system().openpty(PtySize::default()).unwrap();
+            let tty = pair.master.tty_name().unwrap();
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut child = spawn_in_directory(&tty, "/", "/bin/echo", &args, &[]).unwrap();
+            // It ends at any time around these two.
+            thread::sleep(Duration::from_micros(step % 10 * 900));
+            drop(pair.slave);
+            thread::sleep(Duration::from_micros(step / 10 * 900));
+            let mut output = Vec::new();
+            // Linux reports the end as an error.
+            let _ = reader.read_to_end(&mut output);
+            child.wait().unwrap();
+            assert_eq!(String::from_utf8_lossy(&output).trim_end(), "hello", "step {step}");
+        }
     }
 
     #[test]
