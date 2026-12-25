@@ -14348,6 +14348,24 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (should (= 3 (funcall feed "\e_Ga=T,f=100,I=5,q=2;QUJD\e\\")))
       (should (= 3 (funcall feed "\e_Ga=T,f=100,I=5,q=2;QUJD\e\\"))))))
 
+(ert-deftest vtermrs-ref-selective-erase-of-wide-characters ()
+  "Selective erase (DECSEL) leaves no half of a wide character in the default backend."
+  (let ((vtermrs-backend 'libvtermrs))
+    (dolist (case '(("한글ab\e[1;4H\e[?K" "한")
+                    ("한글ab\e[1;3H\e[?1K" "    ab")
+                    ("\e[1\"q한\e[0\"q글ab\e[?2K" "한")))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 4 20 100 nil nil nil nil nil)
+              vtermrs--last-size '(4 . 20))
+        (vtermrs--write-input vtermrs--term (encode-coding-string (car case) 'utf-8))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (goto-char (point-min))
+        (should (equal (string-trim-right
+                        (buffer-substring-no-properties (point) (line-end-position)))
+                       (cadr case)))))))
+
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
