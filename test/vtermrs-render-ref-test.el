@@ -14423,6 +14423,26 @@ Each input is a string to write or a new size (ROWS . COLS)."
                               (buffer-substring-no-properties (point) (line-end-position))))
                        (list vtermrs-backend (car case) (cadr case))))))))
 
+(ert-deftest vtermrs-ref-inserted-cells-have-the-background ()
+  "Inserted cells get the background that is set, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (case '(("\e[41m\e[2@" "##....") ("\e[41;4m\e[@" "#.....")
+                    ("\e[48;2;1;2;3m\e[99@" "######") ("\e[31;1m\e[2@" "......")))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 3 6 100 nil nil nil nil nil)
+              vtermrs--last-size '(3 . 6))
+        (vtermrs--write-input vtermrs--term (concat "abcdef\e[1;1H" (car case)))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (goto-char (point-min))
+        (should (equal (list vtermrs-backend (car case)
+                             (cl-loop for p from (point) below (line-end-position)
+                                      concat (if (plist-get (get-char-property p 'face)
+                                                            :background)
+                                                 "#" ".")))
+                       (list vtermrs-backend (car case) (cadr case))))))))
+
 ;; The manual of the VT510 says otherwise, but xterm does not look at the rows either.
 (ert-deftest vtermrs-ref-cells-move-outside-of-the-scrolling-rows ()
   "Cells are inserted and deleted in every row, in every backend."

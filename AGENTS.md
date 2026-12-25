@@ -443,6 +443,8 @@ Moving the cursor up or down by a count (CSI A, B, E, F) does not stop at the ma
 ### Wezterm Backend
 
 - A wide character is put into a single free last column instead of the next row.
+- Cells that are erased in reverse video (SGR 7) are shown in reverse video. The other backends only keep the color of the background.
+- While left and right margins (mode 69) are on, ICH does nothing outside of the rows of the scrolling region.
 - On screens of a few short rows, a row of emoji or rare characters can lose the mark of its wrap, so that copied text has a newline there.
 
 - wezterm and ghostty give an emoji of several characters, such as one with the color of its skin, two cells. Emacs counts the cells of each character, so clicks right of it in the same line are off. This also holds for sessions of the server with these backends.

@@ -656,6 +656,15 @@ pub struct WeztermBackend {
             for _ in 0..count {
                 terminal.screen_mut().insert_cell(cursor.x, cursor.y, columns, seqno);
             }
+            // As for erased cells, only the color of the background counts.
+            let background = terminal.pen().background();
+            if background != ColorAttribute::Default {
+                let mut attrs = CellAttributes::default();
+                attrs.set_background(background);
+                for column in cursor.x..cursor.x + count {
+                    terminal.screen_mut().set_cell_grapheme(column, cursor.y, " ", 1, attrs.clone(), seqno);
+                }
+            }
         }
 
         /// The column, width, text and attributes of the character before the cursor.
