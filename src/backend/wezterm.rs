@@ -644,6 +644,23 @@ pub struct WeztermBackend {
             }
         }
 
+        /// Remove the marks of wraps that the library leaves on wide characters when it
+        /// joins rows again. A row only wraps if another wide character does not fit.
+        fn remove_stale_wraps(&self, terminal: &mut wezterm_term::Terminal) {
+            let count = terminal.screen().scrollback_rows();
+            let screen = terminal.screen_mut();
+            for row in 0..count {
+                let line = screen.line_mut(row);
+                let is_short = Self::last_character(line)
+                    .is_some_and(|(_, end)| end + 1 < usize::from(self.cols));
+                if is_short && line.last_cell_was_wrapped() {
+                    for cell in line.cells_mut_for_attr_changes_only().iter_mut().rev().take(2) {
+                        cell.attrs_mut().set_wrapped(false);
+                    }
+                }
+            }
+        }
+
         /// The columns where the last character of LINE starts and ends.
         fn last_character(line: &wezterm_term::Line) -> Option<(usize, usize)> {
             let cell = line.visible_cells().last()?;
@@ -755,9 +772,12 @@ pub struct WeztermBackend {
             let row = Self::cursor_row(terminal);
             let cursor = terminal.cursor_pos();
             let line = terminal.screen_mut().line_mut(row).clone();
-            let on_last_character = Self::last_character(&line)
-                .is_some_and(|(start, end)| end >= self.cols as usize && cursor.x >= start);
-            if !on_last_character {
+            let cols = usize::from(self.cols);
+            // Rows that were not drawn yet do not have the blanks at their end.
+            let at_end = cursor.x + 1 >= cols
+                || Self::last_character(&line)
+                    .is_some_and(|(start, end)| end >= cols && cursor.x >= start);
+            if !at_end {
                 return false;
             }
             let seqno = terminal.current_seqno();
@@ -1420,14 +1440,20 @@ pub struct WeztermBackend {
                 dpi: 96,
             };
             let is_alt = terminal.is_alt_screen_active();
-            let is_wrap_pending = !is_alt && self.is_wrap_pending(&mut terminal);
+            // With another width, the wrap belongs to the text.
+            let is_wrap_pending =
+                !is_alt && safe_cols == self.cols && self.is_wrap_pending(&mut terminal);
             let text_cursor = (!is_alt && safe_cols != self.cols)
                 .then(|| self.text_cursor(&mut terminal))
                 .flatten();
             self.is_narrowed |= safe_cols < self.cols;
             terminal.resize(size);
+            let is_other_width = safe_cols != self.cols;
             self.rows = safe_rows;
             self.cols = safe_cols;
+            if is_other_width && !is_alt {
+                self.remove_stale_wraps(&mut terminal);
+            }
             if let Some(text_cursor) = text_cursor {
                 self.place_text_cursor(&mut terminal, &text_cursor);
             } else if is_wrap_pending {

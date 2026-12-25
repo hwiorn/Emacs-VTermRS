@@ -14443,6 +14443,37 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                                  "#" ".")))
                        (list vtermrs-backend (car case) (cadr case))))))))
 
+(ert-deftest vtermrs-ref-resize-does-not-depend-on-drawing ()
+  "Rows wrap again in the same way, whether they were drawn before or not."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (steps '(("e漢한e漢ad가" (3 . 12) "3\r\n" "\eM" "\e[J" (6 . 17) (2 . 20) "Z")
+                     ("\e[;14H" " " (4 . 9) "Z")
+                     ("ab\r\n\e[2;12Hx\e[2K" (4 . 5) "Z" (4 . 14) "Y")))
+      (let ((shown
+             (lambda (draws)
+               (with-temp-buffer
+                 (vtermrs-mode)
+                 (setq vtermrs--term (vtermrs--new 6 14 100 nil nil nil nil nil)
+                       vtermrs--last-size '(6 . 14))
+                 (dolist (step steps)
+                   (if (consp step)
+                       (progn
+                         (vtermrs--set-size vtermrs--term (car step) (cdr step))
+                         (setq vtermrs--last-size step))
+                     (vtermrs--write-input vtermrs--term step))
+                   (when draws
+                     (setq vtermrs--render-pending t)
+                     (vtermrs--do-render)))
+                 (setq vtermrs--render-pending t)
+                 (vtermrs--do-render)
+                 (list (mapcar (lambda (row) (string-trim-right row " +"))
+                               (split-string (buffer-substring-no-properties
+                                              (point-min) (point-max))
+                                             "\n"))
+                       (line-number-at-pos) (current-column))))))
+        (should (equal (list vtermrs-backend steps (funcall shown t))
+                       (list vtermrs-backend steps (funcall shown nil))))))))
+
 (ert-deftest vtermrs-ref-erased-cells-are-not-reversed ()
   "Reverse video is for what is written, not for what is erased, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
