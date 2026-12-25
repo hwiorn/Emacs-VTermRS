@@ -235,6 +235,33 @@ enum Commands {
     Server,
 }
 
+/// Open the terminal TTY without making it that of the server.
+#[cfg(unix)]
+fn open_terminal(tty: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(tty)
+        .with_context(|| format!("Failed to open {}", tty.display()))
+}
+
+/// Start the shell of an interactive session on the terminal PAIR.
+fn spawn_shell(
+    pair: &portable_pty::PtyPair,
+    cmd: CommandBuilder,
+) -> Result<Box<dyn portable_pty::Child + Send + Sync>> {
+    #[cfg(unix)]
+    let tty = open_terminal(&pair.master.tty_name().context("The terminal has no name")?)?;
+    let child = pair.slave.spawn_command(cmd).context("Failed to spawn shell")?;
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id() {
+        hold_terminal(tty, pid);
+    }
+    Ok(child)
+}
+
 /// Start PROGRAM with ARGS on the terminal TTY in the directory CWD. The library
 /// would take the home directory for one that is gone, where a command can do harm.
 #[cfg(unix)]
@@ -245,16 +272,11 @@ fn spawn_in_directory(
     args: &[String],
     variables: &[(String, String)],
 ) -> Result<std::process::Child> {
-    use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+    use std::os::unix::process::CommandExt;
     let cwd = std::path::absolute(cwd).with_context(|| format!("Bad directory {cwd}"))?;
     // Emacs sends a slash at the end, which PWD has only for the root.
     let cwd: PathBuf = cwd.components().collect();
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open(tty)
-        .with_context(|| format!("Failed to open {}", tty.display()))?;
+    let tty = open_terminal(tty)?;
     let mut command = std::process::Command::new(program);
     command
         .args(args)
@@ -1474,10 +1496,10 @@ impl Session {
                 })
                 .map(|child| Box::new(child) as Box<dyn portable_pty::Child + Send + Sync>)
         } else {
-            pty_pair.slave.spawn_command(cmd).context("Failed to spawn shell")
+            spawn_shell(&pty_pair, cmd)
         };
         #[cfg(not(unix))]
-        let spawned = pty_pair.slave.spawn_command(cmd).context("Failed to spawn shell");
+        let spawned = spawn_shell(&pty_pair, cmd);
         let mut child = spawned.inspect_err(|_| {
             // It holds nothing yet.
             if let Some(path) = &log_path {
@@ -4161,12 +4183,12 @@ impl Server {
                     ) {
                         Ok(resp) => resp,
                         Err(e) => {
-                            eprintln!("[vtermrs] Handler error for {}: {}", peer_id, e);
+                            eprintln!("[vtermrs] Handler error for {}: {:#}", peer_id, e);
                             let _ = send_message(
                                 &writer,
                                 &ServerMessage::Error {
                                     code: "INTERNAL_ERROR".to_string(),
-                                    message: e.to_string(),
+                                    message: format!("{e:#}"),
                                 },
                             );
                             continue;
@@ -7585,15 +7607,21 @@ mod tests {
     fn output_of_short_commands_is_not_lost() {
         // A program that ends at once; shells often take too long to start.
         let args = ["hello".to_string()];
-        for step in 0..60 {
+        for step in 0..120 {
             let pair = portable_pty::native_pty_system().openpty(PtySize::default()).unwrap();
             let tty = pair.master.tty_name().unwrap();
             let mut reader = pair.master.try_clone_reader().unwrap();
-            let mut child = spawn_in_directory(&tty, "/", "/bin/echo", &args, &[]).unwrap();
+            let mut child: Box<dyn portable_pty::Child + Send + Sync> = if step < 60 {
+                Box::new(spawn_in_directory(&tty, "/", "/bin/echo", &args, &[]).unwrap())
+            } else {
+                let mut cmd = CommandBuilder::new("/bin/echo");
+                cmd.args(&args);
+                spawn_shell(&pair, cmd).unwrap()
+            };
             // It ends at any time around these two.
             thread::sleep(Duration::from_micros(step % 10 * 900));
             drop(pair.slave);
-            thread::sleep(Duration::from_micros(step / 10 * 900));
+            thread::sleep(Duration::from_micros(step / 10 % 6 * 900));
             let mut output = Vec::new();
             // Linux reports the end as an error.
             let _ = reader.read_to_end(&mut output);
