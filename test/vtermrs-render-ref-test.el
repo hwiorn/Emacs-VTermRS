@@ -8653,7 +8653,7 @@ with foreground color and curly underline style preserved."
   (let ((local-started nil))
     (cl-letf (((symbol-function 'vtermrs-detached-initialize) (lambda () nil))
               ((symbol-function 'vtermrs-detached--server-available-p) (lambda (_d) t))
-              ((symbol-function 'vtermrs-detached--server-create) (lambda (_c _d _l) nil))
+              ((symbol-function 'vtermrs-detached--server-create) (lambda (&rest _) nil))
               ((symbol-function 'vtermrs-detached--start-local-process)
                (lambda (_s) (setq local-started t))))
       (should-error (vtermrs-detached-start-session "echo hi" 'shell-command "/tmp/") :type 'user-error)
@@ -9757,7 +9757,7 @@ with foreground color and curly underline style preserved."
   (let ((captured-dir nil)
         (default-directory "/tmp/project/sub/"))
     (cl-letf (((symbol-function 'vtermrs-detached-start-session)
-               (lambda (_cmd _orig dir)
+               (lambda (_cmd _orig dir &rest _)
                  (setq captured-dir dir)
                  (vtermrs-detached-session--create
                   :id "ob-1" :log-file "/tmp/ob-1.log"))))

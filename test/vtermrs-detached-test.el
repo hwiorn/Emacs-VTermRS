@@ -186,6 +186,55 @@
                             vtermrs-detached-db-file))
           (should (equal (list file (logand (file-modes file) #o077)) (list file 0))))))))
 
+(ert-deftest vtermrs-detached-test-org-block-has-its-shell ()
+  "A detached Org block runs in the shell of its language, also when run again."
+  (skip-unless (executable-find "bash"))
+  (vtermrs-detached-test--with-sandbox
+    (cl-flet ((block (body params &rest rest)
+                (let ((shell-file-name "bash"))
+                  (apply #'vtermrs-detached--org-babel-sh-advice #'ignore nil body
+                         (cons '(:detached . "t") params) rest)
+                  (car (vtermrs-detached-get-sessions))))
+              (output (session)
+                (should (vtermrs-detached-test--wait-inactive session))
+                (string-trim (vtermrs-detached-session-output session))))
+      ;; Another shell than that of the block.
+      (let* ((vtermrs-detached-shell "/usr/bin/false")
+             (session (block "echo ${BASH_VERSION:+bash}" nil)))
+        (should (equal (output session) "bash"))
+        (setq session (vtermrs-detached--plist-to-session
+                       (vtermrs-detached--session-to-plist session)))
+        (should (equal (output (vtermrs-detached-rerun-session session t)) "bash"))
+        (should (equal (output (block "echo \"$1|$2\"" nil nil "'a b' c")) "a b|c")))
+      ;; These would wait forever, or do something else.
+      (let ((count (hash-table-count vtermrs-detached--sessions)))
+        (should-error (block "cat" nil "input" nil) :type 'user-error)
+        (should-error (block "x" '((:shebang . "#!/usr/bin/perl"))) :type 'user-error)
+        (should (= count (hash-table-count vtermrs-detached--sessions)))))))
+
+(ert-deftest vtermrs-detached-test-server-gets-the-shell-of-a-block ()
+  "The server starts the shell that a session asks for."
+  (vtermrs-detached-test--with-sandbox
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+                 (lambda (message &rest _)
+                   (setq sent message)
+                   '((type . "Created") (session_id . "one")))))
+        (vtermrs-detached--server-create "true" tmp-root "log" nil "zsh")
+        (should (equal (cdr (assq 'shell sent)) "zsh"))))))
+
+(ert-deftest vtermrs-detached-test-commands-of-several-lines-in-the-list ()
+  "A command has one row in the list, and one line to choose from."
+  (vtermrs-detached-test--with-sandbox
+    (let ((session (vtermrs-detached-start-session "echo a\n\n  echo b\n")))
+      (setf (vtermrs-detached-session-annotation session) "x\ny")
+      (should (vtermrs-detached-test--wait-inactive session))
+      (dolist (text (append (cadr (car (vtermrs-detached--list-entries)))
+                            (list (vtermrs-detached--format-candidate session))))
+        (should-not (string-match-p "\n" text)))
+      (should (equal (aref (cadr (car (vtermrs-detached--list-entries))) 5)
+                     "echo a ↵ echo b")))))
+
 (ert-deftest vtermrs-detached-test-broken-hook ()
   "An error in a function of the hook keeps nothing else from running."
   (vtermrs-detached-test--with-sandbox

@@ -151,6 +151,7 @@ Set to nil to disable completion notifications."
   server-session-id
   server-socket
   owner-pid
+  shell
   process)
 
 (defvar vtermrs-detached--sessions (make-hash-table :test 'equal)
@@ -260,7 +261,8 @@ Set to nil to disable completion notifications."
         :backend (vtermrs-detached-session-backend session)
         :server-session-id (vtermrs-detached-session-server-session-id session)
         :server-socket (vtermrs-detached-session-server-socket session)
-        :owner-pid (vtermrs-detached-session-owner-pid session)))
+        :owner-pid (vtermrs-detached-session-owner-pid session)
+        :shell (vtermrs-detached-session-shell session)))
 
 (defun vtermrs-detached--plist-to-session (plist)
   "Deserialize a `vtermrs-detached-session' from PLIST, or nil if invalid."
@@ -284,6 +286,7 @@ Set to nil to disable completion notifications."
      :server-session-id (plist-get plist :server-session-id)
      :server-socket (plist-get plist :server-socket)
      :owner-pid (plist-get plist :owner-pid)
+     :shell (plist-get plist :shell)
      :process nil)))
 
 (defvar vtermrs-detached--deleted-ids (make-hash-table :test 'equal)
@@ -740,11 +743,12 @@ otherwise.  Values that are no text cannot be sent."
                      (vtermrs-detached--text-p value))
             (puthash name value env)))))))
 
-(defun vtermrs-detached--server-create (command cwd log-file &optional name)
+(defun vtermrs-detached--server-create (command cwd log-file &optional name shell)
   "Create a detached command session on the running `vtermrs' server.
+SHELL is the program that runs COMMAND, `vtermrs-detached-shell' if nil.
 Returns the server session ID string on success, or nil on failure."
   (condition-case err
-      (let* ((shell (vtermrs-detached--effective-shell))
+      (let* ((shell (or shell (vtermrs-detached--effective-shell)))
              (rows (max 24 (if (fboundp 'window-body-height) (window-body-height) 24)))
              (cols (max 80 (if (fboundp 'window-body-width) (window-body-width) 80)))
              (payload `((type . "Create")
@@ -922,7 +926,8 @@ returns the exit status of ARGV."
 Creates the log file BEFORE spawning the process and terminates the process if
 any post-spawn initialization step fails so no untracked command can run (R15-H04)."
   (let* ((default-directory (vtermrs-detached-session-working-directory session))
-         (raw-shell (vtermrs-detached--effective-shell))
+         (raw-shell (or (vtermrs-detached-session-shell session)
+                        (vtermrs-detached--effective-shell)))
          ;; On TRAMP remote directories, avoid passing local Windows or macOS-Homebrew paths
          (shell (if (and (file-remote-p default-directory)
                          (string-match-p "\\`[A-Za-z]:\\|cmd\\(\\.exe\\)?\\'\\|\\`/opt/homebrew/" raw-shell))
@@ -1065,8 +1070,9 @@ When STRIP-ANSI is non-nil, strip ANSI SGR escape sequences."
 ;;; Core Session Creation
 
 ;;;###autoload
-(defun vtermrs-detached-start-session (command &optional origin working-directory)
+(defun vtermrs-detached-start-session (command &optional origin working-directory shell)
   "Start COMMAND as a detached session in WORKING-DIRECTORY with ORIGIN.
+SHELL is the program that runs it, `vtermrs-detached-shell' if nil.
 Returns the created `vtermrs-detached-session' struct."
   (when (or (not (stringp command)) (string-empty-p (string-trim command)))
     (user-error "vtermrs-detached: Command must be a non-empty string"))
@@ -1083,7 +1089,7 @@ Returns the created `vtermrs-detached-session' struct."
          (use-server (and (vtermrs-detached--text-p command)
                           (vtermrs-detached--server-available-p dir)))
          (server-sid (when use-server
-                       (or (vtermrs-detached--server-create command dir log-file)
+                       (or (vtermrs-detached--server-create command dir log-file nil shell)
                            (user-error
                             "vtermrs-detached: Server session creation failed or timed out; refusing local fallback to avoid duplicate execution"))))
          (backend (if server-sid 'server 'local))
@@ -1106,6 +1112,7 @@ Returns the created `vtermrs-detached-session' struct."
                                              (fboundp 'vtermrs--session-socket-path))
                                     (vtermrs--session-socket-path))
                    :owner-pid (emacs-pid)
+                   :shell shell
                    :process nil)))
     (puthash id session vtermrs-detached--sessions)
     (puthash id t vtermrs-detached--dirty-ids)
@@ -1125,6 +1132,10 @@ Returns the created `vtermrs-detached-session' struct."
 
 ;;; Session Selection Helper
 
+(defun vtermrs-detached--one-line (string)
+  "Return STRING, or an empty string if nil, with its lines joined into one."
+  (replace-regexp-in-string "[ \t]*[\n\r][ \t\n\r]*" " ↵ " (string-trim (or string ""))))
+
 (defun vtermrs-detached--format-candidate (session)
   "Format SESSION as a completion candidate label."
   (let ((state-tag (cond
@@ -1138,8 +1149,10 @@ Returns the created `vtermrs-detached-session' struct."
     (format "%-8s %-8s %s%s  (%s)"
             state-tag
             dur
-            (vtermrs-detached-session-command session)
-            (if (and ann (not (string-empty-p ann))) (format "  #%s" ann) "")
+            (vtermrs-detached--one-line (vtermrs-detached-session-command session))
+            (if (and ann (not (string-empty-p ann)))
+                (format "  #%s" (vtermrs-detached--one-line ann))
+              "")
             (abbreviate-file-name (vtermrs-detached-session-working-directory session)))))
 
 (defun vtermrs-detached--completing-read-session (&optional prompt)
@@ -1508,7 +1521,8 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
   (let ((new-session (vtermrs-detached-start-session
                       (vtermrs-detached-session-command session)
                       (vtermrs-detached-session-origin session)
-                      (vtermrs-detached-session-working-directory session))))
+                      (vtermrs-detached-session-working-directory session)
+                      (vtermrs-detached-session-shell session))))
     (unless suppress-output
       (vtermrs-detached-open-session new-session))
     new-session))
@@ -1734,8 +1748,8 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
                      (or (vtermrs-detached-session-host s) "localhost")
                      (abbreviate-file-name
                       (or (vtermrs-detached-session-working-directory s) ""))
-                     (or (vtermrs-detached-session-command s) "")
-                     (or (vtermrs-detached-session-annotation s) "")))
+                     (vtermrs-detached--one-line (vtermrs-detached-session-command s))
+                     (vtermrs-detached--one-line (vtermrs-detached-session-annotation s))))
               entries)))
     (nreverse entries)))
 
@@ -1862,6 +1876,19 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
        (not (member (if (stringp val) (downcase (string-trim val)) val)
                     '("no" "nil" "false" "0" 0 no)))))
 
+(defun vtermrs-detached--org-babel-command (body params stdin cmdline)
+  "Return the command for an Org block with BODY, PARAMS, STDIN and CMDLINE.
+Org binds `shell-file-name' to the shell of the block."
+  (when (or stdin (not (member (cdr (assq :shebang params)) '(nil ""))))
+    (user-error "vtermrs-detached: :detached does not work with :stdin or :shebang"))
+  (let ((args (and cmdline (string-trim (format "%s" cmdline)))))
+    (cond
+     ((or (null args) (string-empty-p args)) body)
+     ((string-match-p "\\(fish\\|csh\\)\\'" shell-file-name)
+      (user-error "vtermrs-detached: :detached does not work with :cmdline in %s"
+                  shell-file-name))
+     (t (concat "set -- " args "\n" body)))))
+
 (defun vtermrs-detached--org-babel-sh-advice (orig-fun session body &optional params &rest rest)
   "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."
   (if (and (listp params)
@@ -1872,7 +1899,9 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
                                (file-remote-p param-dir)))
                       param-dir
                     default-directory))
-             (s (vtermrs-detached-start-session body 'org-babel dir)))
+             (s (vtermrs-detached-start-session
+                 (vtermrs-detached--org-babel-command body params (car rest) (cadr rest))
+                 'org-babel dir shell-file-name)))
         (format "vtermrs-detached session %s started (%s)"
                 (vtermrs-detached-session-id s)
                 (vtermrs-detached-session-log-file s)))
