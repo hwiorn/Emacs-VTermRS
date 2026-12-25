@@ -14547,9 +14547,10 @@ Each input is a string to write or a new size (ROWS . COLS)."
                       (vtermrs--write-input vtermrs--term text)
                       (setq vtermrs--render-pending t)
                       (vtermrs--do-render)
-                      (list (string-trim-right (buffer-string))
+                      ;; Before Emacs 29, strings with equal faces can differ.
+                      (list (prin1-to-string (string-trim-right (buffer-string)))
                             (line-number-at-pos) (current-column))))))
-        (should (equal-including-properties
+        (should (equal
                  (list vtermrs-backend cols repeated (funcall show repeated))
                  (list vtermrs-backend cols repeated (funcall show written))))))))
 
