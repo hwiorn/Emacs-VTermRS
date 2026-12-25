@@ -113,6 +113,40 @@
         (should (string-match-p "FAIL_MSG" (vtermrs-detached-session-output s-fail t)))
         (should (= (length notified) 2))))))
 
+(ert-deftest vtermrs-detached-test-server-gets-the-environment ()
+  "A command on the server has the environment of Emacs, as one without it."
+  (vtermrs-detached-test--with-sandbox
+    (let ((process-environment
+           (append (list "VT_PLAIN=a=b c" "VT_LANG=한글" "VT_EMPTY=" "VT_BYTES=a\377b"
+                         "VT_TWICE=first" "VT_UNSET" "TERM=dumb" "INSIDE_EMACS=x")
+                   '("VT_TWICE=second" "VT_UNSET=old")
+                   process-environment))
+          (sent nil))
+      (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+                 (lambda (message &rest _)
+                   (setq sent message)
+                   '((type . "Created") (session_id . "one")))))
+        (should (equal (vtermrs-detached--server-create "true" tmp-root "log") "one")))
+      ;; What cannot be sent must not keep the command from running.
+      (should (json-encode sent))
+      (let ((env (cdr (assq 'env sent))))
+        (should (equal (mapcar (lambda (name) (gethash name env))
+                               '("VT_PLAIN" "VT_LANG" "VT_EMPTY" "VT_BYTES" "VT_TWICE"
+                                 "VT_UNSET" "TERM" "INSIDE_EMACS" "PATH"))
+                       (list "a=b c" "한글" "" nil "first" nil nil nil
+                             (getenv "PATH"))))))))
+
+(ert-deftest vtermrs-detached-test-broken-hook ()
+  "An error in a function of the hook keeps nothing else from running."
+  (vtermrs-detached-test--with-sandbox
+    (let* ((calls nil)
+           (vtermrs-detached-notification-function (lambda (_) (push 'notified calls)))
+           (vtermrs-detached-session-finish-hook
+            (list (lambda (_) (error "Broken")) (lambda (_) (push 'second calls))))
+           (session (vtermrs-detached-start-session "exit 0")))
+      (should (vtermrs-detached-test--wait-inactive session))
+      (should (equal calls '(notified second))))))
+
 (ert-deftest vtermrs-detached-test-short-command-output-is-not-lost ()
   "Short commands keep their output and exit code even when they exit at once."
   (vtermrs-detached-test--with-sandbox

@@ -692,7 +692,14 @@ When FORCE is non-nil, reload from disk even if already loaded."
     (puthash (vtermrs-detached-session-id session) t vtermrs-detached--dirty-ids)
     (vtermrs-detached--save-db)
     (when was-active
-      (run-hook-with-args 'vtermrs-detached-session-finish-hook session)
+      (run-hook-wrapped 'vtermrs-detached-session-finish-hook
+                        (lambda (function)
+                          (condition-case err
+                              (funcall function session)
+                            (error
+                             (message "vtermrs-detached: Error in the finish hook: %s"
+                                      (error-message-string err))))
+                          nil))
       (when (functionp vtermrs-detached-notification-function)
         (condition-case err
             (funcall vtermrs-detached-notification-function session)
@@ -711,6 +718,21 @@ When FORCE is non-nil, reload from disk even if already loaded."
        (fboundp 'vtermrs--session-server-running-p)
        (vtermrs--session-server-running-p)))
 
+(defun vtermrs-detached--server-env ()
+  "Return the environment of Emacs for a command on the server.
+The server sets the variables about the terminal, and has its own environment
+otherwise.  Values that are no text cannot be sent."
+  (let ((env (make-hash-table :test 'equal)))
+    (dolist (entry process-environment env)
+      (when (string-match "\\`\\([[:ascii:]]+?\\)=" entry)
+        (let* ((name (match-string 1 entry))
+               (value (getenv name)))
+          (when (and value
+                     (not (member name '("TERM" "COLORTERM" "TERMCAP" "INSIDE_EMACS"
+                                         "LINES" "COLUMNS")))
+                     (cl-every (lambda (char) (<= char #x10ffff)) value))
+            (puthash name value env)))))))
+
 (defun vtermrs-detached--server-create (command cwd log-file &optional name)
   "Create a detached command session on the running `vtermrs' server.
 Returns the server session ID string on success, or nil on failure."
@@ -722,7 +744,7 @@ Returns the server session ID string on success, or nil on failure."
                         (shell . ,shell)
                         (args . [])
                         (cwd . ,(expand-file-name cwd))
-                        (env . ,(make-hash-table))
+                        (env . ,(vtermrs-detached--server-env))
                         (rows . ,rows)
                         (cols . ,cols)
                         (command . ,command)
