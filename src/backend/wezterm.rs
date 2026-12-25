@@ -356,6 +356,26 @@ mod imp {
         })
     }
 
+    /// Makes the pen write cells of the type "input". Cells that are erased never have it,
+    /// though they get reverse video from the pen, which no other backend does.
+    const MARK_WRITTEN: &[u8] = b"\x1b]133;B\x1b\\";
+
+    /// The end of the first SGR sequence in BYTES that can turn on reverse video. It can
+    /// also be one with 7 as a part of a color.
+    fn reverse_sequence_end(bytes: &[u8]) -> Option<usize> {
+        memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
+            let body = &bytes[start + 2..];
+            let len = body.iter().take_while(|b| matches!(b, b'0'..=b';')).count();
+            let reverses = body.get(len) == Some(&b'm')
+                && body[..len].split(|&b| b == b';').any(|param| {
+                    param.split_last().is_some_and(|(last, zeros)| {
+                        *last == b'7' && zeros.iter().all(|&b| b == b'0')
+                    })
+                });
+            reverses.then_some(start + 2 + len + 1)
+        })
+    }
+
     /// The start and the length of the first sequence in BYTES that moves cells sideways.
     fn moved_cells_sequence(bytes: &[u8]) -> Option<(usize, usize, MovedCells)> {
         memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
@@ -456,6 +476,13 @@ pub struct WeztermBackend {
             }
         }
 
+        /// Whether a cell with ATTRS is shown in reverse video, see `MARK_WRITTEN`. All that
+        /// resets the pen turns off both reverse video and the mark.
+        #[inline]
+        fn is_reverse(attrs: &CellAttributes) -> bool {
+            attrs.reverse() && attrs.semantic_type() == wezterm_term::SemanticType::Input
+        }
+
         #[inline]
         fn convert_attrs(attrs: &CellAttributes) -> CellAttrs {
             let mut flags = CellAttrs::empty();
@@ -473,7 +500,7 @@ pub struct WeztermBackend {
             if attrs.blink() != wezterm_term::Blink::None {
                 flags.insert(CellAttrs::BLINK);
             }
-            if attrs.reverse() {
+            if Self::is_reverse(attrs) {
                 flags.insert(CellAttrs::REVERSE);
             }
             if attrs.strikethrough() {
@@ -1058,6 +1085,16 @@ pub struct WeztermBackend {
             let has_wide = data.iter().any(|&byte| byte >= 0xE1);
             // The next sequence that moves cells. It is a piece of its own.
             let mut next_moved = moved_cells_sequence(data);
+            // Pieces end where reverse video can start, so that the mark follows at once.
+            let mut next_reverse = if self.query_scanner.is_ground() {
+                reverse_sequence_end(data)
+            } else {
+                // The rest of a sequence that was cut.
+                let rest = data.iter().take_while(|b| matches!(b, b'[' | b'0'..=b';')).count();
+                (data.get(rest) == Some(&b'm'))
+                    .then_some(rest + 1)
+                    .or_else(|| reverse_sequence_end(data))
+            };
             // Pieces can end within a sequence, so that margins are looked for in DATA.
             let mut margins_from = 0;
             let mut offset = 0;
@@ -1072,6 +1109,9 @@ pub struct WeztermBackend {
                 if next_moved.is_some_and(|(start, ..)| start < offset) {
                     next_moved = moved_cells_sequence(&data[offset..])
                         .map(|(start, len, moved)| (offset + start, len, moved));
+                }
+                if next_reverse.is_some_and(|end| end <= offset) {
+                    next_reverse = reverse_sequence_end(&data[offset..]).map(|end| offset + end);
                 }
                 let mut max_end = (offset + max_chunk_bytes).min(data.len());
                 let mut inserted = None;
@@ -1091,6 +1131,7 @@ pub struct WeztermBackend {
                     Some((start, ..)) => max_end = max_end.min(start),
                     None => {}
                 }
+                max_end = next_reverse.map_or(max_end, |end| max_end.min(end));
                 let max_end = if has_wide {
                     offset + piece_with_visible_rows(&data[offset..max_end], self.rows, self.cols)
                 } else {
@@ -1149,6 +1190,9 @@ pub struct WeztermBackend {
                     Self::insert_cells(&mut terminal, count, usize::from(self.cols));
                 } else {
                     terminal.advance_bytes(&data[offset..end]);
+                }
+                if next_reverse == Some(end) && self.query_scanner.is_ground() && terminal.pen().reverse() {
+                    terminal.advance_bytes(MARK_WRITTEN);
                 }
                 if has_wide {
                     // Rows lose the mark of their wrap when they leave the screen.
@@ -1434,7 +1478,7 @@ pub struct WeztermBackend {
                 }
                 let attrs = cell.attrs();
                 if attrs.background() != ColorAttribute::Default
-                    || attrs.reverse()
+                    || Self::is_reverse(attrs)
                     || attrs.strikethrough()
                     || attrs.overline()
                     || attrs.underline() != Underline::None

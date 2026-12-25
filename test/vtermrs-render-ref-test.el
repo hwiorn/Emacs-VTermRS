@@ -14443,6 +14443,37 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                                  "#" ".")))
                        (list vtermrs-backend (car case) (cadr case))))))))
 
+(ert-deftest vtermrs-ref-erased-cells-are-not-reversed ()
+  "Reverse video is for what is written, not for what is erased, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (case '(("\e[7mab \e[K" "###...") ("\e[7m\e[Kab " "###...")
+                    ("abcdef\e[1;2H\e[7m\e[2X" "......")
+                    ("abcdef\e[1;2H\e[7m\e[2P" "......")
+                    ("abcdef\e[1;2H\e[7m\e[2@ " ".#....")
+                    ("\e[7ma\e[0mb\e[1;07mc" "#.#...")
+                    ("\e[38;5;7;7ma \e[J" "##....")
+                    ("\e[7m\e7\e[m \e8 a\e[K" "##....")
+                    ("\e[7m\e[!p\e[7m  \e[K" "##....")
+                    ("\ec\e[7m  \e[K" "##....")))
+      (dolist (size '(nil 1 3))
+        (with-temp-buffer
+          (vtermrs-mode)
+          (setq vtermrs--term (vtermrs--new 3 6 100 nil nil nil nil nil)
+                vtermrs--last-size '(3 . 6))
+          (dolist (piece (if size (seq-partition (car case) size) (list (car case))))
+            (vtermrs--write-input vtermrs--term (concat piece)))
+          (setq vtermrs--render-pending t)
+          (vtermrs--do-render)
+          (goto-char (point-min))
+          (let ((shown (cl-loop for p from (point) below (line-end-position)
+                                concat (if (plist-get (get-char-property p 'face)
+                                                      :inverse-video)
+                                           "#" "."))))
+            (should (equal (list vtermrs-backend (car case) size
+                                 (string-trim-right shown "\\.+"))
+                           (list vtermrs-backend (car case) size
+                                 (string-trim-right (cadr case) "\\.+"))))))))))
+
 ;; The manual of the VT510 says otherwise, but xterm does not look at the rows either.
 (ert-deftest vtermrs-ref-cells-move-outside-of-the-scrolling-rows ()
   "Cells are inserted and deleted in every row, in every backend."
