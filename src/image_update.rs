@@ -305,6 +305,8 @@ pub(crate) fn image_updates(
 /// The cells that IMG covers if it is shown, for cells of 8 by 16 pixels as programs are
 /// told. SIZES are the pixels of the images that can be shown again, by id.
 fn kitty_area(img: &KittyImage, sizes: &mut Vec<(u32, (u32, u32))>) -> Option<KittyArea> {
+    /// More than any screen has, and few enough to multiply with any size in pixels.
+    const MAX_CELLS: u32 = 4096;
     let id = img.image_id.filter(|&id| id > 0);
     let transmitted =
         matches!(img.action, KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay);
@@ -332,13 +334,13 @@ fn kitty_area(img: &KittyImage, sizes: &mut Vec<(u32, (u32, u32))>) -> Option<Ki
     // Without a size, count the one cell that is certain.
     let (w, h) = pixels.map_or((8, 16), |(width, height)| (part(width, x, w), part(height, y, h)));
     let (columns, rows) = img.display_cells();
-    let (columns, rows) = match (u64::from(columns), u64::from(rows)) {
+    let (columns, rows) = match (u64::from(columns.min(MAX_CELLS)), u64::from(rows.min(MAX_CELLS))) {
         (0, 0) => (w.div_ceil(8), h.div_ceil(16)),
         (columns, 0) => (columns, (h * columns * 8).div_ceil(w * 16)),
         (0, rows) => ((w * rows * 16).div_ceil(h * 8), rows),
         both => both,
     };
-    let cells = |n: u64| n.clamp(1, 4096) as u32;
+    let cells = |n: u64| n.clamp(1, MAX_CELLS.into()) as u32;
     Some(KittyArea { columns: cells(columns), rows: cells(rows), z: img.z_index() })
 }
 

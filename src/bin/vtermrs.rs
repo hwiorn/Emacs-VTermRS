@@ -7847,6 +7847,10 @@ mod tests {
         assert_eq!(left("a=d,d=z,z=5"), [2, 19]);
         assert_eq!(left("a=d,d=c"), [2, 9]);
         assert_eq!(left("a=d,d=r,x=2,y=9"), [2, 19]);
+        // Sizes that no image has are no reason to stop.
+        for keys in ["s=1,v=4294967295,c=4294967295", "s=4294967295,v=1,r=4294967295"] {
+            write(format!("\x1b_Ga=T,f=24,i=5,q=2,{keys};AAAA\x1b\\").as_bytes());
+        }
         write(b"\x1b_Ga=d,d=A\x1b\\");
         // Large ids that a program chose stay beside each other, those without one do not.
         write(b"\x1b[2;1H\x1b_Ga=T,f=100,i=2000000001,C=1;YWJj\x1b\\\x1b_Ga=T,f=100,i=2000000002,C=1;YWJj\x1b\\");
