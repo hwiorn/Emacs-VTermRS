@@ -4,8 +4,9 @@
 pub use crate::event::ImageUpdate;
 use crate::event::{ImagePlace, TermEvent};
 use crate::image_storage::ImageSource;
-use crate::images::{ImageOp, ShownImages};
-use crate::osc_interceptor::{ImageDimension, KittyImageAction};
+use crate::images::{ImageOp, KittyArea, ShownImages};
+use crate::osc_interceptor::{ImageDimension, KittyImage, KittyImageAction};
+use std::io::Read;
 
 /// Payloads are kept well below what a client accepts as one message.
 pub const MAX_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
@@ -57,6 +58,7 @@ impl ImageUpdate {
                     placement: img.placement_id.unwrap_or(0),
                     source_area: img.source_area(),
                     given_id: img.given_id,
+                    z: img.z_index(),
                 }
             }
             _ => return None,
@@ -135,6 +137,8 @@ pub struct ImageStore {
     shown: Vec<ImageUpdate>,
     /// The size of images that show where placeholders are, by their id.
     placeholders: Vec<(u32, ImageUpdate)>,
+    /// The pixels of the Kitty images that can be shown again, by their id.
+    sizes: Vec<(u32, (u32, u32))>,
 }
 
 impl ImageStore {
@@ -239,9 +243,20 @@ pub(crate) fn image_updates(
     store: &mut ImageStore,
 ) -> Vec<TermEvent> {
     let mut ops = ops.into_iter();
-    let events = events
+    let sizes = &mut store.sizes;
+    let events: Vec<_> = events
         .into_iter()
         .map(|event| {
+            let area = match &event {
+                TermEvent::KittyImage(img) => kitty_area(img, sizes),
+                _ => None,
+            };
+            (event, area)
+        })
+        .collect();
+    let events = events
+        .into_iter()
+        .map(|(event, area)| {
             // The key of an image that is shown, if it is a Kitty image with one.
             let kitty = match &event {
                 TermEvent::InlineImage(_) | TermEvent::SixelImage(_) => Some((None, false)),
@@ -268,7 +283,7 @@ pub(crate) fn image_updates(
             let place = kitty.and_then(|(kitty, given)| {
                 ops.by_ref().find_map(|op| {
                     if let ImageOp::Place { line, col, alt } = op {
-                        return Some(shown.place(line, col, alt, kitty, given));
+                        return Some(shown.place(line, col, alt, kitty, given, area));
                     }
                     shown.apply(&op);
                     None
@@ -285,6 +300,70 @@ pub(crate) fn image_updates(
         .collect();
     ops.for_each(|op| shown.apply(&op));
     events
+}
+
+/// The cells that IMG covers if it is shown, for cells of 8 by 16 pixels as programs are
+/// told. SIZES are the pixels of the images that can be shown again, by id.
+fn kitty_area(img: &KittyImage, sizes: &mut Vec<(u32, (u32, u32))>) -> Option<KittyArea> {
+    let id = img.image_id.filter(|&id| id > 0);
+    let transmitted =
+        matches!(img.action, KittyImageAction::Transmit | KittyImageAction::TransmitAndDisplay);
+    let pixels = if transmitted {
+        let pixels = pixel_size(img);
+        sizes.retain(|(other, _)| Some(*other) != id);
+        if let (Some(id), Some(pixels)) = (id, pixels) {
+            if sizes.len() >= ImageStore::MAX_KITTY_IMAGES {
+                sizes.remove(0);
+            }
+            sizes.push((id, pixels));
+        }
+        pixels
+    } else {
+        sizes.iter().find(|(other, _)| Some(*other) == id).map(|&(_, pixels)| pixels)
+    };
+    if !matches!(img.action, KittyImageAction::Display | KittyImageAction::TransmitAndDisplay) {
+        return None;
+    }
+    let [x, y, w, h] = img.source_area().unwrap_or_default();
+    let part = |size: u32, start: u32, length: u32| {
+        let left = u64::from(size.saturating_sub(start).max(1));
+        if length > 0 { left.min(length.into()) } else { left }
+    };
+    // Without a size, count the one cell that is certain.
+    let (w, h) = pixels.map_or((8, 16), |(width, height)| (part(width, x, w), part(height, y, h)));
+    let (columns, rows) = img.display_cells();
+    let (columns, rows) = match (u64::from(columns), u64::from(rows)) {
+        (0, 0) => (w.div_ceil(8), h.div_ceil(16)),
+        (columns, 0) => (columns, (h * columns * 8).div_ceil(w * 16)),
+        (0, rows) => ((w * rows * 16).div_ceil(h * 8), rows),
+        both => both,
+    };
+    let cells = |n: u64| n.clamp(1, 4096) as u32;
+    Some(KittyArea { columns: cells(columns), rows: cells(rows), z: img.z_index() })
+}
+
+/// The pixels of the image that comes with IMG, from its keys or the head of a PNG.
+fn pixel_size(img: &KittyImage) -> Option<(u32, u32)> {
+    let size = if let (Some(width), Some(height)) = (img.width, img.height) {
+        (width, height)
+    } else {
+        let mut head = [0; 24];
+        match img.source.as_ref() {
+            Some(ImageSource::TempFile(path) | ImageSource::LocalFile(path)) => {
+                std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).ok()?
+            }
+            Some(ImageSource::Inline(data)) => head.copy_from_slice(data.get(..24)?),
+            _ => head.copy_from_slice(img.data.get(..24)?),
+        }
+        if !head.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return None;
+        }
+        let number = |start: usize| {
+            head[start..start + 4].iter().fold(0, |n, &byte| n << 8 | u32::from(byte))
+        };
+        (number(16), number(20))
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
 fn payload(source: Option<&ImageSource>, data: &[u8]) -> (String, String) {

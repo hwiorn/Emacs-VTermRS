@@ -14,6 +14,9 @@ pub enum ImageOp {
     /// An image event belongs to this position. Lines of the alternate screen
     /// count from its top.
     Place { line: i64, col: u16, alt: bool },
+    /// The Kitty images are gone that cover LINE and COL and have the z-index Z, where
+    /// None stands for any.
+    Delete { line: Option<i64>, col: Option<u16>, z: Option<i32>, alt: bool },
     /// The images from LINE on are gone.
     EraseFrom { line: i64, alt: bool },
     /// The lines FIRST..LAST moved BY lines; those moved out of there are gone.
@@ -165,6 +168,14 @@ impl ImageLog {
 const REMEMBERED_LINES: i64 = 1000;
 const MAX_SHOWN: usize = 256;
 
+/// The cells that a Kitty image covers, and which of several images is above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyArea {
+    pub columns: u32,
+    pub rows: u32,
+    pub z: i32,
+}
+
 /// Where the images are now, for clients that only get the current screen.
 #[derive(Default)]
 pub struct ShownImages {
@@ -172,6 +183,8 @@ pub struct ShownImages {
     images: Vec<(ImagePlace, Option<KittyKey>)>,
     /// The ids of shown images for which the program gave none.
     given_ids: Vec<u32>,
+    /// The areas of the Kitty images among them, by number.
+    areas: Vec<(u64, KittyArea)>,
 }
 
 impl ShownImages {
@@ -185,6 +198,7 @@ impl ShownImages {
         alt: bool,
         kitty: Option<KittyKey>,
         given: bool,
+        area: Option<KittyArea>,
     ) -> ImagePlace {
         let images = &self.images;
         self.given_ids
@@ -213,6 +227,9 @@ impl ShownImages {
         self.last_number += 1;
         let place = (self.last_number, line, col, alt);
         self.images.push((place, kitty));
+        let images = &self.images;
+        self.areas.retain(|(number, _)| images.iter().any(|(place, _)| place.0 == *number));
+        self.areas.extend(area.map(|area| (self.last_number, area)));
         place
     }
 
@@ -234,6 +251,21 @@ impl ShownImages {
     pub fn apply(&mut self, op: &ImageOp) {
         match op {
             ImageOp::Place { .. } => {}
+            ImageOp::Delete { line, col, z, alt } => {
+                let areas = &self.areas;
+                self.images.retain(|&((number, first, left, a), _)| {
+                    let Some((_, area)) = areas.iter().find(|(other, _)| *other == number) else {
+                        return true;
+                    };
+                    let rows = first..first + i64::from(area.rows);
+                    let columns = u32::from(left)..u32::from(left) + area.columns;
+                    let hit = a == *alt
+                        && line.map_or(true, |line| rows.contains(&line))
+                        && col.map_or(true, |col| columns.contains(&u32::from(col)))
+                        && z.map_or(true, |z| z == area.z);
+                    !hit
+                });
+            }
             ImageOp::EraseFrom { line: first, alt } => self
                 .images
                 .retain(|((_, line, _, a), _)| a != alt || line < first),

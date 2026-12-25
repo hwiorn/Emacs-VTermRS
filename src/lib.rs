@@ -1814,6 +1814,16 @@ fn image_ops<'a>(env: &'a Env, term_handle: Value<'a>, shown: Value<'a>) -> Resu
                     alt.into_lisp(env)?,
                 ],
             )?,
+            ImageOp::Delete { line, col, z, alt } => env.call(
+                "list",
+                [
+                    env.intern("delete")?,
+                    line.into_lisp(env)?,
+                    col.map(i64::from).into_lisp(env)?,
+                    z.map(i64::from).into_lisp(env)?,
+                    alt.into_lisp(env)?,
+                ],
+            )?,
             ImageOp::EraseFrom { line, alt } => env.call(
                 "list",
                 [env.intern("erase")?, line.into_lisp(env)?, alt.into_lisp(env)?],
@@ -2274,6 +2284,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (img.placement_id.unwrap_or(0) as i64).into_lisp(env)?,
                         source_area,
                         img.given_id.into_lisp(env)?,
+                        i64::from(img.z_index()).into_lisp(env)?,
                     ][..],
                 )?);
             }

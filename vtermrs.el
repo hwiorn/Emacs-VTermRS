@@ -5129,7 +5129,7 @@ Hide them all while the alternate screen is shown."
           (field 'format) (field 'source_type) (field 'source_data)
           (field 'width) (field 'height) (field 'id) (field 'columns) (field 'rows)
           (field 'placement) (append (field 'source_area) nil)
-          (eq (field 'given_id) t))))
+          (eq (field 'given_id) t) (field 'z))))
       (let ((image (car (last vtermrs--images))))
         (when (and place image (not (eq image last-image)))
           (overlay-put (car image) 'vtermrs-server-image (car place)))))))
@@ -6108,6 +6108,18 @@ overlay is in the scrollback, whose text keeps it in place.")
       (and (eq (car-safe event) 'kitty-image)
            (member (nth 1 event) '("TransmitAndDisplay" "Display")))))
 
+(defun vtermrs--kitty-image-at-p (image line column z alt)
+  "Whether IMAGE, an element of `vtermrs--images', is one of Kitty at a place.
+It covers LINE and COLUMN of the screen ALT and has the z-index Z, where nil
+stands for any."
+  (let* ((cells (overlay-get (car image) 'vtermrs-image-cells))
+     (within (lambda (n start length) (or (null n) (< -1 (- n start) length)))))
+(and cells
+     (eq (nth 3 image) alt)
+     (funcall within line (nth 1 image) (cdr cells))
+     (funcall within column (nth 2 image) (car cells))
+     (or (null z) (= z (overlay-get (car image) 'vtermrs-kitty-z))))))
+
 (defun vtermrs--next-image-anchor ()
   "Apply the pending image operations up to the next image, and return its place."
   (let ((anchor nil))
@@ -6127,6 +6139,10 @@ overlay is in the scrollback, whose text keeps it in place.")
                (cl-loop for (line . n) in moves
                         while (<= line (nth 1 image)) do (setq by n))
                (vtermrs--move-image image by)))))
+        (`(delete ,line ,column ,z ,alt)
+         (dolist (image vtermrs--images)
+           (when (vtermrs--kitty-image-at-p image line column z alt)
+             (vtermrs--delete-image image))))
         (`(erase ,line ,alt)
          (dolist (image vtermrs--images)
            (when (and (eq (nth 3 image) alt) (>= (nth 1 image) line))
@@ -7204,7 +7220,7 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
                                           (nth 4 event) (nth 5 event) (nth 6 event)
                                           (nth 7 event) (nth 8 event) (nth 9 event)
                                           (nth 10 event) (nth 11 event)
-                                          (nth 12 event))))
+                                          (nth 12 event) (nth 13 event))))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -7430,6 +7446,20 @@ palette overrides. Clamps iterations to actual stack depth (R22-H03)."
 (defvar vtermrs--kitty-id-given nil
   "Non-nil while showing a Kitty image for which the program gave no id.")
 
+(defvar vtermrs--kitty-z nil
+  "The z-index of the Kitty image that is being shown, or nil if it is no such.")
+
+(defun vtermrs--image-cells (image)
+  "Return how many columns and rows IMAGE, or (SLICE IMAGE), covers, as a cons."
+  (let ((size (if (eq (car-safe (car-safe image)) 'slice)
+              (cons (nth 3 (car image)) (nth 4 (car image)))
+            (condition-case nil
+                (image-size image t)
+              ;; There is no graphical frame.
+              (error '(1 . 1))))))
+(cons (max 1 (ceiling (car size) (frame-char-width)))
+      (max 1 (ceiling (cdr size) (frame-char-height))))))
+
 (defun vtermrs--same-kitty-image-p (ov id placement)
   "Whether overlay OV shows the Kitty image ID as PLACEMENT, or both are none.
 Images that came without an id get another each time, so that any of them counts
@@ -7466,6 +7496,9 @@ do not wipe the image."
     (overlay-put ov 'vtermrs-image t)
     (overlay-put ov 'vtermrs-image-spec
                  (if (eq (car-safe (car-safe image)) 'slice) (nth 1 image) image))
+    (when vtermrs--kitty-z
+  (overlay-put ov 'vtermrs-kitty-z vtermrs--kitty-z)
+  (overlay-put ov 'vtermrs-image-cells (vtermrs--image-cells image)))
     (overlay-put ov 'after-string str)
     (when file-path
       (overlay-put ov 'vtermrs-image-file file-path))
@@ -8762,7 +8795,7 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"temp-file\" (Rust-owned temp 
   vtermrs--kitty-images)
 
 (defun vtermrs--handle-kitty-image (action _format source-type source-data width height id
-                                           &optional columns rows placement part given-id)
+                                           &optional columns rows placement part given-id z)
   "Handle Kitty graphics protocol image.
 ACTION is the action type,
 SOURCE-TYPE is \"inline\", \"temp-file\", \"file\", \"shm\", or \"rejected\",
@@ -8771,8 +8804,9 @@ WIDTH and HEIGHT are dimensions, ID is image id.
 COLUMNS and ROWS are the requested display area in cells, 0 or nil if unset.
 PLACEMENT is the number of the placement, 0 or nil if it has none.
 PART is the part of the image to show, see `vtermrs--create-image-part', or nil.
-GIVEN-ID is `vtermrs--kitty-id-given'."
+GIVEN-ID is `vtermrs--kitty-id-given', and Z the z-index, 0 or nil if unset."
   (let* ((vtermrs--kitty-id-given given-id)
+     (vtermrs--kitty-z (or z 0))
          (is-temp (equal source-type "temp-file"))
          (file-path (when (and (or is-temp (equal source-type "file")) (stringp source-data))
                       source-data))

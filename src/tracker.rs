@@ -326,6 +326,7 @@ impl<B: AsBackend> Feeder<'_, B> {
         if !matches!(
             mark,
             ScreenMark::ImagePlaced
+                | ScreenMark::ImagesDeleted(_)
                 | ScreenMark::ImagesErased { .. }
                 | ScreenMark::RowsShifting { .. }
                 | ScreenMark::RowsShifted
@@ -365,6 +366,15 @@ impl<B: AsBackend> Feeder<'_, B> {
             }
         }
         self.tracker.images.lock().push(match mark {
+            ScreenMark::ImagesDeleted(which) if which.at_cursor => {
+                ImageOp::Delete { line: Some(line), col: Some(cursor.col), z: None, alt }
+            }
+            ScreenMark::ImagesDeleted(which) => ImageOp::Delete {
+                line: which.row.map(|row| top + i64::from(row)),
+                col: which.column,
+                z: which.z,
+                alt,
+            },
             ScreenMark::ImagePlaced => ImageOp::Place {
                 line,
                 col: cursor.col,
@@ -445,6 +455,7 @@ impl<B: AsBackend> Feeder<'_, B> {
             | ScreenMark::PromptStart
             | ScreenMark::PromptEnd
             | ScreenMark::ImagePlaced
+            | ScreenMark::ImagesDeleted(_)
             | ScreenMark::ImagesErased { .. }
             | ScreenMark::RowsShifting { .. }
             | ScreenMark::RowsShifted

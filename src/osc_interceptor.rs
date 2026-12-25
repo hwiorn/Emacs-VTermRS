@@ -243,6 +243,16 @@ impl KittyImage {
         }
     }
 
+    /// Which of several images at a place is above the others.
+    pub fn z_index(&self) -> i32 {
+        match self.action {
+            KittyImageAction::TransmitAndDisplay | KittyImageAction::Display => {
+                self.frame_gap.unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
     /// The id and the placement of the image, if the program gave it an id.
     pub fn key(&self) -> Option<KittyKey> {
         let id = self.image_id.filter(|&id| id > 0)?;
@@ -271,6 +281,17 @@ pub type KittyKey = (u32, u32);
 /// The first of the ids for images that came with a number only, far from the small
 /// ones that programs mostly choose.
 pub const GIVEN_KITTY_IDS: u32 = 0x4000_0000;
+
+/// Which Kitty images a program deletes: those for which all of this holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KittyDeletion {
+    /// They cover the cell of the cursor.
+    pub at_cursor: bool,
+    /// They cover this column and this row of the screen, from 0.
+    pub column: Option<u16>,
+    pub row: Option<u16>,
+    pub z: Option<i32>,
+}
 
 /// The parts so far of a notification of Kitty.
 #[derive(Debug, Default)]
@@ -878,6 +899,8 @@ pub enum RowShift {
 /// cannot be expressed as bytes by the interceptor alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScreenMark {
+    /// A program deleted the Kitty images at some place.
+    ImagesDeleted(KittyDeletion),
     /// An image event was sent for the cursor position.
     ImagePlaced,
     /// The images from the cursor on, or on the whole screen, were erased.
@@ -4583,9 +4606,54 @@ impl OscInterceptor {
                 }
                 // No image has the id 0.
                 'i' | 'I' if image.image_id.is_some_and(|id| id > 0) => {}
-                // Position, z-index and frame selectors are not
-                // tracked here; ignoring them must not delete everything.
-                _ => return true,
+                'r' | 'R' => {
+                    // Emacs keeps far fewer images.
+                    const MAX_IDS: usize = 1024;
+                    let (first, last) = (image.x_offset.unwrap_or(1), image.y_offset.unwrap_or(0));
+                    let ids = self.kitty_ids.keys().copied();
+                    let ids: Vec<u32> =
+                        ids.filter(|id| (first..=last).contains(id)).take(MAX_IDS).collect();
+                    for id in ids {
+                        if image.free_data {
+                            self.kitty_ids.remove(&id);
+                            self.kitty_numbers.retain(|_, other| *other != id);
+                        }
+                        if let Some(ref sender) = self.event_sender {
+                            sender.send(TermEvent::KittyImage(KittyImage {
+                                image_id: Some(id),
+                                image_number: None,
+                                placement_id: None,
+                                source: Some(ImageSource::Inline(Vec::new())),
+                                ..image.clone()
+                            }));
+                        }
+                    }
+                    return true;
+                }
+                _ => {
+                    // Cells count from 1.
+                    let cell = |n: Option<u32>| n?.checked_sub(1)?.try_into().ok();
+                    let (column, row) = (cell(image.x_offset), cell(image.y_offset));
+                    let z = Some(image.frame_gap.unwrap_or(0));
+                    let any = KittyDeletion::default();
+                    let deletion = match selector.to_ascii_lowercase() {
+                        'c' => KittyDeletion { at_cursor: true, ..any },
+                        'p' if column.is_some() && row.is_some() => {
+                            KittyDeletion { column, row, ..any }
+                        }
+                        'q' if column.is_some() && row.is_some() => {
+                            KittyDeletion { column, row, z, ..any }
+                        }
+                        'x' if column.is_some() => KittyDeletion { column, ..any },
+                        'y' if row.is_some() => KittyDeletion { row, ..any },
+                        'z' => KittyDeletion { z, ..any },
+                        // Frames, or something is missing. This must not delete everything.
+                        _ => return true,
+                    };
+                    self.screen_marks
+                        .push((self.passthrough.len(), ScreenMark::ImagesDeleted(deletion)));
+                    return true;
+                }
             }
         }
         let has_id = image.image_id.is_some_and(|id| id > 0);

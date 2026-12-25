@@ -7824,6 +7824,30 @@ mod tests {
         write(b"\x1b[3;1H\x1b_Ga=T,f=24,s=1,v=1,I=5;AAAA\x1b\\");
         assert_eq!(placements(), [all(1, 0, "null"), all(2, 0, "null")]);
         write(b"\x1b[2J");
+        // Images go by their place, which is of cells of 8 by 16 pixels here.
+        let png = {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend([0, 0, 0, 20, 0, 0, 0, 40]);
+            base64_simd::STANDARD.encode_to_string(png)
+        };
+        let left = |delete: &str| {
+            write(b"\x1b_Ga=d,d=A\x1b\\");
+            write(format!("\x1b[1;3H\x1b_Ga=T,f=100,i=1;{png}\x1b\\").as_bytes());
+            write(b"\x1b[1;10H\x1b_Ga=T,f=100,i=2,c=4,r=2,z=5;YWJj\x1b\\");
+            write(format!("\x1b[1;20H\x1b_Ga=p,i=1,c=5\x1b\\\x1b_G{delete}\x1b\\").as_bytes());
+            session.tracker.screen_images(0).iter().map(|place| place.2).collect::<Vec<_>>()
+        };
+        assert_eq!(left("a=d,d=f"), [2, 9, 19]);
+        assert_eq!(left("a=d,d=p,x=5,y=3"), [9, 19]);
+        assert_eq!(left("a=d,d=p,x=6,y=3"), [2, 9, 19]);
+        assert_eq!(left("a=d,d=p,x=5,y=4"), [2, 9, 19]);
+        // Five columns of an image with that shape are five rows.
+        assert_eq!(left("a=d,d=y,y=5"), [2, 9]);
+        assert_eq!(left("a=d,d=x,x=13"), [2, 19]);
+        assert_eq!(left("a=d,d=z,z=5"), [2, 19]);
+        assert_eq!(left("a=d,d=c"), [2, 9]);
+        assert_eq!(left("a=d,d=r,x=2,y=9"), [2, 19]);
+        write(b"\x1b_Ga=d,d=A\x1b\\");
         // Large ids that a program chose stay beside each other, those without one do not.
         write(b"\x1b[2;1H\x1b_Ga=T,f=100,i=2000000001,C=1;YWJj\x1b\\\x1b_Ga=T,f=100,i=2000000002,C=1;YWJj\x1b\\");
         write(b"\x1b_Ga=T,f=100,I=7,C=1;YWJj\x1b\\\x1b_Ga=T,f=100,I=7,C=1;YWJj\x1b\\");

@@ -14264,6 +14264,53 @@ Each input is a string to write or a new size (ROWS . COLS)."
                          '("\e]21;selection_background=rgb:aaaa/bbbb/cccc\e\\")))))
       (setq vtermrs--process nil))))
 
+(ert-deftest vtermrs-ref-kitty-delete-by-place ()
+  "Programs delete images at a cell, a column, a row, a z-index and in a range of ids."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 8 40 100 nil nil nil nil nil)
+            vtermrs--last-size '(8 . 40))
+      (cl-letf* (((symbol-function 'vtermrs--create-sized-image) (lambda (&rest _) (list 'image)))
+                 ((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                 ((symbol-function 'frame-char-width) (lambda (&rest _) 10))
+                 ((symbol-function 'frame-char-height) (lambda (&rest _) 20))
+                 ;; Three columns and two rows.
+                 ((symbol-function 'image-size) (lambda (&rest _) '(30 . 40)))
+                 (feed (lambda (text)
+                         (vtermrs--write-input vtermrs--term text)
+                         (setq vtermrs--render-pending t)
+                         (vtermrs--do-render)
+                         (sort (mapcar (lambda (image) (overlay-get (car image) 'vtermrs-kitty-id))
+                                       vtermrs--images)
+                               #'<)))
+                 (all (concat "\e_Ga=d,d=A\e\\"
+                              "\e[2;3H\e_Ga=T,f=100,i=1,q=2;QUJD\e\\"
+                              "\e[2;10H\e_Ga=T,f=100,i=2,z=5,q=2;QUJD\e\\"
+                              "\e[5;3H\e_Ga=T,f=100,i=3,z=-1,q=2;QUJD\e\\"))
+                 (left (lambda (text) (funcall feed all) (funcall feed text))))
+        (should (equal (funcall feed all) '(1 2 3)))
+        ;; The cell under the cursor, or a given one, which count from 1.
+        (should (equal (funcall left "\e[3;5H\e_Ga=d,d=c\e\\") '(2 3)))
+        (should (equal (funcall left "\e[3;6H\e_Ga=d,d=c\e\\") '(1 2 3)))
+        (should (equal (funcall left "\e_Ga=d,d=p,x=12,y=3\e\\") '(1 3)))
+        (should (equal (funcall left "\e_Ga=d,d=P,x=12,y=4\e\\") '(1 2 3)))
+        (should (equal (funcall left "\e_Ga=d,d=q,x=10,y=2,z=5\e\\") '(1 3)))
+        (should (equal (funcall left "\e_Ga=d,d=q,x=10,y=2,z=4\e\\") '(1 2 3)))
+        (should (equal (funcall left "\e_Ga=d,d=x,x=4\e\\") '(2)))
+        (should (equal (funcall left "\e_Ga=d,d=y,y=3\e\\") '(3)))
+        (should (equal (funcall left "\e_Ga=d,d=z,z=-1\e\\") '(1 2)))
+        (should (equal (funcall left "\e_Ga=d,d=r,x=2,y=3\e\\") '(1)))
+        ;; Only the capital frees the data.
+        (should (equal (funcall feed "\e_Ga=p,i=2,q=2\e\\") '(1 2)))
+        (should (equal (funcall left "\e_Ga=d,d=R,x=2,y=3\e\\\e_Ga=p,i=2,q=2\e\\") '(1)))
+        ;; Without the numbers nothing is meant, and frames are not images.
+        (should (equal (funcall left "\e_Ga=d,d=p\e\\\e_Ga=d,d=x\e\\\e_Ga=d,d=f\e\\") '(1 2 3)))
+        ;; What is shown later at the same place stays.
+        (should (equal (funcall left (concat "\e_Ga=d,d=x,x=4\e\\\e[2;3H"
+                                             "\e_Ga=T,f=100,i=4,q=2;QUJD\e\\"))
+                       '(2 4)))))))
+
 (ert-deftest vtermrs-ref-kitty-ids-of-programs ()
   "Images with large ids that a program chose stay, unlike those without an id."
   (with-temp-buffer

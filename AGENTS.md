@@ -113,7 +113,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | OSC 52 | ✅ | Clipboard |
 | OSC 133 | ✅ | Shell integration; `C-c C-p` and `C-c C-n` move between prompts |
 | OSC 1337 | ✅ | iTerm2 images/files |
-| Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), display size (c/r), delete by image or all (d=a/i), images at Unicode placeholders (U=1, `vtermrs--show-placeholders`). Animation (a=f/a) and composition (a=c) are parsed but not rendered |
+| Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), display size (c/r), delete by image, place, z-index or all; the capital letters of the selectors by place do not free the data, images at Unicode placeholders (U=1, `vtermrs--show-placeholders`). Animation (a=f/a) and composition (a=c) are parsed but not rendered |
 | Sixel Graphics | ✅ | DCS Pq sequences, palette support |
 | Kitty Keyboard | ✅ | CSI > u, < u, ? u |
 | Mouse Modes | ✅ | DEC 1000/1002/1003 with 1005/1006/1015/1016; the wheel sends arrow keys on the alternate screen (`vtermrs-alternate-scroll`), whatever mode 1007 says |

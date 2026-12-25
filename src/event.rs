@@ -174,6 +174,8 @@ pub enum ImageUpdate {
         /// The program gave the image no id.
         #[serde(default)]
         given_id: bool,
+        #[serde(default)]
+        z: i32,
     },
 }
 
