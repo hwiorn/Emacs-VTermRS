@@ -14454,7 +14454,12 @@ Each input is a string to write or a new size (ROWS . COLS)."
                     ("\e[38;5;7;7ma \e[J" "##....")
                     ("\e[7m\e7\e[m \e8 a\e[K" "##....")
                     ("\e[7m\e[!p\e[7m  \e[K" "##....")
-                    ("\ec\e[7m  \e[K" "##....")))
+                    ("\ec\e[7m  \e[K" "##....")
+                    ;; Marks of shells do not change it.
+                    ("\e[7ma\e]133;N\e\\b\e[K" "##....")
+                    ("\e[7ma\e]133;C;\xff\e\\b\e[K" "##....")
+                    ("\e[7ma\e]133;I\e\\b\e[K" "##....")
+                    ("\e[7ma\e]133;D;0\ab\e[K" "##....")))
       (dolist (size '(nil 1 3))
         (with-temp-buffer
           (vtermrs-mode)

@@ -2876,10 +2876,11 @@ impl OscInterceptor {
         }
     }
 
+    /// No mark gets to the backends. That of wezterm uses them, see `MARK_WRITTEN` there.
     fn handle_osc_133(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
-            Err(_) => return false,
+            Err(_) => return true,
         };
 
         let parts: Vec<&str> = payload.split(';').collect();
@@ -2896,7 +2897,7 @@ impl OscInterceptor {
                 ShellIntegrationMark::CommandFinished { exit_code }
             }
             "P" => ShellIntegrationMark::PromptStart,
-            _ => return false,
+            _ => return true,
         };
         // Prompts at the right edge and those that continue a command are no place
         // where a command starts.
@@ -2948,10 +2949,8 @@ impl OscInterceptor {
                     }));
                 }
             }
-            true
-        } else {
-            false
         }
+        true
     }
 
     /// OSC 7501: Program Status Protocol.
