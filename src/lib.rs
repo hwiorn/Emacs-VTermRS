@@ -678,8 +678,24 @@ fn encode_kitty_key(
             format!("\x1b[{}u", codepoint).into_bytes()
         }
     };
+    // A key that writes TEXT.
+    let format_text = |codepoint: u32, effective_mod_bits: u32, text: char| -> Vec<u8> {
+        if !flags.report_associated_text || !report_all || effective_mod_bits & (2 | 4) != 0 {
+            return format_csi_u(codepoint, effective_mod_bits);
+        }
+        let modifiers = match effective_mod_bits {
+            0 => String::new(),
+            bits => (1 + bits).to_string(),
+        };
+        format!("\x1b[{};{};{}u", codepoint, modifiers, u32::from(text)).into_bytes()
+    };
 
     match key {
+        // Not CSI R, which is also the answer about the cursor.
+        "<f3>" | "f3" => Some(match mod_bits {
+            0 => b"\x1b[13~".to_vec(),
+            bits => format!("\x1b[13;{}~", 1 + bits).into_bytes(),
+        }),
         "<start_paste>" | "<end_paste>" | "<clear_scrollback>" | "<start>" | "<stop>" => None,
         "<escape>" | "ESC" => Some(format_csi_u(27, mod_bits)),
         "<tab>" | "TAB" => {
@@ -708,7 +724,7 @@ fn encode_kitty_key(
         "@" if mod_bits & 4 != 0 => Some(format_csi_u(32, mod_bits)),
         "SPC" => {
             if mod_bits != 0 || report_all {
-                Some(format_csi_u(32, mod_bits))
+                Some(format_text(32, mod_bits, ' '))
             } else {
                 None
             }
@@ -733,7 +749,7 @@ fn encode_kitty_key(
                 } else {
                     (c, mod_bits)
                 };
-                Some(format_csi_u(base_c as u32, effective_bits))
+                Some(format_text(base_c as u32, effective_bits, c))
             } else {
                 None
             }

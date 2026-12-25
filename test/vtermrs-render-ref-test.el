@@ -2134,6 +2134,44 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                 (vtermrs--update term (nth 1 tc) (nth 2 tc) (nth 3 tc) (nth 4 tc))
                 (should (equal captured (nth 5 tc)))))))))))
 
+(ert-deftest vtermrs-ref-kitty-keys-in-both-modes ()
+  "Keys of the Kitty keyboard protocol are the same in direct and in server mode."
+  (dolist (vtermrs-backend vtermrs-ref--backends)
+    (pcase-dolist
+        (`(,flags ,key ,shift ,meta ,ctrl ,bytes)
+         '(;; F3 is no CSI R, which is also the answer about the cursor.
+           (0 "<f3>" nil nil nil "\eOR")
+           (1 "<f3>" nil nil nil "\e[13~")
+           (1 "<f3>" nil nil t "\e[13;5~")
+           (8 "<f3>" t nil nil "\e[13;2~")
+           (1 "a" nil nil nil "a")
+           (1 "A" t nil t "\e[97;6u")
+           (8 "a" nil nil nil "\e[97u")
+           (8 "A" t nil nil "\e[97;2u")
+           (8 "A" nil nil nil "\e[97;2u")
+           ;; With their text, unless that is a control character.
+           (24 "a" nil nil nil "\e[97;;97u")
+           (24 "A" t nil nil "\e[97;2;65u")
+           (24 "!" nil nil nil "\e[33;;33u")
+           (24 "한" nil nil nil "\e[54620;;54620u")
+           (24 "SPC" nil nil nil "\e[32;;32u")
+           (24 "a" nil nil t "\e[97;5u")
+           (24 "a" nil t nil "\e[97;3u")
+           (24 "<return>" nil nil nil "\e[13u")
+           (24 "<tab>" nil nil nil "\e[9u")))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+              (what (list vtermrs-backend flags key shift meta ctrl))
+              (direct nil))
+          (vtermrs--write-input term (format "\e[=%d;1u" flags))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (output) (setq direct (concat direct output)))))
+            (vtermrs--update term key shift meta ctrl))
+          (should (equal (list what direct) (list what bytes)))
+          (should (equal (list what (or (vtermrs--encode-kitty-key key shift meta ctrl flags)
+                                        (vtermrs--key-to-bytes key shift meta ctrl)))
+                         (list what bytes))))))))
+
 ;;; 107. Server-Mode Cell Renderer Handles Dim (D / dim) Attribute
 (ert-deftest vtermrs-ref-server-mode-dim-attribute ()
   "Ref test: vtermrs--server-render-row renders dim (D) as :weight light and bold (B) as :weight bold."

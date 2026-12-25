@@ -2045,7 +2045,8 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
     (let* ((report-all (not (zerop (logand flags 8))))
            (disambiguate (not (zerop (logand flags 1))))
            (is-backtab (member key '("<backtab>" "<iso-lefttab>")))
-           (eff-shift (or shift is-backtab))
+           (is-upper (and (= (length key) 1) (<= ?A (aref key 0) ?Z)))
+           (eff-shift (or shift is-backtab is-upper))
            (cp (cond
                 ((member key '("RET" "<return>")) 13)
                 ((member key '("TAB" "<tab>" "<backtab>" "<iso-lefttab>")) 9)
@@ -2054,21 +2055,29 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
                 ((member key '("DEL" "backspace" "<backspace>")) 127)
                 ((= (length key) 1)
                  (let ((ch (if (and ctrl (equal key "@")) ?\s (aref key 0)))) ; C-SPC is also C-@
-                   (if (and eff-shift (>= ch ?A) (<= ch ?Z))
-                       (+ ch 32)
-                     ch)))
+                   (if is-upper (+ ch 32) ch)))
                 (t nil)))
            (mod (+ 1 (if eff-shift 1 0) (if meta 2 0) (if ctrl 4 0))))
-      (when (and cp
-                 (or report-all
-                     (and disambiguate
-                          (or (= cp 27)
-                              ctrl
-                              meta
-                              (and (> mod 1) (memq cp '(9 13 32 127)))))))
-        (if (= mod 1)
-            (format "\e[%du" cp)
-          (format "\e[%d;%du" cp mod))))))
+      (cond
+       ;; Not CSI R, which is also the answer about the cursor.
+       ((member key '("<f3>" "f3"))
+        (when (or report-all disambiguate)
+          (if (= mod 1) "\e[13~" (format "\e[13;%d~" mod))))
+       ((not (and cp
+                  (or report-all
+                      (and disambiguate
+                           (or (= cp 27)
+                               ctrl
+                               meta
+                               (and (> mod 1) (memq cp '(9 13 32 127))))))))
+        nil)
+       ;; The text of the key, if it writes some.
+       ((and report-all (not (zerop (logand flags 16)))
+             (not ctrl) (not meta) (not (memq cp '(9 13 27 127))))
+        (format "\e[%d;%s;%du" cp (if (= mod 1) "" mod)
+                (if (= (length key) 1) (aref key 0) cp)))
+       ((= mod 1) (format "\e[%du" cp))
+       (t (format "\e[%d;%du" cp mod))))))
 
 (defun vtermrs-send-composed-text (text)
   "Send TEXT, written in the minibuffer with an input method of Emacs.
