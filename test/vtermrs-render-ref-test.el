@@ -14378,6 +14378,31 @@ Each input is a string to write or a new size (ROWS . COLS)."
           (should (equal (list vtermrs-backend (< (- (float-time) start) 3))
                          (list vtermrs-backend t))))))))
 
+(ert-deftest vtermrs-ref-erased-cells-cut-no-character ()
+  "What is written after a part of a wide character was erased is shown, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (case `(("\e[1;4H\e[1K\e[1;4H가x" "   가x")
+                    ("\e[1;4H\e[1J\e[1;4H가x" "   가x")
+                    ("\e[1;4H\e[X\e[1;4H가x" "   가x")
+                    ("\e[1;3H\e[2X\e[1;4H가x" "   가x")
+                    ("\e[1;5H\e[K\e[1;4H가x" "   가x")
+                    ("\e[1;5H\e[X\e[1;3H가x" "  가x")
+                    ;; Outside of the margins, which alacritty lacks, nothing moves.
+                    ,@(unless (eq vtermrs-backend 'alacritty)
+                        '(("\e[1;9H한\e[?69h\e[1;2s\e[1;1H\e[@" "   가   한")))))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 3 10 100 nil nil nil nil nil)
+              vtermrs--last-size '(3 . 10))
+        (vtermrs--write-input vtermrs--term (concat "   가" (car case)))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (goto-char (point-min))
+        (should (equal (list vtermrs-backend (car case)
+                             (string-trim-right
+                              (buffer-substring-no-properties (point) (line-end-position))))
+                       (list vtermrs-backend (car case) (cadr case))))))))
+
 (ert-deftest vtermrs-ref-moved-cells-cut-no-character ()
   "Inserting and deleting cells blanks the wide characters that it cuts, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

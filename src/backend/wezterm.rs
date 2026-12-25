@@ -357,12 +357,23 @@ mod imp {
     }
 
     /// The start and the length of the first sequence in BYTES that moves cells sideways.
-fn moved_cells_sequence(bytes: &[u8]) -> Option<(usize, usize, MovedCells)> {
-    memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
-        let (moved, len) = MovedCells::parse(&bytes[start + 2..])?;
-        Some((start, 2 + len, moved))
-    })
-}
+    fn moved_cells_sequence(bytes: &[u8]) -> Option<(usize, usize, MovedCells)> {
+        memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
+            let (moved, len) = MovedCells::parse(&bytes[start + 2..])?;
+            Some((start, 2 + len, moved))
+        })
+    }
+
+    /// Whether left and right margins (mode 69) are on after BYTES, if they were ON before.
+    fn side_margins_after(bytes: &[u8], on: bool) -> bool {
+        let last = |sequence: &[u8]| memchr::memmem::rfind(bytes, sequence);
+        let set = last(b"\x1b[?69h");
+        if !on && set.is_none() {
+            return false;
+        }
+        let reset = last(b"\x1b[?69l").max(last(b"\x1bc")).max(last(b"\x1b[!p"));
+        reset.is_none() || set > reset
+    }
 
 pub struct WeztermBackend {
         terminal: Arc<Mutex<wezterm_term::Terminal>>,
@@ -390,6 +401,8 @@ pub struct WeztermBackend {
         hidden_cursor: Option<(TextCursor, bool)>,
         /// Whether a saved cursor can be outside of the screen.
         is_narrowed: bool,
+        /// Programs use left and right margins, whose columns only the library knows.
+        side_margins: bool,
         resized_in_alt_screen: bool,
         initial_title: String,
     }
@@ -987,6 +1000,7 @@ pub struct WeztermBackend {
                 pending_clear_scrollback_on_primary: false,
                 hidden_cursor: None,
                 is_narrowed: false,
+                side_margins: false,
                 resized_in_alt_screen: false,
                 initial_title,
             })
@@ -1022,6 +1036,8 @@ pub struct WeztermBackend {
             let has_wide = data.iter().any(|&byte| byte >= 0xE1);
             // The next sequence that moves cells. It is a piece of its own.
             let mut next_moved = moved_cells_sequence(data);
+            // Pieces can end within a sequence, so that margins are looked for in DATA.
+            let mut margins_from = 0;
             let mut offset = 0;
             while offset < data.len() {
                 // Only marks and what comes after a joiner start with these.
@@ -1039,8 +1055,11 @@ pub struct WeztermBackend {
                 match next_moved {
                     Some((start, len, moved)) if start == offset => {
                         max_end = offset + len;
+                        self.side_margins =
+                            side_margins_after(&data[margins_from..offset], self.side_margins);
+                        margins_from = offset;
                         // The library only sees to some of the wide characters that it cuts.
-                        if self.query_scanner.is_ground() {
+                        if self.query_scanner.is_ground() && !self.side_margins {
                             Self::blank_cut_characters(&mut terminal, moved, usize::from(self.cols));
                         }
                     }
@@ -1132,6 +1151,7 @@ pub struct WeztermBackend {
                 self.capture_scrollback_locked(&mut terminal, false);
                 offset = end;
             }
+            self.side_margins = side_margins_after(&data[margins_from..], self.side_margins);
             let cursor_after = terminal.cursor_pos();
             if cursor_before.x != cursor_after.x
                 || cursor_before.y != cursor_after.y

@@ -131,6 +131,10 @@ mod imp {
         Sgr(Vec<u8>),
         /// Cells move, and cut no wide character. The library only repairs some of them.
         MovedCells(MovedCells),
+        /// ECH with that many cells, or EL 1, which ends with the cell of the cursor. The
+        /// library leaves the second half of a wide character behind the last cell, and
+        /// what is written there later is not shown.
+        EraseCells(usize),
     }
 
     /// The SGR parameters at the start of BODY, which follows `ESC [`, with 4:2 in
@@ -178,9 +182,16 @@ mod imp {
         /// The replacement for the CSI with the given BODY, which follows
         /// `ESC [`, and the length of that sequence in BODY.
         fn for_csi(body: &[u8]) -> Option<(Self, usize)> {
-        if let Some((moved, len)) = MovedCells::parse(body) {
-            return Some((Self::MovedCells(moved), len));
-        }
+            if let Some((moved, len)) = MovedCells::parse(body) {
+                return Some((Self::MovedCells(moved), len));
+            }
+            let digits = body.iter().take_while(|b| b.is_ascii_digit()).count();
+            if body.get(digits) == Some(&b'X') {
+                let count = body[..digits].iter().fold(0usize, |count, digit| {
+                    count.saturating_mul(10).saturating_add(usize::from(digit - b'0'))
+                });
+                return Some((Self::EraseCells(count.max(1)), digits + 1));
+            }
             if let Some((sgr, len)) = sgr_with_double_underline(body) {
                 return Some((Self::Sgr(sgr), len));
             }
@@ -189,6 +200,7 @@ mod imp {
             [
                 (&b"1J"[..], Self::Erase { all: false }),
                 (b"2J", Self::Erase { all: true }),
+                (b"1K", Self::EraseCells(1)),
                 (b"?47h", Self::AltScreen(true)),
                 (b"?47l", Self::AltScreen(false)),
                 (b"?1047h", Self::AltScreen(true)),
@@ -533,29 +545,35 @@ mod imp {
             }
         }
 
-    /// Blank the wide characters in the row of the cursor that MOVED would cut in half,
-    /// and return the sequence that then moves the cells.
-    fn blank_cut_characters(&mut self, moved: MovedCells) -> String {
-        let mut parser = self.parser.lock();
-        if parser.sync_timeout().sync_timeout().is_some() {
-            self.flush_sync(&mut parser);
-        }
-        let mut term = self.term.write();
-        let point = term.grid().cursor.point;
-        let columns = term.columns();
-        let row = &mut term.grid_mut()[point.line];
-        for edge in moved.edges(point.column.0, columns).into_iter().flatten() {
-            if edge > 0 && row[Column(edge - 1)].flags.contains(Flags::WIDE_CHAR) {
-                for column in [edge - 1, edge] {
-                    let cell = &mut row[Column(column)];
-                    cell.clear_wide();
-                    cell.c = ' ';
-                    cell.flags.remove(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
+        /// Blank the wide characters in the row of the cursor that are across one of the
+        /// EDGES, which are for the column of the cursor and the number of columns.
+        /// Return these two.
+        fn blank_characters_across(
+            &mut self,
+            edges: impl Fn(usize, usize) -> [Option<usize>; 2],
+        ) -> (usize, usize) {
+            let mut parser = self.parser.lock();
+            if parser.sync_timeout().sync_timeout().is_some() {
+                self.flush_sync(&mut parser);
+            }
+            let mut term = self.term.write();
+            let point = term.grid().cursor.point;
+            let (column, columns) = (point.column.0, term.columns());
+            let row = &mut term.grid_mut()[point.line];
+            for edge in edges(column, columns).into_iter().flatten() {
+                if (1..columns).contains(&edge)
+                    && row[Column(edge - 1)].flags.contains(Flags::WIDE_CHAR)
+                {
+                    for column in [edge - 1, edge] {
+                        let cell = &mut row[Column(column)];
+                        cell.clear_wide();
+                        cell.c = ' ';
+                        cell.flags.remove(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
+                    }
                 }
             }
+            (column, columns)
         }
-        moved.sequence(point.column.0, columns)
-    }
 
         /// ED 1, or ED 2 if ALL. Alacritty moves the screen to the history on
         /// ED 2, so programs that redraw in a loop would push the real history
@@ -996,15 +1014,23 @@ mod imp {
             {
                 self.process_plain_input(&data[..pos])?;
                 match replacement {
-                    Replacement::Erase { all } => self.erase_screen(all)?,
+                    Replacement::Erase { all } => {
+                        self.blank_characters_across(|column, _| [Some(column + 1), None]);
+                        self.erase_screen(all)?;
+                    }
                     Replacement::AltScreen(true) => self.process_plain_input(b"\x1b[?1049h")?,
                     Replacement::AltScreen(false) => self.process_plain_input(b"\x1b[?1049l")?,
                     Replacement::SoftReset => self.process_plain_input(b"\x1b[!p\x1b[?1l")?,
                     Replacement::Sgr(sgr) => self.process_plain_input(&sgr)?,
-                Replacement::MovedCells(moved) => {
-                    let sequence = self.blank_cut_characters(moved);
-                    self.process_plain_input(sequence.as_bytes())?;
-                }
+                    Replacement::MovedCells(moved) => {
+                        let (column, columns) =
+                            self.blank_characters_across(|column, columns| moved.edges(column, columns));
+                        self.process_plain_input(moved.sequence(column, columns).as_bytes())?;
+                    }
+                    Replacement::EraseCells(count) => {
+                        self.blank_characters_across(|column, _| [column.checked_add(count), None]);
+                        self.process_plain_input(&data[pos..pos + 2 + len])?;
+                    }
                 }
                 data = &data[pos + 2 + len..];
             }
