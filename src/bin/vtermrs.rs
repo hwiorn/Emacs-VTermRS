@@ -257,15 +257,18 @@ fn spawn_in_directory(
     command
         .args(args)
         .current_dir(&cwd)
+        .envs(variables.iter().map(|(name, value)| (name, value)))
+        // Those of the client are about its own directory.
         .env("PWD", &cwd)
         .env_remove("OLDPWD")
-        .envs(variables.iter().map(|(name, value)| (name, value)))
         .stdin(tty.try_clone()?)
         .stdout(tty.try_clone()?)
         .stderr(tty);
+    // SAFETY: only reads a limit.
+    let max_files = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(3, 4096) as libc::c_int;
     // SAFETY: only calls that are allowed between fork and exec.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             for signal in [
                 libc::SIGCHLD,
                 libc::SIGHUP,
@@ -283,7 +286,7 @@ fn spawn_in_directory(
                 return Err(std::io::Error::last_os_error());
             }
             // Files of other sessions, should one lack the flag.
-            for fd in 3..libc::sysconf(libc::_SC_OPEN_MAX).clamp(3, 4096) as libc::c_int {
+            for fd in 3..max_files {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
             Ok(())
@@ -7502,8 +7505,13 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn command_runs_in_its_directory_or_not_at_all() {
-        let variables = [("A.B", "x y"), ("BASH_FUNC_cd%%", "() { echo no; }")]
-            .map(|(name, value)| (name.to_string(), value.to_string()));
+        let variables = [
+            ("A.B", "x y"),
+            ("BASH_FUNC_cd%%", "() { echo no; }"),
+            ("PWD", "/etc"),
+            ("OLDPWD", "/usr"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
         let run = |cwd: &std::path::Path, program: &str, script: &str| -> Result<(u32, String)> {
             let pair = portable_pty::native_pty_system().openpty(PtySize {
                 rows: 24,
@@ -7537,6 +7545,10 @@ mod tests {
         assert!(run(&root, "/no/such/shell", "true").is_err());
         let exported = run(&root, "bash", "echo \"$PWD\"; env | grep '^A[.]B='; cd /").unwrap();
         assert_eq!(exported, (0, format!("{}\nA.B=x y\nno\n", root.display())));
+        // Shells set these themselves; awk shows what it was given.
+        let script = r#"exec awk 'BEGIN { print ENVIRON["PWD"] "|" ENVIRON["OLDPWD"] "|" }'"#;
+        let given = run(&root, "/bin/sh", script).unwrap();
+        assert_eq!(given, (0, format!("{}||\n", root.display())));
         std::fs::remove_dir(&root).unwrap();
     }
 
