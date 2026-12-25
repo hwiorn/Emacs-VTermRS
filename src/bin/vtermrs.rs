@@ -235,14 +235,40 @@ enum Commands {
     Server,
 }
 
-/// Arguments for /bin/sh that run PROGRAM with ARGS in the directory CWD, or
-/// nothing at all if that cannot be entered.
+/// The variables of this process and of ENV whose names are no names in a shell,
+/// such as the functions that bash exports. Some shells drop them.
 #[cfg(unix)]
-fn args_in_directory(cwd: &str, program: &str, args: &[String]) -> Result<Vec<String>> {
+fn variables_with_odd_names(env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let is_odd = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_digit())
+            || name.contains(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+    };
+    let own = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    let mut variables: HashMap<String, String> = own.filter(|(name, _)| is_odd(name)).collect();
+    let given = env.iter().filter(|(name, _)| is_odd(name));
+    variables.extend(given.map(|(name, value)| (name.clone(), value.clone())));
+    variables.into_iter().collect()
+}
+
+/// Arguments for /bin/sh that run PROGRAM with ARGS and VARIABLES in the directory
+/// CWD, or nothing at all if that cannot be entered.
+#[cfg(unix)]
+fn args_in_directory(
+    cwd: &str,
+    variables: &[(String, String)],
+    program: &str,
+    args: &[String],
+) -> Result<Vec<String>> {
     let cwd = std::path::absolute(cwd).with_context(|| format!("Bad directory {cwd}"))?;
-    let script = r#"cd "$1" || exit 126; shift; unset OLDPWD; exec "$@""#;
+    // A function in the environment could replace cd, and the others not.
+    let script = r#"unset -f cd; cd "$1" || exit 126; shift; unset OLDPWD; exec "$@""#;
     let mut all: Vec<String> = ["-c", script, "sh"].map(String::from).into();
     all.push(cwd.to_string_lossy().into_owned());
+    if !variables.is_empty() {
+        all.push("/usr/bin/env".to_string());
+        all.extend(variables.iter().map(|(name, value)| format!("{name}={value}")));
+    }
     all.push(program.to_string());
     all.extend_from_slice(args);
     Ok(all)
@@ -1217,7 +1243,7 @@ impl Session {
         shell: String,
         args: Vec<String>,
         cwd: String,
-        env: HashMap<String, String>,
+        #[cfg_attr(not(unix), allow(unused_mut))] mut env: HashMap<String, String>,
         rows: u16,
         cols: u16,
         backend_type: BackendType,
@@ -1302,9 +1328,14 @@ impl Session {
         // The directory can still vanish before the command starts.
         #[cfg(unix)]
         let mut cmd = if command.is_some() {
+            let odd = variables_with_odd_names(&env);
             let mut cmd = CommandBuilder::new("/bin/sh");
-            cmd.args(args_in_directory(&effective_cwd, &shell, &effective_args)?);
+            cmd.args(args_in_directory(&effective_cwd, &odd, &shell, &effective_args)?);
             cmd.cwd("/");
+            for (name, _) in odd {
+                env.remove(&name);
+                cmd.env_remove(name);
+            }
             cmd
         } else {
             let mut cmd = CommandBuilder::new(&shell);
@@ -7459,10 +7490,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn command_runs_in_its_directory_or_not_at_all() {
+        let odd = [("A.B", "x y"), ("BASH_FUNC_cd%%", "() { echo no; }")]
+            .map(|(name, value)| (name.to_string(), value.to_string()));
         let run = |cwd: &std::path::Path| {
-            let args = ["-c", "pwd -P; echo \"$1|$2\"", "sh", "a  b", "$HOME"].map(String::from);
+            let script = "pwd -P; echo \"$1|$2\"; /usr/bin/env | grep '^A[.]B='";
+            let args = ["-c", script, "sh", "a  b", "$HOME"].map(String::from);
             let output = std::process::Command::new("/bin/sh")
-                .args(args_in_directory(cwd.to_str().unwrap(), "/bin/sh", &args).unwrap())
+                .args(args_in_directory(cwd.to_str().unwrap(), &odd, "/bin/sh", &args).unwrap())
+                // bash takes this function for cd.
+                .env("BASH_FUNC_cd%%", "() { echo no; }")
                 .current_dir("/")
                 .output()
                 .unwrap();
@@ -7473,7 +7509,7 @@ mod tests {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let real = dir.canonicalize().unwrap();
-            assert_eq!(run(&dir), (Some(0), format!("{}\na  b|$HOME\n", real.display())));
+            assert_eq!(run(&dir), (Some(0), format!("{}\na  b|$HOME\nA.B=x y\n", real.display())));
             std::fs::remove_dir(&dir).unwrap();
             assert_eq!(run(&dir), (Some(126), String::new()), "{name}");
         }
