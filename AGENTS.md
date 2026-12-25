@@ -438,12 +438,18 @@ The alacritty backend uses `alacritty_terminal 0.25` crate. Some terminal escape
 
 Overlines (SGR 53) are not shown: `alacritty_terminal` does not know them.
 
+Moving the cursor up or down by a count (CSI A, B, E, F) does not stop at the margins of the scrolling region (DECSTBM).
+
 ### Wezterm Backend
 
 - A wide character is put into a single free last column instead of the next row.
 - On screens of a few short rows, a row of emoji or rare characters can lose the mark of its wrap, so that copied text has a newline there.
 
 - wezterm and ghostty give an emoji of several characters, such as one with the color of its skin, two cells. Emacs counts the cells of each character, so clicks right of it in the same line are off. This also holds for sessions of the server with these backends.
+
+### Ghostty Backend
+
+Inserting and deleting lines (CSI L, M) moves the cursor to the first column, as the manuals of DEC say. The other backends leave it in its column.
 
 ### evil-collection
 

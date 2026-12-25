@@ -14378,6 +14378,26 @@ Each input is a string to write or a new size (ROWS . COLS)."
           (should (equal (list vtermrs-backend (< (- (float-time) start) 3))
                          (list vtermrs-backend t))))))))
 
+;; Alacritty does not stop at the margins, see AGENTS.md.
+(ert-deftest vtermrs-ref-cursor-stops-at-the-margins ()
+  "Moving the cursor by rows does not leave the scrolling region."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty))
+    (dolist (case '(("\e[2;4r\e[3;3H\e[9B" 4 3) ("\e[2;4r\e[3;3H\e[9A" 2 3)
+                    ("\e[2;4r\e[3;3H\e[9E" 4 1) ("\e[2;4r\e[3;3H\e[9F" 2 1)
+                    ("\e[2;4r\e[5;3H\e[9E" 6 1) ("\e[2;4r\e[1;3H\e[9F" 1 1)))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 6 10 100 nil nil nil nil nil)
+              vtermrs--last-size '(6 . 10))
+        (vtermrs--write-input vtermrs--term (concat (car case) "x"))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (goto-char (point-min))
+        (should (search-forward "x"))
+        (should (equal (list vtermrs-backend (car case)
+                             (line-number-at-pos) (current-column))
+                       (cons vtermrs-backend case)))))))
+
 (ert-deftest vtermrs-ref-erased-cells-cut-no-character ()
   "What is written after a part of a wide character was erased is shown, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
