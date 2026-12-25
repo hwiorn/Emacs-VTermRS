@@ -270,8 +270,15 @@ Zig 0.14.x/0.15.x so local source builds succeed out of the box."
          (dest (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir)))
     (when (file-exists-p src)
       (make-directory vtermrs-install-dir t)
-      (copy-file src dest t)
-      (set-file-modes dest #o755))))
+      ;; Not into the old file, which this Emacs can have loaded.
+      (let ((temp (make-temp-file (concat dest "."))))
+        (unwind-protect
+            (progn
+              (copy-file src temp t)
+              (set-file-modes temp #o755)
+              (rename-file temp dest t))
+          (when (file-exists-p temp)
+            (delete-file temp)))))))
 
 (defun vtermrs--prompt-install-module ()
   "Prompt user to download or compile the vtermrs module."
@@ -3325,21 +3332,26 @@ Returns a list of plists with session information."
   (let ((cmd (format "tmux new-session -d -s %s" (shell-quote-argument session-name))))
     (= 0 (shell-command cmd))))
 
+(defun vtermrs--tmux-target (session-name)
+  "Return an argument for tmux that means SESSION-NAME and no longer name."
+  (shell-quote-argument (concat "=" session-name)))
+
 (defun vtermrs--tmux-attach-session (session-name)
   "Attach to tmux session SESSION-NAME in current vtermrs buffer."
   (when vtermrs--process
-    (let ((cmd (format "tmux attach-session -t %s\n" (shell-quote-argument session-name))))
+    (let ((cmd (format "tmux attach-session -t %s\n"
+                       (vtermrs--tmux-target session-name))))
       (vtermrs-send-string cmd))))
 
 (defun vtermrs--tmux-kill-session (session-name)
   "Kill tmux session SESSION-NAME. Returns non-nil on success."
-  (let ((cmd (format "tmux kill-session -t %s" (shell-quote-argument session-name))))
+  (let ((cmd (format "tmux kill-session -t %s" (vtermrs--tmux-target session-name))))
     (= 0 (shell-command cmd))))
 
 (defun vtermrs--tmux-has-session-p (session-name)
   "Check if tmux session SESSION-NAME exists."
   (= 0 (shell-command (format "tmux has-session -t %s 2>/dev/null" 
-                              (shell-quote-argument session-name)))))
+                              (vtermrs--tmux-target session-name)))))
 
 ;;; ============================================================
 ;;; Zellij Integration
@@ -3353,7 +3365,7 @@ Returns a list of plists with session information."
   "List Zellij sessions.
 Returns a list of plists with session information."
   (when (vtermrs--zellij-running-p)
-    (let* ((output (shell-command-to-string "zellij list-sessions 2>/dev/null"))
+    (let* ((output (shell-command-to-string "zellij list-sessions --no-formatting 2>/dev/null"))
            (lines (split-string output "\n" t)))
       (cl-remove-if-not
        #'identity
@@ -3386,7 +3398,7 @@ Returns a list of plists with session information."
 
 (defun vtermrs--zellij-kill-session (session-name)
   "Kill Zellij session SESSION-NAME. Returns non-nil on success."
-  (let ((cmd (format "zellij delete-session %s" (shell-quote-argument session-name))))
+  (let ((cmd (format "zellij delete-session --force %s" (shell-quote-argument session-name))))
     (= 0 (shell-command cmd))))
 
 ;;; ============================================================

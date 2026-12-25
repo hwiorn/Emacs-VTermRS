@@ -14440,9 +14440,11 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (with-temp-buffer
         (vtermrs-mode)
         (setq vtermrs--term (vtermrs--new 24 80 100 nil nil nil nil nil))
-        (let ((start (float-time)))
+        ;; CPU time, as others can keep the computer busy.
+        (let ((start (float-time (get-internal-run-time))))
           (vtermrs--write-input vtermrs--term text)
-          (should (equal (list vtermrs-backend (< (- (float-time) start) 3))
+          (should (equal (list vtermrs-backend (< (- (float-time (get-internal-run-time)) start)
+                                               1.5))
                          (list vtermrs-backend t))))))))
 
 ;; Alacritty does not stop at the margins, see AGENTS.md.
@@ -14596,6 +14598,88 @@ Each input is a string to write or a new size (ROWS . COLS)."
                              (funcall copied (car size) (cdr size) "\e[9;1H한\e[20bQ"))
                        (list vtermrs-backend size
                              (list (concat (make-string 21 ?한) "Q")))))))))
+
+(ert-deftest vtermrs-ref-tmux-sessions-by-their-whole-name ()
+  "A name that is the start of another one does not stand for that session."
+  (skip-unless (executable-find "tmux"))
+  (let* ((dir (make-temp-file "vt" t))
+         (process-environment
+          (append (list (concat "TMUX_TMPDIR=" dir) "TMUX") process-environment))
+         (sent nil))
+    (unwind-protect
+        (progn
+          (should (= 0 (call-process "tmux" nil nil nil "-f" "/dev/null" "new-session"
+                                     "-d" "-s" "vt-1-10" "sleep 60")))
+          (should-not (vtermrs--tmux-has-session-p "vt-1-1"))
+          (should-not (vtermrs--tmux-kill-session "vt-1-1"))
+          (should (vtermrs--tmux-has-session-p "vt-1-10"))
+          (cl-letf (((symbol-function 'vtermrs-send-string)
+                     (lambda (string &rest _) (setq sent string))))
+            (let ((vtermrs--process t))
+              (vtermrs--tmux-attach-session "vt-1-10")))
+          (should (equal (shell-command-to-string (concat "echo " sent))
+                         "tmux attach-session -t =vt-1-10\n"))
+          (should (vtermrs--tmux-kill-session "vt-1-10"))
+          (should-not (vtermrs--tmux-has-session-p "vt-1-10")))
+      (call-process "tmux" nil nil nil "kill-server")
+      (delete-directory dir t))))
+
+(ert-deftest vtermrs-ref-zellij-names-and-kill ()
+  "Names of Zellij sessions have no colors, and running sessions can be killed."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (let* ((dir (make-temp-file "vt" t))
+         (exec-path (cons dir exec-path))
+         (process-environment
+          (cons (format "PATH=%s:%s" dir (getenv "PATH")) process-environment))
+         (program (expand-file-name "zellij" dir)))
+    (unwind-protect
+        (progn
+          ;; As Zellij 0.40 and later behave.
+          (write-region "#!/bin/sh
+case \"$*\" in
+  'list-sessions --no-formatting'|'list-sessions -n')
+    echo 'one [Created 5s ago] '
+    echo 'two [Created 9s ago] (EXITED - attach to resurrect)' ;;
+  list-sessions) printf '\\033[32;1mone\\033[m [Created 5s ago] \\n' ;;
+  'delete-session --force one') ;;
+  *) echo 'one exists and is active, use --force to delete it.' >&2; exit 2 ;;
+esac
+" nil program nil 'silent)
+          (set-file-modes program #o755)
+          (should (equal (mapcar (lambda (session) (plist-get session :id))
+                                 (vtermrs--zellij-list-sessions))
+                         '("one" "two")))
+          (should (vtermrs--zellij-kill-session "one")))
+      (delete-directory dir t))))
+
+(ert-deftest vtermrs-ref-compiled-module-replaces-the-file ()
+  "The module that Emacs has loaded keeps its file when a new one is installed."
+  (let* ((dir (make-temp-file "vt" t))
+         (vtermrs-install-dir (expand-file-name "installed/" dir))
+         (process-environment (cons (concat "CARGO_TARGET_DIR=" dir) process-environment))
+         (extension (vtermrs--module-extension))
+         (source (expand-file-name
+                  (concat "release/" (if (eq system-type 'windows-nt) "" "lib")
+                          "emacs_vtermrs" extension)
+                  dir))
+         (module (expand-file-name (concat "vtermrs-module" extension)
+                                   vtermrs-install-dir))
+         (loaded (expand-file-name "loaded" dir)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory source) t)
+          (make-directory vtermrs-install-dir t)
+          (write-region "new" nil source nil 'silent)
+          (write-region "old" nil module nil 'silent)
+          (add-name-to-file module loaded)
+          (vtermrs--install-compiled-module)
+          (cl-flet ((content (file) (with-temp-buffer (insert-file-contents file)
+                                                      (buffer-string))))
+            (should (equal (list (content module) (content loaded)) '("new" "old"))))
+          (should (equal (directory-files vtermrs-install-dir nil "vtermrs")
+                         (list (file-name-nondirectory module))))
+          (should (file-executable-p module)))
+      (delete-directory dir t))))
 
 (ert-deftest vtermrs-ref-ignored-controls ()
   "Controls that xterm ignores by default show nothing and keep the screen."
