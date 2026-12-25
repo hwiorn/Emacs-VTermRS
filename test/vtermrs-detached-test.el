@@ -235,6 +235,65 @@
       (should (equal (aref (cadr (car (vtermrs-detached--list-entries))) 5)
                      "echo a ↵ echo b")))))
 
+(ert-deftest vtermrs-detached-test-arguments-of-an-org-block ()
+  "Arguments of a block do what they do in Org, and never run a part of its body."
+  (vtermrs-detached-test--with-sandbox
+    (dolist (shell (seq-filter #'executable-find '("sh" "bash" "zsh" "dash" "fish")))
+      (let ((body (if (equal shell "fish")
+                      "# it's\necho \"$argv[1]|$argv[2]\"\necho 'x y'"
+                    "# it's\necho \"$1|$2\"\necho 'x y'")))
+        (pcase-dolist (`(,args ,output)
+                       '(("'a b' -x" "a b|-x\nx y")
+                         ("a b | tr a-z A-Z" "A|B\nX Y")
+                         ;; Not closed, so that nothing may run.
+                         ("it's me" nil)))
+          (let* ((shell-file-name shell)
+                 (_ (vtermrs-detached--org-babel-sh-advice
+                     #'ignore nil body '((:detached . "t")) nil args))
+                 (session (car (vtermrs-detached-get-sessions))))
+            ;; Two shells read their configuration, which takes seconds with some.
+            (should (vtermrs-detached-test--wait-inactive session 30))
+            (let ((shown (string-trim (vtermrs-detached-session-output session))))
+              (if output
+                  (should (equal (list shell args shown) (list shell args output)))
+                (should (vtermrs-detached-session-failed-p session))
+                (should-not (string-match-p "^x y" shown))))))))))
+
+(ert-deftest vtermrs-detached-test-shell-is-found-as-emacs-does ()
+  "A shell that is only in `exec-path' runs a block, as in Org."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (vtermrs-detached-test--with-sandbox
+    (let ((shell (expand-file-name "my-shell" tmp-root)))
+      (write-region "#!/bin/sh\necho mine\n" nil shell nil 'silent)
+      (set-file-modes shell #o755)
+      (let* ((exec-path (cons tmp-root exec-path))
+             (shell-file-name "my-shell")
+             (_ (vtermrs-detached--org-babel-sh-advice
+                 #'ignore nil "true" '((:detached . "t"))))
+             (session (car (vtermrs-detached-get-sessions))))
+        (should (vtermrs-detached-test--wait-inactive session))
+        (should (equal (string-trim (vtermrs-detached-session-output session)) "mine"))))))
+
+(ert-deftest vtermrs-detached-test-database-holds-every-character ()
+  "The database does not depend on the language, and never asks for a coding system."
+  (vtermrs-detached-test--with-sandbox
+    (let ((command (concat "true 한글 😀 é " (string-to-multibyte "\377")))
+          (language current-language-environment))
+      (unwind-protect
+          (cl-letf (((symbol-function 'select-safe-coding-system-interactively)
+                     (lambda (&rest _) (ert-fail "Asked for a coding system"))))
+            ;; EUC-KR, which has no emoji.
+            (set-language-environment "Korean")
+            (should (vtermrs-detached-test--wait-inactive
+                     (vtermrs-detached-start-session command)))
+            (clrhash vtermrs-detached--sessions)
+            (setq vtermrs-detached--db-loaded nil)
+            (vtermrs-detached-initialize)
+            (should (equal (mapcar #'vtermrs-detached-session-command
+                                   (vtermrs-detached-get-sessions))
+                           (list command))))
+        (set-language-environment language)))))
+
 (ert-deftest vtermrs-detached-test-broken-hook ()
   "An error in a function of the hook keeps nothing else from running."
   (vtermrs-detached-test--with-sandbox

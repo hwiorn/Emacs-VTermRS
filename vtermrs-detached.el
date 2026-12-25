@@ -523,12 +523,14 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
            (vtermrs-detached--prune-merged-inactive merged)
            (maphash (lambda (_id plist) (push plist records)) merged)
            (with-file-modes #o600
-             (with-temp-file tmp-file
-               (let ((print-length nil)
-                     (print-level nil))
-                 (insert ";; vtermrs-detached session database (auto-generated)\n")
-                 (prin1 (nreverse records) (current-buffer))
-                 (insert "\n"))))
+             (let ((coding-system-for-write 'utf-8-emacs-unix))
+               (with-temp-file tmp-file
+                 (let ((print-length nil)
+                       (print-level nil))
+                   (insert ";; -*- coding: utf-8-emacs-unix -*- "
+                           "vtermrs-detached session database (auto-generated)\n")
+                   (prin1 (nreverse records) (current-buffer))
+                   (insert "\n")))))
            (rename-file tmp-file vtermrs-detached-db-file t)
            (clrhash vtermrs-detached--dirty-ids)
            (clrhash vtermrs-detached--annotation-dirty-ids)
@@ -1876,18 +1878,20 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
        (not (member (if (stringp val) (downcase (string-trim val)) val)
                     '("no" "nil" "false" "0" 0 no)))))
 
-(defun vtermrs-detached--org-babel-command (body params stdin cmdline)
-  "Return the command for an Org block with BODY, PARAMS, STDIN and CMDLINE.
-Org binds `shell-file-name' to the shell of the block."
+(defun vtermrs-detached--org-babel-command (body params stdin cmdline shell)
+  "Return the command for an Org block with BODY, PARAMS, STDIN and CMDLINE in SHELL."
   (when (or stdin (not (member (cdr (assq :shebang params)) '(nil ""))))
     (user-error "vtermrs-detached: :detached does not work with :stdin or :shebang"))
-  (let ((args (and cmdline (string-trim (format "%s" cmdline)))))
+  (let ((args (and cmdline (string-trim (format "%s" cmdline))))
+        (program (shell-quote-argument shell)))
     (cond
      ((or (null args) (string-empty-p args)) body)
-     ((string-match-p "\\(fish\\|csh\\)\\'" shell-file-name)
-      (user-error "vtermrs-detached: :detached does not work with :cmdline in %s"
-                  shell-file-name))
-     (t (concat "set -- " args "\n" body)))))
+     ((string-match-p "csh\\'" shell)
+      (user-error "vtermrs-detached: :detached does not work with :cmdline in %s" shell))
+     ;; As in Org, ARGS are shell code after the program, such as a pipe.
+     (t (format "%s -c %s %s %s" program (shell-quote-argument body)
+                (if (string-match-p "fish\\'" shell) "--" program)
+                args)))))
 
 (defun vtermrs-detached--org-babel-sh-advice (orig-fun session body &optional params &rest rest)
   "Around-advice for `org-babel-sh-evaluate' supporting `:detached' header arg."
@@ -1899,9 +1903,13 @@ Org binds `shell-file-name' to the shell of the block."
                                (file-remote-p param-dir)))
                       param-dir
                     default-directory))
+             ;; Org binds `shell-file-name' to the shell of the block.
+             (shell (or (and (not (file-remote-p dir)) (executable-find shell-file-name))
+                        shell-file-name))
              (s (vtermrs-detached-start-session
-                 (vtermrs-detached--org-babel-command body params (car rest) (cadr rest))
-                 'org-babel dir shell-file-name)))
+                 (vtermrs-detached--org-babel-command
+                  body params (car rest) (cadr rest) shell)
+                 'org-babel dir shell)))
         (format "vtermrs-detached session %s started (%s)"
                 (vtermrs-detached-session-id s)
                 (vtermrs-detached-session-log-file s)))
