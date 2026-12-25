@@ -519,12 +519,13 @@ so concurrent Emacs instances never revert each other's updates (H-06, R11-H05).
                     vtermrs-detached--annotation-dirty-ids)
            (vtermrs-detached--prune-merged-inactive merged)
            (maphash (lambda (_id plist) (push plist records)) merged)
-           (with-temp-file tmp-file
-             (let ((print-length nil)
-                   (print-level nil))
-               (insert ";; vtermrs-detached session database (auto-generated)\n")
-               (prin1 (nreverse records) (current-buffer))
-               (insert "\n")))
+           (with-file-modes #o600
+             (with-temp-file tmp-file
+               (let ((print-length nil)
+                     (print-level nil))
+                 (insert ";; vtermrs-detached session database (auto-generated)\n")
+                 (prin1 (nreverse records) (current-buffer))
+                 (insert "\n"))))
            (rename-file tmp-file vtermrs-detached-db-file t)
            (clrhash vtermrs-detached--dirty-ids)
            (clrhash vtermrs-detached--annotation-dirty-ids)
@@ -696,7 +697,7 @@ When FORCE is non-nil, reload from disk even if already loaded."
                         (lambda (function)
                           (condition-case err
                               (funcall function session)
-                            (error
+                            ((error quit)
                              (message "vtermrs-detached: Error in the finish hook: %s"
                                       (error-message-string err))))
                           nil))
@@ -718,6 +719,12 @@ When FORCE is non-nil, reload from disk even if already loaded."
        (fboundp 'vtermrs--session-server-running-p)
        (vtermrs--session-server-running-p)))
 
+(defun vtermrs-detached--text-p (string)
+  "Return non-nil if STRING is text, without bytes that are no characters."
+  (if (multibyte-string-p string)
+      (cl-every (lambda (char) (<= char #x10ffff)) string)
+    (not (string-match-p "[^[:ascii:]]" string))))
+
 (defun vtermrs-detached--server-env ()
   "Return the environment of Emacs for a command on the server.
 The server sets the variables about the terminal, and has its own environment
@@ -730,7 +737,7 @@ otherwise.  Values that are no text cannot be sent."
           (when (and value
                      (not (member name '("TERM" "COLORTERM" "TERMCAP" "INSIDE_EMACS"
                                          "LINES" "COLUMNS")))
-                     (cl-every (lambda (char) (<= char #x10ffff)) value))
+                     (vtermrs-detached--text-p value))
             (puthash name value env)))))))
 
 (defun vtermrs-detached--server-create (command cwd log-file &optional name)
@@ -928,7 +935,8 @@ any post-spawn initialization step fails so no untracked command can run (R15-H0
          (log-write-failed nil))
     ;; Create empty log file BEFORE starting the command so permission/disk errors
     ;; fail cleanly without spawning an untracked process (R15-H04).
-    (write-region "" nil log-file nil 'silent)
+    (with-file-modes #o600
+      (write-region "" nil log-file nil 'silent))
     (let* ((shell-base (downcase (file-name-nondirectory shell)))
            (shell-flag (if (member shell-base '("cmd" "cmd.exe")) "/C" "-c"))
            (argv (list shell shell-flag (vtermrs-detached-session-command session)))
@@ -1065,11 +1073,14 @@ Returns the created `vtermrs-detached-session' struct."
   (vtermrs-detached-initialize)
   (let* ((dir (file-name-as-directory
                (expand-file-name (or working-directory default-directory))))
+         (_ (unless (file-accessible-directory-p dir)
+              (user-error "vtermrs-detached: No such directory: %s" dir)))
          (id (vtermrs-detached--generate-id))
          (log-dir (vtermrs-detached--ensure-log-directory))
          (log-file (expand-file-name (concat id ".log") log-dir))
          (host (vtermrs-detached--host-for-directory dir))
-         (use-server (vtermrs-detached--server-available-p dir))
+         (use-server (and (vtermrs-detached--text-p command)
+                          (vtermrs-detached--server-available-p dir)))
          (server-sid (when use-server
                        (or (vtermrs-detached--server-create command dir log-file)
                            (user-error

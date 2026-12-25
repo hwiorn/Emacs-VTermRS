@@ -136,13 +136,51 @@
                        (list "a=b c" "한글" "" nil "first" nil nil nil
                              (getenv "PATH"))))))))
 
+(ert-deftest vtermrs-detached-test-missing-directory ()
+  "A command does not start when its directory is gone, with a server or without."
+  (vtermrs-detached-test--with-sandbox
+    (let ((file (expand-file-name "file" tmp-root)))
+      (write-region "" nil file nil 'silent)
+      (dolist (on-server '(nil t))
+        (dolist (dir (list (expand-file-name "gone" tmp-root) file))
+          (cl-letf (((symbol-function 'vtermrs-detached--server-available-p)
+                     (lambda (_) on-server))
+                    ((symbol-function 'vtermrs--session-server-send-message)
+                     (lambda (&rest _) (ert-fail "Sent to the server"))))
+            (should-error (vtermrs-detached-start-session "pwd" nil dir)
+                          :type 'user-error))))
+      (should (zerop (hash-table-count vtermrs-detached--sessions))))))
+
+(ert-deftest vtermrs-detached-test-command-with-bytes-runs-here ()
+  "A command that is no text cannot be sent to the server, and runs without it."
+  (vtermrs-detached-test--with-sandbox
+    (cl-letf (((symbol-function 'vtermrs-detached--server-available-p) (lambda (_) t))
+              ((symbol-function 'vtermrs--session-server-send-message)
+               (lambda (&rest _) (ert-fail "Sent to the server"))))
+      (let ((session (vtermrs-detached-start-session
+                      (concat "printf caf" (string-to-multibyte "\303\251")))))
+        (should (vtermrs-detached-test--wait-inactive session))
+        (should (equal (vtermrs-detached-session-output session) "café"))))))
+
+(ert-deftest vtermrs-detached-test-files-are-private ()
+  "Others cannot read the output of commands, nor their list."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (vtermrs-detached-test--with-sandbox
+    (with-file-modes #o755
+      (let ((session (vtermrs-detached-start-session "echo secret")))
+        (should (vtermrs-detached-test--wait-inactive session))
+        (dolist (file (list (vtermrs-detached-session-log-file session)
+                            vtermrs-detached-db-file))
+          (should (equal (list file (logand (file-modes file) #o077)) (list file 0))))))))
+
 (ert-deftest vtermrs-detached-test-broken-hook ()
   "An error in a function of the hook keeps nothing else from running."
   (vtermrs-detached-test--with-sandbox
     (let* ((calls nil)
            (vtermrs-detached-notification-function (lambda (_) (push 'notified calls)))
            (vtermrs-detached-session-finish-hook
-            (list (lambda (_) (error "Broken")) (lambda (_) (push 'second calls))))
+            (list (lambda (_) (error "Broken")) (lambda (_) (signal 'quit nil))
+                  (lambda (_) (push 'second calls))))
            (session (vtermrs-detached-start-session "exit 0")))
       (should (vtermrs-detached-test--wait-inactive session))
       (should (equal calls '(notified second))))))

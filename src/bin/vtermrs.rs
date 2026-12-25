@@ -1243,6 +1243,11 @@ impl Session {
             args
         };
 
+        // The library takes the home directory instead, where a command can do harm.
+        if command.is_some() && !cwd.trim().is_empty() && !std::path::Path::new(&cwd).is_dir() {
+            anyhow::bail!("No such directory: {cwd}");
+        }
+
         let (log_path, log_writer) = if let Some(lf) = log_file.filter(|s| !s.is_empty()) {
             let path = PathBuf::from(&lf);
             if let Some(parent) = path.parent() {
@@ -1673,6 +1678,22 @@ impl Session {
             }
         }
         None
+    }
+
+    /// End the shell, and with a detached command all of its processes. An
+    /// interactive shell only gets a hangup, as from a closed terminal.
+    fn kill_process(&mut self) {
+        #[cfg(unix)]
+        if self.command.is_some() && self.child.is_some() && self.is_alive() {
+            // The child leads a session of its own, and was not waited for yet.
+            let pid = self.child.as_ref().and_then(|child| child.process_id());
+            if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()).filter(|&pid| pid > 1) {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+        if let Some(mut killer) = self.child_killer.take() {
+            let _ = killer.kill();
+        }
     }
 
     fn is_alive(&mut self) -> bool {
@@ -4675,9 +4696,7 @@ impl Server {
                         session.shutdown_wake_tx = None;
                         session.writer_wake_tx = None;
                     }
-                    if let Some(mut killer) = session.child_killer.take() {
-                        let _ = killer.kill();
-                    }
+                    session.kill_process();
                     if let Some(mut child) = session.child.take() {
                         let _ = thread::Builder::new()
                             .name("vtermrs-kill-reaper".to_string())
@@ -7370,6 +7389,69 @@ mod tests {
         );
         assert_eq!(utf8_tail, "스트");
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn detached_command_needs_its_directory() {
+        let start = |cwd: &str, command: Option<&str>| {
+            Session::new(
+                "detached-cwd".to_string(),
+                None,
+                "/bin/sh".to_string(),
+                vec![],
+                cwd.to_string(),
+                HashMap::new(),
+                24,
+                80,
+                BackendType::default(),
+                command.map(str::to_string),
+                None,
+            )
+            .map(|_| ())
+        };
+        // Not in the home directory instead, where the command can do harm.
+        let error = start("/no/such/directory", Some("true")).expect_err("no directory");
+        assert!(error.to_string().contains("/no/such/directory"), "{error}");
+        assert!(start("/tmp", Some("true")).is_ok());
+        assert!(start("/no/such/directory", None).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn killing_a_command_ends_all_of_its_processes() {
+        let pid_file = std::env::temp_dir().join(format!("vtermrs-kill-{}", std::process::id()));
+        let command = format!(
+            "trap '' HUP TERM; sleep 60 & echo $! > {0}.new; mv {0}.new {0}; wait",
+            pid_file.display()
+        );
+        let (mut session, _reader, _wake) = Session::new(
+            "detached-kill".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            24,
+            80,
+            BackendType::default(),
+            Some(command),
+            None,
+        )
+        .expect("start");
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        assert!(wait_for(&|| pid_file.exists()));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        std::fs::remove_file(&pid_file).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        session.kill_process();
+        let _ = session.child.take().map(|mut child| child.wait());
+        assert!(wait_for(&|| unsafe { libc::kill(pid, 0) } != 0), "sleep is left");
     }
 
     #[test]
