@@ -775,15 +775,39 @@ pub struct WeztermBackend {
 
         /// Write the character before the cursor COUNT times, for REP. The library copies
         /// cells instead, so that nothing wraps, moves in insert mode, or can be wide.
-        /// Returns whether the character is wide.
-        fn repeat_character(&self, terminal: &mut wezterm_term::Terminal, count: usize) -> bool {
+        fn repeat_character(&self, terminal: &mut wezterm_term::Terminal, count: usize) {
             let Some((_, width, text, _)) = self.character_before_cursor(terminal) else {
-                return false;
+                return;
             };
             // More than this only fills the screen again.
-            let most = usize::from(self.rows) * usize::from(self.cols) / width.max(1);
-            terminal.advance_bytes(text.repeat(count.min(most)));
-            width > 1
+            let mut left = count.min(usize::from(self.rows) * usize::from(self.cols));
+            // Wide characters wrap once at most in each step, so that the row is still there.
+            let step = match width {
+                0 | 1 => left,
+                _ => (usize::from(self.cols).saturating_sub(1) / width).max(1),
+            };
+            while left > 0 {
+                let seqno = terminal.current_seqno();
+                terminal.advance_bytes(text.repeat(step.min(left)));
+                if width > 1 {
+                    self.repair_wraps(terminal, seqno);
+                }
+                left -= step.min(left);
+            }
+        }
+
+        /// Repair the wraps of rows on the screen that changed since SEQNO. Rows lose the
+        /// mark of their wrap when they leave the screen.
+        fn repair_wraps(&self, terminal: &mut wezterm_term::Terminal, seqno: usize) {
+            let screen = terminal.screen_mut();
+            for row in 0..self.rows {
+                let phys = screen.scrollback_or_visible_row(row.into());
+                let line = screen.line_mut(phys);
+                // A look into the cells is slow, and shorter rows do not wrap.
+                if line.len() >= usize::from(self.cols) && line.changed_since(seqno) {
+                    Self::repair_wrap(line);
+                }
+            }
         }
 
         /// Add the start of BYTES that continues the character before the cursor to
@@ -1172,6 +1196,8 @@ pub struct WeztermBackend {
             };
             // In a narrowed screen, the cursor may need to move after these.
             let mut next_restore = self.is_narrowed.then(|| restore_sequence_end(data)).flatten();
+            // The next REP, also a piece of its own.
+            let mut next_repeat = repeat_sequence(data);
             // Pieces can end within a sequence, so that margins are looked for in DATA.
             let mut margins_from = 0;
             let mut offset = 0;
@@ -1189,6 +1215,10 @@ pub struct WeztermBackend {
                 }
                 if next_reverse.is_some_and(|end| end <= offset) {
                     next_reverse = reverse_sequence_end(&data[offset..]).map(|end| offset + end);
+                }
+                if next_repeat.is_some_and(|(start, ..)| start < offset) {
+                    next_repeat = repeat_sequence(&data[offset..])
+                        .map(|(start, end, count)| (offset + start, offset + end, count));
                 }
                 if next_restore.is_some_and(|end| end <= offset) {
                     next_restore = restore_sequence_end(&data[offset..]).map(|end| offset + end);
@@ -1211,10 +1241,17 @@ pub struct WeztermBackend {
                     Some((start, ..)) => max_end = max_end.min(start),
                     None => {}
                 }
+                let repeat = next_repeat.filter(|&(start, ..)| start == offset);
+                if let Some((start, end, _)) = next_repeat {
+                    max_end = if start == offset { end } else { max_end.min(start) };
+                }
                 for end in [next_reverse, next_restore].into_iter().flatten() {
                     max_end = max_end.min(end);
                 }
-                let max_end = if has_wide {
+                // A sequence that is a piece of its own must stay whole.
+                let is_sequence =
+                    repeat.is_some() || next_moved.is_some_and(|(start, ..)| start == offset);
+                let max_end = if has_wide && !is_sequence {
                     offset + piece_with_visible_rows(&data[offset..max_end], self.rows, self.cols)
                 } else {
                     max_end
@@ -1237,15 +1274,10 @@ pub struct WeztermBackend {
                     Some(0) | None => {}
                     Some(len) => end = offset + len,
                 }
-                let repeat = repeat_sequence(&data[offset..end]);
-                if let Some((_, len, _)) = repeat {
-                    end = offset + len;
-                }
                 if self.query_scanner.feed(&data[offset..end]) {
                     self.pending_async_write = true;
                 }
                 let seqno = terminal.current_seqno();
-                let mut writes_wide = has_wide;
                 if let Some(letter) = letter {
                     // Another letter makes the cell for it.
                     terminal.advance_bytes(b"x");
@@ -1256,26 +1288,16 @@ pub struct WeztermBackend {
                     }
                 } else if let Some(count) = inserted {
                     Self::insert_cells(&mut terminal, count, usize::from(self.cols));
-                } else if let Some((start, _, count)) = repeat {
-                    terminal.advance_bytes(&data[offset..offset + start]);
-                    writes_wide |= self.repeat_character(&mut terminal, count);
+                } else if let Some((.., count)) = repeat {
+                    self.repeat_character(&mut terminal, count);
                 } else {
                     terminal.advance_bytes(&data[offset..end]);
                 }
                 if next_reverse == Some(end) && self.query_scanner.is_ground() && terminal.pen().reverse() {
                     terminal.advance_bytes(MARK_WRITTEN);
                 }
-                if writes_wide {
-                    // Rows lose the mark of their wrap when they leave the screen.
-                    let screen = terminal.screen_mut();
-                    for row in 0..self.rows {
-                        let phys = screen.scrollback_or_visible_row(row as i32);
-                        let line = screen.line_mut(phys);
-                        // A look into the cells is slow, and shorter rows do not wrap.
-                        if line.len() >= usize::from(self.cols) && line.changed_since(seqno) {
-                            Self::repair_wrap(line);
-                        }
-                    }
+                if has_wide {
+                    self.repair_wraps(&mut terminal, seqno);
                 }
                 if terminal.cursor_pos().x >= self.cols as usize {
                     // wezterm restores a cursor to where it was in a wider screen.

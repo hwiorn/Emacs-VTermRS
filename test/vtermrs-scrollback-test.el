@@ -99,6 +99,14 @@
           (setq ok t))))
     ok))
 
+(defun vtermrs-test--shows (buf predicate timeout)
+  "Wait until PREDICATE is non-nil in BUF, or fail after TIMEOUT with its text."
+  (or (vtermrs-test--pump-until buf predicate timeout)
+      (with-current-buffer buf
+        (ert-fail (list vtermrs-backend (process-status vtermrs--process)
+                        (buffer-substring-no-properties
+                         (max (point-min) (- (point-max) 1500)) (point-max)))))))
+
 (ert-deftest vtermrs-scrollback-4backends-live-pty-ls-find-htop ()
   "Live PTY workload across all 4 backends: ls, find streaming scrollback, and htop alt-screen."
   ;; Emacs 27 has a frame of 10 columns in batch mode.
@@ -115,7 +123,7 @@
               (accept-process-output nil 0.15)
               ;; 1. ls command
               (vtermrs-send-string (format "ls -la %s; echo LS_ERT_DONE\n" root))
-              (should (vtermrs-test--pump-until
+              (should (vtermrs-test--shows
                        buf
                        (lambda ()
                          (string-match-p "^LS_ERT_DONE"
@@ -125,7 +133,7 @@
                                       (buffer-substring-no-properties (point-min) (point-max))))
               ;; 2. find streaming scrollback
               (vtermrs-send-string (format "find %ssrc -maxdepth 2; echo FIND_ERT_DONE\n" root))
-              (should (vtermrs-test--pump-until
+              (should (vtermrs-test--shows
                        buf
                        (lambda ()
                          (string-match-p "^FIND_ERT_DONE"
@@ -136,7 +144,7 @@
                 ;; 3. htop full-screen TUI (if installed)
                 (when htop-bin
                   (vtermrs-send-string (format "TERM=xterm-256color %s\n" htop-bin))
-                  (should (vtermrs-test--pump-until
+                  (should (vtermrs-test--shows
                            buf
                            (lambda ()
                              (let ((s (buffer-substring-no-properties (point-min) (point-max))))
@@ -151,7 +159,7 @@
                   (accept-process-output nil 0.2)
                   (vtermrs--do-render)
                   (vtermrs-send-string "echo HTOP_ERT_DONE\n")
-                  (should (vtermrs-test--pump-until
+                  (should (vtermrs-test--shows
                            buf
                            (lambda ()
                              (string-match-p "^HTOP_ERT_DONE"

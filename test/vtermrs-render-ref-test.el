@@ -14504,6 +14504,32 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (should (equal (list vtermrs-backend steps (funcall shown t))
                        (list vtermrs-backend steps (funcall shown nil))))))))
 
+(ert-deftest vtermrs-ref-repeat-in-long-writes ()
+  "REP works at any place of a long write, and its rows are copied as one line."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (let ((copied
+           (lambda (rows cols text)
+             (with-temp-buffer
+               (vtermrs-mode)
+               (setq vtermrs--term (vtermrs--new rows cols 100 nil nil nil nil nil))
+               (vtermrs--write-input vtermrs--term text)
+               (setq vtermrs--render-pending t)
+               (vtermrs--do-render)
+               (split-string (filter-buffer-substring (point-min) (point-max))
+                             "[ \n]+" t)))))
+      ;; wezterm gets a long write in pieces, whose ends must not cut a sequence.
+      (dolist (dots (number-sequence 1700 1735))
+        (should (equal (list vtermrs-backend dots
+                             (car (last (funcall copied 24 80
+                                                 (concat "\e[H가" (make-string dots ?.)
+                                                         "\e[24;1H가\e[9bQ")))))
+                       (list vtermrs-backend dots (concat (make-string 10 ?가) "Q")))))
+      (dolist (size '((6 . 12) (2 . 12)))
+        (should (equal (list vtermrs-backend size
+                             (funcall copied (car size) (cdr size) "\e[9;1H한\e[20bQ"))
+                       (list vtermrs-backend size
+                             (list (concat (make-string 21 ?한) "Q")))))))))
+
 (ert-deftest vtermrs-ref-ignored-controls ()
   "Controls that xterm ignores by default show nothing and keep the screen."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

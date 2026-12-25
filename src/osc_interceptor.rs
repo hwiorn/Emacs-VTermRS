@@ -2171,6 +2171,7 @@ impl OscInterceptor {
     fn drop_column_mode(&mut self, final_byte: u8) -> bool {
         if !matches!(final_byte, b'h' | b'l')
             || self.csi_intermediate != b"?"
+            || self.csi_raw.contains(&b':')
             || !self.csi_params.contains(&3)
         {
             return false;
@@ -7269,6 +7270,21 @@ mod tests {
         assert!(interceptor.is_sync_output_active());
         interceptor.process(b"hello\x1b[?2026l");
         assert!(!interceptor.is_sync_output_active());
+    }
+
+    #[test]
+    fn test_column_mode_is_taken_out() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        for (input, output) in [
+            ("a\x1b[?3lb", "ab"),
+            ("\x1b[?3;4l", "\x1b[?4l"),
+            ("\x1b[?7;03;25h", "\x1b[?7;25h"),
+            // Neither two modes nor private ones.
+            ("\x1b[?3:7l", "\x1b[?3:7l"),
+            ("\x1b[3h", "\x1b[3h"),
+        ] {
+            assert_eq!(interceptor.process(input.as_bytes()), output.as_bytes(), "{input:?}");
+        }
     }
 
     #[test]
