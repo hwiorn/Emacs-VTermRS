@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "emacs-vtermrs"
-version = "0.1.71"
+version = "0.1.72"
 edition = "2021"
 autobenches = false # benches/backend_bench.rs is built as a [[bin]] below
 authors = ["Tim Lee <hwiorn@gmail.com>"]
