@@ -235,6 +235,19 @@ enum Commands {
     Server,
 }
 
+/// Arguments for /bin/sh that run PROGRAM with ARGS in the directory CWD, or
+/// nothing at all if that cannot be entered.
+#[cfg(unix)]
+fn args_in_directory(cwd: &str, program: &str, args: &[String]) -> Result<Vec<String>> {
+    let cwd = std::path::absolute(cwd).with_context(|| format!("Bad directory {cwd}"))?;
+    let script = r#"cd "$1" || exit 126; shift; unset OLDPWD; exec "$@""#;
+    let mut all: Vec<String> = ["-c", script, "sh"].map(String::from).into();
+    all.push(cwd.to_string_lossy().into_owned());
+    all.push(program.to_string());
+    all.extend_from_slice(args);
+    Ok(all)
+}
+
 /// What happens to an interactive session once its shell has exited.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1098,6 +1111,8 @@ struct Session {
     binary_palette_dirty: AtomicBool,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     child_killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    #[cfg(unix)]
+    child_pid: Option<i32>,
     rows: u16,
     cols: u16,
     attached_clients: Vec<AttachedClient>,
@@ -1247,6 +1262,11 @@ impl Session {
         if command.is_some() && !cwd.trim().is_empty() && !std::path::Path::new(&cwd).is_dir() {
             anyhow::bail!("No such directory: {cwd}");
         }
+        if command.is_some() && std::path::Path::new(&shell).is_absolute()
+            && !std::path::Path::new(&shell).is_file()
+        {
+            anyhow::bail!("No such shell: {shell}");
+        }
 
         let (log_path, log_writer) = if let Some(lf) = log_file.filter(|s| !s.is_empty()) {
             let path = PathBuf::from(&lf);
@@ -1279,9 +1299,26 @@ impl Session {
             cwd
         };
 
-        let mut cmd = CommandBuilder::new(&shell);
-        cmd.args(effective_args);
-        cmd.cwd(&effective_cwd);
+        // The directory can still vanish before the command starts.
+        #[cfg(unix)]
+        let mut cmd = if command.is_some() {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(args_in_directory(&effective_cwd, &shell, &effective_args)?);
+            cmd.cwd("/");
+            cmd
+        } else {
+            let mut cmd = CommandBuilder::new(&shell);
+            cmd.args(effective_args);
+            cmd.cwd(&effective_cwd);
+            cmd
+        };
+        #[cfg(not(unix))]
+        let mut cmd = {
+            let mut cmd = CommandBuilder::new(&shell);
+            cmd.args(effective_args);
+            cmd.cwd(&effective_cwd);
+            cmd
+        };
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("INSIDE_EMACS", "vterm");
@@ -1378,6 +1415,8 @@ impl Session {
             .spawn_command(cmd)
             .context("Failed to spawn shell")?;
         let child_killer = Some(child.clone_killer());
+        #[cfg(unix)]
+        let child_pid = child.process_id().and_then(|pid| i32::try_from(pid).ok());
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let pty_writer_arc = Arc::new(parking_lot::Mutex::new(pty_writer));
@@ -1612,6 +1651,8 @@ impl Session {
                 binary_palette_dirty: AtomicBool::new(false),
                 child: Some(child),
                 child_killer,
+                #[cfg(unix)]
+                child_pid,
                 rows,
                 cols,
                 attached_clients: Vec::new(),
@@ -1684,10 +1725,9 @@ impl Session {
     /// interactive shell only gets a hangup, as from a closed terminal.
     fn kill_process(&mut self) {
         #[cfg(unix)]
-        if self.command.is_some() && self.child.is_some() && self.is_alive() {
-            // The child leads a session of its own, and was not waited for yet.
-            let pid = self.child.as_ref().and_then(|child| child.process_id());
-            if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()).filter(|&pid| pid > 1) {
+        if self.command.is_some() && self.is_alive() {
+            // The child leads a session of its own. It runs, also when a thread waits for it.
+            if let Some(pid) = self.child_pid.filter(|&pid| pid > 1) {
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
             }
         }
@@ -7414,6 +7454,30 @@ mod tests {
         assert!(error.to_string().contains("/no/such/directory"), "{error}");
         assert!(start("/tmp", Some("true")).is_ok());
         assert!(start("/no/such/directory", None).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn command_runs_in_its_directory_or_not_at_all() {
+        let run = |cwd: &std::path::Path| {
+            let args = ["-c", "pwd -P; echo \"$1|$2\"", "sh", "a  b", "$HOME"].map(String::from);
+            let output = std::process::Command::new("/bin/sh")
+                .args(args_in_directory(cwd.to_str().unwrap(), "/bin/sh", &args).unwrap())
+                .current_dir("/")
+                .output()
+                .unwrap();
+            (output.status.code(), String::from_utf8(output.stdout).unwrap())
+        };
+        let root = std::env::temp_dir().join(format!("vtermrs-cwd-{}", std::process::id()));
+        for name in ["-", "a b", "한글\nx", "$HOME", "'\""] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let real = dir.canonicalize().unwrap();
+            assert_eq!(run(&dir), (Some(0), format!("{}\na  b|$HOME\n", real.display())));
+            std::fs::remove_dir(&dir).unwrap();
+            assert_eq!(run(&dir), (Some(126), String::new()), "{name}");
+        }
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]

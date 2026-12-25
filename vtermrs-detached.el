@@ -1072,7 +1072,8 @@ Returns the created `vtermrs-detached-session' struct."
     (user-error "vtermrs-detached: Command must be a non-empty string"))
   (vtermrs-detached-initialize)
   (let* ((dir (file-name-as-directory
-               (expand-file-name (or working-directory default-directory))))
+               (file-name-unquote
+                (expand-file-name (or working-directory default-directory)))))
          (_ (unless (file-accessible-directory-p dir)
               (user-error "vtermrs-detached: No such directory: %s" dir)))
          (id (vtermrs-detached--generate-id))

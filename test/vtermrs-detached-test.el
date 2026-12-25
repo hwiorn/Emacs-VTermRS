@@ -151,6 +151,19 @@
                           :type 'user-error))))
       (should (zerop (hash-table-count vtermrs-detached--sessions))))))
 
+(ert-deftest vtermrs-detached-test-quoted-directory ()
+  "The server gets a directory without the quote of Emacs, which it does not know."
+  (vtermrs-detached-test--with-sandbox
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'vtermrs-detached--server-available-p) (lambda (_) t))
+                ((symbol-function 'vtermrs-detached--ensure-poll-timer) #'ignore)
+                ((symbol-function 'vtermrs--session-server-send-message)
+                 (lambda (message &rest _)
+                   (setq sent message)
+                   '((type . "Created") (session_id . "one")))))
+        (vtermrs-detached-start-session "pwd" nil (concat "/:" tmp-root)))
+      (should (equal (cdr (assq 'cwd sent)) (file-name-as-directory tmp-root))))))
+
 (ert-deftest vtermrs-detached-test-command-with-bytes-runs-here ()
   "A command that is no text cannot be sent to the server, and runs without it."
   (vtermrs-detached-test--with-sandbox
