@@ -1411,6 +1411,7 @@ When QUERIES-ONLY is non-nil (called from `vtermrs--filter' before
 `vtermrs--update' flushes backend DA1/CPR replies), run ONLY immediate
 query/reply and color-state events (`color-query', `color-changed',
 `color-stack-push', `color-stack-pop', `kitty-keyboard-query',
+`color-scheme-query',
 `program-status-query', `window-size-query', `terminal-reply',
 `clipboard-query') and queue all other pre-render events (such as
 `move-screen-to-scrollback', `shell-integration') in
@@ -1436,7 +1437,8 @@ frame-coalesced screens are never mutated before redraw."
                     (and (listp ev)
                          (memq (car ev) '(color-query color-changed
                                           color-stack-push color-stack-pop
-                                          kitty-keyboard-query program-status-query
+                                          kitty-keyboard-query color-scheme-query
+                                          program-status-query
                                           window-size-query terminal-reply
                                           clipboard-set clipboard-query))))
                 (push ev new-immediate))
@@ -7203,6 +7205,8 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
            (vtermrs--handle-color-changed (nth 1 event) (nth 2 event) (nth 3 event)))
           ('color-query
            (vtermrs--handle-color-query (nth 1 event) (nth 2 event)))
+          ('color-scheme-query
+           (vtermrs--report-color-scheme))
           ('kitty-keyboard-query
            (vtermrs--handle-kitty-keyboard-query (nth 1 event)))
           ('cursor-shape-changed
@@ -8244,6 +8248,25 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
     (when (fboundp 'vtermrs--set-ansi-palette)
       (vtermrs--set-ansi-palette palette))))
 
+(defvar-local vtermrs--color-scheme-told nil
+  "What the program was told last of the theme, `dark' or `light'.")
+
+(defun vtermrs--report-color-scheme (&optional only-new)
+  "Tell the program whether its background is dark.
+Non-nil ONLY-NEW means not to repeat what it was told last."
+  (let* ((color (or (vtermrs--color-to-hex vtermrs--background-color)
+                    (vtermrs--color-to-hex (face-background 'default nil t))
+                    "#1D1F21"))
+         (part (lambda (start) (string-to-number (substring color start (+ start 2)) 16)))
+         (scheme (if (< (+ (* 299 (funcall part 1)) (* 587 (funcall part 3)) (* 114 (funcall part 5)))
+                        128000)
+                     'dark 'light)))
+    (when (and (vtermrs--process-live-p)
+               (not (and only-new (eq scheme vtermrs--color-scheme-told))))
+      (setq vtermrs--color-scheme-told scheme)
+      (vtermrs--send-to-process vtermrs--process
+                                (if (eq scheme 'dark) "\e[?997;1n" "\e[?997;2n")))))
+
 (defun vtermrs--on-theme-change (&rest _args)
   "Re-sync ANSI theme palette and invalidate render caches on Emacs theme switch."
   (vtermrs--sync-theme-palette)
@@ -8254,7 +8277,12 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
           (cond
            ((and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
             (vtermrs--reset-render-cache vtermrs--term)
-            (vtermrs--schedule-render))
+            (vtermrs--schedule-render)
+            ;; An older module does not know who wants it.
+            (when (and (fboundp 'vtermrs--color-scheme-reports)
+                       (vtermrs--color-scheme-reports vtermrs--term))
+              (vtermrs--report-color-scheme t)))
+           ;; The server tells the program itself.
            (vtermrs--server-mode
             (when (hash-table-p vtermrs--server-row-cache)
               (clrhash vtermrs--server-row-cache))

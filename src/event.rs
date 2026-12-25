@@ -86,6 +86,7 @@ pub enum TermEvent {
         color: Option<ColorSpec>,
     },
     ColorQuery(ColorTarget),
+    ColorSchemeQuery,
     CursorShapeChanged(CursorShape),
     ShellIntegration(ShellIntegrationMark),
     Progress(ProgressState),

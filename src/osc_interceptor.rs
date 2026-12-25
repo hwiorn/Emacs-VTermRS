@@ -541,6 +541,16 @@ pub enum ColorTarget {
     MouseBackground,
 }
 
+/// Whether text on this background is meant to be light.
+pub fn is_dark_background((r, g, b): (u8, u8, u8)) -> bool {
+    299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) < 128_000
+}
+
+/// What programs get for `CSI ? 996 n`, and with mode 2031 when it changes.
+pub fn color_scheme_report(dark: bool) -> &'static str {
+    if dark { "\x1b[?997;1n" } else { "\x1b[?997;2n" }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
     Default,
@@ -923,6 +933,8 @@ pub struct OscInterceptor {
     cursor_shape: CursorShape,
     /// DEC Mode 1004: focus reporting (`\e[I` / `\e[O`).
     focus_events: bool,
+    /// DEC Mode 2031: the program is told when the theme becomes dark or light.
+    color_scheme_reports: bool,
     /// DEC Mode 2004: bracketed paste (`\e[200~` / `\e[201~`).
     bracketed_paste: bool,
     /// DEC Mode 1 (DECCKM): application cursor keys (`\eOA` vs `\e[A`).
@@ -1041,6 +1053,7 @@ impl OscInterceptor {
             cursor_visible: true,
             cursor_shape: CursorShape::Default,
             focus_events: false,
+            color_scheme_reports: false,
             bracketed_paste: false,
             application_cursor_keys: false,
             clear_scrollback_seen: false,
@@ -1170,6 +1183,10 @@ impl OscInterceptor {
 
     pub fn mouse_mode(&self) -> &MouseMode {
         &self.mouse_mode
+    }
+
+    pub fn color_scheme_reports(&self) -> bool {
+        self.color_scheme_reports
     }
 
     pub fn kitty_keyboard_flags(&self) -> &KittyKeyboardFlags {
@@ -1625,6 +1642,13 @@ impl OscInterceptor {
                 }
                 true
             }
+            // Whether the theme is dark or light, see `color_scheme_report`.
+            (b'n', b"?") if self.csi_params.as_slice() == [996] => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ColorSchemeQuery);
+                }
+                true
+            }
             // DECRQM - Request DEC Private Mode (CSI ? Pm $ p)
             (b'p', b"?$") => {
                 if let Some(&mode) = self.csi_params.first() {
@@ -1641,6 +1665,7 @@ impl OscInterceptor {
                         1016 => if self.mouse_mode.pixel { 1 } else { 2 },
                         2004 => if self.bracketed_paste { 1 } else { 2 },
                         2026 => if self.is_sync_output_active() { 1 } else { 2 },
+                        2031 => if self.color_scheme_reports { 1 } else { 2 },
                         _ => 0, // unrecognized
                     };
                     if status != 0 {
@@ -1765,6 +1790,7 @@ impl OscInterceptor {
                 sender.send(TermEvent::CursorShapeChanged(CursorShape::Default));
             }
         }
+        self.color_scheme_reports = false;
         if self.focus_events {
             self.focus_events = false;
             if let Some(ref sender) = self.event_sender {
@@ -1925,6 +1951,10 @@ impl OscInterceptor {
                         sender.send(TermEvent::BracketedPasteChanged(enable));
                     }
                 }
+                return;
+            }
+            2031 => {
+                self.color_scheme_reports = enable;
                 return;
             }
             2026 => {

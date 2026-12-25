@@ -571,6 +571,10 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         self.interceptor.lock().mouse_mode().clone()
     }
 
+    pub fn color_scheme_reports(&self) -> bool {
+        self.interceptor.lock().color_scheme_reports()
+    }
+
     pub fn kitty_keyboard_flags(&self) -> crate::osc_interceptor::KittyKeyboardFlags {
         self.interceptor.lock().kitty_keyboard_flags().clone()
     }

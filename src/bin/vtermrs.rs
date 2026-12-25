@@ -37,7 +37,7 @@ use emacs_vtermrs::event::TermEvent;
 use emacs_vtermrs::frame_protocol::{
     BinaryCell, BinaryColor, BinaryFrameData, BinaryRowData, BinaryTermEvent,
 };
-use emacs_vtermrs::osc_interceptor::OscInterceptor;
+use emacs_vtermrs::osc_interceptor::{color_scheme_report, is_dark_background, OscInterceptor};
 use emacs_vtermrs::event::{ImagePlace, ImageUpdate};
 use emacs_vtermrs::scrollback::{wrapped_end, RingScrollback, ScrollbackLine};
 use emacs_vtermrs::tracker::{Feeder, Tracker};
@@ -1758,12 +1758,20 @@ impl Session {
         }
     }
 
+    /// Whether the background is dark: that of the program, or else of the client's theme.
+    fn is_dark(&self) -> bool {
+        let own = *self.bg_color.lock();
+        let bg = own.or(*self.default_bg_color.lock()).unwrap_or((0, 0, 0));
+        is_dark_background(bg)
+    }
+
     fn set_default_colors(
         &self,
         fg: Option<(u8, u8, u8)>,
         bg: Option<(u8, u8, u8)>,
         cursor: Option<(u8, u8, u8)>,
     ) {
+        let was_dark = self.is_dark();
         if let Some(c) = fg {
             *self.default_fg_color.lock() = Some(c);
         }
@@ -1772,6 +1780,14 @@ impl Session {
         }
         if let Some(c) = cursor {
             *self.default_cursor_color.lock() = Some(c);
+        }
+        let dark = self.is_dark();
+        if dark != was_dark && self.interceptor.lock().color_scheme_reports() {
+            if let Some(ref tx) = self.pty_query_reply_tx {
+                if tx.try_send(color_scheme_report(dark).into()).is_err() {
+                    eprintln!("[vtermrs] Session {} does not read, not told of the theme", self.id);
+                }
+            }
         }
     }
 
@@ -1981,6 +1997,9 @@ impl Session {
                 match ev {
                     TermEvent::ProgramStatusQuery => {
                         replies.extend_from_slice(b"\x1b]7501;ok\x1b\\");
+                    }
+                    TermEvent::ColorSchemeQuery => {
+                        replies.extend_from_slice(color_scheme_report(self.is_dark()).as_bytes());
                     }
                     TermEvent::KittyKeyboardQuery(bits) => {
                         replies.extend_from_slice(format!("\x1b[?{}u", bits).as_bytes());
@@ -8062,6 +8081,46 @@ mod tests {
         // Already late: what is there still belongs to the frame.
         read_until_frame_due(&mut pty, &mut buf, std::time::Instant::now());
         assert!(buf.len() == 8193, "got only {} bytes", buf.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_know_a_dark_theme() {
+        let (mut session, _pty_reader, _wake_rx) = Session::new(
+            "theme-1".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            24,
+            80,
+            BackendType::default(),
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let (tx, rx) = bounded(8);
+        session.pty_query_reply_tx = Some(tx);
+        let ask = |bytes: &[u8]| {
+            let (replies, _) = session.process_pty_output(bytes).expect("query");
+            String::from_utf8_lossy(&replies).into_owned()
+        };
+        // The colors that a client sends with its theme, and what the program is told.
+        let theme = |bg: (u8, u8, u8)| {
+            session.set_default_colors(None, Some(bg), None);
+            rx.try_iter().map(|b| String::from_utf8_lossy(&b).into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(theme((0xf0, 0xf0, 0xf0)), [""; 0]);
+        assert_eq!(ask(b"\x1b[?996n"), "\x1b[?997;2n");
+        assert_eq!(ask(b"\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;1$y");
+        assert_eq!(theme((0x10, 0x10, 0x10)), ["\x1b[?997;1n"]);
+        assert_eq!(theme((0x20, 0x20, 0x20)), [""; 0]);
+        assert_eq!(ask(b"\x1b[?996n"), "\x1b[?997;1n");
+        // A program with a background of its own sees that one.
+        assert_eq!(ask(b"\x1b]11;#ffffff\x07\x1b[?996n\x1b]111\x07"), "\x1b[?997;2n");
+        ask(b"\x1b[!p");
+        assert_eq!(theme((0xf0, 0xf0, 0xf0)), [""; 0]);
     }
 
     #[test]

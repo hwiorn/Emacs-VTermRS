@@ -14160,6 +14160,40 @@ Each input is a string to write or a new size (ROWS . COLS)."
   ;; Other bytes are no text either.
   (should (equal (vtermrs--sanitize-paste-text (unibyte-string 97 13 10 200 98)) "a\n\ufffdb")))
 
+(ert-deftest vtermrs-ref-programs-know-a-dark-theme ()
+  "Programs can ask whether the theme is dark, and are told of another if they want."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+            vtermrs--process t)
+      (let* ((sent nil) (theme "#101010")
+             (feed (lambda (text)
+                     (setq sent nil)
+                     (vtermrs--write-input vtermrs--term text)
+                     (vtermrs--poll-and-handle-pre-events t)
+                     (nreverse sent)))
+             (change (lambda (color)
+                       (setq sent nil theme color)
+                       (vtermrs--on-theme-change)
+                       (nreverse sent))))
+        (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ text) (push text sent)))
+                  ((symbol-function 'process-live-p) (lambda (&rest _) t))
+                  ((symbol-function 'vtermrs--schedule-render) #'ignore)
+                  ((symbol-function 'face-background) (lambda (&rest _) theme)))
+          (should (equal (funcall feed "\e[?996n") '("\e[?997;1n")))
+          (should (equal (funcall feed "\e[?2031$p") '("\e[?2031;2$y")))
+          ;; Nobody asked to be told.
+          (should-not (funcall change "#f0f0f0"))
+          (should (equal (funcall feed "\e[?996n") '("\e[?997;2n")))
+          (should (equal (funcall feed "\e[?2031h\e[?2031$p") '("\e[?2031;1$y")))
+          (should (equal (funcall change "#101010") '("\e[?997;1n")))
+          ;; Another dark one is nothing new.
+          (should-not (funcall change "#202020"))
+          (should-not (funcall feed "\e[?2031l"))
+          (should-not (funcall change "#f0f0f0"))))
+      (setq vtermrs--process nil))))
+
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

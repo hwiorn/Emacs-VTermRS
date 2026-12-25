@@ -2377,6 +2377,9 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
+            TermEvent::ColorSchemeQuery => {
+                result_events.push(env.call("list", [env.intern("color-scheme-query")?])?);
+            }
             TermEvent::KittyKeyboardQuery(bits) => {
                 result_events.push(env.call(
                     "list",
@@ -3603,6 +3606,23 @@ fn encode_mouse_event_px<'a>(
     String::from_utf8_lossy(&encoded)
         .into_owned()
         .into_lisp(env)
+}
+
+/// Whether the program wants to know when the theme becomes dark or light.
+#[defun]
+fn color_scheme_reports<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let wanted = match verify_term_handle(term_handle)? {
+        TermHandleEnum::Libvterm(handle) => handle.read().color_scheme_reports(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().color_scheme_reports(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().color_scheme_reports(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().color_scheme_reports(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().color_scheme_reports(),
+    };
+    wanted.into_lisp(env)
 }
 
 #[defun]

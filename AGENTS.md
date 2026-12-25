@@ -116,6 +116,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Sixel Graphics | ✅ | DCS Pq sequences, palette support |
 | Kitty Keyboard | ✅ | CSI > u, < u, ? u |
 | Mouse Modes | ✅ | DEC 1000/1002/1003 with 1005/1006/1015/1016; the wheel sends arrow keys on the alternate screen (`vtermrs-alternate-scroll`), whatever mode 1007 says |
+| Dark or light theme | ✅ | CSI ? 996 n, and mode 2031 to be told when it changes |
 | OSC 99 | ✅ | Notifications of Kitty in parts; no icons, buttons or sounds |
 
 ### Rendering
