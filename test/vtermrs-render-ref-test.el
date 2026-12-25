@@ -14423,6 +14423,26 @@ Each input is a string to write or a new size (ROWS . COLS)."
                               (buffer-substring-no-properties (point) (line-end-position))))
                        (list vtermrs-backend (car case) (cadr case))))))))
 
+;; The manual of the VT510 says otherwise, but xterm does not look at the rows either.
+(ert-deftest vtermrs-ref-cells-move-outside-of-the-scrolling-rows ()
+  "Cells are inserted and deleted in every row, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (case '(("\e[@" "한 글ab") ("\e[P" "한 ab") ("\e[99@" "한")
+                    ("\e[2@" "한  글ab") ("\e[4@" "한    글a") ("\e[7@" "한")))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 5 9 100 nil nil nil nil nil)
+              vtermrs--last-size '(5 . 9))
+        (vtermrs--write-input vtermrs--term
+                              (concat "\e[4;5r\e[1;1H한글ab\e[1;3H" (car case)))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (goto-char (point-min))
+        (should (equal (list vtermrs-backend (car case)
+                             (string-trim-right
+                              (buffer-substring-no-properties (point) (line-end-position))))
+                       (list vtermrs-backend (car case) (cadr case))))))))
+
 (ert-deftest vtermrs-ref-moved-cells-cut-no-character ()
   "Inserting and deleting cells blanks the wide characters that it cuts, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

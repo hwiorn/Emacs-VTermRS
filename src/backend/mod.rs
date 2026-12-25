@@ -874,6 +874,12 @@ impl MovedCells {
         format!("\x1b[{count}{}", if self.inserts { '@' } else { 'P' })
     }
 
+    /// How many cells it inserts, if it does, for a cursor at COLUMN in a row of COLUMNS.
+    #[cfg(feature = "backend-wezterm")]
+    pub(crate) fn inserted(self, column: usize, columns: usize) -> Option<usize> {
+        self.inserts.then(|| self.count.min(columns.saturating_sub(column)))
+    }
+
     /// The columns between which it separates cells, for a cursor at COLUMN in a row of
     /// COLUMNS. A wide character across one of them would be cut in half.
     pub(crate) fn edges(self, column: usize, columns: usize) -> [Option<usize>; 2] {

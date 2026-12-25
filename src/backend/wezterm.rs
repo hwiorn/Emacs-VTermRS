@@ -647,6 +647,17 @@ pub struct WeztermBackend {
             }
         }
 
+        /// Insert COUNT blank cells at the cursor. The library only does so in the rows of
+        /// the scrolling region.
+        fn insert_cells(terminal: &mut wezterm_term::Terminal, count: usize, columns: usize) {
+            terminal.increment_seqno();
+            let cursor = terminal.cursor_pos();
+            let seqno = terminal.current_seqno();
+            for _ in 0..count {
+                terminal.screen_mut().insert_cell(cursor.x, cursor.y, columns, seqno);
+            }
+        }
+
         /// The column, width, text and attributes of the character before the cursor.
         fn character_before_cursor(
             &self,
@@ -1054,6 +1065,7 @@ pub struct WeztermBackend {
                         .map(|(start, len, moved)| (offset + start, len, moved));
                 }
                 let mut max_end = (offset + max_chunk_bytes).min(data.len());
+                let mut inserted = None;
                 match next_moved {
                     Some((start, len, moved)) if start == offset => {
                         max_end = offset + len;
@@ -1062,7 +1074,9 @@ pub struct WeztermBackend {
                         margins_from = offset;
                         // The library only sees to some of the wide characters that it cuts.
                         if self.query_scanner.is_ground() && !self.side_margins {
-                            Self::blank_cut_characters(&mut terminal, moved, usize::from(self.cols));
+                            let columns = usize::from(self.cols);
+                            Self::blank_cut_characters(&mut terminal, moved, columns);
+                            inserted = moved.inserted(terminal.cursor_pos().x, columns);
                         }
                     }
                     Some((start, ..)) => max_end = max_end.min(start),
@@ -1122,6 +1136,8 @@ pub struct WeztermBackend {
                         let seqno = terminal.current_seqno();
                         terminal.screen_mut().set_cell_grapheme(column, y, letter, width, attrs, seqno);
                     }
+                } else if let Some(count) = inserted {
+                    Self::insert_cells(&mut terminal, count, usize::from(self.cols));
                 } else {
                     terminal.advance_bytes(&data[offset..end]);
                 }
