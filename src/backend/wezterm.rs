@@ -366,11 +366,13 @@ mod imp {
 
     /// Whether left and right margins (mode 69) are on after BYTES, if they were ON before.
     fn side_margins_after(bytes: &[u8], on: bool) -> bool {
-        let last = |sequence: &[u8]| memchr::memmem::rfind(bytes, sequence);
-        let set = last(b"\x1b[?69h");
-        if !on && set.is_none() {
+        const SET: &[u8] = b"\x1b[?69h";
+        // Searching backwards is much slower, and hardly any output has it.
+        if !on && memchr::memmem::find(bytes, SET).is_none() {
             return false;
         }
+        let last = |sequence: &[u8]| memchr::memmem::rfind(bytes, sequence);
+        let set = last(SET);
         let reset = last(b"\x1b[?69l").max(last(b"\x1bc")).max(last(b"\x1b[!p"));
         reset.is_none() || set > reset
     }
