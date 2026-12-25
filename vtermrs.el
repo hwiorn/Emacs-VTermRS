@@ -173,8 +173,25 @@ Returns the path to the module or nil if not found."
                                      (unibyte-string #xbe #xba #xfe #xca))))
               (string-prefix-p "MZ" hdr)))))))
 
+(defun vtermrs--release-checksum (url)
+  "Return the SHA-256 checksum of the release file at URL, from the same release."
+  (let ((sums (make-temp-file "vtermrs-checksums"))
+        (case-fold-search nil))
+    (unwind-protect
+        (progn
+          (url-copy-file (concat (file-name-directory url) "SHA256SUMS.txt") sums t)
+          (with-temp-buffer
+            (insert-file-contents sums)
+            (if (re-search-forward
+                 (format "^\\([0-9a-f]\\{64\\}\\) [ *]%s$"
+                         (regexp-quote (file-name-nondirectory url)))
+                 nil t)
+                (match-string 1)
+              (error "No checksum for %s in its release" url))))
+      (delete-file sums))))
+
 (defun vtermrs--download-file (url dest &optional callback)
-  "Download file from URL to DEST, verifying file size, binary magic, and permissions.
+  "Download release file from URL to DEST, verifying its checksum and binary magic.
 If CALLBACK is provided, call it with (success . message) when done."
   (make-directory (file-name-directory dest) t)
   (let* ((temp-file (make-temp-file "vtermrs-download"))
@@ -191,6 +208,13 @@ If CALLBACK is provided, call it with (success . message) when done."
           (url-copy-file url temp-file t)
           (unless (vtermrs--valid-binary-file-p temp-file)
             (error "Downloaded file from %s is empty, HTML error page, or invalid binary" url))
+          ;; A connection that ends too early is no error for `url-copy-file'.
+          (unless (equal (vtermrs--release-checksum url)
+                         (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally temp-file)
+                           (secure-hash 'sha256 (current-buffer))))
+            (error "Downloaded file from %s is incomplete or damaged; try again" url))
           (rename-file temp-file dest t)
           (unless (eq system-type 'windows-nt)
             (set-file-modes dest #o755))
@@ -3365,7 +3389,10 @@ Returns a list of plists with session information."
   "List Zellij sessions.
 Returns a list of plists with session information."
   (when (vtermrs--zellij-running-p)
-    (let* ((output (shell-command-to-string "zellij list-sessions --no-formatting 2>/dev/null"))
+    (let* ((output (shell-command-to-string
+                    ;; Zellij before 0.39 has no such option, and no colors.
+                    (concat "zellij list-sessions --no-formatting 2>/dev/null"
+                            " || zellij list-sessions 2>/dev/null")))
            (lines (split-string output "\n" t)))
       (cl-remove-if-not
        #'identity
@@ -3398,8 +3425,14 @@ Returns a list of plists with session information."
 
 (defun vtermrs--zellij-kill-session (session-name)
   "Kill Zellij session SESSION-NAME. Returns non-nil on success."
-  (let ((cmd (format "zellij delete-session --force %s" (shell-quote-argument session-name))))
-    (= 0 (shell-command cmd))))
+  (let ((name (shell-quote-argument session-name)))
+    ;; Zellij before 0.39 has only kill-session.
+    (or (= 0 (shell-command (format "zellij delete-session --force %s || zellij kill-session %s"
+                                    name name)))
+        ;; Zellij can end the session and fail to delete what it saved of it.
+        (not (cl-find session-name (vtermrs--zellij-list-sessions)
+                      :key (lambda (session) (plist-get session :id))
+                      :test #'equal)))))
 
 ;;; ============================================================
 ;;; vtermrs Server Communication

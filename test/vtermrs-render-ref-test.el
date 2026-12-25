@@ -14652,6 +14652,57 @@ esac
           (should (vtermrs--zellij-kill-session "one")))
       (delete-directory dir t))))
 
+(ert-deftest vtermrs-ref-older-and-forgetful-zellij ()
+  "Zellij before 0.39 lists and kills in another way; 0.40 can fail after a kill."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (dolist (cases '("list-sessions) echo 'one [Created 5s ago]' ;;
+  'kill-session one') ;;"
+                   "'list-sessions --no-formatting') test -e \"$0.killed\" || echo 'one [Created]' ;;
+  'delete-session --force one') touch \"$0.killed\"; exit 2 ;;"))
+    (let* ((dir (make-temp-file "vt" t))
+           (exec-path (cons dir exec-path))
+           (process-environment
+            (cons (format "PATH=%s:%s" dir (getenv "PATH")) process-environment))
+           (program (expand-file-name "zellij" dir)))
+      (unwind-protect
+          (progn
+            (write-region (format "#!/bin/sh\ncase \"$*\" in\n  %s\n  *) exit 2 ;;\nesac\n" cases)
+                          nil program nil 'silent)
+            (set-file-modes program #o755)
+            (should (equal (mapcar (lambda (session) (plist-get session :id))
+                                   (vtermrs--zellij-list-sessions))
+                           '("one")))
+            (should (vtermrs--zellij-kill-session "one")))
+        (delete-directory dir t)))))
+
+(ert-deftest vtermrs-ref-downloads-are-checked ()
+  "A file that differs from its checksum in the release does not replace the old one."
+  (let* ((dir (make-temp-file "vt" t))
+         (dest (expand-file-name "module.so" dir))
+         (whole (concat (unibyte-string #x7f ?E ?L ?F) (make-string 5000 ?x)))
+         (sums (format "%s  other.so\n%s  file.so\n" (make-string 64 ?0)
+                       (secure-hash 'sha256 whole))))
+    (unwind-protect
+        (cl-flet ((install (content sums)
+                    (write-region "old" nil dest nil 'silent)
+                    (cl-letf (((symbol-function 'url-copy-file)
+                               (lambda (url file &rest _)
+                                 (let ((coding-system-for-write 'no-conversion))
+                                   (write-region (if (string-suffix-p "/SHA256SUMS.txt" url)
+                                                     sums
+                                                   content)
+                                                 nil file nil 'silent)))))
+                      (condition-case nil
+                          (vtermrs--download-file "https://host/v1/file.so" dest)
+                        (error nil)))
+                    (file-attribute-size (file-attributes dest))))
+          (should (= (install whole sums) 5004))
+          (should (= (install (substring whole 0 3000) sums) 3))
+          (should (= (install whole "") 3))
+          (should (= (install whole (format "%s  file.so.txt\n" (secure-hash 'sha256 whole)))
+                     3)))
+      (delete-directory dir t))))
+
 (ert-deftest vtermrs-ref-compiled-module-replaces-the-file ()
   "The module that Emacs has loaded keeps its file when a new one is installed."
   (let* ((dir (make-temp-file "vt" t))
