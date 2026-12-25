@@ -1411,7 +1411,7 @@ When QUERIES-ONLY is non-nil (called from `vtermrs--filter' before
 `vtermrs--update' flushes backend DA1/CPR replies), run ONLY immediate
 query/reply and color-state events (`color-query', `color-changed',
 `color-stack-push', `color-stack-pop', `kitty-keyboard-query',
-`color-scheme-query',
+`color-scheme-query', `kitty-color-query',
 `program-status-query', `window-size-query', `terminal-reply',
 `clipboard-query') and queue all other pre-render events (such as
 `move-screen-to-scrollback', `shell-integration') in
@@ -1435,7 +1435,7 @@ frame-coalesced screens are never mutated before redraw."
                 (push ev deferred))
                ((or (not queries-only)
                     (and (listp ev)
-                         (memq (car ev) '(color-query color-changed
+                         (memq (car ev) '(color-query kitty-color-query color-changed
                                           color-stack-push color-stack-pop
                                           kitty-keyboard-query color-scheme-query
                                           program-status-query
@@ -7206,6 +7206,8 @@ temp files via nested `unwind-protect' even if interrupted by quit (C-g) (R24-H0
            (vtermrs--handle-color-changed (nth 1 event) (nth 2 event) (nth 3 event)))
           ('color-query
            (vtermrs--handle-color-query (nth 1 event) (nth 2 event)))
+          ('kitty-color-query
+           (vtermrs--handle-kitty-color-query (cdr event)))
           ('color-scheme-query
            (vtermrs--report-color-scheme))
           ('kitty-keyboard-query
@@ -8322,12 +8324,31 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
         (vtermrs-send-string (format "\e[?%du" effective-flags))))))
 
 (defun vtermrs--handle-color-query (target index)
-  "Handle color query for TARGET (palette INDEX if applicable).
-Sends the current color back to the terminal, falling back to Emacs's
-active default theme colors so applications like Vim detect dark/light mode."
-  (when (and vtermrs--term vtermrs--process
-             (or (not (processp vtermrs--process))
-                 (process-live-p vtermrs--process)))
+  "Handle color query for TARGET (palette INDEX if applicable)."
+  (let ((response (vtermrs--color-response target index)))
+    (when (and response (vtermrs--process-live-p))
+      (vtermrs--send-to-process vtermrs--process response))))
+
+(defun vtermrs--handle-kitty-color-query (fields)
+  "Answer a query of colors by OSC 21.
+Each of FIELDS is (TEXT TARGET INDEX): the answer is TEXT and the color of TARGET,
+which is nil if there is none."
+  (when (vtermrs--process-live-p)
+    (vtermrs--send-to-process
+     vtermrs--process
+     (concat "\e]21"
+             (mapconcat (pcase-lambda (`(,text ,target ,index))
+                          (let ((color (and target (vtermrs--color-response target index))))
+                            (concat ";" text (and color (string-match "rgb:[^\e]+" color)
+                                                  (match-string 0 color)))))
+                        fields "")
+             "\e\\"))))
+
+(defun vtermrs--color-response (target index)
+  "Return the answer to a query of TARGET (palette INDEX if applicable), or nil.
+It falls back to Emacs's active default theme colors so applications like Vim
+detect dark/light mode."
+  (when vtermrs--term
     (let ((color (pcase target
                    ('palette
                     (when (and (integerp index) (>= index 0) (< index 256))
@@ -8363,9 +8384,7 @@ active default theme colors so applications like Vim detect dark/light mode."
                         (vtermrs--color-to-hex (face-foreground 'default nil t))
                         "#C5C8C6")))))
       (when color
-        (let ((response (vtermrs--encode-color-response target index color)))
-          (when response
-            (vtermrs--send-to-process vtermrs--process response)))))))
+        (vtermrs--encode-color-response target index color)))))
 
 (defun vtermrs--encode-color-response (target index color)
   "Encode color response for TARGET (INDEX if palette) with COLOR.

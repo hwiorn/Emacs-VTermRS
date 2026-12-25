@@ -503,13 +503,28 @@ impl ColorSpec {
                 return Some(Self { r, g, b });
             }
         }
-        if s.starts_with('#') && s.len() == 7 {
-            let r = hex_to_u8(&s[1..3])?;
-            let g = hex_to_u8(&s[3..5])?;
-            let b = hex_to_u8(&s[5..7])?;
-            return Some(Self { r, g, b });
+        if let Some(levels) = s.strip_prefix("rgbi:") {
+            let mut levels = levels.split('/').map(|level| level.parse::<f64>().ok());
+            let mut next = || Some((levels.next()??.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let color = Self { r: next()?, g: next()?, b: next()? };
+            return levels.next().is_none().then_some(color);
         }
-        None
+        if let Some(digits) = s.strip_prefix('#') {
+            let width = digits.len() / 3;
+            if digits.len() % 3 != 0 || !(1..=4).contains(&width) {
+                return None;
+            }
+            // A single digit is the upper half, as X11 has it.
+            let channel = |index: usize| {
+                let digits = &digits[index * width..][..width.min(2)];
+                let value = digits.bytes().try_fold(0, |value, digit| {
+                    Some(value * 16 + (digit as char).to_digit(16)?)
+                })?;
+                Some(if width == 1 { value * 16 } else { value } as u8)
+            };
+            return Some(Self { r: channel(0)?, g: channel(1)?, b: channel(2)? });
+        }
+        crate::color_names::color_by_name(s).map(|(r, g, b)| Self { r, g, b })
     }
 
     pub fn to_hex(&self) -> String {
@@ -2594,32 +2609,74 @@ impl OscInterceptor {
         true
     }
 
+    /// The colors of Kitty: `21;key=color;...`, where `?` asks for a color, nothing
+    /// after the `=` makes it dynamic, and a key alone resets it.
     fn handle_osc_21(&mut self) -> bool {
+        const MAX_ANSWERS: usize = 512;
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
             Err(_) => return false,
         };
-
-        let parts: Vec<&str> = payload.split(';').collect();
-        if parts.is_empty() {
-            return false;
-        }
-
-        for part in parts {
-            let target = match part {
-                "0" => ColorTarget::Foreground,
-                "1" => ColorTarget::Background,
-                "2" => ColorTarget::Cursor,
-                "3" => ColorTarget::MouseForeground,
-                "4" => ColorTarget::MouseBackground,
-                "5" => ColorTarget::SelectionForeground,
-                "6" => ColorTarget::SelectionBackground,
-                _ => continue,
+        let Some(ref sender) = self.event_sender else {
+            return true;
+        };
+        let mut answers = Vec::new();
+        for field in payload.split(';') {
+            let (key, value) = match field.split_once('=') {
+                Some((key, value)) => (key.trim(), Some(value.trim())),
+                None => (field.trim(), None),
             };
-
-            if let Some(ref sender) = self.event_sender {
-                sender.send(TermEvent::ColorQuery(target));
+            let target = match key {
+                "foreground" => Some(ColorTarget::Foreground),
+                "background" => Some(ColorTarget::Background),
+                "cursor" => Some(ColorTarget::Cursor),
+                "selection_foreground" => Some(ColorTarget::SelectionForeground),
+                "selection_background" => Some(ColorTarget::SelectionBackground),
+                _ => key.parse().ok().map(ColorTarget::Palette),
+            };
+            if value == Some("?") {
+                let colorless = matches!(key, "cursor_text" | "visual_bell")
+                    || matches!(key.strip_prefix("transparent_background_color"),
+                                Some("1" | "2" | "3" | "4" | "5" | "6" | "7"));
+                if answers.len() < MAX_ANSWERS && key.len() <= 128 {
+                    // The answer is input of the shell if a file is printed, so that it
+                    // repeats only keys that are known.
+                    let text = if let Some(ColorTarget::Palette(index)) = target {
+                        format!("{index}=")
+                    } else if target.is_some() || colorless {
+                        format!("{key}=")
+                    } else {
+                        format!("unknown={}", base64_simd::STANDARD_NO_PAD.encode_to_string(key))
+                    };
+                    answers.push((text, target));
+                }
+                continue;
             }
+            let Some(target) = target else { continue };
+            let color = match value {
+                // These have no dynamic color.
+                Some("")
+                    if matches!(
+                        target,
+                        ColorTarget::Foreground | ColorTarget::Background | ColorTarget::Palette(_)
+                    ) =>
+                {
+                    continue
+                }
+                Some("") | None => None,
+                // Emacs does not draw them translucent.
+                Some(value) => match ColorSpec::from_rgb_str(value.split('@').next().unwrap_or(value)) {
+                    Some(color) => Some(color),
+                    None => continue,
+                },
+            };
+            if matches!(target, ColorTarget::Palette(_)) && color.is_some() {
+                self.palette_changed = true;
+            }
+            sender.send(TermEvent::ColorChanged { target, color });
+        }
+        if !answers.is_empty() {
+            sender.send(TermEvent::KittyColorQuery(answers));
         }
         true
     }
@@ -6556,6 +6613,21 @@ mod tests {
             Some(ColorSpec { r: 255, g: 0, b: 0 })
         );
         assert_eq!(ColorSpec::from_rgb_str("invalid"), None);
+        for (text, hex) in [
+            ("#3a7", "#30a070"),
+            ("#123456789", "#124578"),
+            ("#1234567890ab", "#125690"),
+            ("rgbi:1.0/0.5/-1", "#ff8000"),
+            ("Navy Blue", "#000080"),
+            ("grey50", "#7f7f7f"),
+            ("gray100", "#ffffff"),
+            ("lightgoldenrod1", "#ffec8b"),
+        ] {
+            assert_eq!(ColorSpec::from_rgb_str(text).map(|c| c.to_hex()).as_deref(), Some(hex), "{text}");
+        }
+        for text in ["#12", "#12345", "#ggg", "gray101", "gray-1", "rgbi:x/0/0", "rgbi:1/1", ""] {
+            assert_eq!(ColorSpec::from_rgb_str(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -7387,26 +7459,44 @@ mod tests {
     }
 
     #[test]
-    fn test_osc_21_kitty_color_query() {
+    fn test_osc_21_kitty_colors() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
-        let input = b"\x1b]21;0;1;2\x07";
-        let output = interceptor.process(input);
-
-        assert!(output.is_empty());
-        let events: Vec<_> = rx.try_iter().collect();
-        assert_eq!(events.len(), 3);
-        assert!(matches!(
-            events[0],
-            TermEvent::ColorQuery(ColorTarget::Foreground)
-        ));
-        assert!(matches!(
-            events[1],
-            TermEvent::ColorQuery(ColorTarget::Background)
-        ));
-        assert!(matches!(
-            events[2],
-            TermEvent::ColorQuery(ColorTarget::Cursor)
-        ));
+        let mut run = |payload: &str| -> Vec<String> {
+            assert!(interceptor.process(format!("\x1b]21;{payload}\x1b\\").as_bytes()).is_empty());
+            rx.try_iter()
+                .map(|event| match event {
+                    TermEvent::ColorChanged { target, color } => {
+                        format!("{target:?} {}", color.map_or("reset".into(), |c| c.to_hex()))
+                    }
+                    TermEvent::KittyColorQuery(fields) => fields
+                        .iter()
+                        .map(|(text, target)| format!("{text}{target:?}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        // Set, make dynamic, and reset, as in the documentation of Kitty.
+        assert_eq!(
+            run("foreground=green;cursor=;background"),
+            ["Foreground #00ff00", "Cursor reset", "Background reset"]
+        );
+        assert_eq!(run("7=#102030@0.5; 8 ;300=red;-1"), ["Palette(7) #102030", "Palette(8) reset"]);
+        // These have no dynamic color.
+        assert_eq!(run("foreground=;9="), [""; 0]);
+        // One answer, after what is set before it.
+        assert_eq!(
+            run("selection_background=white;selection_background=?;3=?;cursor_text=?;nonsense=?"),
+            [
+                "SelectionBackground #ffffff",
+                "selection_background=Some(SelectionBackground) 3=Some(Palette(3)) \
+                 cursor_text=None unknown=bm9uc2Vuc2UNone"
+            ]
+        );
+        // The answer is input of the shell: no text of the program as it is.
+        assert_eq!(run("\ntouch x\n=?"), ["unknown=dG91Y2ggeANone"]);
+        assert_eq!(run(&format!("{}=?", "a".repeat(200))), [""; 0]);
     }
 
     #[test]

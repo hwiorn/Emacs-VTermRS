@@ -107,6 +107,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 |----------|--------|-------------|
 | OSC 0/1/2 | ✅ | Window title, icon name |
 | OSC 4/10-12 | ✅ | Color palette |
+| OSC 21 | ✅ | Colors of Kitty by name; no transparency, `cursor_text` or `visual_bell`. Names of X11 colors also count in OSC 4 and 10 to 19 |
 | OSC 7 | ✅ | Directory change, also with OSC 51;A of vterm's shell files |
 | OSC 8 | ✅ | Hyperlinks, also on the alternate screen |
 | OSC 52 | ✅ | Clipboard |

@@ -1758,6 +1758,64 @@ impl Session {
         }
     }
 
+    /// The numbers of the sequence that asks for TARGET, and its color.
+    fn color_answer(&self, target: &emacs_vtermrs::osc_interceptor::ColorTarget) -> (String, String) {
+        use emacs_vtermrs::osc_interceptor::ColorTarget;
+        let default_fg = self.default_fg_color.lock().unwrap_or((0xff, 0xff, 0xff));
+        let default_bg = self.default_bg_color.lock().unwrap_or((0x00, 0x00, 0x00));
+        let default_cursor = self.default_cursor_color.lock().unwrap_or(default_fg);
+        let (code, (r, g, b)) = match target {
+            ColorTarget::Foreground => {
+                ("10".to_string(), self.fg_color.lock().unwrap_or(default_fg))
+            }
+            ColorTarget::Background => {
+                ("11".to_string(), self.bg_color.lock().unwrap_or(default_bg))
+            }
+            ColorTarget::Cursor => {
+                ("12".to_string(), self.cursor_color.lock().unwrap_or(default_cursor))
+            }
+            ColorTarget::MouseForeground => {
+                ("13".to_string(), self.mouse_fg_color.lock().unwrap_or(default_fg))
+            }
+            ColorTarget::MouseBackground => {
+                ("14".to_string(), self.mouse_bg_color.lock().unwrap_or(default_bg))
+            }
+            ColorTarget::SelectionBackground => {
+                ("17".to_string(), self.selection_bg_color.lock().unwrap_or(default_fg))
+            }
+            ColorTarget::SelectionForeground => {
+                ("19".to_string(), self.selection_fg_color.lock().unwrap_or(default_bg))
+            }
+            ColorTarget::Palette(idx) => {
+                let default = self
+                    .default_ansi_colors
+                    .lock()
+                    .get(*idx as usize)
+                    .map(|c| (c[0], c[1], c[2]));
+                (format!("4;{}", idx), self.palette.lock()[*idx as usize]
+                    .or(default)
+                    .unwrap_or_else(|| xterm_256_rgb(*idx)))
+            }
+            ColorTarget::Bold => {
+                ("5;0".to_string(), self.special_colors.lock()[0].unwrap_or(default_fg))
+            }
+            ColorTarget::Underline => {
+                ("5;1".to_string(), self.special_colors.lock()[1].unwrap_or(default_fg))
+            }
+            ColorTarget::Blink => {
+                ("5;2".to_string(), self.special_colors.lock()[2].unwrap_or(default_fg))
+            }
+            ColorTarget::ReverseVideo => {
+                ("5;3".to_string(), self.special_colors.lock()[3].unwrap_or(default_fg))
+            }
+            ColorTarget::Italic => {
+                ("5;4".to_string(), self.special_colors.lock()[4].unwrap_or(default_fg))
+            }
+        };
+        let color = format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
+        (code, color)
+    }
+
     /// Whether the background is dark: that of the program, or else of the client's theme.
     fn is_dark(&self) -> bool {
         let own = *self.bg_color.lock();
@@ -2197,80 +2255,17 @@ impl Session {
                         *self.current_directory.lock() = Some(path.clone());
                     }
                     TermEvent::ColorQuery(target) => {
-                        use emacs_vtermrs::osc_interceptor::ColorTarget;
-                        let fmt_osc = |code: &str, (r, g, b): (u8, u8, u8)| {
-                            format!(
-                                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                                code, r, r, g, g, b, b
-                            )
-                        };
-                        let default_fg = self.default_fg_color.lock().unwrap_or((0xff, 0xff, 0xff));
-                        let default_bg = self.default_bg_color.lock().unwrap_or((0x00, 0x00, 0x00));
-                        let default_cursor =
-                            self.default_cursor_color.lock().unwrap_or(default_fg);
-                        match target {
-                            ColorTarget::Foreground => {
-                                let rgb = self.fg_color.lock().unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("10", rgb).as_bytes());
-                            }
-                            ColorTarget::Background => {
-                                let rgb = self.bg_color.lock().unwrap_or(default_bg);
-                                replies.extend_from_slice(fmt_osc("11", rgb).as_bytes());
-                            }
-                            ColorTarget::Cursor => {
-                                let rgb = self.cursor_color.lock().unwrap_or(default_cursor);
-                                replies.extend_from_slice(fmt_osc("12", rgb).as_bytes());
-                            }
-                            ColorTarget::MouseForeground => {
-                                let rgb = self.mouse_fg_color.lock().unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("13", rgb).as_bytes());
-                            }
-                            ColorTarget::MouseBackground => {
-                                let rgb = self.mouse_bg_color.lock().unwrap_or(default_bg);
-                                replies.extend_from_slice(fmt_osc("14", rgb).as_bytes());
-                            }
-                            ColorTarget::SelectionBackground => {
-                                let rgb = self.selection_bg_color.lock().unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("17", rgb).as_bytes());
-                            }
-                            ColorTarget::SelectionForeground => {
-                                let rgb = self.selection_fg_color.lock().unwrap_or(default_bg);
-                                replies.extend_from_slice(fmt_osc("19", rgb).as_bytes());
-                            }
-                            ColorTarget::Palette(idx) => {
-                                let default = self
-                                    .default_ansi_colors
-                                    .lock()
-                                    .get(*idx as usize)
-                                    .map(|c| (c[0], c[1], c[2]));
-                                let rgb = self.palette.lock()[*idx as usize]
-                                    .or(default)
-                                    .unwrap_or_else(|| xterm_256_rgb(*idx));
-                                replies.extend_from_slice(
-                                    fmt_osc(&format!("4;{}", idx), rgb).as_bytes(),
-                                );
-                            }
-                            ColorTarget::Bold => {
-                                let rgb = self.special_colors.lock()[0].unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("5;0", rgb).as_bytes());
-                            }
-                            ColorTarget::Underline => {
-                                let rgb = self.special_colors.lock()[1].unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("5;1", rgb).as_bytes());
-                            }
-                            ColorTarget::Blink => {
-                                let rgb = self.special_colors.lock()[2].unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("5;2", rgb).as_bytes());
-                            }
-                            ColorTarget::ReverseVideo => {
-                                let rgb = self.special_colors.lock()[3].unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("5;3", rgb).as_bytes());
-                            }
-                            ColorTarget::Italic => {
-                                let rgb = self.special_colors.lock()[4].unwrap_or(default_fg);
-                                replies.extend_from_slice(fmt_osc("5;4", rgb).as_bytes());
-                            }
+                        let (code, color) = self.color_answer(target);
+                        replies.extend_from_slice(format!("\x1b]{code};{color}\x1b\\").as_bytes());
+                    }
+                    TermEvent::KittyColorQuery(fields) => {
+                        replies.extend_from_slice(b"\x1b]21");
+                        for (text, target) in fields {
+                            let color = target.as_ref().map(|target| self.color_answer(target).1);
+                            let color = color.unwrap_or_default();
+                            replies.extend_from_slice(format!(";{text}{color}").as_bytes());
                         }
+                        replies.extend_from_slice(b"\x1b\\");
                     }
                     TermEvent::BadgeChanged(badge) => {
                         *self.badge.lock() = Some(badge.clone());
@@ -8117,6 +8112,11 @@ mod tests {
         assert_eq!(theme((0x10, 0x10, 0x10)), ["\x1b[?997;1n"]);
         assert_eq!(theme((0x20, 0x20, 0x20)), [""; 0]);
         assert_eq!(ask(b"\x1b[?996n"), "\x1b[?997;1n");
+        // The colors as Kitty asks for them.
+        assert_eq!(
+            ask(b"\x1b]21;background=?;foreground=red;foreground=?;visual_bell=?;x=?\x07"),
+            "\x1b]21;background=rgb:2020/2020/2020;foreground=rgb:ffff/0000/0000;visual_bell=;unknown=eA\x1b\\"
+        );
         // A program with a background of its own sees that one.
         assert_eq!(ask(b"\x1b]11;#ffffff\x07\x1b[?996n\x1b]111\x07"), "\x1b[?997;2n");
         ask(b"\x1b[!p");

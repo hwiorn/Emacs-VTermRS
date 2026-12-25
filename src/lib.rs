@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub mod backend;
 pub mod client_writer;
+mod color_names;
 pub mod event;
 pub mod frame_protocol;
 pub mod image_storage;
@@ -2343,39 +2344,22 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 );
             }
             TermEvent::ColorQuery(target) => {
-                let target_sym = match target {
-                    crate::event::ColorTarget::Foreground => "foreground",
-                    crate::event::ColorTarget::Background => "background",
-                    crate::event::ColorTarget::Cursor => "cursor",
-                    crate::event::ColorTarget::SelectionForeground => "selection-fg",
-                    crate::event::ColorTarget::SelectionBackground => "selection-bg",
-                    crate::event::ColorTarget::Bold => "bold",
-                    crate::event::ColorTarget::Underline => "underline",
-                    crate::event::ColorTarget::Blink => "blink",
-                    crate::event::ColorTarget::ReverseVideo => "reverse-video",
-                    crate::event::ColorTarget::Italic => "italic",
-                    crate::event::ColorTarget::MouseForeground => "mouse-fg",
-                    crate::event::ColorTarget::MouseBackground => "mouse-bg",
-                    crate::event::ColorTarget::Palette(n) => {
-                        result_events.push(env.call(
-                            "list",
-                            [
-                                env.intern("color-query")?,
-                                env.intern("palette")?,
-                                (*n as i64).into_lisp(env)?,
-                            ],
-                        )?);
-                        continue;
-                    }
-                };
+                let (name, index) = color_target_name(target);
                 result_events.push(env.call(
                     "list",
-                    [
-                        env.intern("color-query")?,
-                        env.intern(target_sym)?,
-                        env.intern("nil")?,
-                    ],
+                    [env.intern("color-query")?, env.intern(name)?, index.into_lisp(env)?],
                 )?);
+            }
+            TermEvent::KittyColorQuery(fields) => {
+                let mut event = vec![env.intern("kitty-color-query")?];
+                for (text, target) in fields {
+                    let (name, index) = target.as_ref().map_or(("nil", None), color_target_name);
+                    event.push(env.call(
+                        "list",
+                        [text.as_str().into_lisp(env)?, env.intern(name)?, index.into_lisp(env)?],
+                    )?);
+                }
+                result_events.push(env.call("list", &event[..])?);
             }
             TermEvent::ColorSchemeQuery => {
                 result_events.push(env.call("list", [env.intern("color-scheme-query")?])?);
@@ -4044,6 +4028,27 @@ fn flock_release(fd: i64) -> Result<bool> {
 
 /// The name of the action of IMG for Emacs, which has to tell apart whether a
 /// delete also frees the data.
+/// The symbol of TARGET in Emacs, and its index if it is a color of the palette.
+fn color_target_name(target: &crate::event::ColorTarget) -> (&'static str, Option<i64>) {
+    use crate::event::ColorTarget;
+    let name = match target {
+        ColorTarget::Foreground => "foreground",
+        ColorTarget::Background => "background",
+        ColorTarget::Cursor => "cursor",
+        ColorTarget::SelectionForeground => "selection-fg",
+        ColorTarget::SelectionBackground => "selection-bg",
+        ColorTarget::Bold => "bold",
+        ColorTarget::Underline => "underline",
+        ColorTarget::Blink => "blink",
+        ColorTarget::ReverseVideo => "reverse-video",
+        ColorTarget::Italic => "italic",
+        ColorTarget::MouseForeground => "mouse-fg",
+        ColorTarget::MouseBackground => "mouse-bg",
+        ColorTarget::Palette(n) => return ("palette", Some(i64::from(*n))),
+    };
+    (name, None)
+}
+
 fn kitty_action_name(img: &crate::osc_interceptor::KittyImage) -> String {
     use crate::osc_interceptor::KittyImageAction;
     match img.action {

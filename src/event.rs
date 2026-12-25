@@ -87,6 +87,9 @@ pub enum TermEvent {
     },
     ColorQuery(ColorTarget),
     ColorSchemeQuery,
+    /// A query of OSC 21: what to answer for each field, followed by the color of
+    /// its target if it has one.
+    KittyColorQuery(Vec<(String, Option<ColorTarget>)>),
     CursorShapeChanged(CursorShape),
     ShellIntegration(ShellIntegrationMark),
     Progress(ProgressState),

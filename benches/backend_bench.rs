@@ -9,6 +9,9 @@ mod scrollback;
 #[path = "../src/image_storage.rs"]
 mod image_storage;
 
+#[path = "../src/color_names.rs"]
+mod color_names;
+
 #[path = "../src/osc_interceptor.rs"]
 mod osc_interceptor;
 

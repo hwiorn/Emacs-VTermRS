@@ -14203,6 +14203,29 @@ Each input is a string to write or a new size (ROWS . COLS)."
           (should (equal (funcall change "#101010") '("\e[?997;1n")))))
       (setq vtermrs--process nil))))
 
+(ert-deftest vtermrs-ref-kitty-color-control ()
+  "Programs can set, reset and ask for colors by name with OSC 21, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)
+            vtermrs--process t)
+      (let* ((sent nil)
+             (feed (lambda (text)
+                     (setq sent nil)
+                     (vtermrs--write-input vtermrs--term text)
+                     (vtermrs--poll-and-handle-pre-events t)
+                     (nreverse sent))))
+        (cl-letf (((symbol-function 'vtermrs--send-to-process) (lambda (_ text) (push text sent))))
+          (should (equal (funcall feed "\e]21;foreground=red;foreground=?;2=#010203;2=?;cursor_text=?;x=?\a")
+                         '("\e]21;foreground=rgb:ffff/0000/0000;2=rgb:0101/0202/0303;cursor_text=;unknown=eA\e\\")))
+          (should (equal (funcall feed "\e]21;foreground;2\a") nil))
+          (should-not vtermrs--foreground-color)
+          ;; Names of colors count in the older sequences too.
+          (should (equal (funcall feed "\e]11;navy\a\e]11;?\a")
+                         '("\e]11;rgb:0000/0000/8080\e\\")))))
+      (setq vtermrs--process nil))))
+
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
