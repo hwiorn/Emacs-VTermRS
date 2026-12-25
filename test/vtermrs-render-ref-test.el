@@ -14675,6 +14675,13 @@ esac
             (should (vtermrs--zellij-kill-session "one")))
         (delete-directory dir t)))))
 
+(ert-deftest vtermrs-ref-broken-zellij-kills-nothing ()
+  "A kill does not count as done because Zellij does not work at all."
+  (cl-letf (((symbol-function 'vtermrs--zellij-running-p) (lambda () t))
+            ((symbol-function 'shell-command) (lambda (&rest _) 1))
+            ((symbol-function 'shell-command-to-string) (lambda (&rest _) "")))
+    (should-not (vtermrs--zellij-kill-session "one"))))
+
 (ert-deftest vtermrs-ref-downloads-are-checked ()
   "A file that differs from its checksum in the release does not replace the old one."
   (let* ((dir (make-temp-file "vt" t))
@@ -14688,6 +14695,9 @@ esac
                     (cl-letf (((symbol-function 'url-copy-file)
                                (lambda (url file &rest _)
                                  (let ((coding-system-for-write 'no-conversion))
+                                   ;; Renaming is safe only within a file system.
+                                   (unless (string-suffix-p "/SHA256SUMS.txt" url)
+                                     (should (file-in-directory-p file dir)))
                                    (write-region (if (string-suffix-p "/SHA256SUMS.txt" url)
                                                      sums
                                                    content)
@@ -14697,6 +14707,7 @@ esac
                         (error nil)))
                     (file-attribute-size (file-attributes dest))))
           (should (= (install whole sums) 5004))
+          (should (equal (directory-files dir nil "module") '("module.so")))
           (should (= (install (substring whole 0 3000) sums) 3))
           (should (= (install whole "") 3))
           (should (= (install whole (format "%s  file.so.txt\n" (secure-hash 'sha256 whole)))

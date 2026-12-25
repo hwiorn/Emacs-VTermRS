@@ -194,7 +194,7 @@ Returns the path to the module or nil if not found."
   "Download release file from URL to DEST, verifying its checksum and binary magic.
 If CALLBACK is provided, call it with (success . message) when done."
   (make-directory (file-name-directory dest) t)
-  (let* ((temp-file (make-temp-file "vtermrs-download"))
+  (let* ((temp-file (make-temp-file (concat (expand-file-name dest) ".")))
          (token (or vtermrs-github-token
                     (getenv "VTERMRS_GITHUB_TOKEN")
                     (getenv "GITHUB_TOKEN")))
@@ -3425,14 +3425,17 @@ Returns a list of plists with session information."
 
 (defun vtermrs--zellij-kill-session (session-name)
   "Kill Zellij session SESSION-NAME. Returns non-nil on success."
-  (let ((name (shell-quote-argument session-name)))
+  (let* ((name (shell-quote-argument session-name))
+         (listed-p (lambda ()
+                     (cl-find session-name (vtermrs--zellij-list-sessions)
+                              :key (lambda (session) (plist-get session :id))
+                              :test #'equal)))
+         (was-listed (funcall listed-p)))
     ;; Zellij before 0.39 has only kill-session.
     (or (= 0 (shell-command (format "zellij delete-session --force %s || zellij kill-session %s"
                                     name name)))
         ;; Zellij can end the session and fail to delete what it saved of it.
-        (not (cl-find session-name (vtermrs--zellij-list-sessions)
-                      :key (lambda (session) (plist-get session :id))
-                      :test #'equal)))))
+        (and was-listed (not (funcall listed-p))))))
 
 ;;; ============================================================
 ;;; vtermrs Server Communication
