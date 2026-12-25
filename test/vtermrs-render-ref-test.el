@@ -14451,7 +14451,10 @@ Each input is a string to write or a new size (ROWS . COLS)."
          ;; The second time, the size changes on the alternate screen.
          (cl-loop for text in '("abcdefghijklmnop" "한글한글한글한글")
                   collect (list text '(6 . 10) text '(6 . 20))
-                  collect (list text "\e[?1049h" '(6 . 10) "\e[?1049l" text '(6 . 20))))
+                  collect (list text "\e[?1049h" '(6 . 10) "\e[?1049l" text '(6 . 20))
+                  ;; A reset leaves the alternate screen, too.
+                  collect (list text "\e[?1049h" '(6 . 10) (concat "\ec" text) '(6 . 20))
+                  collect (list text "\e[?1049h" '(6 . 10) "\e" (concat "c" text) '(6 . 20))))
       (with-temp-buffer
         (vtermrs-mode)
         (setq vtermrs--term (vtermrs--new 6 20 100 nil nil nil nil nil)

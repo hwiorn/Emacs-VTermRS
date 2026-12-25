@@ -1198,7 +1198,8 @@ pub struct WeztermBackend {
                     end = offset + len;
                 }
                 if self.is_narrowed {
-                    let restores = [&b"\x1b8"[..], b"\x1b[u"].into_iter().filter_map(|sequence| {
+                    // A reset (ESC c) shows the main screen, whose rows may need a repair.
+                    let restores = [&b"\x1b8"[..], b"\x1b[u", b"\x1bc"].into_iter().filter_map(|sequence| {
                         memchr::memmem::find(&data[offset..end], sequence).map(|i| i + sequence.len())
                     });
                     end = restores.min().map_or(end, |len| offset + len);
@@ -1242,6 +1243,10 @@ pub struct WeztermBackend {
                 if repeat.is_some() && terminal.cursor_pos().x > 0 {
                     // REP moves the cursor, but keeps a wrap that was pending before.
                     terminal.advance_bytes(b"\x1b[D\x1b[C");
+                }
+                if self.has_unrepaired_rows && !terminal.is_alt_screen_active() {
+                    self.repair_rewrapped_rows(&mut terminal);
+                    self.has_unrepaired_rows = false;
                 }
                 if self.pending_clear_scrollback_on_primary && !terminal.is_alt_screen_active() {
                     terminal.erase_scrollback();
@@ -1381,9 +1386,6 @@ pub struct WeztermBackend {
             let mut terminal = terminal_arc.lock();
             if terminal.is_alt_screen_active() {
                 return;
-            }
-            if std::mem::take(&mut self.has_unrepaired_rows) {
-                self.repair_rewrapped_rows(&mut terminal);
             }
             if let Some((cursor, true)) = self.hidden_cursor.take() {
                 self.place_text_cursor(&mut terminal, &cursor);

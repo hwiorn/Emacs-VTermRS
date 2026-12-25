@@ -445,8 +445,10 @@ Moving the cursor up or down by a count (CSI A, B, E, F) does not stop at the ma
 - A wide character is put into a single free last column instead of the next row.
 - A blank row with a background loses it beyond the width of a narrower screen, also when the screen gets wider again.
 - While left and right margins (mode 69) are on, ICH does nothing outside of the rows of the scrolling region.
+- Of bold and faint, only the last one counts. The other backends keep both.
 - On screens of a few short rows, a row of emoji or rare characters can lose the mark of its wrap, so that copied text has a newline there.
 
+- wezterm and ghostty ignore an empty last parameter of SGR (`CSI 9;m`), which resets the attributes elsewhere.
 - wezterm and ghostty give an emoji of several characters, such as one with the color of its skin, two cells. Emacs counts the cells of each character, so clicks right of it in the same line are off. This also holds for sessions of the server with these backends.
 
 ### Ghostty Backend
