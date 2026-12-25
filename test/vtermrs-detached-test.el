@@ -259,6 +259,20 @@
                 (should (vtermrs-detached-session-failed-p session))
                 (should-not (string-match-p "^x y" shown))))))))))
 
+(ert-deftest vtermrs-detached-test-remote-org-block-names-no-local-shell ()
+  "The command of a remote block has the same shell as its session."
+  (dolist (case '(("/opt/homebrew/bin/bash" . "/bin/sh") ("bash" . "bash")))
+    (let ((shell-file-name (car case))
+          (started nil))
+      (cl-letf (((symbol-function 'vtermrs-detached-start-session)
+                 (lambda (command _origin _dir shell)
+                   (setq started (list command shell))
+                   (vtermrs-detached-session--create :id "x" :log-file "x"))))
+        (vtermrs-detached--org-babel-sh-advice
+         #'ignore nil "pwd" '((:detached . "t") (:dir . "/ssh:host:/tmp/")) nil "a"))
+      (should (equal started (list (format "%s -c pwd %s a" (cdr case) (cdr case))
+                                   (cdr case)))))))
+
 (ert-deftest vtermrs-detached-test-shell-is-found-as-emacs-does ()
   "A shell that is only in `exec-path' runs a block, as in Org."
   (skip-unless (not (eq system-type 'windows-nt)))

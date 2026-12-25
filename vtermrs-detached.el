@@ -230,6 +230,13 @@ Set to nil to disable completion notifications."
           (or (getenv "COMSPEC") "cmd.exe")
         "/bin/sh")))
 
+(defun vtermrs-detached--shell-in-directory (shell dir)
+  "Return SHELL, or /bin/sh if it is a path of this computer and DIR is remote."
+  (if (and (file-remote-p dir)
+           (string-match-p "\\`[A-Za-z]:\\|cmd\\(\\.exe\\)?\\'\\|\\`/opt/homebrew/" shell))
+      "/bin/sh"
+    shell))
+
 (defun vtermrs-detached--host-for-directory (dir)
   "Return host name string for directory DIR."
   (if (file-remote-p dir)
@@ -928,13 +935,10 @@ returns the exit status of ARGV."
 Creates the log file BEFORE spawning the process and terminates the process if
 any post-spawn initialization step fails so no untracked command can run (R15-H04)."
   (let* ((default-directory (vtermrs-detached-session-working-directory session))
-         (raw-shell (or (vtermrs-detached-session-shell session)
-                        (vtermrs-detached--effective-shell)))
-         ;; On TRAMP remote directories, avoid passing local Windows or macOS-Homebrew paths
-         (shell (if (and (file-remote-p default-directory)
-                         (string-match-p "\\`[A-Za-z]:\\|cmd\\(\\.exe\\)?\\'\\|\\`/opt/homebrew/" raw-shell))
-                    "/bin/sh"
-                  raw-shell))
+         (shell (vtermrs-detached--shell-in-directory
+                 (or (vtermrs-detached-session-shell session)
+                     (vtermrs-detached--effective-shell))
+                 default-directory))
          (log-file (vtermrs-detached-session-log-file session))
          (proc-name (format "vtermrs-detached-%s" (vtermrs-detached-session-id session)))
          (process-environment (append '("TERM=xterm-256color" "INSIDE_EMACS=vterm")
@@ -1905,7 +1909,7 @@ With prefix argument SUPPRESS-OUTPUT, run in the background."
                     default-directory))
              ;; Org binds `shell-file-name' to the shell of the block.
              (shell (or (and (not (file-remote-p dir)) (executable-find shell-file-name))
-                        shell-file-name))
+                        (vtermrs-detached--shell-in-directory shell-file-name dir)))
              (s (vtermrs-detached-start-session
                  (vtermrs-detached--org-babel-command
                   body params (car rest) (cadr rest) shell)
