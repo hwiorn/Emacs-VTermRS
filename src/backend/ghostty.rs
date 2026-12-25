@@ -560,7 +560,13 @@ mod imp {
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
             let mut inner = self.inner.lock();
             for chunk in data.chunks(INPUT_CHUNK_BYTES) {
-                inner.terminal.vt_write(chunk);
+                // The library shows DEL, which is no character.
+                let mut rest = chunk;
+                while let Some(i) = memchr::memchr(0x7F, rest) {
+                    inner.terminal.vt_write(&rest[..i]);
+                    rest = &rest[i + 1..];
+                }
+                inner.terminal.vt_write(rest);
 
                 // Drain terminal events (PTY query responses, title, pwd, bell).
                 let events: Vec<GhosttyEvent> = inner.terminal.events().collect();

@@ -14504,6 +14504,55 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (should (equal (list vtermrs-backend steps (funcall shown t))
                        (list vtermrs-backend steps (funcall shown nil))))))))
 
+(ert-deftest vtermrs-ref-ignored-controls ()
+  "Controls that xterm ignores by default show nothing and keep the screen."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (pcase-dolist (`(,text ,shown)
+                   ;; `tput init' sends the first, about 132 columns.
+                   '(("ab\e[!p\e[?3;4l\e[4l\e>" "ab")
+                     ("ab\e[?3h\e[?3l" "ab")
+                     ("ab\e[?3;25l\e[?3;25h" "ab")
+                     ("a\177b" "ab")
+                     ;; CSI and OSC as characters of UTF-8.
+                     ("a\u009b2Jb" "a2Jb")
+                     ("a\u0085\u0084한" "a한")))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 4 20 100 nil nil nil nil nil))
+        (vtermrs--write-input vtermrs--term text)
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (should (equal (list vtermrs-backend text (string-trim-right (buffer-string)))
+                       (list vtermrs-backend text shown)))))))
+
+(ert-deftest vtermrs-ref-repeated-characters-are-written-again ()
+  "REP shows the same as the character written again, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (pcase-dolist (`(,cols ,repeated ,written)
+                   '((10 "abcdefghi\e[3bz" "abcdefghiiiiz")
+                     (10 "a\e[8bz" "aaaaaaaaaz")
+                     (10 "a\e[9bz" "aaaaaaaaaaz")
+                     (10 "a\e[25bz" "aaaaaaaaaaaaaaaaaaaaaaaaaaz")
+                     (10 "a\e[31m\e[2bz" "a\e[31maaz")
+                     (10 "한\e[2bz" "한한한z")
+                     (9 "한\e[5bz" "한한한한한한z")
+                     (10 "e\u0301\e[2bz" "e\u0301e\u0301e\u0301z")
+                     (10 "\e(0q\e[2b\e(Bz" "\e(0qqq\e(Bz")
+                     (10 "xy\e[1;1H\e[4ha\e[2bz" "xy\e[1;1H\e[4haaaz")))
+      (let ((show (lambda (text)
+                    (with-temp-buffer
+                      (vtermrs-mode)
+                      (setq vtermrs--term
+                            (vtermrs--new 4 cols 100 nil nil nil nil nil))
+                      (vtermrs--write-input vtermrs--term text)
+                      (setq vtermrs--render-pending t)
+                      (vtermrs--do-render)
+                      (list (string-trim-right (buffer-string))
+                            (line-number-at-pos) (current-column))))))
+        (should (equal-including-properties
+                 (list vtermrs-backend cols repeated (funcall show repeated))
+                 (list vtermrs-backend cols repeated (funcall show written))))))))
+
 (ert-deftest vtermrs-ref-repeat-after-a-restored-wrap ()
   "REP repeats the character that was written after the cursor was restored."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

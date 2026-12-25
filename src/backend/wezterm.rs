@@ -16,6 +16,7 @@ mod imp {
     use crate::event::TermEvent;
     use crate::scrollback::ScrollbackLine;
     use parking_lot::{Condvar, Mutex, RwLock};
+    use std::borrow::Cow;
     use std::io;
     use std::sync::Arc;
     use std::time::Duration;
@@ -316,6 +317,23 @@ mod imp {
         if back + 1 < len { back + 1 } else { 0 }
     }
 
+    /// BYTES without the controls U+0080 to U+009F. The library takes them for sequences
+    /// such as CSI, past everything that looks at sequences here; other backends do not.
+    fn without_c1(bytes: &[u8]) -> Cow<'_, [u8]> {
+        let is_c1 = |i: usize| matches!(bytes.get(i + 1), Some(0x80..=0x9F));
+        if !memchr::memchr_iter(0xC2, bytes).any(is_c1) {
+            return Cow::Borrowed(bytes);
+        }
+        let mut kept = Vec::with_capacity(bytes.len());
+        let mut from = 0;
+        for i in memchr::memchr_iter(0xC2, bytes).filter(|&i| is_c1(i)) {
+            kept.extend_from_slice(&bytes[from..i]);
+            from = i + 2;
+        }
+        kept.extend_from_slice(&bytes[from..]);
+        Cow::Owned(kept)
+    }
+
     /// How many of BYTES to feed at once so that each row they wrap is still on a
     /// screen of ROWS rows afterwards. This breaks no character that is made of
     /// several code points, so a piece can be longer than that.
@@ -347,12 +365,16 @@ mod imp {
         bytes.len()
     }
 
-    /// The end of the first REP sequence (CSI n b) in BYTES.
-    fn repeat_sequence_end(bytes: &[u8]) -> Option<usize> {
+    /// The start, the end and the count of the first REP sequence (CSI n b) in BYTES.
+    fn repeat_sequence(bytes: &[u8]) -> Option<(usize, usize, usize)> {
         memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
             let count = &bytes[start + 2..];
             let digits = count.iter().take_while(|b| b.is_ascii_digit()).count();
-            (count.get(digits) == Some(&b'b')).then_some(start + 2 + digits + 1)
+            let end = start + 2 + digits + 1;
+            let number = count[..digits]
+                .iter()
+                .fold(0, |n: usize, b| n.saturating_mul(10).saturating_add(usize::from(b - b'0')));
+            (count.get(digits) == Some(&b'b')).then_some((start, end, number.max(1)))
         })
     }
 
@@ -751,6 +773,19 @@ pub struct WeztermBackend {
             character
         }
 
+        /// Write the character before the cursor COUNT times, for REP. The library copies
+        /// cells instead, so that nothing wraps, moves in insert mode, or can be wide.
+        /// Returns whether the character is wide.
+        fn repeat_character(&self, terminal: &mut wezterm_term::Terminal, count: usize) -> bool {
+            let Some((_, width, text, _)) = self.character_before_cursor(terminal) else {
+                return false;
+            };
+            // More than this only fills the screen again.
+            let most = usize::from(self.rows) * usize::from(self.cols) / width.max(1);
+            terminal.advance_bytes(text.repeat(count.min(most)));
+            width > 1
+        }
+
         /// Add the start of BYTES that continues the character before the cursor to
         /// that, and return its length. wezterm knows such characters only within
         /// one piece of text, and drops marks that come alone.
@@ -1105,6 +1140,7 @@ pub struct WeztermBackend {
             };
             let (data, rest) = data.split_at(data.len() - cut_off(data));
             self.cut_off = rest.to_vec();
+            let data = &*without_c1(data);
             let term_arc = self.terminal.clone();
             let mut terminal = term_arc.lock();
 
@@ -1201,14 +1237,15 @@ pub struct WeztermBackend {
                     Some(0) | None => {}
                     Some(len) => end = offset + len,
                 }
-                let repeat = repeat_sequence_end(&data[offset..end]);
-                if let Some(len) = repeat {
+                let repeat = repeat_sequence(&data[offset..end]);
+                if let Some((_, len, _)) = repeat {
                     end = offset + len;
                 }
                 if self.query_scanner.feed(&data[offset..end]) {
                     self.pending_async_write = true;
                 }
                 let seqno = terminal.current_seqno();
+                let mut writes_wide = has_wide;
                 if let Some(letter) = letter {
                     // Another letter makes the cell for it.
                     terminal.advance_bytes(b"x");
@@ -1219,13 +1256,16 @@ pub struct WeztermBackend {
                     }
                 } else if let Some(count) = inserted {
                     Self::insert_cells(&mut terminal, count, usize::from(self.cols));
+                } else if let Some((start, _, count)) = repeat {
+                    terminal.advance_bytes(&data[offset..offset + start]);
+                    writes_wide |= self.repeat_character(&mut terminal, count);
                 } else {
                     terminal.advance_bytes(&data[offset..end]);
                 }
                 if next_reverse == Some(end) && self.query_scanner.is_ground() && terminal.pen().reverse() {
                     terminal.advance_bytes(MARK_WRITTEN);
                 }
-                if has_wide {
+                if writes_wide {
                     // Rows lose the mark of their wrap when they leave the screen.
                     let screen = terminal.screen_mut();
                     for row in 0..self.rows {
@@ -1240,10 +1280,6 @@ pub struct WeztermBackend {
                 if terminal.cursor_pos().x >= self.cols as usize {
                     // wezterm restores a cursor to where it was in a wider screen.
                     terminal.advance_bytes(format!("\x1b[{}G", self.cols));
-                }
-                if repeat.is_some() && terminal.cursor_pos().x > 0 {
-                    // REP moves the cursor, but keeps a wrap that was pending before.
-                    terminal.advance_bytes(b"\x1b[D\x1b[C");
                 }
                 if self.has_unrepaired_rows && !terminal.is_alt_screen_active() {
                     self.repair_rewrapped_rows(&mut terminal);

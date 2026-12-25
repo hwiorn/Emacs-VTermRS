@@ -2165,7 +2165,26 @@ impl OscInterceptor {
         ));
     }
 
+    /// Take DECCOLM (132 columns) out of a sequence that sets modes, as xterm ignores
+    /// it by default. Some backends clear the screen, also for `tput init'.
+    /// Returns whether nothing is left.
+    fn drop_column_mode(&mut self, final_byte: u8) -> bool {
+        if !matches!(final_byte, b'h' | b'l')
+            || self.csi_intermediate != b"?"
+            || !self.csi_params.contains(&3)
+        {
+            return false;
+        }
+        self.csi_params.retain(|&mode| mode != 3);
+        let modes: Vec<_> = self.csi_params.iter().map(u32::to_string).collect();
+        self.csi_raw = format!("?{}", modes.join(";")).into_bytes();
+        modes.is_empty()
+    }
+
     fn pass_through_csi(&mut self, final_byte: u8) {
+        if self.drop_column_mode(final_byte) {
+            return;
+        }
         if final_byte == b'b' {
             // REP writes text without text bytes: marked before it happens.
             self.mark_for_links(ScreenMark::ScreenTailErased);
