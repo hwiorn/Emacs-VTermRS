@@ -426,6 +426,8 @@ pub struct WeztermBackend {
         /// Programs use left and right margins, whose columns only the library knows.
         side_margins: bool,
         resized_in_alt_screen: bool,
+        /// The main screen got another width while the alternate one was shown.
+        has_unrepaired_rows: bool,
         initial_title: String,
     }
 
@@ -1077,6 +1079,7 @@ pub struct WeztermBackend {
                 is_narrowed: false,
                 side_margins: false,
                 resized_in_alt_screen: false,
+                has_unrepaired_rows: false,
                 initial_title,
             })
         }
@@ -1379,6 +1382,9 @@ pub struct WeztermBackend {
             if terminal.is_alt_screen_active() {
                 return;
             }
+            if std::mem::take(&mut self.has_unrepaired_rows) {
+                self.repair_rewrapped_rows(&mut terminal);
+            }
             if let Some((cursor, true)) = self.hidden_cursor.take() {
                 self.place_text_cursor(&mut terminal, &cursor);
             }
@@ -1457,8 +1463,12 @@ pub struct WeztermBackend {
             let is_other_width = safe_cols != self.cols;
             self.rows = safe_rows;
             self.cols = safe_cols;
-            if is_other_width && !is_alt {
-                self.repair_rewrapped_rows(&mut terminal);
+            if is_other_width {
+                if is_alt {
+                    self.has_unrepaired_rows = true;
+                } else {
+                    self.repair_rewrapped_rows(&mut terminal);
+                }
             }
             if let Some(text_cursor) = text_cursor {
                 self.place_text_cursor(&mut terminal, &text_cursor);

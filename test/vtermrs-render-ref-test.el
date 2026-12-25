@@ -14446,12 +14446,17 @@ Each input is a string to write or a new size (ROWS . COLS)."
 (ert-deftest vtermrs-ref-text-in-narrowed-blank-rows-is-joined ()
   "Text written where a blank row became narrower is one line in a wider screen."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
-    (dolist (text '("abcdefghijklmnop" "한글한글한글한글"))
+    (pcase-dolist
+        (`(,text . ,steps)
+         ;; The second time, the size changes on the alternate screen.
+         (cl-loop for text in '("abcdefghijklmnop" "한글한글한글한글")
+                  collect (list text '(6 . 10) text '(6 . 20))
+                  collect (list text "\e[?1049h" '(6 . 10) "\e[?1049l" text '(6 . 20))))
       (with-temp-buffer
         (vtermrs-mode)
         (setq vtermrs--term (vtermrs--new 6 20 100 nil nil nil nil nil)
               vtermrs--last-size '(6 . 20))
-        (dolist (step (list "x" "\e[H\e[2J" '(6 . 10) text '(6 . 20)))
+        (dolist (step (append '("x" "\e[H\e[2J") steps))
           (if (consp step)
               (progn
                 (vtermrs--set-size vtermrs--term (car step) (cdr step))

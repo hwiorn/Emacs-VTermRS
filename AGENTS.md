@@ -443,6 +443,7 @@ Moving the cursor up or down by a count (CSI A, B, E, F) does not stop at the ma
 ### Wezterm Backend
 
 - A wide character is put into a single free last column instead of the next row.
+- A blank row with a background loses it beyond the width of a narrower screen, also when the screen gets wider again.
 - While left and right margins (mode 69) are on, ICH does nothing outside of the rows of the scrolling region.
 - On screens of a few short rows, a row of emoji or rare characters can lose the mark of its wrap, so that copied text has a newline there.
 
