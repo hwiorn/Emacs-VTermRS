@@ -844,6 +844,48 @@ pub(crate) fn encode_xterm_key(
     }
 }
 
+/// A sequence that inserts (ICH) or deletes (DCH) cells at the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedCells {
+    count: usize,
+    inserts: bool,
+}
+
+impl MovedCells {
+    /// Read the sequence whose BODY follows `ESC [`, and return it with its length there.
+    pub(crate) fn parse(body: &[u8]) -> Option<(Self, usize)> {
+        let digits = body.iter().take_while(|b| b.is_ascii_digit()).count();
+        let inserts = match body.get(digits)? {
+            b'@' => true,
+            b'P' => false,
+            _ => return None,
+        };
+        let count = body[..digits].iter().fold(0usize, |count, digit| {
+            count.saturating_mul(10).saturating_add(usize::from(digit - b'0'))
+        });
+        Some((Self { count: count.max(1), inserts }, digits + 1))
+    }
+
+    /// The sequence for a cursor at COLUMN in a row of COLUMNS, with no more cells than
+    /// there are. Alacritty deletes cells left of the cursor for the others.
+    #[cfg(feature = "backend-alacritty")]
+    pub(crate) fn sequence(self, column: usize, columns: usize) -> String {
+        let count = self.count.min(columns.saturating_sub(column).max(1));
+        format!("\x1b[{count}{}", if self.inserts { '@' } else { 'P' })
+    }
+
+    /// The columns between which it separates cells, for a cursor at COLUMN in a row of
+    /// COLUMNS. A wide character across one of them would be cut in half.
+    pub(crate) fn edges(self, column: usize, columns: usize) -> [Option<usize>; 2] {
+        let other = if self.inserts {
+            columns.checked_sub(self.count).filter(|&edge| edge > column)
+        } else {
+            column.checked_add(self.count).filter(|&edge| edge < columns)
+        };
+        [Some(column), other]
+    }
+}
+
 /// Shared unichar keyboard encoder supporting Ctrl+[@ Space a-z [ \ ] ^ _ ?] and Alt prefix.
 pub(crate) fn encode_unichar(c: char, mods: Modifiers) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);

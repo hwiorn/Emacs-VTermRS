@@ -12,6 +12,7 @@ use anyhow::Result;
 #[cfg(feature = "backend-alacritty")]
 mod imp {
     use super::*;
+    use crate::backend::MovedCells;
     use crate::event::TermEvent;
     use crate::scrollback::ScrollbackLine;
     use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener};
@@ -128,6 +129,8 @@ mod imp {
         SoftReset,
         /// SGR, where 21 is a double underline and not the end of bold.
         Sgr(Vec<u8>),
+        /// Cells move, and cut no wide character. The library only repairs some of them.
+        MovedCells(MovedCells),
     }
 
     /// The SGR parameters at the start of BODY, which follows `ESC [`, with 4:2 in
@@ -175,6 +178,9 @@ mod imp {
         /// The replacement for the CSI with the given BODY, which follows
         /// `ESC [`, and the length of that sequence in BODY.
         fn for_csi(body: &[u8]) -> Option<(Self, usize)> {
+        if let Some((moved, len)) = MovedCells::parse(body) {
+            return Some((Self::MovedCells(moved), len));
+        }
             if let Some((sgr, len)) = sgr_with_double_underline(body) {
                 return Some((Self::Sgr(sgr), len));
             }
@@ -526,6 +532,30 @@ mod imp {
                 underline_color,
             }
         }
+
+    /// Blank the wide characters in the row of the cursor that MOVED would cut in half,
+    /// and return the sequence that then moves the cells.
+    fn blank_cut_characters(&mut self, moved: MovedCells) -> String {
+        let mut parser = self.parser.lock();
+        if parser.sync_timeout().sync_timeout().is_some() {
+            self.flush_sync(&mut parser);
+        }
+        let mut term = self.term.write();
+        let point = term.grid().cursor.point;
+        let columns = term.columns();
+        let row = &mut term.grid_mut()[point.line];
+        for edge in moved.edges(point.column.0, columns).into_iter().flatten() {
+            if edge > 0 && row[Column(edge - 1)].flags.contains(Flags::WIDE_CHAR) {
+                for column in [edge - 1, edge] {
+                    let cell = &mut row[Column(column)];
+                    cell.clear_wide();
+                    cell.c = ' ';
+                    cell.flags.remove(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
+                }
+            }
+        }
+        moved.sequence(point.column.0, columns)
+    }
 
         /// ED 1, or ED 2 if ALL. Alacritty moves the screen to the history on
         /// ED 2, so programs that redraw in a loop would push the real history
@@ -971,6 +1001,10 @@ mod imp {
                     Replacement::AltScreen(false) => self.process_plain_input(b"\x1b[?1049l")?,
                     Replacement::SoftReset => self.process_plain_input(b"\x1b[!p\x1b[?1l")?,
                     Replacement::Sgr(sgr) => self.process_plain_input(&sgr)?,
+                Replacement::MovedCells(moved) => {
+                    let sequence = self.blank_cut_characters(moved);
+                    self.process_plain_input(sequence.as_bytes())?;
+                }
                 }
                 data = &data[pos + 2 + len..];
             }

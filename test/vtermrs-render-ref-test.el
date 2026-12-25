@@ -14366,6 +14366,44 @@ Each input is a string to write or a new size (ROWS . COLS)."
                         (buffer-substring-no-properties (point) (line-end-position)))
                        (cadr case)))))))
 
+(ert-deftest vtermrs-ref-many-moved-cells-are-quick ()
+  "The time for many sequences that insert or delete cells grows with their number only."
+  (let ((text (apply #'concat (make-list 20000 "\e[@\e[P"))))
+    (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 24 80 100 nil nil nil nil nil))
+        (let ((start (float-time)))
+          (vtermrs--write-input vtermrs--term text)
+          (should (equal (list vtermrs-backend (< (- (float-time) start) 3))
+                         (list vtermrs-backend t))))))))
+
+(ert-deftest vtermrs-ref-moved-cells-cut-no-character ()
+  "Inserting and deleting cells blanks the wide characters that it cuts, in every backend."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (case '(("\e[1;2H\e[@" "   글ab") ("\e[1;2H\e[2@" "    글ab")
+                    ("\e[1;2H\e[P" " 글ab") ("\e[1;2H\e[2P" "  ab") ("\e[1;2H\e[3P" " ab")
+                    ("\e[1;1H\e[P" " 글ab") ("\e[1;1H\e[2P" "글ab")
+                    ("\e[1;3H\e[2@" "한  글ab")
+                    ;; More cells than there are, and much before it in the same output.
+                    ("\e[1;11Hx\e[5P" "한글ab    x")
+                    ("\e[1;5H\e[2@\e[3@가\e[1;5H\e[P\e[1;2H\e[4@" "      글")
+                    ;; At the end of the row.
+                    ("\e[1;11H끝\e[1;1H\e[@" " 한글ab")
+                    ("\e[1;11H끝\e[1;3H\e[4@" "한    글ab")))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 3 12 100 nil nil nil nil nil)
+              vtermrs--last-size '(3 . 12))
+        (vtermrs--write-input vtermrs--term (concat "한글ab" (car case)))
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (goto-char (point-min))
+        (should (equal (list vtermrs-backend (car case)
+                             (string-trim-right
+                              (buffer-substring-no-properties (point) (line-end-position))))
+                       (list vtermrs-backend (car case) (cadr case))))))))
+
 (ert-deftest vtermrs-ref-images-at-placeholders ()
   "Images that a program places by U+10EEEE are shown there, in every backend."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))

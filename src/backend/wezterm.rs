@@ -12,6 +12,7 @@ use anyhow::Result;
 #[cfg(feature = "backend-wezterm")]
 mod imp {
     use super::*;
+    use crate::backend::MovedCells;
     use crate::event::TermEvent;
     use crate::scrollback::ScrollbackLine;
     use parking_lot::{Condvar, Mutex, RwLock};
@@ -355,7 +356,15 @@ mod imp {
         })
     }
 
-    pub struct WeztermBackend {
+    /// The start and the length of the first sequence in BYTES that moves cells sideways.
+fn moved_cells_sequence(bytes: &[u8]) -> Option<(usize, usize, MovedCells)> {
+    memchr::memmem::find_iter(bytes, b"\x1b[").find_map(|start| {
+        let (moved, len) = MovedCells::parse(&bytes[start + 2..])?;
+        Some((start, 2 + len, moved))
+    })
+}
+
+pub struct WeztermBackend {
         terminal: Arc<Mutex<wezterm_term::Terminal>>,
         config: Arc<SharedConfig>,
         rows: u16,
@@ -601,6 +610,26 @@ mod imp {
 
         fn cursor_row(terminal: &wezterm_term::Terminal) -> usize {
             terminal.screen().phys_row(terminal.cursor_pos().y)
+        }
+
+        /// Blank the wide characters in the row of the cursor that MOVED would cut in half.
+        fn blank_cut_characters(terminal: &mut wezterm_term::Terminal, moved: MovedCells, columns: usize) {
+            let cursor = terminal.cursor_pos();
+            let seqno = terminal.current_seqno();
+            let edges = moved.edges(cursor.x.min(columns.saturating_sub(1)), columns);
+            let row = Self::cursor_row(terminal);
+            let cut: Vec<_> = terminal
+                .screen_mut()
+                .line_mut(row)
+                .visible_cells()
+                .filter(|cell| cell.width() == 2 && edges.contains(&Some(cell.cell_index() + 1)))
+                .map(|cell| (cell.cell_index(), cell.attrs().clone()))
+                .collect();
+            for (column, attrs) in cut {
+                for column in [column, column + 1] {
+                    terminal.screen_mut().set_cell_grapheme(column, cursor.y, " ", 1, attrs.clone(), seqno);
+                }
+            }
         }
 
         /// The column, width, text and attributes of the character before the cursor.
@@ -991,6 +1020,8 @@ mod imp {
             let cursor_before = terminal.cursor_pos();
             // Wide characters start with one of these in UTF-8.
             let has_wide = data.iter().any(|&byte| byte >= 0xE1);
+            // The next sequence that moves cells. It is a piece of its own.
+            let mut next_moved = moved_cells_sequence(data);
             let mut offset = 0;
             while offset < data.len() {
                 // Only marks and what comes after a joiner start with these.
@@ -1000,7 +1031,22 @@ mod imp {
                         break;
                     }
                 }
-                let max_end = (offset + max_chunk_bytes).min(data.len());
+                if next_moved.is_some_and(|(start, ..)| start < offset) {
+                    next_moved = moved_cells_sequence(&data[offset..])
+                        .map(|(start, len, moved)| (offset + start, len, moved));
+                }
+                let mut max_end = (offset + max_chunk_bytes).min(data.len());
+                match next_moved {
+                    Some((start, len, moved)) if start == offset => {
+                        max_end = offset + len;
+                        // The library only sees to some of the wide characters that it cuts.
+                        if self.query_scanner.is_ground() {
+                            Self::blank_cut_characters(&mut terminal, moved, usize::from(self.cols));
+                        }
+                    }
+                    Some((start, ..)) => max_end = max_end.min(start),
+                    None => {}
+                }
                 let max_end = if has_wide {
                     offset + piece_with_visible_rows(&data[offset..max_end], self.rows, self.cols)
                 } else {
