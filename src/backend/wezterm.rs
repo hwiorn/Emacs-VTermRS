@@ -644,15 +644,21 @@ pub struct WeztermBackend {
             }
         }
 
-        /// Remove the marks of wraps that the library leaves on wide characters when it
-        /// joins rows again. A row only wraps if another wide character does not fit.
-        fn remove_stale_wraps(&self, terminal: &mut wezterm_term::Terminal) {
+        /// Repair what the library leaves behind when it wraps rows for a new width. Blank
+        /// rows keep their old length, so that the wrap of text written there later is not
+        /// found. Wide characters keep the marks of wraps when rows are joined again,
+        /// though a row only wraps if another wide character does not fit.
+        fn repair_rewrapped_rows(&self, terminal: &mut wezterm_term::Terminal) {
             let count = terminal.screen().scrollback_rows();
+            let cols = usize::from(self.cols);
+            let seqno = terminal.current_seqno();
             let screen = terminal.screen_mut();
             for row in 0..count {
                 let line = screen.line_mut(row);
-                let is_short = Self::last_character(line)
-                    .is_some_and(|(_, end)| end + 1 < usize::from(self.cols));
+                if line.len() > cols && line.is_whitespace() {
+                    line.resize(cols, seqno);
+                }
+                let is_short = Self::last_character(line).is_some_and(|(_, end)| end + 1 < cols);
                 if is_short && line.last_cell_was_wrapped() {
                     for cell in line.cells_mut_for_attr_changes_only().iter_mut().rev().take(2) {
                         cell.attrs_mut().set_wrapped(false);
@@ -1452,7 +1458,7 @@ pub struct WeztermBackend {
             self.rows = safe_rows;
             self.cols = safe_cols;
             if is_other_width && !is_alt {
-                self.remove_stale_wraps(&mut terminal);
+                self.repair_rewrapped_rows(&mut terminal);
             }
             if let Some(text_cursor) = text_cursor {
                 self.place_text_cursor(&mut terminal, &text_cursor);

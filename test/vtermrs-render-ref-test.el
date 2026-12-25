@@ -14443,6 +14443,28 @@ Each input is a string to write or a new size (ROWS . COLS)."
                                                  "#" ".")))
                        (list vtermrs-backend (car case) (cadr case))))))))
 
+(ert-deftest vtermrs-ref-text-in-narrowed-blank-rows-is-joined ()
+  "Text written where a blank row became narrower is one line in a wider screen."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (text '("abcdefghijklmnop" "한글한글한글한글"))
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 6 20 100 nil nil nil nil nil)
+              vtermrs--last-size '(6 . 20))
+        (dolist (step (list "x" "\e[H\e[2J" '(6 . 10) text '(6 . 20)))
+          (if (consp step)
+              (progn
+                (vtermrs--set-size vtermrs--term (car step) (cdr step))
+                (setq vtermrs--last-size step))
+            (vtermrs--write-input vtermrs--term step))
+          (setq vtermrs--render-pending t)
+          (vtermrs--do-render))
+        (goto-char (point-min))
+        (should (equal (list vtermrs-backend
+                             (string-trim-right
+                              (buffer-substring-no-properties (point) (line-end-position))))
+                       (list vtermrs-backend text)))))))
+
 (ert-deftest vtermrs-ref-resize-does-not-depend-on-drawing ()
   "Rows wrap again in the same way, whether they were drawn before or not."
   (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
