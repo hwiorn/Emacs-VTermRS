@@ -14191,7 +14191,16 @@ Each input is a string to write or a new size (ROWS . COLS)."
           ;; Another dark one is nothing new.
           (should-not (funcall change "#202020"))
           (should-not (funcall feed "\e[?2031l"))
-          (should-not (funcall change "#f0f0f0"))))
+          (should-not (funcall change "#f0f0f0"))
+          ;; What changed while nobody listened counts for the next program.
+          (should-not (funcall feed "\e[?2031h"))
+          (should-not (funcall change "#e0e0e0"))
+          (should (equal (funcall change "#101010") '("\e[?997;1n")))
+          ;; A program with a background of its own does not see the theme.
+          (funcall feed "\e]11;#ffffff\a")
+          (should-not (funcall change "#f0f0f0"))
+          (should (equal (funcall feed "\e]111\a\e[?996n") '("\e[?997;2n")))
+          (should (equal (funcall change "#101010") '("\e[?997;1n")))))
       (setq vtermrs--process nil))))
 
 (ert-deftest vtermrs-ref-images-at-placeholders ()

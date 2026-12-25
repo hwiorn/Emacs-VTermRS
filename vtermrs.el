@@ -2783,6 +2783,7 @@ This is no command, as it starts no shell: use `vtermrs'."
   (unless vtermrs--entering-server-mode
     (vtermrs--load-module))
   (vtermrs--sync-theme-palette)
+  (vtermrs--note-theme-scheme)
   (font-lock-mode -1)
   (buffer-disable-undo)
   (setq buffer-read-only t)
@@ -8248,24 +8249,41 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
     (when (fboundp 'vtermrs--set-ansi-palette)
       (vtermrs--set-ansi-palette palette))))
 
-(defvar-local vtermrs--color-scheme-told nil
-  "What the program was told last of the theme, `dark' or `light'.")
+(defvar-local vtermrs--theme-scheme nil
+  "Whether the theme was `dark' or `light' when this terminal last looked.")
 
-(defun vtermrs--report-color-scheme (&optional only-new)
-  "Tell the program whether its background is dark.
-Non-nil ONLY-NEW means not to repeat what it was told last."
-  (let* ((color (or (vtermrs--color-to-hex vtermrs--background-color)
-                    (vtermrs--color-to-hex (face-background 'default nil t))
-                    "#1D1F21"))
-         (part (lambda (start) (string-to-number (substring color start (+ start 2)) 16)))
-         (scheme (if (< (+ (* 299 (funcall part 1)) (* 587 (funcall part 3)) (* 114 (funcall part 5)))
-                        128000)
-                     'dark 'light)))
-    (when (and (vtermrs--process-live-p)
-               (not (and only-new (eq scheme vtermrs--color-scheme-told))))
-      (setq vtermrs--color-scheme-told scheme)
-      (vtermrs--send-to-process vtermrs--process
-                                (if (eq scheme 'dark) "\e[?997;1n" "\e[?997;2n")))))
+(defun vtermrs--color-scheme (color)
+  "Return whether a background of COLOR, a string, is `dark' or `light'."
+  (let* ((hex (or (vtermrs--color-to-hex color) "#1D1F21"))
+         (part (lambda (start) (string-to-number (substring hex start (+ start 2)) 16))))
+    (if (< (+ (* 299 (funcall part 1)) (* 587 (funcall part 3)) (* 114 (funcall part 5)))
+           128000)
+        'dark
+      'light)))
+
+(defun vtermrs--report-color-scheme ()
+  "Tell the program whether its background is dark."
+  (when (vtermrs--process-live-p)
+    (vtermrs--send-to-process
+     vtermrs--process
+     (if (eq (vtermrs--color-scheme (or (vtermrs--color-to-hex vtermrs--background-color)
+                                        (face-background 'default nil t)))
+             'dark)
+         "\e[?997;1n"
+       "\e[?997;2n"))))
+
+(defun vtermrs--note-theme-scheme ()
+  "Look whether the theme is dark, and tell a program that wants to know changes."
+  (let ((old vtermrs--theme-scheme))
+    ;; Also if nobody listens now, as the next program can.
+    (setq vtermrs--theme-scheme (vtermrs--color-scheme (face-background 'default nil t)))
+    (when (and old (not (eq old vtermrs--theme-scheme))
+               ;; A background of its own stays.
+               (not (vtermrs--color-to-hex vtermrs--background-color))
+               ;; An older module does not know who wants it.
+               (fboundp 'vtermrs--color-scheme-reports)
+               (vtermrs--color-scheme-reports vtermrs--term))
+      (vtermrs--report-color-scheme))))
 
 (defun vtermrs--on-theme-change (&rest _args)
   "Re-sync ANSI theme palette and invalidate render caches on Emacs theme switch."
@@ -8278,10 +8296,7 @@ Non-nil ONLY-NEW means not to repeat what it was told last."
            ((and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
             (vtermrs--reset-render-cache vtermrs--term)
             (vtermrs--schedule-render)
-            ;; An older module does not know who wants it.
-            (when (and (fboundp 'vtermrs--color-scheme-reports)
-                       (vtermrs--color-scheme-reports vtermrs--term))
-              (vtermrs--report-color-scheme t)))
+            (vtermrs--note-theme-scheme))
            ;; The server tells the program itself.
            (vtermrs--server-mode
             (when (hash-table-p vtermrs--server-row-cache)
