@@ -235,43 +235,63 @@ enum Commands {
     Server,
 }
 
-/// The variables of this process and of ENV whose names are no names in a shell,
-/// such as the functions that bash exports. Some shells drop them.
+/// Start PROGRAM with ARGS on the terminal TTY in the directory CWD. The library
+/// would take the home directory for one that is gone, where a command can do harm.
 #[cfg(unix)]
-fn variables_with_odd_names(env: &HashMap<String, String>) -> Vec<(String, String)> {
-    let is_odd = |name: &str| {
-        name.starts_with(|c: char| c.is_ascii_digit())
-            || name.contains(|c: char| c != '_' && !c.is_ascii_alphanumeric())
-    };
-    let own = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
-    let mut variables: HashMap<String, String> = own.filter(|(name, _)| is_odd(name)).collect();
-    let given = env.iter().filter(|(name, _)| is_odd(name));
-    variables.extend(given.map(|(name, value)| (name.clone(), value.clone())));
-    variables.into_iter().collect()
-}
-
-/// Arguments for /bin/sh that run PROGRAM with ARGS and VARIABLES in the directory
-/// CWD, or nothing at all if that cannot be entered.
-#[cfg(unix)]
-fn args_in_directory(
+fn spawn_in_directory(
+    tty: &std::path::Path,
     cwd: &str,
-    variables: &[(String, String)],
     program: &str,
     args: &[String],
-) -> Result<Vec<String>> {
+    variables: &[(String, String)],
+) -> Result<std::process::Child> {
+    use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
     let cwd = std::path::absolute(cwd).with_context(|| format!("Bad directory {cwd}"))?;
-    // A function in the environment could replace cd, and the others not.
-    let script = r#"unset -f cd; cd "$1" || exit 126; shift; unset OLDPWD; exec "$@""#;
-    let mut all: Vec<String> = ["-c", script, "sh"].map(String::from).into();
-    all.push(cwd.to_string_lossy().into_owned());
-    if !variables.is_empty() {
-        all.push("/usr/bin/env".to_string());
-        all.extend(variables.iter().map(|(name, value)| format!("{name}={value}")));
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(tty)
+        .with_context(|| format!("Failed to open {}", tty.display()))?;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .current_dir(&cwd)
+        .env("PWD", &cwd)
+        .env_remove("OLDPWD")
+        .envs(variables.iter().map(|(name, value)| (name, value)))
+        .stdin(tty.try_clone()?)
+        .stdout(tty.try_clone()?)
+        .stderr(tty);
+    // SAFETY: only calls that are allowed between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut no_signals: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut no_signals);
+            libc::sigprocmask(libc::SIG_SETMASK, &no_signals, std::ptr::null_mut());
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Files of other sessions, should one lack the flag.
+            for fd in 3..libc::sysconf(libc::_SC_OPEN_MAX).clamp(3, 4096) as libc::c_int {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
     }
-    all.push(program.to_string());
-    all.extend_from_slice(args);
-    Ok(all)
+    command
+        .spawn()
+        .with_context(|| format!("Failed to run {program} in {}", cwd.display()))
 }
 
 /// What happens to an interactive session once its shell has exited.
@@ -1243,7 +1263,7 @@ impl Session {
         shell: String,
         args: Vec<String>,
         cwd: String,
-        #[cfg_attr(not(unix), allow(unused_mut))] mut env: HashMap<String, String>,
+        env: HashMap<String, String>,
         rows: u16,
         cols: u16,
         backend_type: BackendType,
@@ -1288,11 +1308,6 @@ impl Session {
         if command.is_some() && !cwd.trim().is_empty() && !std::path::Path::new(&cwd).is_dir() {
             anyhow::bail!("No such directory: {cwd}");
         }
-        if command.is_some() && std::path::Path::new(&shell).is_absolute()
-            && !std::path::Path::new(&shell).is_file()
-        {
-            anyhow::bail!("No such shell: {shell}");
-        }
 
         let (log_path, log_writer) = if let Some(lf) = log_file.filter(|s| !s.is_empty()) {
             let path = PathBuf::from(&lf);
@@ -1325,37 +1340,17 @@ impl Session {
             cwd
         };
 
-        // The directory can still vanish before the command starts.
-        #[cfg(unix)]
-        let mut cmd = if command.is_some() {
-            let odd = variables_with_odd_names(&env);
-            let mut cmd = CommandBuilder::new("/bin/sh");
-            cmd.args(args_in_directory(&effective_cwd, &odd, &shell, &effective_args)?);
-            cmd.cwd("/");
-            for (name, _) in odd {
-                env.remove(&name);
-                cmd.env_remove(name);
-            }
-            cmd
-        } else {
-            let mut cmd = CommandBuilder::new(&shell);
-            cmd.args(effective_args);
-            cmd.cwd(&effective_cwd);
-            cmd
-        };
-        #[cfg(not(unix))]
-        let mut cmd = {
-            let mut cmd = CommandBuilder::new(&shell);
-            cmd.args(effective_args);
-            cmd.cwd(&effective_cwd);
-            cmd
-        };
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("INSIDE_EMACS", "vterm");
         let terminal_name = env.get("VTERMRS_TERMINAL_NAME").cloned();
-        for (key, value) in env {
-            cmd.env(key, value);
+        let mut variables: Vec<(String, String)> =
+            [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("INSIDE_EMACS", "vterm")]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .into();
+        variables.extend(env);
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.args(&effective_args);
+        cmd.cwd(&effective_cwd);
+        for (name, value) in &variables {
+            cmd.env(name, value);
         }
 
         // Complete ALL fallible initialization (VT backend, PTY writer, PTY reader)
@@ -1441,10 +1436,27 @@ impl Session {
             interceptor.set_terminal_name(&name);
         }
 
-        let mut child = pty_pair
-            .slave
-            .spawn_command(cmd)
-            .context("Failed to spawn shell")?;
+        #[cfg(unix)]
+        let spawned = if command.is_some() {
+            pty_pair
+                .master
+                .tty_name()
+                .context("The terminal has no name")
+                .and_then(|tty| {
+                    spawn_in_directory(&tty, &effective_cwd, &shell, &effective_args, &variables)
+                })
+                .map(|child| Box::new(child) as Box<dyn portable_pty::Child + Send + Sync>)
+        } else {
+            pty_pair.slave.spawn_command(cmd).context("Failed to spawn shell")
+        };
+        #[cfg(not(unix))]
+        let spawned = pty_pair.slave.spawn_command(cmd).context("Failed to spawn shell");
+        let mut child = spawned.inspect_err(|_| {
+            // It holds nothing yet.
+            if let Some(path) = &log_path {
+                let _ = std::fs::remove_file(path);
+            }
+        })?;
         let child_killer = Some(child.clone_killer());
         #[cfg(unix)]
         let child_pid = child.process_id().and_then(|pid| i32::try_from(pid).ok());
@@ -7490,29 +7502,41 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn command_runs_in_its_directory_or_not_at_all() {
-        let odd = [("A.B", "x y"), ("BASH_FUNC_cd%%", "() { echo no; }")]
+        let variables = [("A.B", "x y"), ("BASH_FUNC_cd%%", "() { echo no; }")]
             .map(|(name, value)| (name.to_string(), value.to_string()));
-        let run = |cwd: &std::path::Path| {
-            let script = "pwd -P; echo \"$1|$2\"; /usr/bin/env | grep '^A[.]B='";
+        let run = |cwd: &std::path::Path, program: &str, script: &str| -> Result<(u32, String)> {
+            let pair = portable_pty::native_pty_system().openpty(PtySize {
+                rows: 24,
+                cols: 200,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
             let args = ["-c", script, "sh", "a  b", "$HOME"].map(String::from);
-            let output = std::process::Command::new("/bin/sh")
-                .args(args_in_directory(cwd.to_str().unwrap(), &odd, "/bin/sh", &args).unwrap())
-                // bash takes this function for cd.
-                .env("BASH_FUNC_cd%%", "() { echo no; }")
-                .current_dir("/")
-                .output()
-                .unwrap();
-            (output.status.code(), String::from_utf8(output.stdout).unwrap())
+            let tty = pair.master.tty_name().unwrap();
+            let mut reader = pair.master.try_clone_reader()?;
+            let mut child =
+                spawn_in_directory(&tty, cwd.to_str().unwrap(), program, &args, &variables)?;
+            drop(pair.slave);
+            let mut output = Vec::new();
+            // Linux reports the end as an error.
+            let _ = reader.read_to_end(&mut output);
+            let status = portable_pty::Child::wait(&mut child)?;
+            Ok((status.exit_code(), String::from_utf8(output)?.replace('\r', "")))
         };
         let root = std::env::temp_dir().join(format!("vtermrs-cwd-{}", std::process::id()));
         for name in ["-", "a b", "한글\nx", "$HOME", "'\""] {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let real = dir.canonicalize().unwrap();
-            assert_eq!(run(&dir), (Some(0), format!("{}\na  b|$HOME\nA.B=x y\n", real.display())));
+            let script = "pwd -P; echo \"$1|$2\"; test -t 0 && test -t 2 && exit 7";
+            let expected = (7, format!("{}\na  b|$HOME\n", real.display()));
+            assert_eq!(run(&dir, "/bin/sh", script).unwrap(), expected);
             std::fs::remove_dir(&dir).unwrap();
-            assert_eq!(run(&dir), (Some(126), String::new()), "{name}");
+            assert!(run(&dir, "/bin/sh", script).is_err(), "{name}");
         }
+        assert!(run(&root, "/no/such/shell", "true").is_err());
+        let exported = run(&root, "bash", "echo \"$PWD\"; env | grep '^A[.]B='; cd /").unwrap();
+        assert_eq!(exported, (0, format!("{}\nA.B=x y\nno\n", root.display())));
         std::fs::remove_dir(&root).unwrap();
     }
 
