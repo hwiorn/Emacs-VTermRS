@@ -4026,8 +4026,6 @@ fn flock_release(fd: i64) -> Result<bool> {
     }
 }
 
-/// The name of the action of IMG for Emacs, which has to tell apart whether a
-/// delete also frees the data.
 /// The symbol of TARGET in Emacs, and its index if it is a color of the palette.
 fn color_target_name(target: &crate::event::ColorTarget) -> (&'static str, Option<i64>) {
     use crate::event::ColorTarget;
@@ -4049,6 +4047,8 @@ fn color_target_name(target: &crate::event::ColorTarget) -> (&'static str, Optio
     (name, None)
 }
 
+/// The name of the action of IMG for Emacs, which has to tell apart whether a
+/// delete also frees the data.
 fn kitty_action_name(img: &crate::osc_interceptor::KittyImage) -> String {
     use crate::osc_interceptor::KittyImageAction;
     match img.action {
