@@ -1503,6 +1503,25 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (should (equal row0 "01 XY 6789")))))
 
 ;;; 74. Wide CJK Split by EL (CSI 0K / CSI 1K) and ECH (CSI X)
+(ert-deftest vtermrs-ref-wide-char-split-by-moving ()
+  "Inserting or deleting characters leaves no half of a wide one, but a blank."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (let ((vtermrs-backend 'libvtermrs))
+      (setq vtermrs--term (vtermrs--new 4 20 100 nil nil nil nil nil)
+            vtermrs--last-size '(4 . 20)))
+    (dolist (case '(("\e[1;2H\e[P" . " 글ab") ("\e[1;1H\e[P" . " 글ab")
+                    ("\e[1;2H\e[3P" . " ab") ("\e[1;2H\e[@" . "   글ab")
+                    ("\e[1;1H\e[2P" . "글ab") ("\e[1;3H\e[2@" . "한  글ab")))
+      (vtermrs--write-input vtermrs--term (concat "\e[2J\e[H한글ab" (car case)))
+      (setq vtermrs--render-pending t)
+      (vtermrs--do-render)
+      (goto-char (point-min))
+      (should (equal (cons (car case)
+                           (string-trim-right (buffer-substring-no-properties
+                                               (point) (line-end-position))))
+                     case)))))
+
 (ert-deftest vtermrs-ref-wide-char-split-by-erase ()
   "Ref test: Erasing starting at the 2nd half of a wide CJK char clears its 1st half cleanly."
   ;; Note: alacritty_terminal 0.25 leaves the split wide char half intact on EL 0/1.

@@ -64,7 +64,7 @@ memchr = "2"
 vtparse = { version = "0.7", optional = true }
 alacritty_terminal = { version = "0.26", optional = true }
 ghostty-vt = { version = "0.9", optional = true }
-libvterm-rs = { git = "https://github.com/hwiorn/libvterm-rs.git", rev = "5dec5eeb8ab0d012f78d54097fd1be9dc44a950f", optional = true }
+libvterm-rs = { git = "https://github.com/hwiorn/libvterm-rs.git", rev = "9da91aeb4ead94c97d99087da496ab420a127fef", optional = true }
 
 # Wezterm backend dependencies (tattoy forks)
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
