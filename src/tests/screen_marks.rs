@@ -226,6 +226,61 @@ mod tests {
         }
     }
 
+    /// Rows of wide characters stay apart, whatever widths wrapped them before.
+    fn run_wide_lines_survive_widths<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 9, 3000).unwrap();
+        for (widths, is_hidden) in [[9, 10, 7], [10, 11, 7], [11, 10, 7], [12, 8, 7], [80, 50, 40]]
+            .into_iter()
+            .flat_map(|widths| [(widths, false), (widths, true)])
+        {
+            for len in (5..27).chain([80, 81, 100, 101]) {
+                for blanks in 0..3 {
+                    term.resize(4, widths[0]).unwrap();
+                    term.write_input(b"\x1b[H\x1b[2J\x1b[3J").unwrap();
+                    let mut ring = Vec::new();
+                    follow_scrollback(&term, &mut ring);
+                    ring.clear();
+                    let lines: Vec<String> = (0..6)
+                        .map(|i| format!("{i}{}\u{d55c}", "a".repeat(len - 3)))
+                        .collect();
+                    for line in &lines {
+                        let line = format!("{line}{}\r\n", " ".repeat(blanks));
+                        term.write_input(line.as_bytes()).unwrap();
+                    }
+                    if is_hidden {
+                        term.write_input(b"\x1b[?1049h\x1b[1;3;4;31;48;5;20m").unwrap();
+                    }
+                    for (i, width) in widths.iter().enumerate().skip(1) {
+                        term.resize(4, *width).unwrap();
+                        if is_hidden {
+                            // The colors stay for what is written next.
+                            term.write_input(b"\x1b[HX").unwrap();
+                            let cell = term.backend.read().get_screen_cell(0, 0);
+                            assert_eq!((cell.char(), &cell.fg, &cell.bg),
+                                ('X', &crate::backend::Color::Indexed(1),
+                                 &crate::backend::Color::Indexed(20)));
+                            if i + 1 < widths.len() {
+                                continue;
+                            }
+                            term.write_input(b"\x1b[?1049l").unwrap();
+                        }
+                        follow_scrollback(&term, &mut ring);
+                        let mut rows = ring.clone();
+                        rows.extend(screen(&term));
+                        let text = rows.concat().replace(' ', "");
+                        assert_eq!(text, lines.concat(), "{widths:?} {len} {blanks} at {width}");
+                        // Each line starts in a row of its own.
+                        for i in 0..6 {
+                            let start = format!("{i}a");
+                            assert!(rows.iter().any(|row| row.starts_with(&start)),
+                                "{widths:?} {len} {blanks} at {width}: {rows:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn run_shrink_drops_blank_rows_first<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         term.write_input(b"a\r\n$ ").unwrap();
@@ -539,6 +594,10 @@ mod tests {
                 #[test]
                 fn shrink_keeps_newest_lines() {
                     run_shrink_keeps_newest_lines(new());
+                }
+                #[test]
+                fn wide_lines_survive_widths() {
+                    run_wide_lines_survive_widths(new());
                 }
                 #[test]
                 fn growth_joins_cut_lines() {

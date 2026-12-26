@@ -20,6 +20,7 @@ mod imp {
     use std::io;
     use std::sync::Arc;
     use std::time::Duration;
+    use wezterm_term::VerticalAlign;
     use wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
     use wezterm_term::{CellAttributes, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
 
@@ -382,6 +383,10 @@ mod imp {
     /// though they get reverse video from the pen, which no other backend does.
     const MARK_WRITTEN: &[u8] = b"\x1b]133;B\x1b\\";
 
+    /// Marks a character with which the text of its line ends, while rows are wrapped for
+    /// a new width. Nothing else uses this attribute.
+    const END_OF_TEXT: VerticalAlign = VerticalAlign::SuperScript;
+
     /// The end of the first SGR sequence in BYTES that can turn on reverse video. It can
     /// also be one with 7 as a part of a color.
     fn reverse_sequence_end(bytes: &[u8]) -> Option<usize> {
@@ -678,6 +683,140 @@ pub struct WeztermBackend {
             }
         }
 
+        /// Prepare the marks of wraps on the main screen for another width. The library
+        /// takes them off the last cell only, so that a wide character keeps its mark when
+        /// rows are joined. If the text ends with it, the line would go on in the next one
+        /// the time after. Lines that go on after the last row would be lost.
+        fn prepare_rewrap(terminal: &mut wezterm_term::Terminal) {
+            let count = terminal.screen().scrollback_rows();
+            let cursor_row = Self::cursor_row(terminal);
+            let screen = terminal.screen_mut();
+            // Whether the rows below are blank, and those with the rest of the line.
+            let mut is_end = true;
+            let mut is_rest_blank = true;
+            for row in (0..count).rev() {
+                let line = screen.line_mut(row);
+                let is_blank = line.is_whitespace();
+                let mut is_wrapped = line.last_cell_was_wrapped();
+                if is_wrapped {
+                    let character = Self::last_character(line);
+                    if is_end && (row + 1 == count || row >= cursor_row) {
+                        Self::clear_wrap(line);
+                        is_wrapped = false;
+                    } else if let (true, Some((start, end))) = (is_rest_blank, character) {
+                        if end > start + 1 {
+                            line.cells_mut_for_attr_changes_only()[start]
+                                .attrs_mut()
+                                .set_vertical_align(END_OF_TEXT);
+                        }
+                    }
+                }
+                is_rest_blank = is_blank && (!is_wrapped || is_rest_blank);
+                is_end &= is_blank;
+            }
+        }
+
+        fn clear_wrap(line: &mut wezterm_term::Line) {
+            for cell in line.cells_mut_for_attr_changes_only().iter_mut().rev().take(2) {
+                cell.attrs_mut().set_wrapped(false);
+            }
+        }
+
+        /// Take the marks off the characters in LINE that no longer end a row, or that
+        /// `prepare_rewrap` found to end their text.
+        fn clear_old_wraps(line: &mut wezterm_term::Line) {
+            let mut last = None;
+            let mut has_old = false;
+            for cell in line.visible_cells() {
+                has_old |= last.is_some_and(|(_, is_wrapped)| is_wrapped)
+                    || cell.attrs().vertical_align() == END_OF_TEXT;
+                last = Some((cell.cell_index(), cell.attrs().wrapped()));
+            }
+            let (true, Some((last, _))) = (has_old, last) else {
+                return;
+            };
+            for (column, cell) in line.cells_mut_for_attr_changes_only().iter_mut().enumerate() {
+                let is_end_of_text = cell.attrs().vertical_align() == END_OF_TEXT;
+                if is_end_of_text || (column < last && cell.attrs().wrapped()) {
+                    cell.attrs_mut()
+                        .set_wrapped(false)
+                        .set_vertical_align(VerticalAlign::BaseLine);
+                }
+            }
+        }
+
+        /// Call FUNCTION while the main screen is the active one, which is the only one
+        /// that can be reached. Return false if a sequence that is not complete prevents it.
+        fn on_main_screen(
+            &self,
+            terminal: &mut wezterm_term::Terminal,
+            function: impl FnOnce(&mut wezterm_term::Terminal),
+        ) -> bool {
+            if !terminal.is_alt_screen_active() {
+                function(terminal);
+                return true;
+            }
+            if !self.query_scanner.is_ground() {
+                return false;
+            }
+            // These erase nothing and leave the cursors alone, but not the attributes.
+            let pen = Self::pen_sequence(&terminal.pen());
+            terminal.advance_bytes("\x1b[?47l");
+            function(terminal);
+            terminal.advance_bytes("\x1b[?47h");
+            terminal.advance_bytes(pen);
+            true
+        }
+
+        /// What sets the attributes of new text to ATTRS, if they are the default ones.
+        fn pen_sequence(attrs: &CellAttributes) -> Vec<u8> {
+            use wezterm_term::{Blink, Intensity};
+            let mut sgr = String::from("\x1b[0");
+            let mut add = |is_set: bool, code: &str| {
+                if is_set {
+                    sgr.push(';');
+                    sgr.push_str(code);
+                }
+            };
+            add(attrs.intensity() == Intensity::Bold, "1");
+            add(attrs.intensity() == Intensity::Half, "2");
+            add(attrs.italic(), "3");
+            add(attrs.blink() == Blink::Slow, "5");
+            add(attrs.blink() == Blink::Rapid, "6");
+            add(attrs.reverse(), "7");
+            add(attrs.invisible(), "8");
+            add(attrs.strikethrough(), "9");
+            add(attrs.overline(), "53");
+            match attrs.underline() {
+                Underline::None => {}
+                Underline::Single => add(true, "4"),
+                Underline::Double => add(true, "21"),
+                Underline::Curly => add(true, "4:3"),
+                Underline::Dotted => add(true, "4:4"),
+                Underline::Dashed => add(true, "4:5"),
+            }
+            for (code, color) in [
+                (38, attrs.foreground()),
+                (48, attrs.background()),
+                (58, attrs.underline_color()),
+            ] {
+                match Self::convert_color(color) {
+                    Color::Default => {}
+                    Color::Indexed(index) => add(true, &format!("{code}:5:{index}")),
+                    Color::Rgb(r, g, b) => add(true, &format!("{code}:2::{r}:{g}:{b}")),
+                }
+            }
+            sgr.push('m');
+            let mut sequence = sgr.into_bytes();
+            if attrs.semantic_type() == wezterm_term::SemanticType::Input {
+                sequence.extend_from_slice(MARK_WRITTEN);
+            }
+            if let Some(link) = attrs.hyperlink() {
+                sequence.extend_from_slice(format!("\x1b]8;;{}\x1b\\", link.uri()).as_bytes());
+            }
+            sequence
+        }
+
         /// Repair what the library leaves behind when it wraps rows for a new width. Blank
         /// rows keep their old length, so that the wrap of text written there later is not
         /// found. Wide characters keep the marks of wraps when rows are joined again,
@@ -692,11 +831,14 @@ pub struct WeztermBackend {
                 if line.len() > cols && line.is_whitespace() {
                     line.resize(cols, seqno);
                 }
+                Self::clear_old_wraps(line);
+                // The cells of other rows are not touched, as that makes them take more memory.
+                if Self::last_character(line).is_some_and(|(start, end)| end > start + 1) {
+                    Self::repair_wrap(line);
+                }
                 let is_short = Self::last_character(line).is_some_and(|(_, end)| end + 1 < cols);
                 if is_short && line.last_cell_was_wrapped() {
-                    for cell in line.cells_mut_for_attr_changes_only().iter_mut().rev().take(2) {
-                        cell.attrs_mut().set_wrapped(false);
-                    }
+                    Self::clear_wrap(line);
                 }
             }
         }
@@ -1513,6 +1655,10 @@ pub struct WeztermBackend {
                 dpi: 96,
             };
             let is_alt = terminal.is_alt_screen_active();
+            let is_other_width = safe_cols != self.cols;
+            if is_other_width {
+                self.on_main_screen(&mut terminal, Self::prepare_rewrap);
+            }
             // With another width, the wrap belongs to the text.
             let is_wrap_pending =
                 !is_alt && safe_cols == self.cols && self.is_wrap_pending(&mut terminal);
@@ -1521,15 +1667,11 @@ pub struct WeztermBackend {
                 .flatten();
             self.is_narrowed |= safe_cols < self.cols;
             terminal.resize(size);
-            let is_other_width = safe_cols != self.cols;
             self.rows = safe_rows;
             self.cols = safe_cols;
             if is_other_width {
-                if is_alt {
-                    self.has_unrepaired_rows = true;
-                } else {
-                    self.repair_rewrapped_rows(&mut terminal);
-                }
+                self.has_unrepaired_rows = !self
+                    .on_main_screen(&mut terminal, |terminal| self.repair_rewrapped_rows(terminal));
             }
             if let Some(text_cursor) = text_cursor {
                 self.place_text_cursor(&mut terminal, &text_cursor);
