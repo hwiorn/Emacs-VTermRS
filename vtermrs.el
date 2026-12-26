@@ -4881,6 +4881,12 @@ A number is that of the line after it, if the new lines only differ in colors.")
 (defvar-local vtermrs--server-history-recolored nil
   "The epoch of the scrollback whose lines are asked for again in new colors.")
 
+(defvar-local vtermrs--server-history-places nil
+  "Where the text was read that new lines with other wraps will replace.
+Each element is (WINDOW START POINT), whose places are from
+`vtermrs--server-text-place'.  WINDOW can also be `buffer', with the mark in
+place of START.  It is `none' if nobody reads it.")
+
 (defvar-local vtermrs--server-history-parts nil
   "The new lines that arrived while the old ones are shown, last part first.
 Each part is (ROWS LINKS WRAPS PROMPTS).  They are shown together, when all are here.")
@@ -4946,6 +4952,147 @@ MORE lines, if that many come after them.  So does the mark."
         (set-window-start win (position start) t)
         (set-window-point win (position point))))))
 
+(defun vtermrs--server-line-starts ()
+  "Return a vector of the positions where the lines of the text start.
+Rows that the terminal wrapped are one line.  Blank lines at the end are left out."
+  (save-excursion
+    (goto-char (point-max))
+    (skip-chars-backward " \n")
+    (let ((end (point))
+          (starts (list (point-min))))
+      (goto-char (point-min))
+      (while (search-forward "\n" end t)
+        (unless (get-text-property (1- (point)) 'vtermrs-wrapped)
+          (push (point) starts)))
+      (vconcat (nreverse starts)))))
+
+(defun vtermrs--server-line-text (starts index)
+  "Return the start of the line INDEX of STARTS, without its blanks.
+These depend on where the terminal wraps the line."
+  (let ((start (aref starts index)))
+    (replace-regexp-in-string
+     "[ \n]+" ""
+     (buffer-substring-no-properties
+      start (min (+ start 1000)
+                 (if (< (1+ index) (length starts))
+                     (aref starts (1+ index))
+                   (point-max)))))))
+
+(defun vtermrs--server-text-place (pos starts)
+  "Return the place of POS in the text whose lines have STARTS.
+It is (MARKER BACK OFFSET TEXT): the line BACK lines before the last one,
+which starts with TEXT, and the characters before POS in it, without blanks."
+  (let ((index (1- (or (cl-position-if (lambda (start) (> start pos)) starts)
+                       (length starts)))))
+    (list (copy-marker pos)
+          (- (length starts) 1 index)
+          (- pos (aref starts index)
+             (save-excursion
+               (goto-char (aref starts index))
+               (let ((blanks 0))
+                 (while (< (point) pos)
+                   (skip-chars-forward "^ \n" pos)
+                   (cl-incf blanks (skip-chars-forward " \n" pos)))
+                 blanks)))
+          (vtermrs--server-line-text starts index))))
+
+(defun vtermrs--server-find-place (place starts)
+  "Return the position of PLACE in the text whose lines have STARTS now."
+  (pcase-let* ((`(,_ ,back ,offset ,text) place)
+               (count (length starts))
+               (guess (max 0 (- count 1 back)))
+               ;; Output moves the line up, and a prompt can be drawn anew.
+               (index (or (cl-loop for distance from 0 below count
+                                   thereis (cl-find-if
+                                            (lambda (index)
+                                              (and (< -1 index count)
+                                                   (equal (vtermrs--server-line-text starts index)
+                                                          text)))
+                                            (list (- guess distance) (+ guess distance))))
+                          guess)))
+    (save-excursion
+      (goto-char (aref starts index))
+      (while (and (> offset 0) (not (eobp)))
+        (skip-chars-forward " \n")
+        (cl-decf offset (skip-chars-forward "^ \n" (min (point-max) (+ (point) offset)))))
+      (when (eolp)
+        ;; The rest of the line is in the next row.
+        (when (and (not (eobp)) (get-text-property (point) 'vtermrs-wrapped))
+          (forward-char)))
+      (point))))
+
+(defun vtermrs--server-readers ()
+  "Return the windows that show this buffer and do not follow its end."
+  (cl-remove-if #'vtermrs--window-at-bottom-p
+                (get-buffer-window-list (current-buffer) nil t)))
+
+(defun vtermrs--server-read-p (count)
+  "Return non-nil if someone reads the last COUNT lines of the scrollback."
+  (and (> count 0)
+       (when-let* ((readers (vtermrs--server-readers)))
+         (let* ((top (vtermrs--server-screen-top))
+                (from (save-excursion
+                        (goto-char top)
+                        (forward-line (- count))
+                        (point))))
+           (cl-some (lambda (win)
+                      (cl-some (lambda (pos) (and (<= from pos) (< pos top)))
+                               (list (window-start win) (window-point win))))
+                    readers)))))
+
+(defun vtermrs--server-note-places ()
+  "Note where the scrollback is read, before the screen and the wraps change."
+  (let ((top (vtermrs--server-screen-top))
+        (starts nil))
+    (cl-flet ((place (pos)
+                (and (integerp pos) (< pos top)
+                     (vtermrs--server-text-place
+                      pos (or starts (setq starts (vtermrs--server-line-starts)))))))
+      (setq vtermrs--server-history-places
+            (or (cl-loop for (key start point)
+                         in (cons (list 'buffer (mark t) (point))
+                                  (mapcar (lambda (win)
+                                            (list win (window-start win) (window-point win)))
+                                          (vtermrs--server-readers)))
+                         for places = (list (place start) (place point))
+                         when (or (car places) (cadr places))
+                         collect (cons key places))
+                'none)))))
+
+(defun vtermrs--server-take-places ()
+  "Return the noted places of those who did not move since, and forget them all."
+  (let ((places (prog1 vtermrs--server-history-places
+                  (setq vtermrs--server-history-places nil))))
+    (cl-flet ((still (place pos)
+                (and place (eql (marker-position (car place)) pos) place)))
+      (unless (eq places 'none)
+        (cl-loop for (key start point) in places
+                 if (eq key 'buffer)
+                 collect (list key (still start (mark t)) (still point (point)))
+                 else if (and (window-live-p key)
+                              (eq (window-buffer key) (current-buffer)))
+                 collect (list key (still start (window-start key))
+                               (still point (window-point key))))))))
+
+(defun vtermrs--server-return-to-places (places)
+  "Go to PLACES in the new text."
+  (when places
+    (let ((starts (vtermrs--server-line-starts)))
+      (cl-flet ((find (place) (and place (vtermrs--server-find-place place starts))))
+        (pcase-dolist (`(,key ,start ,point) places)
+          (let ((start (find start))
+                (point (find point)))
+            (cond
+             ((eq key 'buffer)
+              (when start (set-marker (mark-marker) start))
+              (when point (goto-char point)))
+             (t
+              (when start
+                (set-window-start key (save-excursion (goto-char start)
+                                                      (line-beginning-position))
+                                  t))
+              (when point (set-window-point key point))))))))))
+
 (defun vtermrs--server-append-history (text)
   "Insert TEXT, whole lines, between the scrollback and the screen."
   (unless vtermrs--server-screen-start
@@ -4967,6 +5114,7 @@ MORE lines, if that many come after them.  So does the mark."
         vtermrs--server-history-hidden nil
         vtermrs--server-history-stale nil
         vtermrs--server-history-recolored nil
+        vtermrs--server-history-places nil
         vtermrs--server-history-parts nil
         vtermrs--server-history-readers nil))
 
@@ -5024,7 +5172,9 @@ Hide them all while the alternate screen is shown."
         (cond
          ;; New lines arrive and need no change yet.
          ((and vtermrs--server-history-stale (eql old-epoch epoch) (<= from old-end end)))
-         ((or vtermrs--server-history-stale (not (and valid (< new-start new-end))))
+         ((or vtermrs--server-history-stale
+              (not (and valid (< new-start new-end)))
+              (vtermrs--server-read-p (- old-end new-end)))
           (if (and (< from end) (< (point-min) (vtermrs--server-screen-top)))
               ;; Someone may read the old lines until the new ones are here.
               (setq vtermrs--server-history-stale
@@ -5091,7 +5241,8 @@ Hide them all while the alternate screen is shown."
   "Show the lines of `vtermrs--server-history-parts', in place of old ones."
   (when vtermrs--server-history-parts
     (let ((parts (nreverse vtermrs--server-history-parts))
-          (replace vtermrs--server-history-stale))
+          (replace vtermrs--server-history-stale)
+          (places (vtermrs--server-take-places)))
       (setq vtermrs--server-history-parts nil
             vtermrs--server-history-stale nil)
       (vtermrs--server-change-history
@@ -5113,7 +5264,9 @@ Hide them all while the alternate screen is shown."
              (set-marker beg nil))))
        replace
        (and (integerp replace)
-            (- (nth 2 vtermrs--server-history) replace))))
+            (- (nth 2 vtermrs--server-history) replace)))
+      (when (eq replace t)
+        (vtermrs--server-return-to-places places)))
     (vtermrs--server-update-history)
     (vtermrs--server-note-image-screen)))
 
@@ -5382,6 +5535,9 @@ already fired when FRAME first arrived."
               (when (eq win selected-win)
                 (setq selected-was-at-bottom nil
                       show-screen nil)))
+            (when (and (eq vtermrs--server-history-stale t)
+                       (not vtermrs--server-history-places))
+              (vtermrs--server-note-places))
             ;; Someone who reads the scrollback stays there.
             (setq saved-pt (point)
                   reading (and selected-win (not show-screen)

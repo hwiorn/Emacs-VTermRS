@@ -14974,6 +14974,78 @@ esac
                                '("#AA5A00" "NONE") '("#102030" "NONE")
                                '("#FF8800" "#FF8800")))))))))
 
+(ert-deftest vtermrs-ref-server-rewrapped-history-keeps-the-reader ()
+  "Who reads the scrollback stays on the text if another width wraps it anew."
+  (vtermrs-ref--with-server-history
+    (save-window-excursion
+      (switch-to-buffer (current-buffer))
+      (let ((parts nil) (count 8))
+        (cl-labels
+            ((rows () (cl-loop for i below count
+                               append (cons (concat (format "%d-" i) (car parts)) (cdr parts))))
+             (new-width (epoch new-parts)
+               (setq parts new-parts)
+               (show epoch 0 0 (length (rows)) '("$ " "")))
+             (reply ()
+               (let ((request (pop requests)) (rows (rows)) (size (length parts)))
+                 (should (equal (alist-get 'type request) "GetHistory"))
+                 (vtermrs--server-handle-message
+                  `((type . "History") (epoch . ,(alist-get 'epoch request))
+                    (asked . ,(alist-get 'start request)) (start . ,(alist-get 'start request))
+                    (rows . ,(vconcat (mapcar (lambda (row)
+                                                (vconcat (mapcar (lambda (c) `((c . ,(string c))))
+                                                                 row)))
+                                              (nthcdr (alist-get 'start request) rows))))
+                    (wraps . ,(vconcat (cl-loop for row below (length rows)
+                                                unless (= (% (1+ row) size) 0)
+                                                collect (vector row 0))))))))
+             (reader () (list (buffer-substring-no-properties (window-start) (+ (window-start) 2))
+                              (buffer-substring-no-properties (point) (line-end-position)))))
+          (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) #'ignore))
+            (new-width 7 '("abcd" "efgh"))
+            (reply)
+            (goto-char (point-min))
+            (search-forward "3-")
+            (set-window-start (selected-window) (line-beginning-position) t)
+            (search-forward "efg")
+            (backward-char)
+            (should (equal (reader) '("3-" "gh")))
+            ;; Wider, narrower, and with more output each time.
+            (new-width 8 '("abcdefgh"))
+            (setq count 9)
+            (reply)
+            (should (equal (reader) '("3-" "gh")))
+            (new-width 9 '("ab" "cd" "ef" "gh"))
+            (reply)
+            (should (equal (reader) '("3-" "gh")))
+            ;; Two changes before the answer.
+            (new-width 10 '("abcdefgh"))
+            (setq requests nil)
+            (setq vtermrs--server-history-requested nil)
+            (new-width 11 '("abc" "defgh"))
+            (reply)
+            (should (equal (reader) '("3-" "gh")))
+            ;; The server can keep the first rows as they are.
+            (setq parts '("abcdefgh"))
+            (show 12 3 0 (length (rows)) '("$ " ""))
+            (reply)
+            (should (equal (reader) '("3-" "gh")))
+            (should (equal (seq-take (lines) 5)
+                           '("0-abcdefgh" "1-abcdefgh" "2-abcdefgh" "3-abcdefgh" "4-abcdefgh")))
+            ;; Who moved meanwhile is left where they went.
+            (new-width 13 '("abcd" "efgh"))
+            (goto-char (point-min))
+            (set-window-start (selected-window) (point-min) t)
+            (reply)
+            (should-not (equal (car (reader)) "3-")))
+          ;; Who follows the end does not go back to an old line.
+          (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) (lambda (&rest _) t)))
+            (set-window-start (selected-window) (point-min) t)
+            (vtermrs--server-note-places)
+            (should (cl-notany (lambda (place) (eq (car place) (selected-window)))
+                               (let ((places vtermrs--server-history-places))
+                                 (and (listp places) places))))))))))
+
 (ert-deftest vtermrs-ref-server-draws-again-for-new-default-colors ()
   "A client of the server asks for the screen once after default colors change."
   (with-temp-buffer
