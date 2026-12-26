@@ -5,11 +5,17 @@
 # a new system does not start on older ones.
 set -euo pipefail
 
+if [ $# -lt 2 ]; then
+    echo "usage: $0 VERSION FILE..." >&2
+    exit 2
+fi
 newest=$1
 shift
 status=0
 for file in "$@"; do
-    needed=$(LC_ALL=C grep -aoE 'GLIBC_2(\.[0-9]+)+' "$file" | sed 's/^GLIBC_//' | sort -V | tail -n 1 || true)
+    # Packed relocations, which have a name and no number, came with 2.36.
+    needed=$(LC_ALL=C grep -aoE 'GLIBC_([0-9]+(\.[0-9]+)+|ABI_DT_RELR)' "$file" |
+        sed -e 's/^GLIBC_//' -e 's/^ABI_DT_RELR$/2.36/' | sort -V | tail -n 1 || true)
     if [ -z "$needed" ]; then
         echo "$file: no version of glibc found" >&2
         status=1

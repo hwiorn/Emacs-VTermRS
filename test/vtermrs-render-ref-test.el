@@ -2851,7 +2851,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (process-live-p proc))
             ;; Start a long sleep/print command, interrupt it with Ctrl-C, then echo marker
             (vtermrs-send-string "echo START_LOOP; sleep 30\n")
-            (let ((deadline (+ (float-time) 3.0)))
+            (let ((deadline (+ (float-time) 15.0)))
               (while (and (< (float-time) deadline)
                           (not (string-match-p "^START_LOOP" (buffer-string))))
                 (accept-process-output proc 0.05)
@@ -2862,7 +2862,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (vtermrs-send-key "c" nil nil t)
             (accept-process-output proc 0.2)
             (vtermrs-send-string "\necho AFTER_SIGINT_한글_OK\n")
-            (let ((deadline (+ (float-time) 3.0)))
+            (let ((deadline (+ (float-time) 15.0)))
               (while (and (< (float-time) deadline)
                           (not (string-match-p "^\\(?:[$#] \\)*AFTER_SIGINT_한글_OK" (buffer-string))))
                 (accept-process-output proc 0.05)

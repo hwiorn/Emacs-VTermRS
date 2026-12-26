@@ -508,12 +508,13 @@ DEST only if it has the checksum of the release."
                            "sh" nil nil nil "-c"
                            (concat "for s in sha256sum 'shasum -a 256' 'openssl dgst -sha256 -r' '';"
                                    " do $s </dev/null >/dev/null 2>&1 && break; done;"
-                                   " [ -n \"$s\" ] || exit 99; "
+                                   " [ -n \"$s\" ] || exit 125; "
                                    download " \"$1\" \"$2\" && $s <\"$1\" | grep -q \"^$4\""
                                    " && chmod +x \"$1\" && mv -f \"$1\" \"$3\"")
                            "sh" tmp-path url local-path checksum)
                      (0 t)
-                     (99 (error "The host has none of sha256sum, shasum and openssl to check the server"))))
+                     ;; A status that curl and wget do not have.
+                     (125 (error "The host has none of sha256sum, shasum and openssl to check the server"))))
                  '("curl -fsSL -o" "wget -q -O"))
           (error "Failed to download the server, or it is incomplete or damaged"))
       (process-file "rm" nil nil nil "-f" tmp-path))

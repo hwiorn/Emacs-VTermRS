@@ -255,7 +255,11 @@
             (should (vtermrs-detached-test--wait-inactive session 30))
             (let ((shown (string-trim (vtermrs-detached-session-output session))))
               (if output
-                  (should (equal (list shell args shown) (list shell args output)))
+                  ;; The output was empty once in many runs; the rest helps to see why.
+                  (ert-info ((format "exit code %S after %.3f seconds"
+                                     (vtermrs-detached-session-exit-code session)
+                                     (vtermrs-detached-session-duration session)))
+                    (should (equal (list shell args shown) (list shell args output))))
                 (should (vtermrs-detached-session-failed-p session))
                 (should-not (string-match-p "^x y" shown))))))))))
 
