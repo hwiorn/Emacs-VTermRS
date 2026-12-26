@@ -935,6 +935,10 @@ mod imp {
                 .terminal
                 .resize(safe_cols, safe_rows, 0, 0)
                 .map_err(|e| anyhow!("ghostty-vt resize failed: {:?}", e))?;
+            if is_alt && inner.cols != safe_cols {
+                // The history has other rows now, also if this width comes back.
+                inner.captured_cols = 0;
+            }
             inner.rows = safe_rows;
             inner.cols = safe_cols;
             inner.cached_rows.clear();

@@ -14974,6 +14974,28 @@ esac
                                '("#AA5A00" "NONE") '("#102030" "NONE")
                                '("#FF8800" "#FF8800")))))))))
 
+(ert-deftest vtermrs-ref-widths-behind-the-alternate-screen ()
+  "No text is doubled or lost if the width changes there, and changes back."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (text '("가나c라마바사아i차" "가나다라마바사아자차카타파하" "abcdefghijklmnopqrstu"))
+      (dolist (sizes '(((5 . 8) (3 . 6)) ((3 . 9) (3 . 6)) ((3 . 5) (3 . 6)) ((5 . 8) (3 . 7))))
+        (with-temp-buffer
+          (let* ((term (vtermrs--new 3 6 100 nil nil nil nil nil))
+                 (vtermrs--term term)
+                 (inhibit-read-only t))
+            (vtermrs--write-input term (concat text "\r\n$ "))
+            (vtermrs--redraw term)
+            (vtermrs--write-input term "\e[?1049h")
+            (vtermrs--redraw term)
+            (pcase-dolist (`(,rows . ,cols) sizes)
+              (vtermrs--set-size term rows cols)
+              (vtermrs--redraw term))
+            (vtermrs--write-input term "\e[?1049l")
+            (vtermrs--redraw term)
+            (should (equal (list vtermrs-backend sizes
+                                 (replace-regexp-in-string "[ \n]+" "" (buffer-string)))
+                           (list vtermrs-backend sizes (concat text "$"))))))))))
+
 (ert-deftest vtermrs-ref-server-rewrapped-history-keeps-the-reader ()
   "Who reads the scrollback stays on the text if another width wraps it anew."
   (vtermrs-ref--with-server-history

@@ -20,9 +20,8 @@ mod imp {
     use std::io;
     use std::sync::Arc;
     use std::time::Duration;
-    use wezterm_term::VerticalAlign;
     use wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
-    use wezterm_term::{CellAttributes, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
+    use wezterm_term::{CellAttributes, Hyperlink, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
 
     const INPUT_CHUNK_BYTES: usize = 32768;
     const HISTORY_FLUSH_THRESHOLD: usize = 8192;
@@ -383,10 +382,6 @@ mod imp {
     /// though they get reverse video from the pen, which no other backend does.
     const MARK_WRITTEN: &[u8] = b"\x1b]133;B\x1b\\";
 
-    /// Marks a character with which the text of its line ends, while rows are wrapped for
-    /// a new width. Nothing else uses this attribute.
-    const END_OF_TEXT: VerticalAlign = VerticalAlign::SuperScript;
-
     /// The end of the first SGR sequence in BYTES that can turn on reverse video. It can
     /// also be one with 7 as a part of a color.
     fn reverse_sequence_end(bytes: &[u8]) -> Option<usize> {
@@ -687,7 +682,11 @@ pub struct WeztermBackend {
         /// takes them off the last cell only, so that a wide character keeps its mark when
         /// rows are joined. If the text ends with it, the line would go on in the next one
         /// the time after. Lines that go on after the last row would be lost.
-        fn prepare_rewrap(terminal: &mut wezterm_term::Terminal) {
+        ///
+        /// Such a character gets an implicit link, which programs cannot make, with its
+        /// index in the returned list of the links that these characters had.
+        fn prepare_rewrap(terminal: &mut wezterm_term::Terminal) -> Vec<Option<Arc<Hyperlink>>> {
+            let mut links = Vec::new();
             let count = terminal.screen().scrollback_rows();
             let cursor_row = Self::cursor_row(terminal);
             let screen = terminal.screen_mut();
@@ -705,15 +704,23 @@ pub struct WeztermBackend {
                         is_wrapped = false;
                     } else if let (true, Some((start, end))) = (is_rest_blank, character) {
                         if end > start + 1 {
-                            line.cells_mut_for_attr_changes_only()[start]
-                                .attrs_mut()
-                                .set_vertical_align(END_OF_TEXT);
+                            let mark = Hyperlink::new_implicit(links.len().to_string());
+                            let attrs = line.cells_mut_for_attr_changes_only()[start].attrs_mut();
+                            links.push(attrs.hyperlink().cloned());
+                            attrs.set_hyperlink(Some(Arc::new(mark)));
                         }
                     }
                 }
                 is_rest_blank = is_blank && (!is_wrapped || is_rest_blank);
                 is_end &= is_blank;
             }
+            links
+        }
+
+        /// The index that `prepare_rewrap` gave to a character with ATTRS.
+        fn end_of_text(attrs: &CellAttributes) -> Option<usize> {
+            let link = attrs.hyperlink().filter(|link| link.is_implicit())?;
+            link.uri().parse().ok()
         }
 
         fn clear_wrap(line: &mut wezterm_term::Line) {
@@ -723,24 +730,26 @@ pub struct WeztermBackend {
         }
 
         /// Take the marks off the characters in LINE that no longer end a row, or that
-        /// `prepare_rewrap` found to end their text.
-        fn clear_old_wraps(line: &mut wezterm_term::Line) {
+        /// `prepare_rewrap` found to end their text. LINKS is what it returned.
+        fn clear_old_wraps(line: &mut wezterm_term::Line, links: &[Option<Arc<Hyperlink>>]) {
             let mut last = None;
             let mut has_old = false;
             for cell in line.visible_cells() {
                 has_old |= last.is_some_and(|(_, is_wrapped)| is_wrapped)
-                    || cell.attrs().vertical_align() == END_OF_TEXT;
+                    || Self::end_of_text(cell.attrs()).is_some();
                 last = Some((cell.cell_index(), cell.attrs().wrapped()));
             }
             let (true, Some((last, _))) = (has_old, last) else {
                 return;
             };
             for (column, cell) in line.cells_mut_for_attr_changes_only().iter_mut().enumerate() {
-                let is_end_of_text = cell.attrs().vertical_align() == END_OF_TEXT;
-                if is_end_of_text || (column < last && cell.attrs().wrapped()) {
-                    cell.attrs_mut()
-                        .set_wrapped(false)
-                        .set_vertical_align(VerticalAlign::BaseLine);
+                let end_of_text = Self::end_of_text(cell.attrs());
+                if end_of_text.is_some() || (column < last && cell.attrs().wrapped()) {
+                    cell.attrs_mut().set_wrapped(false);
+                }
+                if let Some(index) = end_of_text {
+                    let link = links.get(index).cloned().flatten();
+                    cell.attrs_mut().set_hyperlink(link);
                 }
             }
         }
@@ -812,7 +821,9 @@ pub struct WeztermBackend {
                 sequence.extend_from_slice(MARK_WRITTEN);
             }
             if let Some(link) = attrs.hyperlink() {
-                sequence.extend_from_slice(format!("\x1b]8;;{}\x1b\\", link.uri()).as_bytes());
+                let params: Vec<_> = link.params().iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let params = params.join(":");
+                sequence.extend_from_slice(format!("\x1b]8;{params};{}\x1b\\", link.uri()).as_bytes());
             }
             sequence
         }
@@ -821,7 +832,12 @@ pub struct WeztermBackend {
         /// rows keep their old length, so that the wrap of text written there later is not
         /// found. Wide characters keep the marks of wraps when rows are joined again,
         /// though a row only wraps if another wide character does not fit.
-        fn repair_rewrapped_rows(&self, terminal: &mut wezterm_term::Terminal) {
+        /// LINKS is what `prepare_rewrap` returned.
+        fn repair_rewrapped_rows(
+            &self,
+            terminal: &mut wezterm_term::Terminal,
+            links: &[Option<Arc<Hyperlink>>],
+        ) {
             let count = terminal.screen().scrollback_rows();
             let cols = usize::from(self.cols);
             let seqno = terminal.current_seqno();
@@ -831,7 +847,7 @@ pub struct WeztermBackend {
                 if line.len() > cols && line.is_whitespace() {
                     line.resize(cols, seqno);
                 }
-                Self::clear_old_wraps(line);
+                Self::clear_old_wraps(line, links);
                 // The cells of other rows are not touched, as that makes them take more memory.
                 if Self::last_character(line).is_some_and(|(start, end)| end > start + 1) {
                     Self::repair_wrap(line);
@@ -1446,7 +1462,7 @@ pub struct WeztermBackend {
                     terminal.advance_bytes(format!("\x1b[{}G", self.cols));
                 }
                 if self.has_unrepaired_rows && !terminal.is_alt_screen_active() {
-                    self.repair_rewrapped_rows(&mut terminal);
+                    self.repair_rewrapped_rows(&mut terminal, &[]);
                     self.has_unrepaired_rows = false;
                 }
                 if self.pending_clear_scrollback_on_primary && !terminal.is_alt_screen_active() {
@@ -1656,8 +1672,11 @@ pub struct WeztermBackend {
             };
             let is_alt = terminal.is_alt_screen_active();
             let is_other_width = safe_cols != self.cols;
+            let mut links = Vec::new();
             if is_other_width {
-                self.on_main_screen(&mut terminal, Self::prepare_rewrap);
+                self.on_main_screen(&mut terminal, |terminal| {
+                    links = Self::prepare_rewrap(terminal);
+                });
             }
             // With another width, the wrap belongs to the text.
             let is_wrap_pending =
@@ -1670,8 +1689,13 @@ pub struct WeztermBackend {
             self.rows = safe_rows;
             self.cols = safe_cols;
             if is_other_width {
-                self.has_unrepaired_rows = !self
-                    .on_main_screen(&mut terminal, |terminal| self.repair_rewrapped_rows(terminal));
+                self.has_unrepaired_rows = !self.on_main_screen(&mut terminal, |terminal| {
+                    self.repair_rewrapped_rows(terminal, &links)
+                });
+                if is_alt {
+                    // The history has other rows now, also if this width comes back.
+                    self.captured_cols = 0;
+                }
             }
             if let Some(text_cursor) = text_cursor {
                 self.place_text_cursor(&mut terminal, &text_cursor);

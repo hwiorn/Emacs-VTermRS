@@ -281,6 +281,20 @@ mod tests {
         }
     }
 
+    /// Superscript text (SGR 73) is wrapped as any other.
+    fn run_superscript_wraps<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 5, 10, 100).unwrap();
+        let text = "\u{ac00}\u{b098}\u{b2e4}\u{b77c}\u{b9c8}\u{bc14}\u{c0ac}\u{c544}".repeat(2);
+        term.write_input(format!("\x1b[73m{text}\x1b[m\r\nend").as_bytes())
+            .unwrap();
+        for cols in [14, 20, 10, 40] {
+            term.resize(5, cols).unwrap();
+        }
+        let shown = screen(&term);
+        assert_eq!(shown[0].replace(' ', ""), text);
+        assert_eq!(shown[1], "end");
+    }
+
     fn run_shrink_drops_blank_rows_first<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         term.write_input(b"a\r\n$ ").unwrap();
@@ -598,6 +612,10 @@ mod tests {
                 #[test]
                 fn wide_lines_survive_widths() {
                     run_wide_lines_survive_widths(new());
+                }
+                #[test]
+                fn superscript_wraps() {
+                    run_superscript_wraps(new());
                 }
                 #[test]
                 fn growth_joins_cut_lines() {
