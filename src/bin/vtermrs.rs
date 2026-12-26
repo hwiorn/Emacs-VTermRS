@@ -7531,11 +7531,16 @@ mod tests {
 
     #[test]
     fn detached_command_needs_its_directory() {
+        #[cfg(unix)]
+        let shell = "/bin/sh".to_string();
+        #[cfg(windows)]
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        let existing = std::env::temp_dir().to_string_lossy().into_owned();
         let start = |cwd: &str, command: Option<&str>| {
             Session::new(
                 "detached-cwd".to_string(),
                 None,
-                "/bin/sh".to_string(),
+                shell.clone(),
                 vec![],
                 cwd.to_string(),
                 HashMap::new(),
@@ -7548,10 +7553,10 @@ mod tests {
             .map(|_| ())
         };
         // Not in the home directory instead, where the command can do harm.
-        let error = start("/no/such/directory", Some("true")).expect_err("no directory");
+        let error = start("/no/such/directory", Some("exit 0")).expect_err("no directory");
         assert!(error.to_string().contains("/no/such/directory"), "{error}");
-        assert!(start("/tmp", Some("true")).is_ok());
-        assert!(start("/no/such/directory", None).is_ok());
+        start(&existing, Some("exit 0")).expect("existing directory");
+        start("/no/such/directory", None).expect("interactive session");
     }
 
     #[test]

@@ -17,7 +17,7 @@ check() {
 
 echo "Cargo.toml: $cargo"
 [ -n "$cargo" ] || { echo "error: no version in Cargo.toml" >&2; exit 1; }
-for file in vtermrs.el vtermrs-compat.el vtermrs-evil.el; do
+for file in vtermrs.el vtermrs-compat.el vtermrs-evil.el vtermrs-detached.el; do
 	check "$file" "$(sed -n 's/^;; Version: *//p' "$file" | head -1)"
 done
 # Emacs downloads the module of this version.
