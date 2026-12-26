@@ -14713,14 +14713,32 @@ Each input is a string to write or a new size (ROWS . COLS)."
         (setq-local process-environment (cons (concat "TMUX_TMPDIR=" own) process-environment))
         (unwind-protect
             (progn
-              (should (equal (vtermrs--tmux-create-session "x.y") "x.y"))
+              (should (equal (vtermrs--tmux-create-session "x y") "x y"))
               (should (equal (mapcar (lambda (s) (plist-get s :id))
                                      (vtermrs--tmux-list-sessions))
-                             '("x.y")))
-              (should (vtermrs--tmux-has-session-p "x.y"))
-              (should (vtermrs--tmux-kill-session "x.y")))
+                             '("x y")))
+              (should (vtermrs--tmux-has-session-p "x y"))
+              (should (vtermrs--tmux-kill-session "x y")))
           (delete-directory own t))))
-    (should-not (vtermrs--tmux-has-session-p "x.y"))))
+    (should-not (vtermrs--tmux-has-session-p "x y"))))
+
+(ert-deftest vtermrs-ref-tmux-session-by-name-twice ()
+  "Asking for a name twice attaches to one session, whatever tmux makes of it."
+  (skip-unless (executable-find "tmux"))
+  (vtermrs-ref--with-tmux
+    (let ((attached nil))
+      (cl-letf (((symbol-function 'vtermrs--get-session-backend) (lambda () 'tmux))
+                ((symbol-function 'vtermrs-direct) #'ignore)
+                ((symbol-function 'vtermrs-attach-session)
+                 (lambda (id) (push id attached))))
+        (dolist (name '("a.b" "keep:0" "plain"))
+          (setq attached nil)
+          (vtermrs-with-session name)
+          (vtermrs-with-session name)
+          (should (equal (car attached) (cadr attached)))
+          (should-not (equal (car attached) "keep"))
+          (should (vtermrs--tmux-has-session-p (car attached))))
+        (should (= 4 (length (vtermrs--tmux-list-sessions))))))))
 
 (ert-deftest vtermrs-ref-tmux-that-changes-names ()
   "Tmux before 3.7 makes \"a_b\" of \"a.b\"; asking again attaches to that one."
