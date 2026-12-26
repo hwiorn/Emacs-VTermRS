@@ -4875,7 +4875,11 @@ Lines before KEPT are the same as in the epoch before.")
   "The text of the scrollback while the alternate screen is shown.")
 
 (defvar-local vtermrs--server-history-stale nil
-  "Non-nil if the buffer still shows a scrollback that new lines will replace.")
+  "Non-nil if the buffer still shows a scrollback that new lines will replace.
+A number is that of the line after it, if the new lines only differ in colors.")
+
+(defvar-local vtermrs--server-history-recolored nil
+  "The epoch of the scrollback whose lines are asked for again in new colors.")
 
 (defvar-local vtermrs--server-history-parts nil
   "The new lines that arrived while the old ones are shown, last part first.
@@ -4897,12 +4901,12 @@ Each part is (ROWS LINKS WRAPS PROMPTS).  They are shown together, when all are 
   "Return the number of scrollback lines in the buffer."
   (count-lines (point-min) (vtermrs--server-screen-top)))
 
-(defun vtermrs--server-change-history (function &optional from-start)
+(defun vtermrs--server-change-history (function &optional from-start more)
   "Call FUNCTION, which edits the buffer before the screen.
 FROM-START means that it deletes the first lines.
 Positions on the screen, of point and windows too, stay on their text.  Those
-in the scrollback stay as many lines above the screen if their text goes.
-So does the mark."
+in the scrollback stay as many lines above the screen if their text goes, or
+MORE lines, if that many come after them.  So does the mark."
   (let* ((top (vtermrs--server-screen-top))
          (place (lambda (pos)
                   (cond ((not (integerp pos)) nil)
@@ -4932,7 +4936,7 @@ So does the mark."
                               (marker-position marker)
                             (save-excursion
                               (goto-char top)
-                              (forward-line (- lines))
+                              (forward-line (- (+ lines (or more 0))))
                               (min (line-end-position) (+ (point) column))))
                      (set-marker marker nil))))))
       (goto-char (position point))
@@ -5022,7 +5026,10 @@ Hide them all while the alternate screen is shown."
          ((or vtermrs--server-history-stale (not (and valid (< new-start new-end))))
           (if (and (< from end) (< (point-min) (vtermrs--server-screen-top)))
               ;; Someone may read the old lines until the new ones are here.
-              (setq vtermrs--server-history-stale t
+              (setq vtermrs--server-history-stale
+                    (cond ((not (eql vtermrs--server-history-recolored epoch)) t)
+                          (vtermrs--server-history-stale)
+                          (t old-end))
                     vtermrs--server-history-parts nil)
             (vtermrs--server-forget-history))
           (setq vtermrs--server-history (list epoch from from)))
@@ -5071,7 +5078,7 @@ Hide them all while the alternate screen is shown."
   (pcase-let ((`(,epoch ,_ ,end) vtermrs--server-history))
     (when (> start end)
       ;; The server has no longer what comes before.
-      (setq vtermrs--server-history-stale t
+      (setq vtermrs--server-history-stale (or vtermrs--server-history-stale t)
             vtermrs--server-history-parts nil
             vtermrs--server-history (list epoch start start))))
   (push (list rows links wraps prompts) vtermrs--server-history-parts)
@@ -5103,7 +5110,9 @@ Hide them all while the alternate screen is shown."
              (vtermrs--server-mark-wrapped beg wraps)
              (vtermrs--server-mark-prompts beg prompts)
              (set-marker beg nil))))
-       replace))
+       replace
+       (and (integerp replace)
+            (- (nth 2 vtermrs--server-history) replace))))
     (vtermrs--server-update-history)
     (vtermrs--server-note-image-screen)))
 
@@ -8317,13 +8326,11 @@ Strips control characters and avoids ugly empty-title buffer names."
 Normalizes empty-string reset payloads (from OSC 104/110/111/112) to nil,
 allocates `vtermrs--custom-palette' buffer-locally, and cleanly replaces or
 removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
-  (let ((color (and (stringp color) (not (string-empty-p color)) color)))
-    ;; Faint and hidden text on the screen has a color made of these two.
-    (when (and (memq target '(foreground background))
-               (not (equal color (if (eq target 'foreground)
-                                     vtermrs--foreground-color
-                                   vtermrs--background-color))))
-      (vtermrs--draw-colors-again))
+  (let* ((color (and (stringp color) (not (string-empty-p color)) color))
+         (new-default (not (equal color (pcase target
+                                          ('foreground vtermrs--foreground-color)
+                                          ('background vtermrs--background-color)
+                                          (_ color))))))
     (pcase target
       ('palette
        (when (and (integerp index) (>= index 0) (< index 256))
@@ -8368,7 +8375,12 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
        (setq vtermrs--special-colors
              (if color
                  (cons (cons target color) (assq-delete-all target vtermrs--special-colors))
-               (assq-delete-all target vtermrs--special-colors)))))))
+               (assq-delete-all target vtermrs--special-colors)))))
+    ;; Faint and hidden text on the screen has a color made of these two.
+    (when new-default
+      (if vtermrs--term
+          (vtermrs--draw-colors-again)
+        (vtermrs--draw-colors-soon)))))
 
 (defun vtermrs--default-bg-color ()
   "Return the active terminal default background color as `#RRGGBB'."
@@ -8476,6 +8488,24 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
                (vtermrs--color-scheme-reports vtermrs--term))
       (vtermrs--report-color-scheme))))
 
+(defvar-local vtermrs--colors-timer nil
+  "Timer that draws the text again after a program changed default colors.")
+
+(defun vtermrs--draw-colors-soon ()
+  "Draw the text of this terminal again once its colors stay for a moment.
+The server sends all of it for that, and a program can change them quickly."
+  (when (timerp vtermrs--colors-timer)
+    (cancel-timer vtermrs--colors-timer))
+  (setq vtermrs--colors-timer
+        (run-with-timer
+         0.1 nil
+         (lambda (buf)
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (setq vtermrs--colors-timer nil)
+               (vtermrs--draw-colors-again))))
+         (current-buffer))))
+
 (defun vtermrs--draw-colors-again ()
   "Draw the text of this terminal again, as the colors it was drawn with changed."
   (cond
@@ -8487,6 +8517,8 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
       (clrhash vtermrs--server-row-cache))
     (when vtermrs--server-history
       ;; The next frame asks for the lines in their new colors.
+      (unless (eql (car vtermrs--server-history) -1)
+        (setq vtermrs--server-history-recolored (car vtermrs--server-history)))
       (setcar vtermrs--server-history -1))
     (vtermrs--server-request-resync))))
 

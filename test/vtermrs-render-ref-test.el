@@ -12923,7 +12923,8 @@ before the number that is its first row, and (answer) answers the last request."
             (answer)
             (should (equal (lines) (append (cl-loop for i below 12 collect (format "new %d" i))
                                            '("b" "c"))))
-            (should (looking-at-p "new 6$"))))
+            ;; This was "line 4".
+            (should (looking-at-p "new 4$"))))
       (setq vtermrs-server-use-theme-palette t))))
 
 (ert-deftest vtermrs-ref-server-history-rejected-request ()
@@ -14974,23 +14975,67 @@ esac
                                '("#FF8800" "#FF8800")))))))))
 
 (ert-deftest vtermrs-ref-server-draws-again-for-new-default-colors ()
-  "A client of the server asks for the screen once if a default color changes."
+  "A client of the server asks for the screen once after default colors change."
   (with-temp-buffer
     (setq-local vtermrs--server-mode t)
     (setq-local vtermrs--server-row-cache (make-hash-table))
     (puthash 0 "old" vtermrs--server-row-cache)
-    (let ((asked 0))
+    (let* ((asked 0)
+           (settle (lambda ()
+                     (let ((end (+ (float-time) 5)))
+                       (while (and vtermrs--colors-timer (< (float-time) end))
+                         (sleep-for 0.02))))))
       (cl-letf (((symbol-function 'vtermrs--server-request-resync)
                  (lambda () (setq asked (1+ asked)))))
-        (vtermrs--handle-color-changed 'background nil "#102030")
+        ;; A program that changes them quickly does not cause a flood.
+        (dotimes (i 50)
+          (vtermrs--handle-color-changed 'background nil (format "#1020%02x" i)))
+        (should (= asked 0))
+        (funcall settle)
         (should (= asked 1))
         (should (= 0 (hash-table-count vtermrs--server-row-cache)))
         ;; The answer names the colors again.
-        (vtermrs--handle-color-changed 'background nil "#102030")
+        (vtermrs--handle-color-changed 'background nil "#102031")
         (vtermrs--handle-color-changed 'foreground nil "")
-        (should (= asked 1))
+        (should-not vtermrs--colors-timer)
         (vtermrs--handle-color-changed 'background nil "")
+        (funcall settle)
         (should (= asked 2))))))
+
+(ert-deftest vtermrs-ref-server-new-colors-keep-the-reader ()
+  "Who reads the scrollback stays on the line, also if new lines come meanwhile."
+  (vtermrs-ref--with-server-history
+    (setq vtermrs-server-use-theme-palette t)
+    (save-window-excursion
+      (switch-to-buffer (current-buffer))
+      (show 7 0 0 10 '("a" "b"))
+      (answer)
+      (cl-letf (((symbol-function 'vtermrs--window-at-bottom-p) #'ignore))
+        (goto-char (point-min))
+        (forward-line 4)
+        (set-window-start (selected-window) (point) t)
+        (cl-flet ((reader () (list (buffer-substring (point) (line-end-position))
+                                   (save-excursion
+                                     (goto-char (window-start))
+                                     (buffer-substring-no-properties
+                                      (point) (line-end-position)))))
+                  (recolor () (vtermrs--draw-colors-again)
+                    (should (equal (alist-get 'type (pop requests)) "Resync"))))
+          (should (equal (reader) '("line 4" "line 4")))
+          ;; A line of the screen went to the scrollback since.
+          (recolor)
+          (show 7 0 0 11 '("b" "c"))
+          (answer)
+          (should (equal (reader) '("line 4" "line 4")))
+          ;; Again before the answer, and more lines with it.
+          (recolor)
+          (show 7 0 0 12 '("c" "d"))
+          (pop requests)
+          (recolor)
+          (show 7 0 0 14 '("e" "f"))
+          (answer)
+          (should (equal (reader) '("line 4" "line 4")))
+          (should (equal (length (lines)) 16)))))))
 
 (ert-deftest vtermrs-ref-downloads-are-checked ()
   "A file that differs from its checksum in the release does not replace the old one."
