@@ -6610,19 +6610,19 @@ GRAPHIC is a form that tells whether all frames are graphical."
                  (push (cons prog args) captured-calls)
                  1)))
       (should-error (vtermrs--install-server-remote evil-url "/ssh:alice@box:/home/my dir's/bin/vtermrs"))
-      ;; curl (fail) -> rm tmp -> wget (fail) -> rm tmp
-      (should (= (length captured-calls) 4))
+      ;; curl (fail) -> wget (fail) -> rm tmp
+      (should (= (length captured-calls) 3))
       (let ((tmp-path (format "%s.tmp.%d" evil-path (emacs-pid))))
-        (dolist (case (list (cons (nth 3 captured-calls) "curl -fsSL -o ")
+        (dolist (case (list (cons (nth 2 captured-calls) "curl -fsSL -o ")
                             (cons (nth 1 captured-calls) "wget -q -O ")))
           (let ((call (car case)))
             ;; The shell gets paths and the URL as arguments, not as code.
             (should (equal (list (nth 0 call) (nth 1 call)) '("sh" "-c")))
-            (should (string-prefix-p (cdr case) (nth 2 call)))
+            (should (string-match-p (regexp-quote (cdr case)) (nth 2 call)))
             (should (equal (nthcdr 3 call)
                            (list "sh" tmp-path evil-url evil-path (make-string 64 ?a))))
             ;; TRAMP hangs on macOS hosts if a command has 1024 bytes.
-            (should (< (length (nth 2 call)) 300))))
+            (should (< (length (nth 2 call)) 320))))
         (should (equal (nth 0 captured-calls) (list "rm" "-f" tmp-path)))))
     ;; 3. vtermrs-start-remote-server uses process-file "sh" directly with quoted binary path
     (setq captured-calls nil)
@@ -14897,7 +14897,30 @@ esac
                            "whole server"))
             (should (file-executable-p dest))
             (should (equal (directory-files (file-name-directory dest) nil "^[^.]")
-                           '("vtermrs")))))
+                           '("vtermrs")))
+            ;; A quit leaves nothing behind.
+            (let ((run (symbol-function 'process-file)))
+              (cl-letf (((symbol-function 'process-file)
+                         (lambda (program &rest args)
+                           (prog1 (apply run program args)
+                             (when (equal program "sh")
+                               (write-region "part" nil (nth 6 args) nil 'silent)
+                               (signal 'quit nil))))))
+                (should (eq 'quit (condition-case nil
+                                      (vtermrs--install-server-remote
+                                       "https://x/vtermrs-linux" dest)
+                                    (quit 'quit))))))
+            (should (equal (directory-files (file-name-directory dest) nil "^[^.]")
+                           '("vtermrs")))
+            ;; Without a program for checksums, the error says so.
+            (dolist (tool '("sha256sum" "shasum" "openssl"))
+              (let ((file (expand-file-name tool tools)))
+                (write-region "#!/bin/sh\nexit 127\n" nil file nil 'silent)
+                (set-file-modes file #o755)))
+            (should (string-match-p
+                     "sha256sum"
+                     (cadr (should-error (vtermrs--install-server-remote
+                                          "https://x/vtermrs-linux" dest)))))))
       (delete-directory dir t))))
 
 (ert-deftest vtermrs-ref-downloads-are-checked ()

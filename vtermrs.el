@@ -187,7 +187,7 @@ Returns the path to the module or nil if not found."
                          (regexp-quote (file-name-nondirectory url)))
                  nil t)
                 (match-string 1)
-              (error "No checksum for %s in its release" url))))
+              (error "No checksum for %s; Emacs needs to reach SHA256SUMS.txt beside it" url))))
       (delete-file sums))))
 
 (defun vtermrs--download-file (url dest &optional callback)
@@ -499,23 +499,24 @@ DEST only if it has the checksum of the release."
          (tmp-path (format "%s.tmp.%d" local-path (emacs-pid)))
          (checksum (vtermrs--release-checksum url)))
     (make-directory (file-name-directory dest) t)
-    (unless (cl-some
-             (lambda (download)
-               ;; The paths are arguments, so that each is there only once:
-               ;; TRAMP hangs on macOS hosts if a command has 1024 bytes.
-               (or (eq 0 (process-file
-                          "sh" nil nil nil "-c"
-                          (concat download " \"$1\" \"$2\" && "
-                                  ;; Not every system has the first of these.
-                                  "{ sha256sum <\"$1\" || shasum -a 256 <\"$1\""
-                                  " || openssl dgst -sha256 -r <\"$1\"; } 2>/dev/null"
-                                  " | grep -q \"^$4\" && chmod +x \"$1\" && mv -f \"$1\" \"$3\"")
-                          "sh" tmp-path url local-path checksum))
-                   (progn
-                     (process-file "rm" nil nil nil "-f" tmp-path)
-                     nil)))
-             '("curl -fsSL -o" "wget -q -O"))
-      (error "Failed to download the server, or it is incomplete or damaged"))
+    (unwind-protect
+        (unless (cl-some
+                 (lambda (download)
+                   ;; The paths are arguments, so that each is there only once:
+                   ;; TRAMP hangs on macOS hosts if a command has 1024 bytes.
+                   (pcase (process-file
+                           "sh" nil nil nil "-c"
+                           (concat "for s in sha256sum 'shasum -a 256' 'openssl dgst -sha256 -r' '';"
+                                   " do $s </dev/null >/dev/null 2>&1 && break; done;"
+                                   " [ -n \"$s\" ] || exit 99; "
+                                   download " \"$1\" \"$2\" && $s <\"$1\" | grep -q \"^$4\""
+                                   " && chmod +x \"$1\" && mv -f \"$1\" \"$3\"")
+                           "sh" tmp-path url local-path checksum)
+                     (0 t)
+                     (99 (error "The host has none of sha256sum, shasum and openssl to check the server"))))
+                 '("curl -fsSL -o" "wget -q -O"))
+          (error "Failed to download the server, or it is incomplete or damaged"))
+      (process-file "rm" nil nil nil "-f" tmp-path))
     (message "vtermrs: Server installed to %s" dest)))
 
 ;;;###autoload
