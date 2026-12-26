@@ -14923,6 +14923,26 @@ esac
                                           "https://x/vtermrs-linux" dest)))))))
       (delete-directory dir t))))
 
+(ert-deftest vtermrs-ref-server-hidden-and-reversed-text ()
+  "Hidden text is a block of the background, which is the other color if reversed."
+  (cl-letf (((symbol-function 'vtermrs--default-fg-color) (lambda () "#c5c8c6"))
+            ((symbol-function 'vtermrs--default-bg-color) (lambda () "#1d1f21"))
+            ((symbol-function 'face-foreground) (lambda (&rest _) "#c5c8c6")))
+    (let ((red '((t . "R") (r . 255) (g . 0) (b . 0)))
+          (blue '((t . "R") (r . 0) (g . 0) (b . 255))))
+      (pcase-dolist (`(,fg ,bg ,reverse ,color ,block)
+                     `((,red ,blue nil "#0000ff" "#0000ff") (,red ,blue t "#ff0000" "#ff0000")
+                       (,red nil nil "#1d1f21" nil) (,red nil t "#ff0000" "#ff0000")
+                       (nil ,blue nil "#0000ff" "#0000ff") (nil ,blue t "#c5c8c6" "#c5c8c6")
+                       (nil nil nil "#1d1f21" nil) (nil nil t "#c5c8c6" "#c5c8c6")))
+        (let ((face (vtermrs--server-cell-to-face
+                     `((c . "x") (f . ,fg) (b . ,bg)
+                       (a . ((H . t) ,@(and reverse '((R . t)))))))))
+          (should (equal (list fg bg reverse
+                               (plist-get face :foreground) (plist-get face :background)
+                               (cl-count :background face))
+                         (list fg bg reverse color block (if block 1 0)))))))))
+
 (ert-deftest vtermrs-ref-downloads-are-checked ()
   "A file that differs from its checksum in the release does not replace the old one."
   (let* ((dir (make-temp-file "vt" t))

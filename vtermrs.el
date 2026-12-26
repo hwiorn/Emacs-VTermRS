@@ -4649,20 +4649,16 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
                (fg-entry (cl-find-if (lambda (p) (eq (car p) :foreground)) face-props))
                (conceal-color
                 (cond
-                 ((cadr bg-entry) (cadr bg-entry))
-                 (is-reverse
-                  (or (cadr fg-entry)
-                      (let ((dfg (face-foreground 'default nil t)))
-                        (and (stringp dfg) (not (string-prefix-p "unspecified" dfg)) dfg))
-                      (vtermrs--default-bg-color)))
-                 (t (vtermrs--default-bg-color)))))
+                 ;; Both colors are swapped already.
+                 ((and is-reverse bg-entry fg-entry) (cadr bg-entry))
+                 (is-reverse (or (cadr fg-entry) (vtermrs--default-fg-color)))
+                 (t (or (cadr bg-entry) (vtermrs--default-bg-color))))))
           (setq face-props
-                (cl-remove-if (lambda (p) (memq (car p) '(:foreground :inverse-video)))
+                (cl-remove-if (lambda (p) (memq (car p) '(:foreground :background)))
                               face-props))
-          (when conceal-color
-            (when (and is-reverse (not bg-entry))
-              (push (list :background conceal-color) face-props))
-            (push (list :foreground conceal-color) face-props)))))
+          (when (or is-reverse bg-entry)
+            (push (list :background conceal-color) face-props))
+          (push (list :foreground conceal-color) face-props))))
       (apply #'append face-props))))
 
 (defun vtermrs--server-render-row (row-cells)
