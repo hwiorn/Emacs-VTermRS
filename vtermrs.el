@@ -3328,12 +3328,28 @@ Returns parsed JSON response or nil on error."
   "Check if tmux is available."
   (executable-find "tmux"))
 
+(defun vtermrs--tmux (&rest args)
+  "Run tmux with ARGS and return what it prints, or nil if it fails."
+  (let ((environment process-environment)
+        (path exec-path))
+    (with-temp-buffer
+      ;; The buffer of the caller can have its own ones.
+      (let ((process-environment environment)
+            (exec-path path)
+            (coding-system-for-read 'utf-8-unix)
+            (coding-system-for-write 'utf-8-unix))
+        ;; Without "-u", names are cut down to ASCII in some locales.
+        (when (eq 0 (condition-case nil
+                        (apply #'process-file "tmux" nil '(t nil) nil "-u" args)
+                      (file-error nil)))
+          (buffer-string))))))
+
 (defun vtermrs--tmux-list-sessions ()
   "List tmux sessions.
 Returns a list of plists with session information."
   (when (vtermrs--tmux-running-p)
-    (let* ((output (shell-command-to-string "tmux list-sessions -F '#{session_id}|#{session_attached}|#{session_created}|#{session_last_attached}|#{session_name}' 2>/dev/null"))
-           (lines (split-string output "\n" t)))
+    (let* ((output (vtermrs--tmux "list-sessions" "-F" "#{session_id}|#{session_attached}|#{session_created}|#{session_last_attached}|#{session_name}"))
+           (lines (split-string (or output "") "\n" t)))
       (delq
        nil
        (mapcar
@@ -3368,39 +3384,39 @@ Returns a list of plists with session information."
   "Create a new tmux session with SESSION-NAME.
 Return the name that tmux gave it, as it can change some characters,
 or nil if there is no new session."
-  (with-temp-buffer
-    (when (eq 0 (process-file "tmux" nil '(t nil) nil "new-session" "-d"
-                              "-P" "-F" "#{session_name}" "-s" session-name))
-      (buffer-substring-no-properties (point-min) (line-end-position 0)))))
+  (let ((output (vtermrs--tmux "new-session" "-d" "-P" "-F" "#{session_name}"
+                               "-s" session-name)))
+    (and output (string-remove-suffix "\n" output))))
 
 (defun vtermrs--tmux-target (session-name)
-  "Return an argument for tmux that means SESSION-NAME and no longer name."
-  (shell-quote-argument
-   (or (and (string-match-p "[.:]\\|\\`\\$" session-name)
-            ;; tmux reads such a name as one of a window, a pane or an id.
-            (plist-get (cl-find session-name (vtermrs--tmux-list-sessions)
-                                :key (lambda (session) (plist-get session :id))
-                                :test #'equal)
-                       :tmux-id))
-       (concat "=" session-name))))
+  "Return what means SESSION-NAME for tmux, and no longer name.
+Return nil if it is known that there is no such session."
+  (if (string-match-p "[.:]\\|\\`\\$" session-name)
+      ;; tmux reads such a name as one of a window, a pane or an id.
+      (plist-get (cl-find session-name (vtermrs--tmux-list-sessions)
+                          :key (lambda (session) (plist-get session :id))
+                          :test #'equal)
+                 :tmux-id)
+    (concat "=" session-name)))
 
 (defun vtermrs--tmux-attach-session (session-name)
   "Attach to tmux session SESSION-NAME in current vtermrs buffer."
   (when vtermrs--process
-    (setq-local vtermrs--attached-session session-name)
-    (let ((cmd (format "tmux attach-session -t %s\n"
-                       (vtermrs--tmux-target session-name))))
-      (vtermrs-send-string cmd))))
+    (let ((target (or (vtermrs--tmux-target session-name)
+                      (error "No tmux session is named %s" session-name))))
+      (setq-local vtermrs--attached-session session-name)
+      (vtermrs-send-string (format "tmux attach-session -t %s\n"
+                                   (shell-quote-argument target))))))
 
 (defun vtermrs--tmux-kill-session (session-name)
   "Kill tmux session SESSION-NAME. Returns non-nil on success."
-  (let ((cmd (format "tmux kill-session -t %s" (vtermrs--tmux-target session-name))))
-    (= 0 (shell-command cmd))))
+  (let ((target (vtermrs--tmux-target session-name)))
+    (and target (vtermrs--tmux "kill-session" "-t" target) t)))
 
 (defun vtermrs--tmux-has-session-p (session-name)
   "Check if tmux session SESSION-NAME exists."
-  (= 0 (shell-command (format "tmux has-session -t %s 2>/dev/null" 
-                              (vtermrs--tmux-target session-name)))))
+  (let ((target (vtermrs--tmux-target session-name)))
+    (and target (vtermrs--tmux "has-session" "-t" target) t)))
 
 ;;; ============================================================
 ;;; Zellij Integration
@@ -3940,7 +3956,16 @@ Otherwise, auto-detect and attach to existing session or create new one."
                 (session-id (or (and session-name
                                     (if (and (eq backend 'tmux)
                                              (not (vtermrs--tmux-has-session-p session-name)))
-                                        (vtermrs-create-session session-name)
+                                        (condition-case err
+                                            (vtermrs-create-session session-name)
+                                          (error
+                                           ;; tmux before 3.7 changes these characters,
+                                           ;; so the session can be there already.
+                                           (let ((changed (replace-regexp-in-string
+                                                           "[.:]" "_" session-name)))
+                                             (if (vtermrs--tmux-has-session-p changed)
+                                                 changed
+                                               (signal (car err) (cdr err))))))
                                       session-name))
                                (and (eq vtermrs-auto-reattach 'last)
                                     (vtermrs--last-free-session
@@ -6010,6 +6035,9 @@ ITEMS is a list of (KEY LABEL COMMAND) entries."
             (vtermrs-session-backend backend))
         (pcase backend
           ((or 'tmux 'zellij)
+           (when (and (eq backend 'tmux)
+                      (not (vtermrs--tmux-has-session-p session-id)))
+             (user-error "Session %s has ended" session-id))
            (vtermrs-with-session session-id))
           (_
            (vtermrs--server-mode-create session-id)))))))

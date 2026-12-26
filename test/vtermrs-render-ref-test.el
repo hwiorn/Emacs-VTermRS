@@ -14662,6 +14662,80 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (call-process "tmux" nil nil nil "kill-server")
       (delete-directory dir t))))
 
+(defmacro vtermrs-ref--with-tmux (&rest body)
+  "Run BODY with a tmux server of its own that has the session \"keep\"."
+  (declare (indent 0))
+  `(let* ((dir (make-temp-file "vt" t))
+          (process-environment
+           (append (list (concat "TMUX_TMPDIR=" dir) "TMUX") process-environment)))
+     (unwind-protect
+         (progn
+           (should (= 0 (call-process "tmux" nil nil nil "-f" "/dev/null" "new-session"
+                                      "-d" "-s" "keep" "sleep 60")))
+           ,@body)
+       (call-process "tmux" nil nil nil "kill-server")
+       (delete-directory dir t))))
+
+(ert-deftest vtermrs-ref-tmux-ended-session-is-no-window ()
+  "The name of a session that has ended does not stand for a window of another one."
+  (skip-unless (executable-find "tmux"))
+  (vtermrs-ref--with-tmux
+    (should (= 0 (call-process "tmux" nil nil nil "rename-window" "-t" "=keep:" "logs")))
+    (dolist (name '("keep:logs" "keep:0" "keep:" "keep.0" ":" "." "$0"))
+      (should-not (vtermrs--tmux-has-session-p name))
+      (should-not (vtermrs--tmux-kill-session name))
+      (with-temp-buffer
+        (setq-local vtermrs--process t)
+        (cl-letf (((symbol-function 'vtermrs-send-string)
+                   (lambda (&rest _) (ert-fail "Attached to another session"))))
+          (should-error (vtermrs--tmux-attach-session name))))
+      (should (vtermrs--tmux-has-session-p "keep")))
+    ;; An old row of the list neither attaches nor makes a new session.
+    (cl-letf (((symbol-function 'tabulated-list-get-id) (lambda () "gone"))
+              ((symbol-function 'vtermrs-with-session)
+               (lambda (&rest _) (ert-fail "Attached"))))
+      (let ((vtermrs--session-list-backend 'tmux))
+        (should-error (vtermrs-session-attach) :type 'user-error)))))
+
+(ert-deftest vtermrs-ref-tmux-in-any-environment ()
+  "The locale and the environment of the buffer do not hide a new session."
+  (skip-unless (executable-find "tmux"))
+  (vtermrs-ref--with-tmux
+    (let ((process-environment (append '("LC_ALL=C" "LANG=C") process-environment))
+          (made nil))
+      (setq made (vtermrs--tmux-create-session "한글"))
+      (should (equal made "한글"))
+      (should (member made (mapcar (lambda (s) (plist-get s :id))
+                                   (vtermrs--tmux-list-sessions))))
+      (should (vtermrs--tmux-kill-session made)))
+    (let ((own (make-temp-file "vt" t)))
+      (with-temp-buffer
+        (setq-local process-environment (cons (concat "TMUX_TMPDIR=" own) process-environment))
+        (unwind-protect
+            (progn
+              (should (equal (vtermrs--tmux-create-session "x.y") "x.y"))
+              (should (equal (mapcar (lambda (s) (plist-get s :id))
+                                     (vtermrs--tmux-list-sessions))
+                             '("x.y")))
+              (should (vtermrs--tmux-has-session-p "x.y"))
+              (should (vtermrs--tmux-kill-session "x.y")))
+          (delete-directory own t))))
+    (should-not (vtermrs--tmux-has-session-p "x.y"))))
+
+(ert-deftest vtermrs-ref-tmux-that-changes-names ()
+  "Tmux before 3.7 makes \"a_b\" of \"a.b\"; asking again attaches to that one."
+  (let ((vtermrs-auto-reattach nil) (attached nil))
+    (cl-letf (((symbol-function 'vtermrs--get-session-backend) (lambda () 'tmux))
+              ((symbol-function 'vtermrs-list-all-sessions) #'ignore)
+              ((symbol-function 'vtermrs-direct) #'ignore)
+              ((symbol-function 'vtermrs-attach-session) (lambda (id) (push id attached)))
+              ((symbol-function 'vtermrs--tmux-has-session-p)
+               (lambda (name) (equal name "a_b")))
+              ((symbol-function 'vtermrs--tmux-create-session) #'ignore))
+      (vtermrs-with-session "a.b")
+      (should (equal attached '("a_b")))
+      (should-error (vtermrs-with-session "c.d")))))
+
 (ert-deftest vtermrs-ref-zellij-ended-sessions-and-spaces ()
   "Ended Zellij sessions are not alive, and names can have spaces."
   (cl-letf (((symbol-function 'vtermrs--zellij-running-p) (lambda () t))
