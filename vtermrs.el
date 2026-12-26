@@ -257,7 +257,7 @@ Zig 0.14.x/0.15.x so local source builds succeed out of the box."
       (insert (format "Compiling vtermrs module in %s...\n" source-dir))
       (when (and (member "backend-ghostty" vtermrs-compile-features)
                  (not (member "backend-ghostty" feature-list)))
-        (insert "Note: Zig 0.17.x not found on Linux; building without backend-ghostty.\n"))
+        (insert "Note: no Zig that fits; building without backend-ghostty.\n"))
       (insert (format "\n$ %s\n\n" cmd)))
     (display-buffer buffer)
     (let ((proc (start-process-shell-command "vtermrs-compile" buffer cmd)))
@@ -491,32 +491,32 @@ Otherwise, install locally."
        (message "vtermrs: Server installation failed: %s" (error-message-string err))))))
 
 (defun vtermrs--install-server-remote (url dest)
-  "Install server binary on remote host via TRAMP `process-file' (no double-SSH) (R19-H05, R20-H04).
-Downloads URL to a temporary file first, checks exit status, then atomically renames to DEST
-so a failed transfer never corrupts an existing binary or falsely reports success."
+  "Install the server binary at URL as DEST on its host.
+The host downloads it with curl or wget to a temporary file, which replaces
+DEST only if it has the checksum of the release."
   (let* ((default-directory (or (file-remote-p dest) default-directory))
-         (local-path (file-remote-p dest 'localname))
-         (dir (file-name-directory local-path))
+         (local-path (file-local-name dest))
          (tmp-path (format "%s.tmp.%d" local-path (emacs-pid)))
-         (q-dir (shell-quote-argument dir))
-         (q-tmp (shell-quote-argument tmp-path))
-         (q-dest (shell-quote-argument local-path))
-         (q-url (shell-quote-argument url)))
+         (checksum (vtermrs--release-checksum url)))
     (make-directory (file-name-directory dest) t)
-    (let* ((curl-cmd (format "mkdir -p %s && curl -fsSL -o %s %s && test -s %s && chmod +x %s && mv -f %s %s"
-                             q-dir q-tmp q-url q-tmp q-tmp q-tmp q-dest))
-           (curl-rc (process-file "sh" nil nil nil "-c" curl-cmd)))
-      (if (and (integerp curl-rc) (zerop curl-rc))
-          (message "vtermrs: Server installed to %s" dest)
-        (process-file "sh" nil nil nil "-c" (format "rm -f %s" q-tmp))
-        ;; Try wget if curl failed
-        (let* ((wget-cmd (format "wget -q -O %s %s && test -s %s && chmod +x %s && mv -f %s %s"
-                                 q-tmp q-url q-tmp q-tmp q-tmp q-dest))
-               (wget-rc (process-file "sh" nil nil nil "-c" wget-cmd)))
-          (if (and (integerp wget-rc) (zerop wget-rc))
-              (message "vtermrs: Server installed to %s" dest)
-            (process-file "sh" nil nil nil "-c" (format "rm -f %s" q-tmp))
-            (error "Failed to download server binary")))))))
+    (unless (cl-some
+             (lambda (download)
+               ;; The paths are arguments, so that each is there only once:
+               ;; TRAMP hangs on macOS hosts if a command has 1024 bytes.
+               (or (eq 0 (process-file
+                          "sh" nil nil nil "-c"
+                          (concat download " \"$1\" \"$2\" && "
+                                  ;; Not every system has the first of these.
+                                  "{ sha256sum <\"$1\" || shasum -a 256 <\"$1\""
+                                  " || openssl dgst -sha256 -r <\"$1\"; } 2>/dev/null"
+                                  " | grep -q \"^$4\" && chmod +x \"$1\" && mv -f \"$1\" \"$3\"")
+                          "sh" tmp-path url local-path checksum))
+                   (progn
+                     (process-file "rm" nil nil nil "-f" tmp-path)
+                     nil)))
+             '("curl -fsSL -o" "wget -q -O"))
+      (error "Failed to download the server, or it is incomplete or damaged"))
+    (message "vtermrs: Server installed to %s" dest)))
 
 ;;;###autoload
 (defun vtermrs-start-server ()

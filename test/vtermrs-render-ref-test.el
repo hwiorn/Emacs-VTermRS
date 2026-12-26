@@ -6582,7 +6582,6 @@ GRAPHIC is a form that tells whether all frames are graphical."
 (ert-deftest vtermrs-ref-tramp-ssh-commands-shell-quoted ()
   "Ref test: TRAMP remote helpers use `process-file' directly (no double-SSH) and shell-quote remote paths/URLs."
   (let ((captured-calls nil)
-        (evil-dir "/home/my dir's/bin/")
         (evil-path "/home/my dir's/bin/vtermrs")
         (evil-url "https://example.com/vtermrs?a=1&b=2"))
     ;; 1. vtermrs--remote-system-info uses process-file "uname" directly without ssh wrapper
@@ -6604,6 +6603,8 @@ GRAPHIC is a form that tells whether all frames are graphical."
                (lambda (_file &optional id)
                  (if (eq id 'localname) evil-path "/ssh:alice@box:")))
               ((symbol-function 'make-directory) (lambda (&rest _) nil))
+              ((symbol-function 'vtermrs--release-checksum)
+               (lambda (_) (make-string 64 ?a)))
               ((symbol-function 'process-file)
                (lambda (prog _infile _buf _display &rest args)
                  (push (cons prog args) captured-calls)
@@ -6611,21 +6612,18 @@ GRAPHIC is a form that tells whether all frames are graphical."
       (should-error (vtermrs--install-server-remote evil-url "/ssh:alice@box:/home/my dir's/bin/vtermrs"))
       ;; curl (fail) -> rm tmp -> wget (fail) -> rm tmp
       (should (= (length captured-calls) 4))
-      (let* ((tmp-path (format "%s.tmp.%d" evil-path (emacs-pid)))
-             (q-dir (shell-quote-argument evil-dir))
-             (q-tmp (shell-quote-argument tmp-path))
-             (q-dest (shell-quote-argument evil-path))
-             (q-url (shell-quote-argument evil-url))
-             (curl-call (nth 3 captured-calls))
-             (wget-call (nth 1 captured-calls))
-             (expected-curl
-              (format "mkdir -p %s && curl -fsSL -o %s %s && test -s %s && chmod +x %s && mv -f %s %s"
-                      q-dir q-tmp q-url q-tmp q-tmp q-tmp q-dest))
-             (expected-wget
-              (format "wget -q -O %s %s && test -s %s && chmod +x %s && mv -f %s %s"
-                      q-tmp q-url q-tmp q-tmp q-tmp q-dest)))
-        (should (equal curl-call (list "sh" "-c" expected-curl)))
-        (should (equal wget-call (list "sh" "-c" expected-wget)))))
+      (let ((tmp-path (format "%s.tmp.%d" evil-path (emacs-pid))))
+        (dolist (case (list (cons (nth 3 captured-calls) "curl -fsSL -o ")
+                            (cons (nth 1 captured-calls) "wget -q -O ")))
+          (let ((call (car case)))
+            ;; The shell gets paths and the URL as arguments, not as code.
+            (should (equal (list (nth 0 call) (nth 1 call)) '("sh" "-c")))
+            (should (string-prefix-p (cdr case) (nth 2 call)))
+            (should (equal (nthcdr 3 call)
+                           (list "sh" tmp-path evil-url evil-path (make-string 64 ?a))))
+            ;; TRAMP hangs on macOS hosts if a command has 1024 bytes.
+            (should (< (length (nth 2 call)) 300))))
+        (should (equal (nth 0 captured-calls) (list "rm" "-f" tmp-path)))))
     ;; 3. vtermrs-start-remote-server uses process-file "sh" directly with quoted binary path
     (setq captured-calls nil)
     (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
@@ -14863,6 +14861,44 @@ esac
             ((symbol-function 'shell-command) (lambda (&rest _) 1))
             ((symbol-function 'shell-command-to-string) (lambda (&rest _) "")))
     (should-not (vtermrs--zellij-kill-session "one"))))
+
+(ert-deftest vtermrs-ref-remote-server-is-checked ()
+  "The host of a server installs only a file with the checksum of the release."
+  (skip-unless (and (not (eq system-type 'windows-nt)) (executable-find "sh")
+                    (or (executable-find "curl") (executable-find "wget"))))
+  (let* ((dir (make-temp-file "vt it's" t))
+         (dest (expand-file-name "bin/vtermrs" dir))
+         (program (expand-file-name "tool" dir))
+         (tools (expand-file-name "tools" dir))
+         (process-environment
+          (append (list (format "PATH=%s:%s" tools (getenv "PATH"))
+                        (concat "FROM=" program))
+                  process-environment))
+         (sum (secure-hash 'sha256 "whole server")))
+    (unwind-protect
+        (progn
+          (make-directory tools)
+          ;; Both are there and give what FROM has, as after a broken connection.
+          (dolist (tool '(("curl" . "$3") ("wget" . "$3")))
+            (let ((file (expand-file-name (car tool) tools)))
+              (write-region (format "#!/bin/sh\ncat \"$FROM\" > \"%s\"\n" (cdr tool))
+                            nil file nil 'silent)
+              (set-file-modes file #o755)))
+          (cl-letf (((symbol-function 'vtermrs--release-checksum) (lambda (_) sum)))
+            (make-directory (file-name-directory dest))
+            (write-region "old" nil dest nil 'silent)
+            (write-region "whole ser" nil program nil 'silent)
+            (should-error (vtermrs--install-server-remote "https://x/vtermrs-linux" dest))
+            (should (equal (with-temp-buffer (insert-file-contents dest) (buffer-string))
+                           "old"))
+            (write-region "whole server" nil program nil 'silent)
+            (vtermrs--install-server-remote "https://x/vtermrs-linux" dest)
+            (should (equal (with-temp-buffer (insert-file-contents dest) (buffer-string))
+                           "whole server"))
+            (should (file-executable-p dest))
+            (should (equal (directory-files (file-name-directory dest) nil "^[^.]")
+                           '("vtermrs")))))
+      (delete-directory dir t))))
 
 (ert-deftest vtermrs-ref-downloads-are-checked ()
   "A file that differs from its checksum in the release does not replace the old one."
