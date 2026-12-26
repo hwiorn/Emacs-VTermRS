@@ -345,12 +345,15 @@ A tag `v*` starts `.github/workflows/build.yml`: it checks the version, runs all
 modules, servers and `SHA256SUMS.txt`. Nothing is published if any of these fails.
 
 ```bash
-# After setting the same version in Cargo.toml, vtermrs.el (twice) and vtermrs-compat.el:
+# After setting the same version in Cargo.toml, vtermrs.el (twice), vtermrs-compat.el,
+# vtermrs-evil.el and vtermrs-detached.el:
 ./scripts/check-version.sh refs/tags/v0.1.63
-git tag v0.1.63 && git push origin v0.1.63
 
-# The same without publishing:
-gh workflow run build.yml --ref main
+# First the same without publishing, as only this builds and tests on Windows:
+gh workflow run build.yml --ref BRANCH
+
+# Once that passed for the commit:
+git tag v0.1.63 && git push origin v0.1.63
 ```
 
 ### Adding a New Backend
