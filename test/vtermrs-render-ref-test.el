@@ -14943,6 +14943,55 @@ esac
                                (cl-count :background face))
                          (list fg bg reverse color block (if block 1 0)))))))))
 
+(ert-deftest vtermrs-ref-text-that-follows-the-default-colors ()
+  "Faint and hidden text follows the default colors that a program sets."
+  (dolist (vtermrs-backend '(libvtermrs wezterm ghostty alacritty))
+    (dolist (redraw '(vtermrs--redraw vtermrs--redraw-diff vtermrs--redraw-char-diff))
+      (with-temp-buffer
+        (let* ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+               (inhibit-read-only t)
+               (look (lambda (word)
+                       (goto-char (point-min))
+                       (search-forward word)
+                       (let ((face (vtermrs-ref--face-at (match-beginning 0))))
+                         (list (upcase (or (plist-get face :foreground) "none"))
+                               (upcase (or (plist-get face :background) "none"))))))
+               (draw (lambda ()
+                       (cl-letf (((symbol-function 'vtermrs--schedule-render) #'ignore))
+                         (vtermrs--handle-color-changed 'foreground nil "#ff8800")
+                         (vtermrs--handle-color-changed 'background nil "#102030"))
+                       (funcall redraw vtermrs--term)
+                       (list vtermrs-backend redraw
+                             (funcall look "faint") (funcall look "gone")
+                             (funcall look "block")))))
+          (vtermrs--write-input
+           vtermrs--term "\e[2mfaint\e[0m \e[8mgone\e[0m \e[7;8mblock\e[0m end")
+          (funcall redraw vtermrs--term)
+          (should (equal (funcall look "faint") '("#808080" "NONE")))
+          (should (equal (funcall draw)
+                         (list vtermrs-backend redraw
+                               '("#AA5A00" "NONE") '("#102030" "NONE")
+                               '("#FF8800" "#FF8800")))))))))
+
+(ert-deftest vtermrs-ref-server-draws-again-for-new-default-colors ()
+  "A client of the server asks for the screen once if a default color changes."
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--server-row-cache (make-hash-table))
+    (puthash 0 "old" vtermrs--server-row-cache)
+    (let ((asked 0))
+      (cl-letf (((symbol-function 'vtermrs--server-request-resync)
+                 (lambda () (setq asked (1+ asked)))))
+        (vtermrs--handle-color-changed 'background nil "#102030")
+        (should (= asked 1))
+        (should (= 0 (hash-table-count vtermrs--server-row-cache)))
+        ;; The answer names the colors again.
+        (vtermrs--handle-color-changed 'background nil "#102030")
+        (vtermrs--handle-color-changed 'foreground nil "")
+        (should (= asked 1))
+        (vtermrs--handle-color-changed 'background nil "")
+        (should (= asked 2))))))
+
 (ert-deftest vtermrs-ref-downloads-are-checked ()
   "A file that differs from its checksum in the release does not replace the old one."
   (let* ((dir (make-temp-file "vt" t))

@@ -2184,7 +2184,7 @@ impl BatchRenderer {
                 }
             } else if attrs.contains(CellAttrs::DIM) {
                 props.push(env.intern(":foreground")?);
-                props.push("#808080".into_lisp(env)?);
+                props.push(Self::dim_default_color(env)?);
             }
 
             if let Some(bg_val) = self.color_to_value(env, bg)? {
@@ -2352,6 +2352,15 @@ impl BatchRenderer {
         }
     }
 
+    /// The color of faint text that has no color of its own.
+    fn dim_default_color(env: &Env) -> Result<Value<'_>> {
+        match env.call("vtermrs--default-dim-color", []) {
+            Ok(color) => Ok(color),
+            // An older vtermrs.el does not have this function.
+            Err(_) => "#808080".into_lisp(env),
+        }
+    }
+
     fn color_to_string(&self, color: &Color) -> Option<String> {
         Self::color_to_string_static(color)
     }
@@ -2402,7 +2411,7 @@ impl BatchRenderer {
                 };
                 parts.push(format!(":foreground \"{}\"", fg_out));
             } else if attrs.contains(CellAttrs::DIM) {
-                parts.push(":foreground \"#808080\"".to_string());
+                parts.push(":foreground \"dim-fg:default\"".to_string());
             }
             if let Some(bg_str) = color_token(bg) {
                 parts.push(format!(":background \"{}\"", bg_str));
@@ -3022,6 +3031,9 @@ impl BatchRenderer {
                                 props.push(key);
                                 props.push(color);
                             }
+                        } else if val_str == "dim-fg:default" {
+                            props.push(key);
+                            props.push(Self::dim_default_color(env)?);
                         } else if val_str == "bg:default" {
                             let color = env.call("vtermrs--default-bg-color", [])?;
                             if color.is_not_nil() {

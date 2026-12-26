@@ -8318,6 +8318,12 @@ Normalizes empty-string reset payloads (from OSC 104/110/111/112) to nil,
 allocates `vtermrs--custom-palette' buffer-locally, and cleanly replaces or
 removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
   (let ((color (and (stringp color) (not (string-empty-p color)) color)))
+    ;; Faint and hidden text on the screen has a color made of these two.
+    (when (and (memq target '(foreground background))
+               (not (equal color (if (eq target 'foreground)
+                                     vtermrs--foreground-color
+                                   vtermrs--background-color))))
+      (vtermrs--draw-colors-again))
     (pcase target
       ('palette
        (when (and (integerp index) (>= index 0) (< index 256))
@@ -8375,6 +8381,12 @@ removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
   (or (vtermrs--color-to-hex vtermrs--foreground-color)
       (vtermrs--color-to-hex (face-foreground 'default nil t))
       "#C5C8C6"))
+
+(defun vtermrs--default-dim-color ()
+  "Return the color of faint text without a color of its own.
+It follows a default foreground color that a program has set."
+  (or (vtermrs--dim-hex-color (vtermrs--color-to-hex vtermrs--foreground-color))
+      "#808080"))
 
 (defun vtermrs--color-to-hex (color)
   "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid.
@@ -8464,6 +8476,20 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
                (vtermrs--color-scheme-reports vtermrs--term))
       (vtermrs--report-color-scheme))))
 
+(defun vtermrs--draw-colors-again ()
+  "Draw the text of this terminal again, as the colors it was drawn with changed."
+  (cond
+   ((and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
+    (vtermrs--reset-render-cache vtermrs--term)
+    (vtermrs--schedule-render))
+   (vtermrs--server-mode
+    (when (hash-table-p vtermrs--server-row-cache)
+      (clrhash vtermrs--server-row-cache))
+    (when vtermrs--server-history
+      ;; The next frame asks for the lines in their new colors.
+      (setcar vtermrs--server-history -1))
+    (vtermrs--server-request-resync))))
+
 (defun vtermrs--on-theme-change (&rest _args)
   "Re-sync ANSI theme palette and invalidate render caches on Emacs theme switch."
   (vtermrs--sync-theme-palette)
@@ -8471,19 +8497,10 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when (derived-mode-p 'vtermrs-mode)
-          (cond
-           ((and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
-            (vtermrs--reset-render-cache vtermrs--term)
-            (vtermrs--schedule-render)
-            (vtermrs--note-theme-scheme))
-           ;; The server tells the program itself.
-           (vtermrs--server-mode
-            (when (hash-table-p vtermrs--server-row-cache)
-              (clrhash vtermrs--server-row-cache))
-            (when vtermrs--server-history
-              ;; The next frame asks for the lines in their new colors.
-              (setcar vtermrs--server-history -1))
-            (vtermrs--server-request-resync))))))))
+          (vtermrs--draw-colors-again)
+          ;; The server tells the program itself.
+          (when vtermrs--term
+            (vtermrs--note-theme-scheme)))))))
 
 (when (boundp 'enable-theme-functions)
   (add-hook 'enable-theme-functions #'vtermrs--on-theme-change))
