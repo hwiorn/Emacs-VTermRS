@@ -132,7 +132,7 @@ jobs:
           done
           sudo apt-get install -qy --no-install-recommends $pkgs
           if [ ${{ matrix.emacs }} = snap ]; then
-            sudo snap install emacs --classic
+            sudo snap install emacs --classic || { sleep 20; sudo snap install emacs --classic; }
             echo EMACS=/snap/bin/emacs >> "$GITHUB_ENV"
           else
             echo EMACS=/usr/bin/emacs >> "$GITHUB_ENV"
@@ -151,7 +151,12 @@ jobs:
           ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts
           ssh -o BatchMode=yes localhost true
       - name: Start a container
-        run: docker run -d --name vtermrs-test alpine:3 sleep 1200
+        run: |
+          # Docker Hub refuses the machines of GitHub at times; the others are copies of it.
+          for image in alpine:3 public.ecr.aws/docker/library/alpine:3 mirror.gcr.io/library/alpine:3; do
+            timeout 60 docker pull -q "$image" && break
+          done
+          docker run -d --name vtermrs-test "$image" sleep 1200
       - name: Test
         env:
           VTERMRS_TEST_MODULE: ${{ github.workspace }}/target/debug/libemacs_vtermrs.so
