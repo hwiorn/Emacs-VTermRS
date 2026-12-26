@@ -414,13 +414,18 @@ unsafe extern "C" fn sb_popline_callback(
     let ctx = &*(user as *const CallbackContext);
     let mut guard = ctx.state.write();
     if let Some(line) = guard.scrollback.pop_back() {
+        let continues = guard.scrollback.back().is_some_and(|before| before.wrapped);
         drop(guard);
         if let Some(ref tx) = *ctx.event_tx.read() {
             let _ = tx.send(TermEvent::ScrollbackPop(1));
         }
         let out_slice = std::slice::from_raw_parts_mut(cells, cols as usize);
         scrollback_line_to_libvtermrs_cells(&line, out_slice);
-        1
+        if continues {
+            2
+        } else {
+            1
+        }
     } else {
         0
     }

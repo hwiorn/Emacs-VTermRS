@@ -4966,6 +4966,7 @@ MORE lines, if that many come after them.  So does the mark."
   (setq vtermrs--server-history nil
         vtermrs--server-history-hidden nil
         vtermrs--server-history-stale nil
+        vtermrs--server-history-recolored nil
         vtermrs--server-history-parts nil
         vtermrs--server-history-readers nil))
 
@@ -8491,20 +8492,28 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
 (defvar-local vtermrs--colors-timer nil
   "Timer that draws the text again after a program changed default colors.")
 
+(defvar-local vtermrs--colors-since nil
+  "When the first change came that `vtermrs--colors-timer' waits for.")
+
 (defun vtermrs--draw-colors-soon ()
   "Draw the text of this terminal again once its colors stay for a moment.
-The server sends all of it for that, and a program can change them quickly."
-  (when (timerp vtermrs--colors-timer)
-    (cancel-timer vtermrs--colors-timer))
-  (setq vtermrs--colors-timer
-        (run-with-timer
-         0.1 nil
-         (lambda (buf)
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (setq vtermrs--colors-timer nil)
-               (vtermrs--draw-colors-again))))
-         (current-buffer))))
+The server sends all of it for that, and a program can change them quickly.
+If it does not stop, that happens about once in a second."
+  (unless vtermrs--colors-timer
+    (setq vtermrs--colors-since (float-time)))
+  (unless (and vtermrs--colors-timer
+               (> (- (float-time) vtermrs--colors-since) 1))
+    (when vtermrs--colors-timer
+      (cancel-timer vtermrs--colors-timer))
+    (setq vtermrs--colors-timer
+          (run-with-timer
+           0.1 nil
+           (lambda (buf)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (setq vtermrs--colors-timer nil)
+                 (vtermrs--draw-colors-again))))
+           (current-buffer)))))
 
 (defun vtermrs--draw-colors-again ()
   "Draw the text of this terminal again, as the colors it was drawn with changed."

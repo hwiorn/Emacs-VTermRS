@@ -147,6 +147,50 @@ mod tests {
         assert_eq!(screen(&term), ["d", "e"]);
     }
 
+    /// A window that gets lower and higher again shows what it did before.
+    fn run_growth_brings_lines_back<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 6, 20, 100).unwrap();
+        term.resize(6, 20).unwrap();
+        let mut ring = Vec::new();
+        let long = "0123456789".repeat(3);
+        let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+        let input = format!(
+            "a\r\n{long}\r\n\x1b[41m\u{d55c}\u{ae00}\x1b[m x\r\n{prompt}one\r\nout\r\nb\r\nc\r\n{prompt}"
+        );
+        term.write_input(input.as_bytes()).unwrap();
+        follow_scrollback(&term, &mut ring);
+        let shown = screen(&term);
+        assert_eq!(shown, ["\u{d55c} \u{ae00}  x", "$ one", "out", "b", "c", "$"]);
+        let prompts = prompt_rows(&term);
+        assert_eq!(prompts, [(1, 2), (5, 2)]);
+        for alt in [false, true] {
+            if alt {
+                term.write_input(b"\x1b[?1049h\x1b[Hvim").unwrap();
+            }
+            term.resize(2, 20).unwrap();
+            term.resize(6, 20).unwrap();
+            if alt {
+                term.write_input(b"\x1b[?1049l").unwrap();
+            }
+            follow_scrollback(&term, &mut ring);
+            assert_eq!(screen(&term), shown, "{alt}");
+            assert_eq!(ring, ["a", &long[..20], &long[20..]], "{alt}");
+            assert_eq!(prompt_rows(&term), prompts, "{alt}");
+        }
+        let cell = term.backend.read().get_screen_cell(0, 0);
+        assert_eq!((cell.width, cell.bg), (2, crate::backend::Color::Indexed(1)));
+        // Rows that come back know where their line goes on.
+        term.resize(8, 20).unwrap();
+        follow_scrollback(&term, &mut ring);
+        assert_eq!(screen(&term)[..2], [&long[..20], &long[20..]]);
+        term.resize(8, 40).unwrap();
+        follow_scrollback(&term, &mut ring);
+        assert_eq!(screen(&term)[..2], ["a", &long]);
+        assert!(ring.is_empty(), "{ring:?}");
+        term.write_input(b"x").unwrap();
+        assert_eq!(screen(&term)[7], "$ x");
+    }
+
     fn run_shrink_drops_blank_rows_first<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         term.write_input(b"a\r\n$ ").unwrap();
@@ -460,6 +504,10 @@ mod tests {
                 #[test]
                 fn shrink_keeps_newest_lines() {
                     run_shrink_keeps_newest_lines(new());
+                }
+                #[test]
+                fn growth_brings_lines_back() {
+                    run_growth_brings_lines_back(new());
                 }
                 #[test]
                 fn shrink_drops_blank_rows_first() {

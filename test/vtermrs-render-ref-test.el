@@ -15000,7 +15000,22 @@ esac
         (should-not vtermrs--colors-timer)
         (vtermrs--handle-color-changed 'background nil "")
         (funcall settle)
-        (should (= asked 2))))))
+        (should (= asked 2))
+        ;; Without a pause, it does not wait forever.
+        (let ((end (+ (float-time) 1.6)) (i 0))
+          (while (< (float-time) end)
+            (vtermrs--handle-color-changed 'background nil
+                                           (format "#2020%02x" (% (setq i (1+ i)) 250)))
+            (sleep-for 0.01)))
+        (should (<= 3 asked 4))
+        (funcall settle)))))
+
+(ert-deftest vtermrs-ref-server-forgets-recolored-history ()
+  "What is known of the scrollback goes as a whole."
+  (with-temp-buffer
+    (setq vtermrs--server-history-recolored 7)
+    (vtermrs--server-reset-history)
+    (should-not vtermrs--server-history-recolored)))
 
 (ert-deftest vtermrs-ref-server-new-colors-keep-the-reader ()
   "Who reads the scrollback stays on the line, also if new lines come meanwhile."
