@@ -3321,6 +3321,9 @@ Returns parsed JSON response or nil on error."
 ;;; tmux Integration
 ;;; ============================================================
 
+(defvar-local vtermrs--attached-session nil
+  "Name of the session of tmux or Zellij this terminal attached to last.")
+
 (defun vtermrs--tmux-running-p ()
   "Check if tmux is available."
   (executable-find "tmux"))
@@ -3329,19 +3332,29 @@ Returns parsed JSON response or nil on error."
   "List tmux sessions.
 Returns a list of plists with session information."
   (when (vtermrs--tmux-running-p)
-    (let* ((output (shell-command-to-string "tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}|#{session_created}' 2>/dev/null"))
+    (let* ((output (shell-command-to-string "tmux list-sessions -F '#{session_id}|#{session_attached}|#{session_created}|#{session_last_attached}|#{session_name}' 2>/dev/null"))
            (lines (split-string output "\n" t)))
-      (mapcar
-       (lambda (line)
-         (let ((parts (split-string line "|")))
-           (list :id (nth 0 parts)
-                 :shell "tmux"
-                 :cwd ""
-                 :title (nth 0 parts)
-                 :alive t
-                 :attached-clients (string-to-number (or (nth 2 parts) "0"))
-                 :created (nth 3 parts))))
-       lines))))
+      (delq
+       nil
+       (mapcar
+        (lambda (line)
+          ;; The name is the last one, as it can have a "|" in it.
+          (when (string-match "\\`\\([^|]*\\)|\\([^|]*\\)|\\([^|]*\\)|\\([^|]*\\)|\\(.*\\)\\'" line)
+            (let ((name (match-string 5 line))
+                  (created (match-string 3 line))
+                  (last-attached (match-string 4 line)))
+              (list :id name
+                    :tmux-id (match-string 1 line)
+                    :shell "tmux"
+                    :cwd ""
+                    :title name
+                    :alive t
+                    :attached-clients (string-to-number (match-string 2 line))
+                    :created created
+                    :last-attached (if (string-empty-p last-attached)
+                                       created
+                                     last-attached)))))
+        lines)))))
 
 (defvar vtermrs--session-name-counter 0
   "Monotonic counter for generating unique tmux/Zellij session names.")
@@ -3352,17 +3365,29 @@ Returns a list of plists with session information."
   (format "%s-%d-%d" vtermrs-tmux-session-prefix (emacs-pid) vtermrs--session-name-counter))
 
 (defun vtermrs--tmux-create-session (session-name)
-  "Create a new tmux session with SESSION-NAME."
-  (let ((cmd (format "tmux new-session -d -s %s" (shell-quote-argument session-name))))
-    (= 0 (shell-command cmd))))
+  "Create a new tmux session with SESSION-NAME.
+Return the name that tmux gave it, as it can change some characters,
+or nil if there is no new session."
+  (with-temp-buffer
+    (when (eq 0 (process-file "tmux" nil '(t nil) nil "new-session" "-d"
+                              "-P" "-F" "#{session_name}" "-s" session-name))
+      (buffer-substring-no-properties (point-min) (line-end-position 0)))))
 
 (defun vtermrs--tmux-target (session-name)
   "Return an argument for tmux that means SESSION-NAME and no longer name."
-  (shell-quote-argument (concat "=" session-name)))
+  (shell-quote-argument
+   (or (and (string-match-p "[.:]\\|\\`\\$" session-name)
+            ;; tmux reads such a name as one of a window, a pane or an id.
+            (plist-get (cl-find session-name (vtermrs--tmux-list-sessions)
+                                :key (lambda (session) (plist-get session :id))
+                                :test #'equal)
+                       :tmux-id))
+       (concat "=" session-name))))
 
 (defun vtermrs--tmux-attach-session (session-name)
   "Attach to tmux session SESSION-NAME in current vtermrs buffer."
   (when vtermrs--process
+    (setq-local vtermrs--attached-session session-name)
     (let ((cmd (format "tmux attach-session -t %s\n"
                        (vtermrs--tmux-target session-name))))
       (vtermrs-send-string cmd))))
@@ -3398,13 +3423,14 @@ Returns a list of plists with session information."
        #'identity
        (mapcar
         (lambda (line)
-          (when (string-match "^\\([^ ]+\\)" line)
+          (when (or (string-match "\\`\\([^ ].*?\\) \\[Created" line)
+                    (string-match "\\`\\([^ ]+\\)" line))
             (let ((name (match-string 1 line)))
               (list :id name
                     :shell "zellij"
                     :cwd ""
                     :title name
-                    :alive t
+                    :alive (not (string-match-p "(EXITED" line (match-end 0)))
                     :attached-clients 0))))
         lines)))))
 
@@ -3420,6 +3446,7 @@ Returns a list of plists with session information."
 (defun vtermrs--zellij-attach-session (session-name)
   "Attach to or create Zellij session SESSION-NAME in current vtermrs buffer."
   (when vtermrs--process
+    (setq-local vtermrs--attached-session session-name)
     (let ((cmd (format "zellij attach --create %s\n" (shell-quote-argument session-name))))
       (vtermrs-send-string cmd))))
 
@@ -3766,8 +3793,9 @@ Uses the configured session backend."
                session-id)
            (error "Failed to create vtermrs server session"))))
       ('tmux
-       (let ((name (or session-name (vtermrs--tmux-session-name))))
-         (if (vtermrs--tmux-create-session name)
+       (let ((name (vtermrs--tmux-create-session
+                    (or session-name (vtermrs--tmux-session-name)))))
+         (if name
              (progn
                (message "Created tmux session: %s" name)
                name)
@@ -3829,10 +3857,17 @@ Uses the configured session backend."
   (let ((shown (cl-loop for buf in (buffer-list)
                         when (process-live-p
                               (buffer-local-value 'vtermrs--server-process buf))
-                        collect (buffer-local-value 'vtermrs--session-id buf))))
+                        collect (buffer-local-value 'vtermrs--session-id buf)
+                        when (process-live-p
+                              (buffer-local-value 'vtermrs--process buf))
+                        collect (buffer-local-value 'vtermrs--attached-session buf))))
     (cl-loop for session in sessions
              for id = (plist-get session :id)
-             unless (member id shown) return id)))
+             unless (and (member id shown)
+                         ;; tmux tells when the terminal left its session.
+                         (not (and (plist-get session :tmux-id)
+                                   (eq 0 (plist-get session :attached-clients)))))
+             return id)))
 
 (defun vtermrs--filter-interactive-sessions (sessions)
   "Filter SESSIONS to live interactive sessions (excluding exited/detached)
@@ -3902,10 +3937,14 @@ Otherwise, auto-detect and attach to existing session or create new one."
         (_
          ;; tmux/zellij: Use Direct mode terminal + attach
          (let* ((sessions (vtermrs-list-all-sessions))
-                (session-id (or session-name
-                               (and sessions
-                                    (eq vtermrs-auto-reattach 'last)
-                                    (plist-get (car sessions) :id))
+                (session-id (or (and session-name
+                                    (if (and (eq backend 'tmux)
+                                             (not (vtermrs--tmux-has-session-p session-name)))
+                                        (vtermrs-create-session session-name)
+                                      session-name))
+                               (and (eq vtermrs-auto-reattach 'last)
+                                    (vtermrs--last-free-session
+                                     (vtermrs--filter-interactive-sessions sessions)))
                                (and sessions
                                     (eq vtermrs-auto-reattach 'ask)
                                     (let ((choice (completing-read "Session (empty for new): "

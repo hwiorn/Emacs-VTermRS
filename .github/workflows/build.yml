@@ -201,9 +201,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
+        id: files
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           # The tests have artifacts too, which do not belong to a release.
+          pattern: release-*
+          path: release-files
+          merge-multiple: true
+
+      - name: Download them again if the connection broke
+        if: ${{ steps.files.outcome == 'failure' }}
+        uses: actions/download-artifact@v4
+        with:
           pattern: release-*
           path: release-files
           merge-multiple: true

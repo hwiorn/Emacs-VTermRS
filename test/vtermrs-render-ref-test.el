@@ -14624,6 +14624,96 @@ Each input is a string to write or a new size (ROWS . COLS)."
       (call-process "tmux" nil nil nil "kill-server")
       (delete-directory dir t))))
 
+(ert-deftest vtermrs-ref-tmux-sessions-of-any-name ()
+  "Sessions whose names mean something to tmux are listed, attached and killed."
+  (skip-unless (executable-find "tmux"))
+  (let* ((dir (make-temp-file "vt" t))
+         (process-environment
+          (append (list (concat "TMUX_TMPDIR=" dir) "TMUX") process-environment))
+         (sent nil))
+    (unwind-protect
+        (progn
+          (should (= 0 (call-process "tmux" nil nil nil "-f" "/dev/null" "new-session"
+                                     "-d" "-s" "keep" "sleep 60")))
+          (dolist (name '("a.b" "a:b" "$c" "d|e" "f g"))
+            ;; Older versions of tmux change some of these names.
+            (let ((made (vtermrs--tmux-create-session name)))
+              (should (stringp made))
+              (let ((session (cl-find made (vtermrs--tmux-list-sessions)
+                                      :key (lambda (s) (plist-get s :id)) :test #'equal)))
+                (should session)
+                (should (equal (plist-get session :attached-clients) 0))
+                (should (string-match-p "\\`[0-9]+\\'" (plist-get session :created))))
+              (should (vtermrs--tmux-has-session-p made))
+              (cl-letf (((symbol-function 'vtermrs-send-string)
+                         (lambda (string &rest _) (setq sent string))))
+                (with-temp-buffer
+                  (setq-local vtermrs--process t)
+                  (vtermrs--tmux-attach-session made)))
+              ;; What the shell makes of the command names this session.
+              (should (equal (shell-command-to-string
+                              (replace-regexp-in-string
+                               "attach-session\\(.*\\)\n" "display-message -p\\1: '#{session_name}'"
+                               sent))
+                             (concat made "\n")))
+              (should (vtermrs--tmux-kill-session made))
+              (should-not (vtermrs--tmux-has-session-p made))))
+          (should (vtermrs--tmux-has-session-p "keep")))
+      (call-process "tmux" nil nil nil "kill-server")
+      (delete-directory dir t))))
+
+(ert-deftest vtermrs-ref-zellij-ended-sessions-and-spaces ()
+  "Ended Zellij sessions are not alive, and names can have spaces."
+  (cl-letf (((symbol-function 'vtermrs--zellij-running-p) (lambda () t))
+            ((symbol-function 'shell-command-to-string)
+             (lambda (_)
+               (concat "two words [Created 5s ago] \n"
+                       "gone [Created 9s ago] (EXITED - attach to resurrect)\n"
+                       "here [Created 1h ago] (current)\n"
+                       "old\n"))))
+    (should (equal (mapcar (lambda (s) (list (plist-get s :id) (plist-get s :alive)))
+                           (vtermrs--zellij-list-sessions))
+                   '(("two words" t) ("gone" nil) ("here" t) ("old" t))))))
+
+(ert-deftest vtermrs-ref-with-session-picks-the-last-used ()
+  "With tmux and Zellij, the session used last that is not shown here is taken."
+  (dolist (backend '(tmux zellij))
+    (let* ((vtermrs-auto-reattach 'last) (vtermrs--process nil)
+           (sessions (list '(:id "ended" :alive nil :last-attached "900")
+                           '(:id "older" :alive t :last-attached "100")
+                           '(:id "newest" :alive t :last-attached "300" :attached-clients 1)
+                           '(:id "newer" :alive t :last-attached "200")))
+           (attach (symbol-function 'vtermrs-attach-session))
+           (attached nil) (buffers nil) (created nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vtermrs--get-session-backend) (lambda () backend))
+                    ((symbol-function 'vtermrs-list-all-sessions) (lambda () sessions))
+                    ((symbol-function 'vtermrs-create-session)
+                     (lambda (&optional name) (push name created) (or name "fresh")))
+                    ((symbol-function 'process-live-p) (lambda (p) (eq p 'live)))
+                    ((symbol-function 'vtermrs-send-string) #'ignore)
+                    ((symbol-function 'vtermrs--tmux-has-session-p)
+                     (lambda (name) (cl-find name sessions :test #'equal
+                                             :key (lambda (s) (plist-get s :id)))))
+                    ((symbol-function 'vtermrs-direct)
+                     (lambda (&rest _)
+                       (push (generate-new-buffer " vt") buffers)
+                       (set-buffer (car buffers))
+                       (setq-local vtermrs--process 'live)))
+                    ((symbol-function 'vtermrs-attach-session)
+                     (lambda (id) (push id attached) (funcall attach id))))
+            (save-current-buffer
+              (vtermrs-with-session)
+              (should (equal attached '("newest")))
+              (vtermrs-with-session)
+              (should (equal attached '("newer" "newest")))
+              (when (eq backend 'tmux)
+                ;; A name that no session has makes one; Zellij does so itself.
+                (vtermrs-with-session "mine")
+                (should (equal created '("mine")))
+                (should (equal (car attached) "mine")))))
+        (mapc #'kill-buffer buffers)))))
+
 (ert-deftest vtermrs-ref-zellij-names-and-kill ()
   "Names of Zellij sessions have no colors, and running sessions can be killed."
   (skip-unless (not (eq system-type 'windows-nt)))

@@ -124,7 +124,7 @@ Uses Zellij as session backend. Modern alternative to tmux.
 
 (defcustom vtermrs-auto-reattach 'last
   "Auto-reattach behavior when vtermrs server is running.
-- `last': Reattach to most recently used session
+- `last': Reattach to most recently used session that no terminal here shows
 - `ask': Prompt user to select session
 - nil: Always create new session")
 ```
