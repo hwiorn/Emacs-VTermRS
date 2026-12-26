@@ -492,11 +492,12 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
         out[cols - 1].chars = [0; 6];
         out[cols - 1].width = 1;
     }
+    // The width 0 says that these are not a part of the line.
     for cell in &mut out[copy_len..cols] {
         *cell = VTermScreenCell::default();
         cell.fg.set_default_fg();
         cell.bg.set_default_bg();
-        cell.width = 1;
+        cell.width = 0;
     }
 }
 

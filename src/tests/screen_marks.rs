@@ -191,6 +191,41 @@ mod tests {
         assert_eq!(screen(&term)[7], "$ x");
     }
 
+    /// Lines that an old width cut in parts are whole when they come back.
+    fn run_growth_joins_cut_lines<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 24, 80, 100).unwrap();
+        let cases = [
+            ("0123456789AB".to_string(), 3, [(4, 10), (3, 14), (8, 14)]),
+            ("0123456789".repeat(20), 22, [(24, 80), (12, 100), (40, 100)]),
+        ];
+        for (long, short_lines, sizes) in cases {
+            let lines: Vec<String> = std::iter::once(long)
+                .chain((0..short_lines).map(|i| format!("s{i}")))
+                .collect();
+            let (rows, cols) = sizes[0];
+            term.resize(rows, cols).unwrap();
+            term.write_input(b"\x1b[H\x1b[2J\x1b[3J").unwrap();
+            let mut ring = Vec::new();
+            follow_scrollback(&term, &mut ring);
+            ring.clear();
+            term.write_input(lines.join("\r\n").as_bytes()).unwrap();
+            for (rows, cols) in &sizes[1..] {
+                term.resize(*rows, *cols).unwrap();
+            }
+            follow_scrollback(&term, &mut ring);
+            let cols = usize::from(sizes[2].1);
+            let expected: Vec<&str> = lines
+                .iter()
+                .flat_map(|line| line.as_bytes().chunks(cols))
+                .map(|row| std::str::from_utf8(row).unwrap())
+                .collect();
+            let mut shown = ring;
+            shown.extend(screen(&term));
+            assert_eq!(shown[..expected.len()], expected);
+            assert!(shown[expected.len()..].iter().all(String::is_empty));
+        }
+    }
+
     fn run_shrink_drops_blank_rows_first<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         term.write_input(b"a\r\n$ ").unwrap();
@@ -504,6 +539,10 @@ mod tests {
                 #[test]
                 fn shrink_keeps_newest_lines() {
                     run_shrink_keeps_newest_lines(new());
+                }
+                #[test]
+                fn growth_joins_cut_lines() {
+                    run_growth_joins_cut_lines(new());
                 }
                 #[test]
                 fn growth_brings_lines_back() {
