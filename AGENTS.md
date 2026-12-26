@@ -182,14 +182,14 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ Resize callback (window-size-change-functions)
 
 **Build System:**
-- ✅ musl support for Linux (no glibc dependency)
+- ✅ Linux releases need glibc 2.28 or newer (`scripts/check-glibc.sh`); musl only by building from source
 - ✅ Zig musl configuration for ghostty backend
 - ✅ Cross-compilation build script (scripts/build-cross.sh)
 - ✅ GitHub Actions CI workflow
 
 **Supported Platforms:**
-- ✅ Linux x86_64 (musl)
-- ✅ Linux aarch64 (musl)
+- ✅ Linux x86_64 (glibc 2.28)
+- ✅ Linux aarch64 (glibc 2.28)
 - ✅ macOS x86_64
 - ✅ macOS aarch64 (Apple Silicon)
 - 🚧 Windows x86_64 (MSVC/GNU) - Build infrastructure ready, runtime support incomplete
