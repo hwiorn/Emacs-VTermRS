@@ -130,7 +130,6 @@ impl<B: AsBackend> Feeder<'_, B> {
             interceptor.forget_margins();
         }
         drop(interceptor);
-        self.tracker.links.lock().clear();
         Ok(())
     }
 
@@ -191,7 +190,9 @@ impl<B: AsBackend> Feeder<'_, B> {
 
     /// Whether something must know how a new width moves lines.
     fn follows_lines(&self) -> bool {
-        self.interceptor.lock().tracks_images() || !self.tracker.prompts.lock().is_empty()
+        self.interceptor.lock().tracks_images()
+            || !self.tracker.prompts.lock().is_empty()
+            || !self.tracker.links.lock().is_empty()
     }
 
     /// Note a prompt of the shell at the cursor.
@@ -233,6 +234,7 @@ impl<B: AsBackend> Feeder<'_, B> {
         if let Some(new) = self.layout(cols) {
             let moves = old.text_moves(&new, self.sender.least_scrolled_lines());
             self.tracker.prompts.lock().reflow(&moves, old.cols, new.cols);
+            self.tracker.links.lock().reflow(&moves, old.cols, new.cols);
             if self.interceptor.lock().tracks_images() {
                 let moves = old.row_moves(&new, &moves);
                 if !moves.is_empty() {

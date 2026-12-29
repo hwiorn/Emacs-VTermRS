@@ -486,6 +486,83 @@ mod tests {
         assert!(screen(&term)[0].starts_with("ok"));
     }
 
+    /// Links stay on their text when the screen gets another size.
+    fn run_links_survive_sizes<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 6, 20, 100).unwrap();
+        let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+        let links = |term: &Term<B>| -> Vec<(i64, u16, u16, String, String)> {
+            let (start, spans) = term.visible_links(true).unwrap_or_default();
+            let mut links: Vec<_> = spans
+                .into_iter()
+                .map(|(line, s, _)| (line - start, s.col, s.end_col, s.text, s.uri))
+                .collect();
+            links.sort();
+            links
+        };
+        let span = |row, col, end, text: &str, uri: &str| {
+            (row, col, end, text.to_string(), uri.to_string())
+        };
+        // What Emacs does after a redraw: the buffer holds the lines that scrolled.
+        let sync = |term: &mut Term<B>, scrolled: &mut i64| {
+            let mut held = term.renderer.lock().screen_start_line() - 1;
+            let mut change = 0i64;
+            for event in term.drain_render_events() {
+                change += match event {
+                    TermEvent::ScrollbackPush(_) => 1,
+                    TermEvent::ScrollbackPushBatch(lines) => lines.len() as i64,
+                    TermEvent::ScrollbackPop(count) => -(count as i64),
+                    TermEvent::ScrollbackClear => -(held + change),
+                    _ => 0,
+                };
+            }
+            *scrolled += change;
+            held = (held + change).max(0);
+            term.renderer.lock().sync_scrollback_window(held, 0, 0, 6);
+        };
+        let (a, b) = ("http://a", "http://b");
+        let ko = "\u{b9c1}\u{d06c}\u{c785}\u{b2c8}\u{b2e4}";
+        let input = format!("see {} \u{d55c}\u{ae00} {}\r\n$ ", link(a, "abcdefghij"), link(b, ko));
+        let mut scrolled = 0;
+        term.write_input(input.as_bytes()).unwrap();
+        sync(&mut term, &mut scrolled);
+        let wide = [span(0, 4, 14, "abcdefghij", a), span(1, 0, 10, ko, b)];
+        assert_eq!(links(&term), wide);
+        // Another height.
+        term.resize(4, 20).unwrap();
+        sync(&mut term, &mut scrolled);
+        assert_eq!(links(&term), wide);
+        term.resize(6, 20).unwrap();
+        sync(&mut term, &mut scrolled);
+        assert_eq!(links(&term), wide);
+        for is_hidden in [false, true] {
+            // Narrower, wider and back, also behind the alternate screen.
+            for (cols, expected) in [
+                (10, vec![span(0, 4, 10, "abcdef", a), span(1, 0, 4, "ghij", a), span(2, 0, 10, ko, b)]),
+                (40, vec![span(0, 4, 14, "abcdefghij", a), span(0, 20, 30, ko, b)]),
+                (20, wide.to_vec()),
+            ] {
+                if is_hidden {
+                    term.write_input(b"\x1b[?1049h").unwrap();
+                }
+                term.resize(6, cols).unwrap();
+                if is_hidden {
+                    term.write_input(b"\x1b[?1049l").unwrap();
+                }
+                sync(&mut term, &mut scrolled);
+                // A line that scrolled is above the screen.
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(row, col, end, text, uri)| (row - scrolled, *col, *end, text.clone(), uri.clone()))
+                    .collect();
+                assert_eq!(links(&term), expected, "{cols} {is_hidden}");
+            }
+        }
+        // Text that is written over still loses its link.
+        term.write_input(b"\x1b[1;6HX").unwrap();
+        let links = links(&term);
+        assert!(!links.iter().any(|link| link.4 == b), "{links:?}");
+    }
+
     fn run_links_on_the_alternate_screen<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
@@ -612,6 +689,10 @@ mod tests {
                 #[test]
                 fn wide_lines_survive_widths() {
                     run_wide_lines_survive_widths(new());
+                }
+                #[test]
+                fn links_survive_sizes() {
+                    run_links_survive_sizes(new());
                 }
                 #[test]
                 fn superscript_wraps() {

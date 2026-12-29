@@ -8336,11 +8336,14 @@ mod tests {
         let (epoch3, _, first, end, _) = range(&session);
         assert_eq!((epoch3, first, end), (epoch2, 1, 1));
 
-        // An ended session keeps its history.
+        // An ended session keeps its history, with the links on their text.
         session.process_pty_output(b"\r\n8\r\n9").expect("more");
         session.release_finished_resources();
         assert_eq!(range(&session), (epoch3, 1, 1, 3, false));
-        assert_eq!(text(&session, epoch3, 0, 9), (1, lines(&["2 open", "빨강 3"]), vec![]));
+        assert_eq!(
+            text(&session, epoch3, 0, 9),
+            (1, lines(&["2 open", "빨강 3"]), vec![(0, 2, "open".to_string(), "u:1".to_string())])
+        );
     }
 
     #[cfg(unix)]

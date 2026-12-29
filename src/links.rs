@@ -6,9 +6,11 @@
 //! followed. A missing link is harmless; a wrong URL is not.
 
 use crate::backend::{CursorPos, VtBackend, MAX_LINK};
+use crate::images::TextMove;
 use std::collections::HashMap;
 use std::sync::Arc;
 use unicode_normalization::char::canonical_combining_class;
+use unicode_width::UnicodeWidthChar;
 
 /// Oldest spans are forgotten beyond this number.
 const MAX_SPANS: usize = 512;
@@ -55,6 +57,8 @@ pub struct Links {
     insert_mode: bool,
     /// Text on the alternate screen was linked since it is shown.
     on_alt_screen: bool,
+    /// The spans were moved by a resize, so they must be shown again.
+    reflowed: bool,
     /// The link that the backend gives to what is written there now, or 0.
     alt_link: u16,
     uris: UriTable,
@@ -282,6 +286,41 @@ impl Links {
         self.spans.clear();
     }
 
+    /// Whether there are no spans.
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Follow text that was wrapped again for NEW_COLS columns instead of OLD_COLS.
+    ///
+    /// A span that is on more than one row now is split, so that every span is
+    /// on one row. Spans of one line of text that fit on one row again are
+    /// joined.
+    pub fn reflow(&mut self, moves: &[TextMove], old_cols: i64, new_cols: i64) {
+        if self.spans.is_empty() {
+            return;
+        }
+        let old_cols = old_cols.max(1);
+        let new_cols = new_cols.max(1);
+        let mut result: Vec<LinkSpan> = Vec::with_capacity(self.spans.len());
+        // The spans of one line of text keep their order, so that they can be
+        // joined again.
+        let mut group: Vec<LinkSpan> = Vec::new();
+        let mut group_index: Option<usize> = None;
+        for span in std::mem::take(&mut self.spans) {
+            let index = move_index(&span, moves);
+            if group_index != index {
+                result.extend(reflow_group(&group, moves, old_cols, new_cols));
+                group.clear();
+                group_index = index;
+            }
+            group.push(span);
+        }
+        result.extend(reflow_group(&group, moves, old_cols, new_cols));
+        self.spans = result;
+        self.reflowed = true;
+    }
+
     pub fn start(&mut self, backend: &dyn VtBackend, scrolled: i64, uri: String) {
         self.finish(backend, scrolled);
         self.open = Some(OpenLink::at_cursor(backend, scrolled, uri));
@@ -491,12 +530,16 @@ impl Links {
         if self.spans.is_empty() && !self.shown {
             return None;
         }
+        let reflowed = self.reflowed;
+        self.reflowed = false;
         let mut probed = false;
         let result: Vec<_> = self
             .spans
             .iter_mut()
             .rev()
-            .filter(|s| all || !s.settled || !std::mem::replace(&mut probed, true))
+            .filter(|s| {
+                all || reflowed || !s.settled || !std::mem::replace(&mut probed, true)
+            })
             .map(|s| {
                 let was_settled = s.settled;
                 s.settled = s.line < scrolled;
@@ -506,6 +549,84 @@ impl Links {
         self.shown = !result.is_empty();
         Some(result)
     }
+}
+
+/// The width of C in columns.
+fn width(c: char) -> u16 {
+    u16::try_from(unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).unwrap_or(0)
+}
+
+/// The move of the line of text that SPAN is on.
+fn move_index(span: &LinkSpan, moves: &[TextMove]) -> Option<usize> {
+    let after = moves.partition_point(|text| text.old_first <= span.line);
+    after.checked_sub(1)
+}
+
+/// The spans that GROUP becomes when the text around it is wrapped again.
+///
+/// GROUP holds the spans of one line of text, in order.
+fn reflow_group(
+    group: &[LinkSpan],
+    moves: &[TextMove],
+    old_cols: i64,
+    new_cols: i64,
+) -> Vec<LinkSpan> {
+    let Some(index) = group.first().and_then(|span| move_index(span, moves)) else {
+        // The text is not in the layout: it did not move.
+        return group.to_vec();
+    };
+    let Some(text) = moves.get(index) else {
+        return group.to_vec();
+    };
+    let mut result: Vec<LinkSpan> = Vec::with_capacity(group.len());
+    // The columns that a wide character left empty in the row before.
+    let mut empty = 0;
+    for span in group {
+        let row = span.line - text.old_first;
+        if row >= text.old_rows {
+            // Below the text of the layout: it did not move either.
+            result.push(span.clone());
+            continue;
+        }
+        let mut col = i64::from(span.col);
+        for c in span.text.chars() {
+            let w = i64::from(width(c));
+            let mut offset = row * old_cols + col + empty;
+            let mut new_row = (offset / new_cols).min(text.new_rows - 1);
+            let mut new_col = offset - new_row * new_cols;
+            if new_col + w > new_cols {
+                // A wide character that does not fit goes to the next row.
+                let skip = new_cols - new_col;
+                empty += skip;
+                offset += skip;
+                new_row = (offset / new_cols).min(text.new_rows - 1);
+                new_col = offset - new_row * new_cols;
+            }
+            let line = text.new_first + new_row;
+            let end_col = new_col + w;
+            match result.last_mut() {
+                Some(last)
+                    if last.uri == span.uri
+                        && last.line == line
+                        && i64::from(last.end_col) == new_col =>
+                {
+                    // The text of the span goes on where the last one ended.
+                    last.end_col = end_col as u16;
+                    last.text.push(c);
+                }
+                _ => result.push(LinkSpan {
+                    uri: span.uri.clone(),
+                    line,
+                    col: new_col as u16,
+                    end_col: end_col as u16,
+                    text: c.to_string(),
+                    settled: false,
+                }),
+            }
+            col += w;
+        }
+    }
+    result
 }
 
 #[cfg(all(test, feature = "backend-alacritty"))]

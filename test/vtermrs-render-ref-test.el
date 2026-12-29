@@ -1279,6 +1279,24 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (search-forward "POST" nil t))
           (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) "")) "#00ff00")))))))
 
+;;; OSC 8 Links Stay On Their Text When The Terminal Gets Another Size
+(ert-deftest vtermrs-ref-osc8-links-stay-on-their-text-after-a-resize ()
+  "Ref test: OSC 8 links stay on their text when the terminal gets another size."
+  (dolist (backend vtermrs-ref--backends)
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 4 'normal
+        (feed (concat "see " (vtermrs-ref--osc8 "http://a" "abcdefghij") " tail\r\n"))
+        (should (equal (vtermrs-ref--links) '(("abcdefghij" . "http://a"))))
+        ;; A narrower window wraps the text; the link follows it.
+        (vtermrs--set-size vtermrs--term 4 10)
+        (feed "")
+        (should (equal (vtermrs-ref--links)
+                       '(("abcdef" . "http://a") ("ghij" . "http://a"))))
+        ;; And a wider one joins it again.
+        (vtermrs--set-size vtermrs--term 4 40)
+        (feed "")
+        (should (equal (vtermrs-ref--links) '(("abcdefghij" . "http://a"))))))))
+
 ;;; 62. OSC 2 Window Title (UTF-8 Korean) Does Not Leak Into Screen Buffer
 (ert-deftest vtermrs-ref-osc2-title-no-leak ()
   "Ref test: OSC 2 title with Korean UTF-8 does not leak characters into the rendered screen."
