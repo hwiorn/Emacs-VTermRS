@@ -183,8 +183,8 @@
           ;; Links after wide characters and links split at spaces also survive
           ;; resizes in server mode.
           (vtermrs-send-string
-           (concat "clear; printf '1234567가\\033]8;;http://wide\\033\\\\WLINK\\033]8;;\\033\\\\\\n"
-                   "\\033]8;;http://sp\\033\\\\hello world\\033]8;;\\033\\\\\\n'\n"))
+           (concat "PS1='$ '; clear; printf '1234567가\\033]8;;http://wide\\033\\\\WLINK\\033]8;;\\033\\\\\\n"
+                   "\\033]8;;http://sp\\033\\\\hello world\\033]8;;\\033\\\\\\n\\n'\n"))
           (let ((deadline (+ (float-time) 5.0)) (found nil))
             (while (and (not found) (< (float-time) deadline))
               (accept-process-output proc 0.05)

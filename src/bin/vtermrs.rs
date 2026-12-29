@@ -1302,6 +1302,51 @@ struct ColorSnapshot {
     palette: [Option<(u8, u8, u8)>; 256],
 }
 
+/// Per-frame/history snapshot of active OSC 4/10/11 overrides so cell resolution
+/// takes 3 mutex locks once instead of 3 locks per cell and cannot tear mid-row.
+struct ColorOverrides {
+    palette: [Option<(u8, u8, u8)>; 256],
+    fg: Option<(u8, u8, u8)>,
+    bg: Option<(u8, u8, u8)>,
+    has_any: bool,
+}
+
+impl ColorOverrides {
+    fn apply(&self, mut cell: Cell) -> Cell {
+        if !self.has_any {
+            return cell;
+        }
+        cell.fg = match cell.fg {
+            Color::Indexed(idx) => match self.palette[idx as usize] {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Indexed(idx),
+            },
+            Color::Default => match self.fg {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Default,
+            },
+            other => other,
+        };
+        cell.bg = match cell.bg {
+            Color::Indexed(idx) => match self.palette[idx as usize] {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Indexed(idx),
+            },
+            Color::Default => match self.bg {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Default,
+            },
+            other => other,
+        };
+        if let Some(Color::Indexed(idx)) = cell.underline_color {
+            if let Some((r, g, b)) = self.palette[idx as usize] {
+                cell.underline_color = Some(Color::Rgb(r, g, b));
+            }
+        }
+        cell
+    }
+}
+
 fn clipboard_selection_code(
     sel: &emacs_vtermrs::osc_interceptor::ClipboardSelection,
 ) -> String {
@@ -2523,9 +2568,15 @@ impl Session {
                     _ => 0,
                 }
             }
-            let colors_restored =
-                events.iter().any(|event| matches!(event, TermEvent::ColorStackPop(_)));
-            let restored = colors_restored.then(|| self.color_events()).into_iter().flatten();
+            let colors_changed = events.iter().any(|event| {
+                matches!(event, TermEvent::ColorStackPop(_))
+                    || matches!(
+                        event,
+                        TermEvent::ColorStackPush(overrides)
+                            if overrides.iter().any(|(target, _)| screen_color_name(target).is_some())
+                    )
+            });
+            let restored = colors_changed.then(|| self.color_events()).into_iter().flatten();
             // Nobody is there to follow a command or to look, and later it is too late.
             let watched = self.attached_clients.iter().any(|c| c.mode != ClientMode::Raw);
             let mut pending = self.pending_events.lock();
@@ -2616,6 +2667,16 @@ impl Session {
                         let m = *mode;
                         pending.retain(|e| !matches!(e, TermEvent::MouseModeChanged { mode: em, .. } if *em == m));
                     }
+                    TermEvent::ColorChanged { target, .. } => {
+                        let t = target.clone();
+                        pending.retain(|e| !matches!(e, TermEvent::ColorChanged { target: et, .. } if *et == t));
+                    }
+                    TermEvent::IconNameChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::IconNameChanged(_)));
+                    }
+                    TermEvent::BadgeChanged(_) => {
+                        pending.retain(|e| !matches!(e, TermEvent::BadgeChanged(_)));
+                    }
                     _ => {}
                 }
                 pending.push(ev);
@@ -2654,38 +2715,17 @@ impl Session {
         self.get_frame_inner(true, false)
     }
 
-    fn resolve_cell_palette(&self, mut cell: Cell) -> Cell {
-        let palette = self.palette.lock();
-        let fg_override = *self.fg_color.lock();
-        let bg_override = *self.bg_color.lock();
-        cell.fg = match cell.fg {
-            Color::Indexed(idx) => match palette[idx as usize] {
-                Some((r, g, b)) => Color::Rgb(r, g, b),
-                None => Color::Indexed(idx),
-            },
-            Color::Default => match fg_override {
-                Some((r, g, b)) => Color::Rgb(r, g, b),
-                None => Color::Default,
-            },
-            other => other,
-        };
-        cell.bg = match cell.bg {
-            Color::Indexed(idx) => match palette[idx as usize] {
-                Some((r, g, b)) => Color::Rgb(r, g, b),
-                None => Color::Indexed(idx),
-            },
-            Color::Default => match bg_override {
-                Some((r, g, b)) => Color::Rgb(r, g, b),
-                None => Color::Default,
-            },
-            other => other,
-        };
-        if let Some(Color::Indexed(idx)) = cell.underline_color {
-            if let Some((r, g, b)) = palette[idx as usize] {
-                cell.underline_color = Some(Color::Rgb(r, g, b));
-            }
+    fn color_overrides(&self) -> ColorOverrides {
+        let palette = *self.palette.lock();
+        let fg = *self.fg_color.lock();
+        let bg = *self.bg_color.lock();
+        let has_any = fg.is_some() || bg.is_some() || palette.iter().any(Option::is_some);
+        ColorOverrides {
+            palette,
+            fg,
+            bg,
+            has_any,
         }
-        cell
     }
 
     /// The prompts in LINES, with rows counted from the first of them.
@@ -2735,11 +2775,12 @@ impl Session {
             })
             .collect();
         lines.truncate(count);
+        let colors = self.color_overrides();
         let mut bytes = 0;
         let rows: Vec<_> = lines
             .into_iter()
             .map(|line| {
-                cell_runs_without_end(line.cells.into_iter().map(|c| self.resolve_cell_palette(c).into()))
+                cell_runs_without_end(line.cells.into_iter().map(|c| colors.apply(c).into()))
             })
             .take_while(|row| {
                 let more = bytes < MAX_BYTES;
@@ -2816,12 +2857,13 @@ impl Session {
         let mut changed_rows = Vec::with_capacity(scan_end.saturating_sub(scan_start) as usize);
 
         if scan_start < scan_end {
+            let colors = self.color_overrides();
             let rows_batch = backend.get_screen_rows_batch(scan_start, scan_end);
             for (idx, row_cells) in rows_batch.into_iter().enumerate() {
                 let row_idx = scan_start + idx as u16;
                 let cells: Vec<SerializableCell> = row_cells
                     .into_iter()
-                    .map(|c| self.resolve_cell_palette(c).into())
+                    .map(|c| colors.apply(c).into())
                     .collect();
 
                 let new_hash = hash_row(&cells);
@@ -3186,12 +3228,13 @@ impl Session {
         let mut changed_rows = Vec::with_capacity(scan_end.saturating_sub(scan_start) as usize);
 
         if scan_start < scan_end {
+            let colors = self.color_overrides();
             let rows_batch = backend.get_screen_rows_batch(scan_start, scan_end);
             for (idx, row_cells) in rows_batch.into_iter().enumerate() {
                 let row_idx = scan_start + idx as u16;
                 let cells: Vec<BinaryCell> = row_cells
                     .into_iter()
-                    .map(|c| self.resolve_cell_palette(c).into())
+                    .map(|c| colors.apply(c).into())
                     .collect();
 
                 let new_hash = hash_binary_row(&cells);
@@ -8696,6 +8739,124 @@ mod tests {
             final_main_images[0].1 >= end_before_exit,
             "remaining image on exited session must be on main screen: {final_main_images:?}"
         );
+    }
+
+    #[cfg(all(unix, feature = "backend-libvtermrs"))]
+    #[test]
+    fn server_osc30001_push_notifies_and_color_events_coalesce() {
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "color-stack-coalesce".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            4,
+            20,
+            BackendType::Libvtermrs,
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+
+        // 1. OSC 30001 with fg/bg overrides must forward ColorChanged events to clients.
+        session
+            .process_pty_output(b"\x1b]30001;10;rgb:ff/11/22;11;rgb:33/44/55\x07")
+            .expect("osc 30001");
+        let events = session.drain_raw_events();
+        let fg_notified = events.iter().any(|ev| {
+            matches!(
+                ev,
+                TermEvent::ColorChanged {
+                    target: emacs_vtermrs::osc_interceptor::ColorTarget::Foreground,
+                    color: Some(c),
+                } if (c.r, c.g, c.b) == (0xff, 0x11, 0x22)
+            )
+        });
+        let bg_notified = events.iter().any(|ev| {
+            matches!(
+                ev,
+                TermEvent::ColorChanged {
+                    target: emacs_vtermrs::osc_interceptor::ColorTarget::Background,
+                    color: Some(c),
+                } if (c.r, c.g, c.b) == (0x33, 0x44, 0x55)
+            )
+        });
+        assert!(
+            fg_notified && bg_notified,
+            "OSC 30001 color stack push with fg/bg overrides must notify clients: {events:?}"
+        );
+
+        // 2. Rapid OSC 10/11/1/badge bursts must coalesce per target in pending_events.
+        let mut burst = String::new();
+        for i in 1..=25u8 {
+            burst.push_str(&format!(
+                "\x1b]10;#{i:02x}0000\x07\x1b]11;#00{i:02x}00\x07\x1b]1;icon-{i}\x07"
+            ));
+        }
+        session.process_pty_output(burst.as_bytes()).expect("burst");
+        let coalesced = session.drain_raw_events();
+        let fg_count = coalesced
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    TermEvent::ColorChanged {
+                        target: emacs_vtermrs::osc_interceptor::ColorTarget::Foreground,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let bg_count = coalesced
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    TermEvent::ColorChanged {
+                        target: emacs_vtermrs::osc_interceptor::ColorTarget::Background,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let icon_count = coalesced
+            .iter()
+            .filter(|ev| matches!(ev, TermEvent::IconNameChanged(_)))
+            .count();
+        assert_eq!(fg_count, 1, "expected 1 coalesced fg ColorChanged, got {fg_count}");
+        assert_eq!(bg_count, 1, "expected 1 coalesced bg ColorChanged, got {bg_count}");
+        assert_eq!(icon_count, 1, "expected 1 coalesced IconNameChanged, got {icon_count}");
+
+        // 3. ColorOverrides snapshot applies palette, fg/bg, underline_color, and fast-paths defaults.
+        let default_ov = ColorOverrides {
+            palette: [None; 256],
+            fg: None,
+            bg: None,
+            has_any: false,
+        };
+        let mut cell = Cell::new('A');
+        cell.fg = Color::Indexed(1);
+        cell.bg = Color::Default;
+        cell.underline_color = Some(Color::Indexed(2));
+        let unchanged = default_ov.apply(cell.clone());
+        assert_eq!(unchanged.fg, Color::Indexed(1));
+        assert_eq!(unchanged.bg, Color::Default);
+        assert_eq!(unchanged.underline_color, Some(Color::Indexed(2)));
+
+        let mut custom_palette = [None; 256];
+        custom_palette[1] = Some((10, 20, 30));
+        custom_palette[2] = Some((40, 50, 60));
+        let custom_ov = ColorOverrides {
+            palette: custom_palette,
+            fg: Some((1, 2, 3)),
+            bg: Some((4, 5, 6)),
+            has_any: true,
+        };
+        let resolved = custom_ov.apply(cell);
+        assert_eq!(resolved.fg, Color::Rgb(10, 20, 30));
+        assert_eq!(resolved.bg, Color::Rgb(4, 5, 6));
+        assert_eq!(resolved.underline_color, Some(Color::Rgb(40, 50, 60)));
     }
 
     #[test]

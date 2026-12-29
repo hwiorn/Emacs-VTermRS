@@ -21,7 +21,15 @@ fn is_row(json: &Json) -> bool {
 }
 
 fn row_text(cells: &[Json]) -> RowText<'_> {
-    let mut row = RowText::default();
+    let est_bytes: usize = cells
+        .iter()
+        .map(|cell| cell.get("c").and_then(Json::as_str).map_or(1, |s| s.len().max(1)))
+        .sum();
+    let mut row = RowText {
+        text: String::with_capacity(est_bytes),
+        chars: 0,
+        spans: Vec::with_capacity(cells.len().min(16)),
+    };
     for cell in cells {
         let text = cell.get("c").and_then(Json::as_str).unwrap_or_default();
         // The second cell of a wide character is empty, except for Hangul Jamo.
@@ -30,9 +38,17 @@ fn row_text(cells: &[Json]) -> RowText<'_> {
             continue;
         }
         let start = row.chars;
-        for c in if text.is_empty() { " " } else { text }.chars() {
-            row.text.push(if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c });
+        if text.is_empty() {
+            row.text.push(' ');
             row.chars += 1;
+        } else if !text.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            row.text.push_str(text);
+            row.chars += text.chars().count() as i64;
+        } else {
+            for c in text.chars() {
+                row.text.push(if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c });
+                row.chars += 1;
+            }
         }
         let same_look = |other: &Json| ["f", "b", "a"].iter().all(|key| other.get(key) == cell.get(key));
         match row.spans.last_mut() {
@@ -43,26 +59,66 @@ fn row_text(cells: &[Json]) -> RowText<'_> {
     row
 }
 
-struct Reader<'e> {
+fn write_face_key(buf: &mut String, look: &Json) {
+    use std::fmt::Write;
+    buf.clear();
+    let _ = write!(buf, "{}\x00{}\x00{}", look["f"], look["b"], look["a"]);
+}
+
+struct Reader<'e, 'j> {
     env: &'e Env,
     list: Value<'e>,
     face: Value<'e>,
     put: Value<'e>,
+    nil: Value<'e>,
+    t_sym: Value<'e>,
+    json_false: Value<'e>,
+    cell_to_face: Value<'e>,
+    string_to_number: Value<'e>,
+    f_sym: Value<'e>,
+    b_sym: Value<'e>,
+    a_sym: Value<'e>,
+    /// Reusable buffer for face cache keys (zero allocation on cache hits).
+    key_buf: String,
+    /// Borrowed JSON object keys interned at most once per message.
+    symbols: HashMap<&'j str, Value<'e>>,
     /// Emacs works out the face of each look once for a message.
     faces: HashMap<String, Value<'e>>,
 }
 
-impl<'e> Reader<'e> {
-    fn row(&mut self, cells: &[Json]) -> Result<Value<'e>> {
+impl<'e, 'j> Reader<'e, 'j> {
+    fn intern_key(&mut self, key: &'j str) -> Result<Value<'e>> {
+        if let Some(&sym) = self.symbols.get(key) {
+            return Ok(sym);
+        }
+        let sym = self.env.intern(key)?;
+        self.symbols.insert(key, sym);
+        Ok(sym)
+    }
+
+    /// Build only `(f b a)` for `vtermrs--server-cell-to-face', skipping `c` and `w`.
+    fn cell_look(&mut self, look: &'j Json) -> Result<Value<'e>> {
+        let f_val = self.plain(&look["f"])?;
+        let b_val = self.plain(&look["b"])?;
+        let a_val = self.plain(&look["a"])?;
+        let env = self.env;
+        let f_pair = env.cons(self.f_sym, f_val)?;
+        let b_pair = env.cons(self.b_sym, b_val)?;
+        let a_pair = env.cons(self.a_sym, a_val)?;
+        env.call(self.list, [f_pair, b_pair, a_pair])
+    }
+
+    fn row(&mut self, cells: &'j [Json]) -> Result<Value<'e>> {
         let row = row_text(cells);
         let text = row.text.as_str().into_lisp(self.env)?;
         for (start, end, look) in row.spans {
-            let key = format!("{}{}{}", look["f"], look["b"], look["a"]);
-            let face = match self.faces.get(&key) {
-                Some(face) => *face,
+            write_face_key(&mut self.key_buf, look);
+            let face = match self.faces.get(self.key_buf.as_str()) {
+                Some(&face) => face,
                 None => {
-                    let cell = self.plain(look)?;
-                    let face = self.env.call("vtermrs--server-cell-to-face", [cell])?;
+                    let key = self.key_buf.clone();
+                    let cell = self.cell_look(look)?;
+                    let face = self.env.call(self.cell_to_face, [cell])?;
                     self.faces.insert(key, face);
                     face
                 }
@@ -78,18 +134,18 @@ impl<'e> Reader<'e> {
     }
 
     /// JSON as `json-parse-string' returns it, with alists and lists.
-    fn plain(&mut self, json: &Json) -> Result<Value<'e>> {
+    fn plain(&mut self, json: &'j Json) -> Result<Value<'e>> {
         let env = self.env;
         match json {
-            Json::Null => env.intern("nil"),
-            Json::Bool(true) => env.intern("t"),
-            Json::Bool(false) => env.intern(":json-false"),
+            Json::Null => Ok(self.nil),
+            Json::Bool(true) => Ok(self.t_sym),
+            Json::Bool(false) => Ok(self.json_false),
             Json::Number(n) => match (n.as_i64(), n.as_f64()) {
                 (Some(n), _) => n.into_lisp(env),
                 // Larger than an integer of the module interface.
-                _ if n.is_u64() => env.call("string-to-number", [n.to_string().into_lisp(env)?]),
+                _ if n.is_u64() => env.call(self.string_to_number, [n.to_string().into_lisp(env)?]),
                 (None, Some(n)) => n.into_lisp(env),
-                (None, None) => env.intern("nil"),
+                (None, None) => Ok(self.nil),
             },
             Json::String(s) => s.as_str().into_lisp(env),
             Json::Array(_) if is_row(json) => self.row(json.as_array().map_or(&[], Vec::as_slice)),
@@ -100,8 +156,9 @@ impl<'e> Reader<'e> {
             Json::Object(fields) => {
                 let mut pairs = Vec::with_capacity(fields.len());
                 for (key, value) in fields {
+                    let sym = self.intern_key(key.as_str())?;
                     let value = self.plain(value)?;
-                    pairs.push(env.cons(env.intern(key)?, value)?);
+                    pairs.push(env.cons(sym, value)?);
                 }
                 env.call(self.list, pairs.as_slice())
             }
@@ -118,6 +175,16 @@ pub(crate) fn read<'e>(env: &'e Env, line: &str) -> Result<Value<'e>> {
         list: env.intern("list")?,
         face: env.intern("face")?,
         put: env.intern("put-text-property")?,
+        nil: env.intern("nil")?,
+        t_sym: env.intern("t")?,
+        json_false: env.intern(":json-false")?,
+        cell_to_face: env.intern("vtermrs--server-cell-to-face")?,
+        string_to_number: env.intern("string-to-number")?,
+        f_sym: env.intern("f")?,
+        b_sym: env.intern("b")?,
+        a_sym: env.intern("a")?,
+        key_buf: String::with_capacity(64),
+        symbols: HashMap::with_capacity(32),
         faces: HashMap::new(),
     };
     reader.plain(&json)
@@ -179,5 +246,19 @@ mod tests {
             json!([{"c": "x", "f": 1, "b": 1, "a": 1}, 2])] {
             assert!(!is_row(&json), "{json}");
         }
+    }
+
+    #[test]
+    fn face_key_separates_fields_without_collisions() {
+        let a = json!({"f": "ab", "b": "c", "a": {}});
+        let b = json!({"f": "a", "b": "bc", "a": {}});
+        let mut buf_a = String::new();
+        let mut buf_b = String::new();
+        write_face_key(&mut buf_a, &a);
+        write_face_key(&mut buf_b, &b);
+        assert_ne!(buf_a, buf_b);
+        // Reusing the buffer resets previous contents cleanly.
+        write_face_key(&mut buf_a, &b);
+        assert_eq!(buf_a, buf_b);
     }
 }
