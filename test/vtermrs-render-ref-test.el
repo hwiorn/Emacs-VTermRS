@@ -14700,8 +14700,9 @@ Each input is a string to write or a new size (ROWS . COLS)."
     (let ((session (cl-find "keep" (vtermrs--tmux-list-sessions)
                             :key (lambda (s) (plist-get s :id)) :test #'equal)))
       (should session)
-      (should (equal (plist-get session :cwd)
-                     (file-name-as-directory default-directory))))))
+      ;; The directory of the test can stand for the home directory.
+      (should (equal (file-name-as-directory (expand-file-name (plist-get session :cwd)))
+                     (file-name-as-directory (expand-file-name default-directory)))))))
 
 (ert-deftest vtermrs-ref-tmux-ended-session-is-no-window ()
   "The name of a session that has ended does not stand for a window of another one."
