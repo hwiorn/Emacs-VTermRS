@@ -182,6 +182,52 @@
           (accept-process-output proc 0.2)
           (message "[PASS] 5c. Server mode keeps the links on their text after a resize")
 
+          ;; 5d. The colours of the text are the same as in the direct mode
+          (let* ((command (concat "printf '\\033[31;44mINDEXED\\033[0m\\033[38;2;10;200;30mRGB\\033[0m\\n'\n"))
+                 (colours (lambda (buffer word)
+                            (with-current-buffer buffer
+                              (save-excursion
+                                (goto-char (point-min))
+                                (unless (search-forward word nil t)
+                                  (error "No %s in the buffer of %s" word (buffer-name)))
+                                (let ((face (get-text-property (match-beginning 0) 'face)))
+                                  (list (plist-get face :foreground)
+                                        (plist-get face :background)))))))
+                 (direct-colours nil)
+                 (server-colours nil)
+                 (direct nil))
+            (unwind-protect
+                (progn
+                  ;; The server mode, while its buffer is shown.
+                  (vtermrs-send-string command)
+                  (let ((deadline (+ (float-time) 5.0)))
+                    (while (and (null server-colours) (< (float-time) deadline))
+                      (accept-process-output proc 0.05)
+                      (when (save-excursion (goto-char (point-min))
+                                 (search-forward "INDEXED" nil t))
+                        (setq server-colours (list (funcall colours buf "INDEXED")
+                                                   (funcall colours buf "RGB"))))))
+                  ;; The direct mode.
+                  (setq direct (vtermrs-direct))
+                  (with-current-buffer direct
+                    (vtermrs-send-string command)
+                    (let ((deadline (+ (float-time) 5.0)))
+                      (while (and (null direct-colours) (< (float-time) deadline))
+                        (accept-process-output nil 0.05)
+                        (when (save-excursion (goto-char (point-min))
+                                   (search-forward "INDEXED" nil t))
+                          (setq direct-colours (list (funcall colours direct "INDEXED")
+                                                    (funcall colours direct "RGB")))))))
+                  (unless (equal direct-colours server-colours)
+                    (error "Colours: want %S, got %S!" direct-colours server-colours))
+                  ;; The buffer of the server is shown again.
+                  (switch-to-buffer buf))
+              (when direct
+                (with-current-buffer direct
+                  (when (process-live-p vtermrs--process) (delete-process vtermrs--process))
+                  (kill-buffer direct)))))
+          (message "[PASS] 5d. Server mode shows the colours like the direct mode")
+
           ;; Programs that ask for a color get that of the theme, also of a new one
           (cl-letf (((symbol-function 'vtermrs--server-theme-color-alist)
                      (lambda ()
