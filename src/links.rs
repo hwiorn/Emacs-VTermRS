@@ -553,7 +553,7 @@ impl Links {
 
 /// The width of C in columns.
 fn width(c: char) -> u16 {
-    u16::try_from(unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).unwrap_or(0)
+    u16::try_from(UnicodeWidthChar::width(c).unwrap_or(0)).unwrap_or(0)
 }
 
 /// The move of the line of text that SPAN is on.
@@ -593,17 +593,17 @@ fn reflow_group(
             let w = i64::from(width(c));
             let mut offset = row * old_cols + col + empty;
             let mut new_row = (offset / new_cols).min(text.new_rows - 1);
-            let mut new_col = offset - new_row * new_cols;
+            let mut new_col = (offset - new_row * new_cols).min(new_cols - 1);
             if new_col + w > new_cols {
                 // A wide character that does not fit goes to the next row.
                 let skip = new_cols - new_col;
                 empty += skip;
                 offset += skip;
                 new_row = (offset / new_cols).min(text.new_rows - 1);
-                new_col = offset - new_row * new_cols;
+                new_col = (offset - new_row * new_cols).min(new_cols - 1);
             }
             let line = text.new_first + new_row;
-            let end_col = new_col + w;
+            let end_col = (new_col + w).min(new_cols);
             match result.last_mut() {
                 Some(last)
                     if last.uri == span.uri
