@@ -92,10 +92,10 @@ impl LibvtermrsBackend {
         }
         let popped = TermEvent::ScrollbackPop(old.len());
         let new = crate::scrollback::rewrap(old, cols as usize);
-        let kept = new.len().min(state.scrollback.capacity());
-        for line in &new[new.len() - kept..] {
-            state.scrollback.push(line.clone());
-        }
+        state.scrollback.push_batch_slice(&new);
+        // Send the full rewrapped batch so EventSender::scrolled_lines and wrapped_lines
+        // stay aligned with the pre-resize layout in Layout::text_moves; downstream
+        // RingScrollback::push_batch skips compressing any leading lines past capacity.
         if let Some(ref tx) = *self.ctx().event_tx.read() {
             tx.send(popped);
             tx.send(TermEvent::ScrollbackPushBatch(new));

@@ -867,9 +867,7 @@ impl History {
                     self.end += 1;
                 }
                 TermEvent::ScrollbackPushBatch(lines) => {
-                    for line in lines {
-                        self.lines.push(line.clone());
-                    }
+                    self.lines.push_batch_slice(lines);
                     self.end += lines.len() as i64;
                 }
                 TermEvent::ScrollbackPop(count) => {

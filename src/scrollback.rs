@@ -808,6 +808,49 @@ impl RingScrollback {
         *self.decoded_cache.lock() = None;
     }
 
+    /// Push a batch of lines, skipping oldest lines that would be immediately evicted
+    /// when the batch exceeds `capacity`. Returns how many lines were kept.
+    pub fn push_batch(&mut self, mut lines: Vec<ScrollbackLine>) -> usize {
+        if self.capacity == 0 || lines.is_empty() {
+            return 0;
+        }
+        if lines.len() >= self.capacity {
+            self.clear();
+            let drop_count = lines.len() - self.capacity;
+            let kept = self.capacity;
+            for line in lines.drain(drop_count..) {
+                self.push(line);
+            }
+            kept
+        } else {
+            let count = lines.len();
+            for line in lines {
+                self.push(line);
+            }
+            count
+        }
+    }
+
+    /// Clone and push a slice of lines, skipping any leading lines beyond `capacity`.
+    pub fn push_batch_slice(&mut self, lines: &[ScrollbackLine]) -> usize {
+        if self.capacity == 0 || lines.is_empty() {
+            return 0;
+        }
+        if lines.len() >= self.capacity {
+            self.clear();
+            let tail = &lines[lines.len() - self.capacity..];
+            for line in tail {
+                self.push(line.clone());
+            }
+            tail.len()
+        } else {
+            for line in lines {
+                self.push(line.clone());
+            }
+            lines.len()
+        }
+    }
+
     pub fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;
         if capacity == 0 {

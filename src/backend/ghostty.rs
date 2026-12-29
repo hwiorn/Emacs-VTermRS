@@ -591,9 +591,10 @@ mod imp {
                 if inner.pending_clear_scrollback_on_primary
                     && matches!(inner.terminal.active_screen(), Ok(Screen::Alternate))
                 {
-                    // Stop right after `l` (CSI ? 1049/1047/47 l) or `c` (ESC c) so a
-                    // deferred CSI 3 J clears primary history before new primary output scrolls.
-                    if let Some(pos) = memchr::memchr2(b'l', b'c', &data[offset..end]) {
+                    // Stop right after `l` (CSI ? 1049/1047/47 l), `c` (ESC c), or `r`
+                    // (XTRESTORE CSI ? 1049/1047/47 r) so a deferred CSI 3 J clears
+                    // primary history before new primary output scrolls.
+                    if let Some(pos) = memchr::memchr3(b'l', b'c', b'r', &data[offset..end]) {
                         end = offset + pos + 1;
                     }
                 }
@@ -1004,7 +1005,7 @@ mod imp {
                 if inner.captured_cols == safe_cols && sb_before > sb_after {
                     if inner.max_scrollback > 0 {
                         if let Some(ref tx) = inner.event_tx {
-                            let _ = tx.send(TermEvent::ScrollbackPop((sb_before - sb_after)));
+                            let _ = tx.send(TermEvent::ScrollbackPop(sb_before - sb_after));
                         }
                     }
                 } else {
@@ -1481,6 +1482,48 @@ mod tests {
         assert!(
             !has_push,
             "deferred clear from set_max_scrollback(0) on alt screen must not re-push old lines: {events2:?}"
+        );
+
+        // 3. XTRESTORE (`CSI ? 1049 r`) exiting alt screen followed by new primary output
+        //    in the same chunk must clear old history before the new lines scroll.
+        let mut backend3 = GhosttyBackend::new(4, 20).expect("ghostty backend");
+        let ch3 = EventChannel::new();
+        backend3.set_event_sender(ch3.sender());
+        backend3
+            .process_input(b"old0\r\nold1\r\nold2\r\nold3\r\nold4\r\nold5\r\n")
+            .unwrap();
+        let _ = ch3.drain();
+        backend3.process_input(b"\x1b[?1049s\x1b[?1049h").unwrap();
+        backend3.clear_scrollback();
+        let _ = ch3.drain();
+        backend3
+            .process_input(b"\x1b[?1049rNEW0\r\nNEW1\r\nNEW2\r\nNEW3\r\nNEW4\r\nNEW5\r\n")
+            .unwrap();
+        let events3 = ch3.drain();
+        let pushed3: Vec<String> = events3
+            .iter()
+            .flat_map(|ev| match ev {
+                TermEvent::ScrollbackPush(l) => vec![l.clone()],
+                TermEvent::ScrollbackPushBatch(ls) => ls.clone(),
+                _ => Vec::new(),
+            })
+            .map(|l| {
+                l.cells
+                    .iter()
+                    .filter(|c| c.width > 0)
+                    .map(|c| if c.char_count > 0 { c.chars[0] } else { ' ' })
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            !pushed3.iter().any(|s| matches!(s.as_str(), "old0" | "old1" | "old2")),
+            "XTRESTORE alt-screen exit must not resurrect cleared scrollback: {pushed3:?}"
+        );
+        assert!(
+            pushed3.iter().any(|s| s == "NEW0") && pushed3.iter().any(|s| s == "NEW2"),
+            "XTRESTORE alt-screen exit must preserve new primary scrollback in same chunk: {pushed3:?}"
         );
     }
 }

@@ -1421,11 +1421,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 scrollback_count += 1;
             }
             crate::event::TermEvent::ScrollbackPushBatch(lines) => {
-                let batch_len = lines.len();
-                for line in lines {
-                    term.push_scrollback(line);
-                }
-                scrollback_count += batch_len as i64;
+                let added = term.scrollback.write().push_batch(lines);
+                scrollback_count += added as i64;
             }
             crate::event::TermEvent::ScrollbackPop(count) => {
                 let mut scrollback = term.scrollback.write();
@@ -2950,11 +2947,8 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 scrollback_count += 1;
             }
             crate::event::TermEvent::ScrollbackPushBatch(lines) => {
-                let batch_len = lines.len();
-                for line in lines {
-                    term.push_scrollback(line);
-                }
-                scrollback_count += batch_len as i64;
+                let added = term.scrollback.write().push_batch(lines);
+                scrollback_count += added as i64;
             }
             crate::event::TermEvent::ScrollbackPop(count) => {
                 let mut scrollback = term.scrollback.write();
@@ -3115,11 +3109,8 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 scrollback_count += 1;
             }
             crate::event::TermEvent::ScrollbackPushBatch(lines) => {
-                let batch_len = lines.len();
-                for line in lines {
-                    term.push_scrollback(line);
-                }
-                scrollback_count += batch_len as i64;
+                let added = term.scrollback.write().push_batch(lines);
+                scrollback_count += added as i64;
             }
             crate::event::TermEvent::ScrollbackPop(count) => {
                 let mut scrollback = term.scrollback.write();

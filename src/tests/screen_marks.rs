@@ -1260,6 +1260,57 @@ mod tests {
 
     #[cfg(feature = "backend-libvtermrs")]
     #[test]
+    fn libvtermrs_narrowing_past_scrollback_cap_keeps_screen_links() {
+        let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 80).unwrap();
+        let mut term = Term::with_scrollback(backend, 4, 80, 50).unwrap();
+        let mut input = String::new();
+        for i in 0..40 {
+            input.push_str(&format!("P{i:03}-{}", "z".repeat(46)));
+            input.push_str("\r\n");
+        }
+        input.push_str("ab\x1b]8;;http://cap\x1b\\MAIN\x1b]8;;\x1b\\\r\n$ ");
+        term.write_input(input.as_bytes()).unwrap();
+        apply_scrollback_events(&term);
+
+        // 40 scrollback lines expand to 80 (> cap 50) on narrowing; screen link must stay aligned.
+        for cols in [40u16, 80u16] {
+            term.resize(4, cols).unwrap();
+            apply_scrollback_events(&term);
+            assert!(term.scrollback_len() <= 50);
+            let (start, spans) = term.visible_links(true).unwrap_or_default();
+            let found: Vec<_> = spans
+                .into_iter()
+                .filter(|(_, s, _)| s.uri == "http://cap")
+                .map(|(line, s, _)| (line - start, s.col, s.text))
+                .collect();
+            assert_eq!(found.len(), 1, "cols={cols}: {found:?}");
+            let (row, col, text) = &found[0];
+            assert!(*row >= 0 && *row < 4, "cols={cols}: row out of bounds {found:?}");
+            assert_eq!((*col, text.as_str()), (2, "MAIN"), "cols={cols}: {found:?}");
+            let screen_line = term.backend.read().get_screen_line(*row as u16);
+            let actual: String = screen_line
+                .iter()
+                .skip(*col as usize)
+                .flat_map(|c| {
+                    if c.width == 0 {
+                        &[][..]
+                    } else if c.char_count == 0 {
+                        &[' '][..]
+                    } else {
+                        &c.chars[..(c.char_count as usize).min(c.chars.len())]
+                    }
+                })
+                .filter(|&&c| c != '\0')
+                .collect();
+            assert!(
+                actual.starts_with("MAIN"),
+                "cols={cols}: link at ({row},{col}) mismatches screen {actual:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
     fn kitty_commands_with_an_id_get_a_reply() {
         let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap();
         let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
