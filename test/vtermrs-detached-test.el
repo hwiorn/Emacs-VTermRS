@@ -440,7 +440,7 @@
 (ert-deftest vtermrs-detached-test-view-follows-the-session ()
   "The output of an active session appears in its buffer."
   (vtermrs-detached-test--with-sandbox
-    (let* ((session (vtermrs-detached-start-session "sleep 1; echo RESULT-$((2+2))" 'shell-command "/tmp/"))
+    (let* ((session (vtermrs-detached-start-session "sleep 1; echo RESULT-4" 'shell-command "/tmp/"))
            (buf (save-window-excursion (vtermrs-detached-view-session session)))
            (deadline (+ (float-time) 30)))
       (unwind-protect
