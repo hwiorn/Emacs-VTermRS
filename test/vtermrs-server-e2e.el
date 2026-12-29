@@ -319,6 +319,75 @@
                   (kill-buffer direct)))))
           (message "[PASS] 5d. Server mode shows the colours like the direct mode")
 
+          ;; 5e. The colours of the scrollback are the same as in the direct mode
+          (let* ((direct (vtermrs-direct))
+                 (command (concat "printf '\\033[31;44mHISTCOL\\033[0m\\n'; seq 1 30\n"))
+                 (colours-of
+                  (lambda (face)
+                    ;; The colours of a face of the module (a string) and of the
+                    ;; server mode (a plist).
+                    (let (values)
+                      (if (stringp face)
+                          (with-temp-buffer
+                            (insert face)
+                            (goto-char (point-min))
+                            (while (re-search-forward "#\\([0-9A-Fa-f]\\{6\\}\\)" nil t)
+                              (push (upcase (match-string 1)) values)))
+                        (let ((tail face))
+                          (while tail
+                            (let ((key (car tail))
+                                  (value (cadr tail)))
+                              (when (and (memq key '(:foreground :background))
+                                         (stringp value))
+                                (push (upcase value) values))
+                              (setq tail (cddr tail))))))
+                      (sort (delete-dups values) #'string<))))
+                 (direct-colours nil)
+                 (server-colours nil))
+            (unwind-protect
+                (progn
+                  ;; The direct mode: the row is in the scrollback of the module.
+                  (with-current-buffer direct
+                    (vtermrs-send-string command)
+                    (let ((deadline (+ (float-time) 8.0)))
+                      (while (and (null direct-colours) (< (float-time) deadline))
+                        (accept-process-output nil 0.05)
+                        (dolist (entry (append (vtermrs--get-scrollback-slice vtermrs--term 0 40) nil))
+                          (let ((text (aref entry 0))
+                                (start (string-match "HISTCOL" (aref entry 0))))
+                            (when start
+                              (dolist (span (append (aref entry 1) nil))
+                                (when (and (<= (aref span 0) start)
+                                           (<= (+ start (length "HISTCOL")) (aref span 1)))
+                                  (setq direct-colours (funcall colours-of (aref span 2)))))))))))
+                  ;; The server mode: the row is in the history of the server.
+                  (vtermrs-send-string command)
+                  (let ((deadline (+ (float-time) 8.0)))
+                    (while (and (null server-colours) (< (float-time) deadline))
+                      (accept-process-output proc 0.05)
+                      (save-excursion
+                        (goto-char (point-min))
+                        (let (face)
+                          (while (and (null face) (search-forward "HISTCOL" nil t))
+                            ;; The echo of the command can come first, without a face.
+                            (let ((found (get-text-property (match-beginning 0) 'face)))
+                              (when (and (consp found)
+                                         (or (plist-get found :foreground)
+                                             (plist-get found :background)))
+                                (setq face found))))
+                          (when face
+                            (setq server-colours (funcall colours-of face)))))))
+                  (unless (and (equal direct-colours server-colours)
+                               direct-colours)
+                    (error "Scrollback colours: want %S, got %S! Buffer:\n%s"
+                           direct-colours server-colours
+                           (with-current-buffer buf (buffer-string)))))
+              (when direct
+                (with-current-buffer direct
+                  (when (process-live-p vtermrs--process) (delete-process vtermrs--process))
+                  (kill-buffer direct)))))
+          (message "[PASS] 5e. Server mode shows the colours of the scrollback like the direct mode")
+
           (delete-process proc)))
       (let ((kill-buffer-query-functions nil))
         (kill-buffer buf)))
