@@ -1327,7 +1327,13 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (feed "")
         (let ((links (vtermrs-ref--links)))
           (should (equal (assoc "hello" links) '("hello" . "http://sp")))
-          (should (equal (assoc "world" links) '("world" . "http://sp"))))))))
+          (should (equal (assoc "world" links) '("world" . "http://sp"))))
+        ;; Widening back to 20 must rejoin "hello world" as one intact link
+        ;; including the middle space.
+        (vtermrs--set-size vtermrs--term 6 20)
+        (feed "")
+        (should (equal (assoc "hello world" (vtermrs-ref--links))
+                       '("hello world" . "http://sp")))))))
 
 ;;; 62. OSC 2 Window Title (UTF-8 Korean) Does Not Leak Into Screen Buffer
 (ert-deftest vtermrs-ref-osc2-title-no-leak ()

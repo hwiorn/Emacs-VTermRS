@@ -3,7 +3,7 @@
 //! Emacs draws images as overlays, which redraws delete. It places them again
 //! by the lines logged here, counted like those of `links`.
 
-use crate::backend::{Cell, VtBackend};
+pub use crate::event::WrappedRow;
 use crate::osc_interceptor::KittyKey;
 use crate::event::ImagePlace;
 use crate::osc_interceptor::{RowShift, ScrollRegion};
@@ -49,80 +49,6 @@ pub struct TextMove {
     pub old_rows: i64,
     pub new_first: i64,
     pub new_rows: i64,
-}
-
-/// How one row of text wraps and how many logical columns it holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WrappedRow {
-    /// Whether this row goes on in the next one.
-    pub wrapped: bool,
-    /// Whether the first cell of this row is a wide character (width > 1).
-    pub starts_wide: bool,
-    /// Number of logical columns in this row (including extra width when a wide
-    /// character occupies the last column), or 0 to fall back to `Layout.cols`.
-    pub cols: u16,
-    /// Whether the last cell is an unwritten cell left free before a wide
-    /// character that wrapped to the next row.
-    pub trailing_spacer: bool,
-}
-
-impl WrappedRow {
-    pub fn plain(wrapped: bool, cols: u16) -> Self {
-        Self {
-            wrapped,
-            starts_wide: false,
-            cols,
-            trailing_spacer: false,
-        }
-    }
-
-    pub fn from_cells(cells: &[Cell], wrapped: bool) -> Self {
-        let starts_wide = cells.first().is_some_and(|c| c.width > 1);
-        let last = cells.last();
-        let cols = match last {
-            Some(c) if c.width > 1 => (cells.len().saturating_sub(1) + usize::from(c.width)) as u16,
-            _ => cells.len() as u16,
-        };
-        let trailing_spacer = last.is_some_and(|c| c.width == 1 && c.char_count == 0);
-        Self {
-            wrapped,
-            starts_wide,
-            cols,
-            trailing_spacer,
-        }
-    }
-
-    pub fn from_screen(backend: &dyn VtBackend, row: u16, cols: u16) -> Self {
-        let wrapped = backend.is_row_wrapped(row);
-        let starts_wide = cols > 0 && backend.get_screen_cell(row, 0).width > 1;
-        let (row_cols, trailing_spacer) = if wrapped && cols > 0 {
-            let last = backend.get_screen_cell(row, cols - 1);
-            let row_cols = if last.width > 1 {
-                cols - 1 + u16::from(last.width)
-            } else {
-                cols
-            };
-            (row_cols, last.width == 1 && last.char_count == 0)
-        } else {
-            (cols, false)
-        };
-        Self {
-            wrapped,
-            starts_wide,
-            cols: row_cols,
-            trailing_spacer,
-        }
-    }
-
-    /// Logical columns of this wrapped row before NEXT.
-    pub fn logical_width(&self, next: Option<&WrappedRow>, fallback_cols: i64) -> i64 {
-        let base = if self.cols > 0 { i64::from(self.cols) } else { fallback_cols };
-        if self.trailing_spacer && next.is_some_and(|n| n.starts_wide) {
-            (base - 1).max(1)
-        } else {
-            base.max(1)
-        }
-    }
 }
 
 /// The rows of the main screen and its history.
@@ -195,6 +121,7 @@ impl Layout {
     /// The text at START is the same in both. The cursor is no guide: it can end up
     /// in another line, and blank rows below the text come and go.
     pub fn text_moves(&self, new: &Layout, start: i64) -> Vec<TextMove> {
+        let start = start.max(self.first_line()).max(new.first_line());
         self.text_lines(start)
             .zip(new.text_lines(start))
             .map(|((old_first, old_rows), (new_first, new_rows))| TextMove {

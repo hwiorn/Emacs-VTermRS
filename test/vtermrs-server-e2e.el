@@ -226,7 +226,19 @@
             (unless found
               (error "Spaced link after resize to 6 not found! Buffer:\n%s" (buffer-string))))
           (vtermrs--server-send-resize 30 100)
-          (accept-process-output proc 0.2)
+          (let ((deadline (+ (float-time) 5.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (save-excursion
+                (goto-char (point-min))
+                (when (search-forward "hello world" nil t)
+                  (let ((beg (match-beginning 0)))
+                    (when (and (equal (get-text-property beg 'vtermrs-hyperlink) "http://sp")
+                               (equal (get-text-property (+ beg 5) 'vtermrs-hyperlink) "http://sp")
+                               (equal (get-text-property (+ beg 6) 'vtermrs-hyperlink) "http://sp"))
+                      (setq found t))))))
+            (unless found
+              (error "Spaced link did not rejoin intact after resize to 100! Buffer:\n%s" (buffer-string))))
           (message "[PASS] 5c. Server mode keeps the links on their text after a resize")
 
 

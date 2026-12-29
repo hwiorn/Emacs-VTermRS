@@ -98,7 +98,7 @@ impl Prompts {
             );
             let (new_line, new_col) = new.pos_at_offset(text.new_first, text.new_rows, offset);
             *line = new_line;
-            *col = new_col.min(new_cols) as u16;
+            *col = new_col.min(new_cols.max(new.row_width(new_line))) as u16;
         }
     }
 

@@ -28,6 +28,29 @@ pub struct LinkSpan {
     settled: bool,
 }
 
+impl LinkSpan {
+    /// Return a copy with trailing ASCII spaces trimmed to match rendered Emacs
+    /// buffer rows, or `None` if only spaces remain.
+    pub fn trimmed_for_display(&self) -> Option<Self> {
+        let trimmed = self.text.trim_end_matches(' ');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() == self.text.len() {
+            return Some(self.clone());
+        }
+        let dropped = (self.text.len() - trimmed.len()) as u16;
+        Some(Self {
+            uri: self.uri.clone(),
+            line: self.line,
+            col: self.col,
+            end_col: self.end_col.saturating_sub(dropped),
+            text: trimmed.to_string(),
+            settled: self.settled,
+        })
+    }
+}
+
 struct OpenLink {
     uri: String,
     line: i64,
@@ -297,19 +320,6 @@ impl Links {
     /// on one row. Spans of one line of text that fit on one row again are
     /// joined.
     pub fn reflow(&mut self, old: &Layout, new: &Layout, moves: &[TextMove]) {
-        if let Some(open) = &mut self.open {
-            if let Some(text) = move_index_line(open.line, moves).and_then(|i| moves.get(i)) {
-                let row = open.line - text.old_first;
-                if row < text.old_rows {
-                    let offset = old.logical_offset(text.old_first, open.line, i64::from(open.col));
-                    let (new_line, new_col) = new.pos_at_offset(text.new_first, text.new_rows, offset);
-                    open.line = new_line;
-                    open.col = new_col.min(new.cols.max(1) - 1) as u16;
-                    open.last_cell_was_empty = false;
-                    open.uncertain = false;
-                }
-            }
-        }
         if self.spans.is_empty() {
             return;
         }
@@ -440,14 +450,28 @@ impl Links {
                 .collect();
             let text = text.trim_end();
             if !text.is_empty() {
-                self.spans.push(LinkSpan {
-                    uri: link.uri.clone(),
-                    line,
-                    col: from,
-                    end_col: to,
-                    text: text.to_string(),
-                    settled: false,
+                let merged = self.spans.last_mut().is_some_and(|last| {
+                    let contiguous = last.uri == link.uri
+                        && last.line == line
+                        && last.end_col == from
+                        && last.col + last.text.chars().map(width).sum::<u16>() == last.end_col;
+                    if contiguous {
+                        last.text.push_str(text);
+                        last.end_col = to;
+                        last.settled = false;
+                    }
+                    contiguous
                 });
+                if !merged {
+                    self.spans.push(LinkSpan {
+                        uri: link.uri.clone(),
+                        line,
+                        col: from,
+                        end_col: to,
+                        text: text.to_string(),
+                        settled: false,
+                    });
+                }
             }
         }
         let extra = self.spans.len().saturating_sub(MAX_SPANS);
@@ -544,19 +568,18 @@ impl Links {
         let reflowed = self.reflowed;
         self.reflowed = false;
         let mut probed = false;
-        let result: Vec<_> = self
-            .spans
-            .iter_mut()
-            .rev()
-            .filter(|s| {
-                all || reflowed || !s.settled || !std::mem::replace(&mut probed, true)
-            })
-            .map(|s| {
+        let mut result = Vec::new();
+        for s in self.spans.iter_mut().rev() {
+            let Some(display) = s.trimmed_for_display() else {
+                s.settled = s.line < scrolled;
+                continue;
+            };
+            if all || reflowed || !s.settled || !std::mem::replace(&mut probed, true) {
                 let was_settled = s.settled;
                 s.settled = s.line < scrolled;
-                (s.clone(), was_settled)
-            })
-            .collect();
+                result.push((display, was_settled));
+            }
+        }
         self.shown = !result.is_empty();
         Some(result)
     }
@@ -649,17 +672,6 @@ fn reflow_group(
             offset += w;
         }
     }
-    // Rendered rows in Emacs trim trailing spaces, so a split span ending in
-    // spaces would fail to match the buffer line.
-    result.retain_mut(|span| {
-        let trimmed = span.text.trim_end_matches(' ');
-        if trimmed.len() != span.text.len() {
-            let dropped = (span.text.len() - trimmed.len()) as u16;
-            span.text.truncate(trimmed.len());
-            span.end_col = span.end_col.saturating_sub(dropped);
-        }
-        !span.text.is_empty()
-    });
     result
 }
 
@@ -798,15 +810,35 @@ mod reflow_tests {
         assert_eq!((links.spans[0].line, links.spans[0].col, links.spans[0].end_col), (0, 9, 13));
         assert_eq!(links.spans[0].text, "LINK");
 
-        // Splitting a link right after a space trims the trailing space on row 0.
+        // Splitting a link right after a space keeps the space internally so
+        // widening rejoins it intact, while projection trims trailing spaces.
         let mut spaced = Links::default();
         spaced.spans.push(span("u:sp", 0, 0, "hello world"));
         spaced.reflow(&uniform_layout(1, 20), &uniform_layout(2, 6), &[move_of(0, 1, 0, 2)]);
-        assert_eq!(spaced.spans.len(), 2);
-        assert_eq!((spaced.spans[0].line, spaced.spans[0].col, spaced.spans[0].end_col), (0, 0, 5));
-        assert_eq!(spaced.spans[0].text, "hello");
-        assert_eq!((spaced.spans[1].line, spaced.spans[1].col, spaced.spans[1].end_col), (1, 0, 5));
-        assert_eq!(spaced.spans[1].text, "world");
+        let displayed: Vec<_> = spaced
+            .between(0..10)
+            .filter_map(LinkSpan::trimmed_for_display)
+            .collect();
+        assert_eq!(displayed.len(), 2);
+        assert_eq!((displayed[0].line, displayed[0].col, displayed[0].end_col), (0, 0, 5));
+        assert_eq!(displayed[0].text, "hello");
+        assert_eq!((displayed[1].line, displayed[1].col, displayed[1].end_col), (1, 0, 5));
+        assert_eq!(displayed[1].text, "world");
+        spaced.reflow(&uniform_layout(2, 6), &uniform_layout(1, 20), &[move_of(0, 2, 0, 1)]);
+        assert_eq!(spaced.spans.len(), 1);
+        assert_eq!((spaced.spans[0].line, spaced.spans[0].col, spaced.spans[0].end_col), (0, 0, 11));
+        assert_eq!(spaced.spans[0].text, "hello world");
+
+        // Multi-space link round-trips intact even when a middle row is all spaces.
+        let mut spaces3 = Links::default();
+        spaces3.spans.push(span("u:sp3", 0, 0, "a   b"));
+        spaces3.reflow(&uniform_layout(1, 20), &uniform_layout(3, 2), &[move_of(0, 1, 0, 3)]);
+        let collected = spaces3.collect(0, 0, true).unwrap();
+        let texts: Vec<_> = collected.iter().map(|(s, _)| s.text.as_str()).collect();
+        assert_eq!(texts, ["b", "a"]);
+        spaces3.reflow(&uniform_layout(3, 2), &uniform_layout(1, 20), &[move_of(0, 3, 0, 1)]);
+        assert_eq!(spaces3.spans.len(), 1);
+        assert_eq!(spaces3.spans[0].text, "a   b");
 
         // A combining mark stays attached to its base character at a row end.
         let mut comb = Links::default();

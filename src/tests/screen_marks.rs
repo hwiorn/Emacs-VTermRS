@@ -629,6 +629,7 @@ mod tests {
         let check_links = |term: &Term<B>,
                            history: &[crate::scrollback::ScrollbackLine],
                            expected: &[(&str, &str)],
+                           exact_spans: bool,
                            label: &str| {
             let (start, spans) = term.visible_links(true).unwrap_or_default();
             let mut sorted: Vec<_> = spans
@@ -648,18 +649,30 @@ mod tests {
                 );
             }
             for &(uri, want_chars) in expected {
-                let got: String = sorted
-                    .iter()
-                    .filter(|s| s.4 == uri)
-                    .map(|s| s.3.as_str())
-                    .collect::<Vec<_>>()
-                    .join("");
-                let got_nospace: String = got.chars().filter(|c| *c != ' ').collect();
-                let want_nospace: String = want_chars.chars().filter(|c| *c != ' ').collect();
-                assert_eq!(
-                    got_nospace, want_nospace,
-                    "{label}: link {uri} text mismatch (spans: {sorted:?})"
-                );
+                let matching: Vec<_> = sorted.iter().filter(|s| s.4 == uri).collect();
+                if exact_spans {
+                    assert_eq!(
+                        matching.len(),
+                        1,
+                        "{label}: expected single intact span for {uri}, got {matching:?}"
+                    );
+                    assert_eq!(
+                        matching[0].3, want_chars,
+                        "{label}: exact span text mismatch for {uri}: {matching:?}"
+                    );
+                } else {
+                    let got: String = matching
+                        .iter()
+                        .map(|s| s.3.as_str())
+                        .collect::<Vec<_>>()
+                        .join("");
+                    let got_nospace: String = got.chars().filter(|c| *c != ' ').collect();
+                    let want_nospace: String = want_chars.chars().filter(|c| *c != ' ').collect();
+                    assert_eq!(
+                        got_nospace, want_nospace,
+                        "{label}: link {uri} text mismatch (spans: {sorted:?})"
+                    );
+                }
             }
         };
 
@@ -670,20 +683,21 @@ mod tests {
         // 2. Pure Korean link narrowed to odd widths and widened back.
         let ko = "\u{b9c1}\u{d06c}\u{c785}\u{b2c8}\u{b2e4}";
         let input2 = format!("{}\r\n", link("http://ko", ko));
-        // 3. Link containing a space that falls on a wrap boundary.
-        let input3 = format!("{}\r\n$ ", link("http://sp", "hello world"));
+        // 3. Links containing spaces that fall on wrap boundaries (must rejoin intact on widen).
+        let input3 = format!("{}\r\n{}\r\n$ ", link("http://sp", "hello world"), link("http://sp3", "a   b"));
         term.write_input(format!("{input}{input2}{input3}").as_bytes()).unwrap();
         sync(&mut term, &mut scrolled, &mut history);
         let expected = [
             ("http://a", "LINK"),
             ("http://ko", ko),
             ("http://sp", "hello world"),
+            ("http://sp3", "a   b"),
         ];
-        check_links(&term, &history, &expected, "initial 20");
-        for cols in [8, 20, 7, 20, 6, 16, 5, 11, 20] {
+        check_links(&term, &history, &expected, true, "initial 20");
+        for cols in [8, 20, 7, 20, 6, 20, 2, 20, 16, 5, 11, 20] {
             term.resize(6, cols).unwrap();
             sync(&mut term, &mut scrolled, &mut history);
-            check_links(&term, &history, &expected, &format!("cols={cols}"));
+            check_links(&term, &history, &expected, cols == 20, &format!("cols={cols}"));
         }
 
         // Push the links into scrollback, then resize again (exercises
@@ -694,7 +708,7 @@ mod tests {
         for cols in [8, 7, 6, 20] {
             term.resize(6, cols).unwrap();
             sync(&mut term, &mut scrolled, &mut history);
-            check_links(&term, &history, &expected, &format!("scrollback cols={cols}"));
+            check_links(&term, &history, &expected, cols == 20, &format!("scrollback cols={cols}"));
         }
 
         // Starting narrow at width 8 (where wezterm places wide char in col 7
@@ -708,12 +722,88 @@ mod tests {
             ("http://a", "LINK"),
             ("http://ko", ko),
             ("http://sp", "hello world"),
+            ("http://sp3", "a   b"),
             ("http://w", "WIDE"),
         ];
-        check_links(&term, &history, &expected_with_narrow, "written at cols=8");
+        check_links(&term, &history, &expected_with_narrow, false, "written at cols=8");
         term.resize(6, 20).unwrap();
         sync(&mut term, &mut scrolled, &mut history);
-        check_links(&term, &history, &expected_with_narrow, "widened 8->20");
+        check_links(&term, &history, &expected_with_narrow, true, "widened 8->20");
+    }
+
+    /// Open OSC 8 links resized mid-link must neither drop characters nor
+    /// swallow adjacent plain text.
+    fn run_open_links_survive_resize<B: BackendExt + Send + Sync + 'static>(
+        new_backend: impl Fn(u16, u16) -> B,
+    ) {
+        let collect = |term: &Term<B>| -> Vec<(String, String)> {
+            let (_, spans) = term.visible_links(true).unwrap_or_default();
+            let mut v: Vec<_> = spans
+                .into_iter()
+                .map(|(line, s, _)| (line, s.col, s.text, s.uri))
+                .collect();
+            v.sort();
+            v.into_iter().map(|(_, _, text, uri)| (text, uri)).collect()
+        };
+
+        // Case 1A: open link ends at right margin after resize.
+        let mut t = Term::with_scrollback(new_backend(8, 20), 8, 20, 100).unwrap();
+        t.write_input(b"12345678901234567890\r\n\r\n\r\n\r\n\r\n\x1b]8;;http://r5\x1b\\AB").unwrap();
+        t.resize(8, 4).unwrap();
+        t.write_input(b"CD\x1b]8;;\x1b\\\r\n").unwrap();
+        let got = collect(&t);
+        let joined: String = got.iter().filter(|(_, u)| u == "http://r5").map(|(s, _)| s.as_str()).collect();
+        assert_eq!(joined, "ABCD", "case 1A: {got:?}");
+
+        // Case 1B: open link ends at exact new width, then closes with no more text.
+        let mut t = Term::with_scrollback(new_backend(8, 20), 8, 20, 100).unwrap();
+        t.write_input(b"12\x1b]8;;http://open\x1b\\ABCD").unwrap();
+        t.resize(8, 6).unwrap();
+        t.write_input(b"\x1b]8;;\x1b\\\r\n").unwrap();
+        assert_eq!(collect(&t), [("ABCD".to_string(), "http://open".to_string())], "case 1B");
+
+        // Case 2: empty open link at col == new_cols must not swallow preceding plain text.
+        let mut t = Term::with_scrollback(new_backend(8, 20), 8, 20, 100).unwrap();
+        t.write_input(b"123456\x1b]8;;http://open\x1b\\").unwrap();
+        t.resize(8, 6).unwrap();
+        t.write_input(b"LINK\x1b]8;;\x1b\\\r\n").unwrap();
+        assert_eq!(collect(&t), [("LINK".to_string(), "http://open".to_string())], "case 2");
+
+        // Case 3: pending-wrap open link at bottom row must not turn preceding rows into links.
+        let mut t = Term::with_scrollback(new_backend(4, 10), 4, 10, 100).unwrap();
+        t.write_input(b"1234567890\r\nAAA\r\nBBB\r\n0123456789\x1b]8;;http://last\x1b\\").unwrap();
+        t.resize(4, 5).unwrap();
+        t.write_input(b"LINK\x1b]8;;\x1b\\\r\n").unwrap();
+        assert_eq!(collect(&t), [("LINK".to_string(), "http://last".to_string())], "case 3");
+
+        // Case 4: pending-wrap open link on a row that wraps to a shorter tail keeps its start.
+        let mut t = Term::with_scrollback(new_backend(8, 8), 8, 8, 100).unwrap();
+        t.write_input(b"12345678\x1b]8;;http://open\x1b\\").unwrap();
+        t.resize(8, 5).unwrap();
+        t.write_input(b"LINK\x1b]8;;\x1b\\\r\n").unwrap();
+        let got = collect(&t);
+        let joined: String = got.iter().filter(|(_, u)| u == "http://open").map(|(s, _)| s.as_str()).collect();
+        assert_eq!(joined, "LINK", "case 4: {got:?}");
+    }
+
+    /// CSI 3 J inside the alternate screen followed by a resize and alt-screen exit
+    /// must not misalign main-screen links when old and new layouts have different starts.
+    fn run_alt_screen_csi3j_resize_keeps_main_links<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 10, 100).unwrap();
+        let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+        term.write_input(format!("h1\r\nh2\r\nh3\r\nh4\r\nab{}\r\n$ ", link("http://m", "MAIN")).as_bytes()).unwrap();
+        let _ = term.drain_render_events();
+        term.write_input(b"\x1b[?1049h\x1b[3J").unwrap();
+        term.resize(4, 20).unwrap();
+        term.write_input(b"\x1b[?1049l").unwrap();
+        let _ = term.drain_render_events();
+        let (_, spans) = term.visible_links(true).unwrap_or_default();
+        let found: Vec<_> = spans
+            .into_iter()
+            .filter(|(_, s, _)| s.uri == "http://m")
+            .map(|(_, s, _)| (s.col, s.text))
+            .collect();
+        assert_eq!(found, [(2, "MAIN".to_string())], "alt-screen CSI 3 J + resize");
     }
 
     /// Clearing scrollback after a wrapped row scrolled off must not corrupt
@@ -904,6 +994,14 @@ mod tests {
                 #[test]
                 fn links_follow_wide_text_and_spaces() {
                     run_links_follow_wide_text_and_spaces(new());
+                }
+                #[test]
+                fn open_links_survive_resize() {
+                    run_open_links_survive_resize(|r, c| <$ty>::new(r, c).unwrap());
+                }
+                #[test]
+                fn alt_screen_csi3j_resize_keeps_main_links() {
+                    run_alt_screen_csi3j_resize_keeps_main_links(new());
                 }
                 #[test]
                 fn scrollback_clear_resets_layout() {

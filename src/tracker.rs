@@ -86,7 +86,8 @@ impl Tracker {
         self.links
             .lock()
             .between(lines)
-            .map(|span| ((span.line - first) as u16, span.col, span.text.clone(), span.uri.clone()))
+            .filter_map(|span| span.trimmed_for_display())
+            .map(|span| ((span.line - first) as u16, span.col, span.text, span.uri))
             .collect()
     }
 }
@@ -113,6 +114,19 @@ impl<B: AsBackend> Feeder<'_, B> {
 
     /// Resize the backend and follow what that does to the text.
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        // Finish any open main-screen link before resizing so its text so far
+        // reflows alongside completed spans, then resume at the post-resize cursor.
+        let open_uri = {
+            let backend = self.read();
+            (!backend.is_alt_screen())
+                .then(|| {
+                    self.tracker
+                        .links
+                        .lock()
+                        .suspend(&*backend, self.sender.scrolled_lines())
+                })
+                .flatten()
+        };
         let layout = (cols != self.cols && self.follows_lines())
             .then(|| self.layout(self.cols))
             .flatten();
@@ -122,6 +136,15 @@ impl<B: AsBackend> Feeder<'_, B> {
         self.write_lock().resize(rows, cols)?;
         if let Some(old) = layout {
             self.log_reflow(&old, cols);
+        }
+        if let Some(uri) = open_uri {
+            let backend = self.read();
+            if !backend.is_alt_screen() {
+                self.tracker
+                    .links
+                    .lock()
+                    .start(&*backend, self.sender.scrolled_lines(), uri);
+            }
         }
         let mut interceptor = self.interceptor.lock();
         interceptor.set_screen_size(rows, cols);
