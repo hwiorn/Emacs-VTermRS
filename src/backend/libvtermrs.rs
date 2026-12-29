@@ -19,13 +19,15 @@ use libvterm_rs::{
 };
 
 use crate::event::{EventSender, TermEvent};
-use crate::scrollback::ScrollbackLine;
+use crate::scrollback::{RingScrollback, ScrollbackLine};
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::os::raw::{c_char, c_int, c_void};
 
 #[cfg(feature = "backend-libvtermrs")]
-const INTERNAL_SCROLLBACK_CAP: usize = 1000;
+const DEFAULT_INTERNAL_SCROLLBACK_CAP: usize = 10_000;
+#[cfg(feature = "backend-libvtermrs")]
+const MAX_INTERNAL_SCROLLBACK_CAP: usize = 8 * crate::event::MAX_BUFFERED_SCROLLBACK_LINES;
 
 #[cfg(feature = "backend-libvtermrs")]
 struct CallbackContext {
@@ -51,8 +53,7 @@ struct BackendState {
     alt_screen: bool,
     title: Option<String>,
     title_buf: String,
-    scrollback: VecDeque<ScrollbackLine>,
-    max_scrollback_cap: usize,
+    scrollback: RingScrollback,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -85,14 +86,16 @@ impl LibvtermrsBackend {
     /// same for its own when it is resized.
     fn rewrap_history(&self, cols: u16) {
         let mut state = self.ctx().state.write();
-        let old: Vec<_> = state.scrollback.drain(..).collect();
+        let old = state.scrollback.drain_all();
         if old.is_empty() {
             return;
         }
         let popped = TermEvent::ScrollbackPop(old.len());
         let new = crate::scrollback::rewrap(old, cols as usize);
-        let kept = new.len().min(state.max_scrollback_cap);
-        state.scrollback.extend(new[new.len() - kept..].iter().cloned());
+        let kept = new.len().min(state.scrollback.capacity());
+        for line in &new[new.len() - kept..] {
+            state.scrollback.push(line.clone());
+        }
         if let Some(ref tx) = *self.ctx().event_tx.read() {
             tx.send(popped);
             tx.send(TermEvent::ScrollbackPushBatch(new));
@@ -379,8 +382,7 @@ unsafe extern "C" fn sb_pushline_callback(
         // No scrollback consumer attached (e.g. headless/benchmark): skip 80-cell conversion.
         return 1;
     };
-    let cap = ctx.state.read().max_scrollback_cap;
-    if cap == 0 {
+    if ctx.state.read().scrollback.capacity() == 0 {
         return 1;
     }
     let cells_slice = std::slice::from_raw_parts(cells, cols as usize);
@@ -394,11 +396,7 @@ unsafe extern "C" fn sb_pushline_callback(
     let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
     drop(tx_guard);
 
-    let mut guard = ctx.state.write();
-    if guard.scrollback.len() >= guard.max_scrollback_cap {
-        guard.scrollback.pop_front();
-    }
-    guard.scrollback.push_back(line);
+    ctx.state.write().scrollback.push(line);
     1
 }
 
@@ -413,8 +411,8 @@ unsafe extern "C" fn sb_popline_callback(
     }
     let ctx = &*(user as *const CallbackContext);
     let mut guard = ctx.state.write();
-    if let Some(line) = guard.scrollback.pop_back() {
-        let continues = guard.scrollback.back().is_some_and(|before| before.wrapped);
+    if let Some(line) = guard.scrollback.pop_newest() {
+        let continues = guard.scrollback.get_line(0).is_some_and(|before| before.wrapped);
         drop(guard);
         if let Some(ref tx) = *ctx.event_tx.read() {
             let _ = tx.send(TermEvent::ScrollbackPop(1));
@@ -548,8 +546,7 @@ impl VtBackend for LibvtermrsBackend {
                 alt_screen: false,
                 title: None,
                 title_buf: String::new(),
-                scrollback: VecDeque::new(),
-                max_scrollback_cap: INTERNAL_SCROLLBACK_CAP,
+                scrollback: RingScrollback::new(DEFAULT_INTERNAL_SCROLLBACK_CAP),
             }),
             event_tx: RwLock::new(None),
             vt_state: state,
@@ -930,12 +927,8 @@ impl VtBackend for LibvtermrsBackend {
         let _guard = self.lock.lock();
         if !self.ctx.is_null() {
             let ctx = unsafe { &*self.ctx };
-            let cap = max.min(INTERNAL_SCROLLBACK_CAP);
-            let mut state = ctx.state.write();
-            state.max_scrollback_cap = cap;
-            while state.scrollback.len() > cap {
-                state.scrollback.pop_front();
-            }
+            let cap = max.min(MAX_INTERNAL_SCROLLBACK_CAP);
+            ctx.state.write().scrollback.set_capacity(cap);
         }
     }
 }

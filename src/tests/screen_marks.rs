@@ -786,24 +786,73 @@ mod tests {
         assert_eq!(joined, "LINK", "case 4: {got:?}");
     }
 
+    fn apply_scrollback_events<B: BackendExt + Send + Sync + 'static>(term: &Term<B>) {
+        let mut sb = term.scrollback.write();
+        for ev in term.drain_render_events() {
+            match ev {
+                TermEvent::ScrollbackPush(line) => sb.push(line),
+                TermEvent::ScrollbackPushBatch(lines) => {
+                    for line in lines {
+                        sb.push(line);
+                    }
+                }
+                TermEvent::ScrollbackPop(count) => {
+                    for _ in 0..count {
+                        sb.pop_newest();
+                    }
+                }
+                TermEvent::ScrollbackClear => sb.clear(),
+                _ => {}
+            }
+        }
+    }
+
     /// CSI 3 J inside the alternate screen followed by a resize and alt-screen exit
-    /// must not misalign main-screen links when old and new layouts have different starts.
+    /// must not misalign main-screen links or re-push cleared scrollback lines.
     fn run_alt_screen_csi3j_resize_keeps_main_links<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 10, 100).unwrap();
         let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
         term.write_input(format!("h1\r\nh2\r\nh3\r\nh4\r\nab{}\r\n$ ", link("http://m", "MAIN")).as_bytes()).unwrap();
-        let _ = term.drain_render_events();
+        apply_scrollback_events(&term);
         term.write_input(b"\x1b[?1049h\x1b[3J").unwrap();
+        apply_scrollback_events(&term);
         term.resize(4, 20).unwrap();
         term.write_input(b"\x1b[?1049l").unwrap();
-        let _ = term.drain_render_events();
-        let (_, spans) = term.visible_links(true).unwrap_or_default();
+        apply_scrollback_events(&term);
+        assert_eq!(
+            term.scrollback_len(),
+            0,
+            "alt-screen CSI 3 J must not re-push cleared scrollback after exiting alt screen"
+        );
+        let (start, spans) = term.visible_links(true).unwrap_or_default();
         let found: Vec<_> = spans
             .into_iter()
             .filter(|(_, s, _)| s.uri == "http://m")
-            .map(|(_, s, _)| (s.col, s.text))
+            .map(|(line, s, _)| (line - start, s.col, s.text))
             .collect();
-        assert_eq!(found, [(2, "MAIN".to_string())], "alt-screen CSI 3 J + resize");
+        assert_eq!(found.len(), 1, "alt-screen CSI 3 J + resize: {found:?}");
+        let (row, col, text) = &found[0];
+        assert!(*row >= 0 && *row < 4, "link row out of screen bounds: {found:?}");
+        assert_eq!((*col, text.as_str()), (2, "MAIN"), "alt-screen CSI 3 J + resize");
+        let screen_line = term.backend.read().get_screen_line(*row as u16);
+        let actual: String = screen_line
+            .iter()
+            .skip(*col as usize)
+            .flat_map(|c| {
+                if c.width == 0 {
+                    &[][..]
+                } else if c.char_count == 0 {
+                    &[' '][..]
+                } else {
+                    &c.chars[..(c.char_count as usize).min(c.chars.len())]
+                }
+            })
+            .filter(|&&c| c != '\0')
+            .collect();
+        assert!(
+            actual.starts_with("MAIN"),
+            "link at screen row {row}, col {col} does not match screen text {actual:?}"
+        );
     }
 
     /// Clearing scrollback after a wrapped row scrolled off must not corrupt
@@ -1153,6 +1202,60 @@ mod tests {
     #[test]
     fn alacritty_width_change_keeps_history() {
         run_width_change_keeps_history(crate::backend::alacritty::AlacrittyBackend::new(4, 20).unwrap());
+    }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
+    fn libvtermrs_rewraps_history_beyond_1000_lines() {
+        let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(24, 80).unwrap();
+        let mut term = Term::with_scrollback(backend, 24, 80, 5000).unwrap();
+        let mut input = String::new();
+        for i in 0..1200 {
+            let line = format!("L{i:04}-{}", "x".repeat(45));
+            assert_eq!(line.len(), 51);
+            input.push_str(&line);
+            input.push_str("\r\n");
+        }
+        term.write_input(input.as_bytes()).unwrap();
+        apply_scrollback_events(&term);
+        assert!(
+            term.scrollback_len() >= 1150,
+            "expected >1150 scrollback lines, got {}",
+            term.scrollback_len()
+        );
+
+        // Narrowing to 40 columns must rewrap every scrollback line, including lines older than 1000.
+        term.resize(24, 40).unwrap();
+        apply_scrollback_events(&term);
+        let sb_len = term.scrollback_len();
+        let wide_rows: Vec<_> = (0..sb_len)
+            .filter_map(|i| {
+                let line = term.scrollback.read().get_line(i)?;
+                (line.cells.len() > 40).then_some((i, line.cells.len()))
+            })
+            .collect();
+        assert!(
+            wide_rows.is_empty(),
+            "found {} scrollback rows wider than 40 cols after resize (sample: {:?})",
+            wide_rows.len(),
+            &wide_rows[..wide_rows.len().min(5)]
+        );
+        assert!(
+            sb_len >= 2300,
+            "expected 1170+ wrapped 51-char lines (~2340 rows) in scrollback, got {sb_len}"
+        );
+
+        // Widening back to 80 columns must rejoin every previously wrapped line.
+        term.resize(24, 80).unwrap();
+        apply_scrollback_events(&term);
+        let after_len = term.scrollback_len();
+        let still_wrapped: usize = (0..after_len)
+            .filter(|&i| term.scrollback.read().get_line(i).is_some_and(|l| l.wrapped))
+            .count();
+        assert_eq!(
+            still_wrapped, 0,
+            "widening back to 80 cols must rejoin all 51-char lines, found {still_wrapped} still wrapped out of {after_len}"
+        );
     }
 
     #[cfg(feature = "backend-libvtermrs")]

@@ -130,6 +130,8 @@ fn limit_pending_images(pending: &mut [TermEvent]) {
     }
 }
 
+const SERVER_HISTORY_LIMIT: usize = 10_000;
+
 fn create_backend(
     backend_type: BackendType,
     rows: u16,
@@ -143,6 +145,7 @@ fn create_backend(
             if let Some(tx) = event_sender {
                 b.set_event_sender(tx);
             }
+            b.set_max_scrollback(SERVER_HISTORY_LIMIT);
             Ok(Box::new(b))
         }
         #[cfg(feature = "backend-libvtermrs")]
@@ -151,14 +154,16 @@ fn create_backend(
             if let Some(tx) = event_sender {
                 b.set_event_sender(tx);
             }
+            b.set_max_scrollback(SERVER_HISTORY_LIMIT);
             Ok(Box::new(b))
         }
         #[cfg(feature = "backend-ghostty")]
         BackendType::Ghostty => {
-            let b = GhosttyBackend::new(rows, cols)?;
+            let mut b = GhosttyBackend::new(rows, cols)?;
             if let Some(tx) = event_sender {
                 b.set_event_sender(tx);
             }
+            b.set_max_scrollback(SERVER_HISTORY_LIMIT);
             Ok(Box::new(b))
         }
         #[cfg(feature = "backend-alacritty")]
@@ -167,6 +172,7 @@ fn create_backend(
             if let Some(tx) = event_sender {
                 b.set_event_sender(tx);
             }
+            b.set_max_scrollback(SERVER_HISTORY_LIMIT);
             Ok(Box::new(b))
         }
     }
@@ -1761,7 +1767,7 @@ impl Session {
                 final_binary_frame: None,
                 raw_replay_buf: parking_lot::Mutex::new(std::collections::VecDeque::new()),
                 log_write_failed: AtomicBool::new(false),
-                history: parking_lot::Mutex::new(History::new(10_000)),
+                history: parking_lot::Mutex::new(History::new(SERVER_HISTORY_LIMIT)),
                 pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
                 tracker: Tracker::default(),
                 links_shown: AtomicBool::new(false),
@@ -8471,6 +8477,58 @@ mod tests {
         let line = emacs_vtermrs::scrollback::ScrollbackLine { cells: Vec::new(), wrapped: false };
         history.record(&vec![TermEvent::ScrollbackPush(line); 5000], 5000);
         assert_eq!((history.first(), history.end), (2000, 5000));
+    }
+
+    #[cfg(all(unix, feature = "backend-libvtermrs"))]
+    #[test]
+    fn libvtermrs_server_history_rewraps_past_1000_lines() {
+        let (mut session, _pty_reader, _wake_rx) = Session::new(
+            "history-libvtermrs-rewrap".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            24,
+            80,
+            BackendType::Libvtermrs,
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        let mut input = String::new();
+        for i in 0..1150 {
+            let line = format!("S{i:04}-{}", "y".repeat(45));
+            assert_eq!(line.len(), 51);
+            input.push_str(&line);
+            input.push_str("\r\n");
+        }
+        session.process_pty_output(input.as_bytes()).expect("output");
+        session.resize(24, 40).expect("resize to 40");
+
+        let (epoch, _, first, end, _) = session.get_frame(false).history.expect("history");
+        assert!(end - first >= 2200, "expected >=2200 wrapped history rows, got {}", end - first);
+        let mut start = first;
+        let mut overwide = Vec::new();
+        while start < end {
+            let ServerMessage::History { rows, .. } = session.get_history(epoch, start, end) else {
+                panic!("expected history reply");
+            };
+            assert!(!rows.is_empty());
+            for (idx, row) in rows.iter().enumerate() {
+                let width: usize = row.iter().map(|c| c.char.chars().count()).sum();
+                if width > 40 {
+                    overwide.push((start + idx as i64, width));
+                }
+            }
+            start += rows.len() as i64;
+        }
+        assert!(
+            overwide.is_empty(),
+            "found {} history rows wider than 40 cols after resize (sample: {:?})",
+            overwide.len(),
+            &overwide[..overwide.len().min(5)]
+        );
     }
 
     #[test]

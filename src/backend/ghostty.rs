@@ -48,6 +48,7 @@ mod imp {
         captured_cols: u16,
         prev_sb_len: usize,
         resized_in_alt_screen: bool,
+        pending_clear_scrollback_on_primary: bool,
         /// The last character before the main screen's cursor, how far that is
         /// from it, when the alternate screen was shown, and whether the size
         /// changed since.
@@ -313,12 +314,35 @@ mod imp {
         })
     }
 
+    fn vt_write_without_del(terminal: &mut Terminal, mut slice: &[u8]) {
+        // The library shows DEL, which is no character.
+        while let Some(i) = memchr::memchr(0x7F, slice) {
+            terminal.vt_write(&slice[..i]);
+            slice = &slice[i + 1..];
+        }
+        terminal.vt_write(slice);
+    }
+
     impl GhosttyInner {
+        fn flush_pending_clear_scrollback(&mut self) {
+            if self.pending_clear_scrollback_on_primary
+                && !matches!(self.terminal.active_screen(), Ok(Screen::Alternate))
+            {
+                self.terminal.vt_write(b"\x1b[3J");
+                self.pending_clear_scrollback_on_primary = false;
+                self.last_sb_ref = None;
+                self.prev_sb_len = 0;
+                self.captured_cols = self.cols;
+                self.resized_in_alt_screen = false;
+            }
+        }
+
         fn capture_scrollback(&mut self) {
             let is_alt = matches!(self.terminal.active_screen(), Ok(Screen::Alternate));
             if is_alt {
                 return;
             }
+            self.flush_pending_clear_scrollback();
 
             let sb_len = self.terminal.scrollback_rows().unwrap_or(0);
             let was_resized_in_alt = self.resized_in_alt_screen;
@@ -327,7 +351,7 @@ mod imp {
             if std::mem::replace(&mut self.captured_cols, self.cols) != self.cols {
                 let sent = std::mem::take(&mut self.prev_sb_len);
                 self.last_sb_ref = None;
-                if let (Some(tx), true) = (&self.event_tx, self.max_scrollback > 0) {
+                if let (Some(tx), true) = (&self.event_tx, self.max_scrollback > 0 && sent > 0) {
                     let _ = tx.send(TermEvent::ScrollbackPop(sent));
                 }
             }
@@ -548,6 +572,7 @@ mod imp {
                     captured_cols: safe_cols,
                     prev_sb_len: 0,
                     resized_in_alt_screen: false,
+                    pending_clear_scrollback_on_primary: false,
                     hidden_cursor: None,
                     max_scrollback: 1000,
                     was_alt_screen: false,
@@ -559,14 +584,21 @@ mod imp {
 
         fn process_input(&mut self, data: &[u8]) -> Result<()> {
             let mut inner = self.inner.lock();
-            for chunk in data.chunks(INPUT_CHUNK_BYTES) {
-                // The library shows DEL, which is no character.
-                let mut rest = chunk;
-                while let Some(i) = memchr::memchr(0x7F, rest) {
-                    inner.terminal.vt_write(&rest[..i]);
-                    rest = &rest[i + 1..];
+            inner.flush_pending_clear_scrollback();
+            let mut offset = 0;
+            while offset < data.len() {
+                let mut end = (offset + INPUT_CHUNK_BYTES).min(data.len());
+                if inner.pending_clear_scrollback_on_primary
+                    && matches!(inner.terminal.active_screen(), Ok(Screen::Alternate))
+                {
+                    // Stop right after `l` (CSI ? 1049/1047/47 l) or `c` (ESC c) so a
+                    // deferred CSI 3 J clears primary history before new primary output scrolls.
+                    if let Some(pos) = memchr::memchr2(b'l', b'c', &data[offset..end]) {
+                        end = offset + pos + 1;
+                    }
                 }
-                inner.terminal.vt_write(rest);
+                vt_write_without_del(&mut inner.terminal, &data[offset..end]);
+                offset = end;
 
                 // Drain terminal events (PTY query responses, title, pwd, bell).
                 let events: Vec<GhosttyEvent> = inner.terminal.events().collect();
@@ -606,6 +638,10 @@ mod imp {
                     if let Some(ref tx) = inner.event_tx {
                         let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
                     }
+                }
+
+                if !is_alt {
+                    inner.flush_pending_clear_scrollback();
                 }
 
                 // Capture newly scrolled lines per chunk (primary screen only).
@@ -926,6 +962,9 @@ mod imp {
             let safe_cols = cols.max(1);
             let mut inner = self.inner.lock();
             let is_alt = matches!(inner.terminal.active_screen(), Ok(Screen::Alternate));
+            if !is_alt {
+                inner.flush_pending_clear_scrollback();
+            }
             let sb_before = if is_alt {
                 0
             } else {
@@ -1109,7 +1148,12 @@ mod imp {
 
         fn clear_scrollback(&mut self) {
             let mut inner = self.inner.lock();
-            inner.terminal.vt_write(b"\x1b[3J");
+            if matches!(inner.terminal.active_screen(), Ok(Screen::Alternate)) {
+                inner.pending_clear_scrollback_on_primary = true;
+            } else {
+                inner.terminal.vt_write(b"\x1b[3J");
+                inner.pending_clear_scrollback_on_primary = false;
+            }
             inner.last_sb_ref = None;
             inner.prev_sb_len = 0;
             inner.resized_in_alt_screen = false;
@@ -1119,7 +1163,12 @@ mod imp {
             let mut inner = self.inner.lock();
             inner.max_scrollback = max;
             if max == 0 {
-                inner.terminal.vt_write(b"\x1b[3J");
+                if matches!(inner.terminal.active_screen(), Ok(Screen::Alternate)) {
+                    inner.pending_clear_scrollback_on_primary = true;
+                } else {
+                    inner.terminal.vt_write(b"\x1b[3J");
+                    inner.pending_clear_scrollback_on_primary = false;
+                }
                 inner.last_sb_ref = None;
                 inner.prev_sb_len = 0;
                 inner.resized_in_alt_screen = false;
@@ -1365,6 +1414,73 @@ mod tests {
             !events.iter().any(|e| matches!(e, TermEvent::ScrollbackPop(_))),
             "max_scrollback == 0 resize must not emit spurious ScrollbackPop, got: {:?}",
             events
+        );
+    }
+
+    #[test]
+    fn ghostty_alt_screen_csi3j_and_zero_max_defer_clear() {
+        // 1. clear_scrollback on alt screen followed by exiting alt screen + new output
+        //    in the same process_input chunk must not re-push the old scrollback lines.
+        let mut backend = GhosttyBackend::new(4, 20).expect("ghostty backend");
+        let ch = EventChannel::new();
+        backend.set_event_sender(ch.sender());
+        backend
+            .process_input(b"old1\r\nold2\r\nold3\r\nold4\r\nold5\r\n")
+            .unwrap();
+        let _ = ch.drain();
+
+        backend.process_input(b"\x1b[?1049h").unwrap();
+        backend.clear_scrollback();
+        let _ = ch.drain();
+
+        // Exit alt screen and immediately scroll a new line in the same chunk.
+        backend
+            .process_input(b"\x1b[?1049l\r\nnew1\r\nnew2\r\nnew3\r\nnew4\r\n")
+            .unwrap();
+        let events = ch.drain();
+        let pushed: Vec<String> = events
+            .iter()
+            .flat_map(|ev| match ev {
+                TermEvent::ScrollbackPush(l) => vec![l.clone()],
+                TermEvent::ScrollbackPushBatch(ls) => ls.clone(),
+                _ => Vec::new(),
+            })
+            .map(|l| {
+                l.cells
+                    .iter()
+                    .filter(|c| c.width > 0)
+                    .map(|c| if c.char_count > 0 { c.chars[0] } else { ' ' })
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            !pushed.iter().any(|s| s == "old1" || s == "old2"),
+            "cleared primary scrollback must not be re-pushed after alt-screen exit: {pushed:?}"
+        );
+
+        // 2. set_max_scrollback(0) on alt screen, then re-enabling after returning must not
+        //    re-push scrollback that was cleared while on alt screen.
+        let mut backend2 = GhosttyBackend::new(4, 20).expect("ghostty backend");
+        let ch2 = EventChannel::new();
+        backend2.set_event_sender(ch2.sender());
+        backend2
+            .process_input(b"oldA\r\noldB\r\noldC\r\noldD\r\noldE\r\n")
+            .unwrap();
+        let _ = ch2.drain();
+        backend2.process_input(b"\x1b[?1049h").unwrap();
+        backend2.set_max_scrollback(0);
+        backend2.set_max_scrollback(100);
+        let _ = ch2.drain();
+        backend2.process_input(b"\x1b[?1049l").unwrap();
+        let events2 = ch2.drain();
+        let has_push = events2
+            .iter()
+            .any(|ev| matches!(ev, TermEvent::ScrollbackPush(_) | TermEvent::ScrollbackPushBatch(_)));
+        assert!(
+            !has_push,
+            "deferred clear from set_max_scrollback(0) on alt screen must not re-push old lines: {events2:?}"
         );
     }
 }

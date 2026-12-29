@@ -808,6 +808,44 @@ impl RingScrollback {
         *self.decoded_cache.lock() = None;
     }
 
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        if capacity == 0 {
+            self.clear();
+            return;
+        }
+        while self.len() > capacity {
+            if !self.cold_blocks.is_empty() {
+                self.evict_oldest_cold_line();
+            } else {
+                self.hot.pop_front();
+            }
+        }
+    }
+
+    /// Remove and return all lines in oldest-first order across cold and hot tiers.
+    pub fn drain_all(&mut self) -> Vec<ScrollbackLine> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut blocks = std::mem::take(&mut self.cold_blocks);
+        let mut first = true;
+        while let Some(block) = blocks.pop_front() {
+            let skip = if first { self.cold_head_offset } else { 0 };
+            first = false;
+            if let Ok(raw) = zstd::bulk::decompress(&block.data, block.uncompressed_bytes) {
+                if let Some(mut lines) = decode_lines(&raw) {
+                    if skip < lines.len() {
+                        out.extend(lines.drain(skip..));
+                    }
+                }
+            }
+        }
+        self.cold_line_count = 0;
+        self.cold_head_offset = 0;
+        *self.decoded_cache.lock() = None;
+        out.extend(self.hot.drain(..));
+        out
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -831,6 +869,43 @@ impl RingScrollback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_all_and_set_capacity_preserve_order_and_wrap_across_cold_tier() {
+        let cap = HOT_TIER_LINES + 2 * COLD_BLOCK_SIZE;
+        let total = cap + 300;
+        let mut ring = RingScrollback::new(cap);
+        for i in 0..total {
+            let text = format!("L{i:04}");
+            let cells = text.chars().map(Cell::new).collect();
+            ring.push(ScrollbackLine {
+                cells,
+                wrapped: i % 3 == 0,
+            });
+        }
+        // Pushing `total` lines into `cap` forces cold compression and partial cold eviction.
+        assert_eq!(ring.len(), cap);
+        assert!(ring.cold_block_count() > 0);
+
+        let shrunk = cap - 200;
+        ring.set_capacity(shrunk);
+        assert_eq!(ring.len(), shrunk);
+
+        let drained = ring.drain_all();
+        assert!(ring.is_empty());
+        assert_eq!(drained.len(), shrunk);
+        let first_expected = total - shrunk;
+        for (idx, line) in drained.iter().enumerate() {
+            let expected_i = first_expected + idx;
+            let text: String = line.cells.iter().map(|c| c.char()).collect();
+            assert_eq!(text, format!("L{expected_i:04}"));
+            assert_eq!(line.wrapped, expected_i % 3 == 0);
+        }
+
+        ring.set_capacity(0);
+        ring.push(ScrollbackLine::new(4));
+        assert!(ring.is_empty());
+    }
 
     #[test]
     fn lines_are_kept_without_their_empty_end() {
