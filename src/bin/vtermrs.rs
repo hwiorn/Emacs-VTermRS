@@ -2772,6 +2772,10 @@ impl Session {
                 prompts: Vec::new(),
             });
             frame.history = frame.history.map(|(.., alt_screen)| self.history_range(alt_screen));
+            let history_first = frame.history.map_or(0, |(_, _, first, _, _)| first);
+            if let Some((_, _, ref mut places)) = frame.images {
+                *places = self.tracker.screen_images(history_first);
+            }
             return frame;
         };
         let backend = backend_arc.read();
@@ -2837,6 +2841,7 @@ impl Session {
         }
 
         let cursor_visible = self.interceptor.lock().cursor_visible();
+        let tracks_images = self.interceptor.lock().tracks_images();
         let history_range = self.history_range(alt_screen);
         let history_first = history_range.2;
 
@@ -2859,10 +2864,7 @@ impl Session {
             num_cols: self.cols,
             is_full_frame: force_full,
             links: self.links_shown.load(Ordering::Acquire).then_some(links),
-            images: self
-                .interceptor
-                .lock()
-                .tracks_images()
+            images: tracks_images
                 .then(|| (scrolled, alt_screen, self.tracker.screen_images(history_first))),
             history: Some(history_range),
             prompts: if alt_screen {
@@ -2918,20 +2920,21 @@ impl Session {
         if let Some(ref backend) = self.backend {
             backend.write().clear_scrollback();
         }
-        let scrolled = self
-            .event_channel
-            .as_ref()
-            .map(|channel| {
-                let sender = channel.sender();
-                sender.clear_wrapped_lines();
-                sender.scrolled_lines()
-            })
-            .unwrap_or(0);
-        {
+        let scrolled = {
             let mut history = self.history.lock();
+            let scrolled = self
+                .event_channel
+                .as_ref()
+                .map(|channel| {
+                    let sender = channel.sender();
+                    sender.clear_wrapped_lines();
+                    sender.scrolled_lines()
+                })
+                .unwrap_or(history.end);
             history.lines.clear();
             history.end = scrolled;
-        }
+            scrolled
+        };
         self.tracker.forget_before(scrolled);
         // Preserve current visible screen replay & row hashes; append CSI 3 J
         // to raw replay buffer so raw reattach clears scrollback without wiping screen.
@@ -8554,7 +8557,7 @@ mod tests {
     #[cfg(all(unix, feature = "backend-libvtermrs"))]
     #[test]
     fn server_scrollback_images_follow_history_and_clear_on_csi3j() {
-        let (session, _pty_reader, _wake_rx) = Session::new(
+        let (mut session, _pty_reader, _wake_rx) = Session::new(
             "history-images-parity".to_string(),
             None,
             "/bin/sh".to_string(),
@@ -8596,40 +8599,102 @@ mod tests {
             "reattaching client must still receive scrollback image within history"
         );
 
-        // CSI 3 J clears scrollback; scrollback image and cached bytes must be dropped immediately.
+        // Place a main-screen image and an alt-screen image alongside the scrollback image.
+        let main_img = format!("MAIN\x1b]1337;File=inline=1:{PNG_1X1_B64}\x07");
+        session.process_pty_output(main_img.as_bytes()).expect("main image");
+        let alt_img = format!("\x1b[?1049hALT\x1b]1337;File=inline=1:{PNG_1X1_B64}\x07");
+        session.process_pty_output(alt_img.as_bytes()).expect("alt image");
+        // CSI 3 J drops scrollback image while preserving both main-screen and alt-screen images.
         session.process_pty_output(b"\x1b[3J").expect("csi 3 j");
-        let images_after = session
+        let images_on_alt = session
             .get_frame(false)
             .images
             .map(|(_, _, places)| places)
             .unwrap_or_default();
-        assert!(
-            images_after.is_empty(),
-            "CSI 3 J must drop cleared scrollback images immediately: {images_after:?}"
+        assert_eq!(
+            images_on_alt.len(),
+            2,
+            "CSI 3 J must drop scrollback image while keeping main-screen and alt-screen images: {images_on_alt:?}"
         );
-        assert!(
-            session.image_events().is_empty(),
-            "CSI 3 J must prune ImageStore so late clients do not receive cleared scrollback images"
+        assert!(images_on_alt.iter().any(|p| p.3), "alt-screen image must survive CSI 3 J");
+        assert!(images_on_alt.iter().any(|p| !p.3), "main-screen image must survive CSI 3 J");
+        // Exit alt screen; main-screen image remains, scrollback image stays gone.
+        session.process_pty_output(b"\x1b[?1049l").expect("exit alt");
+        let main_after: Vec<_> = session
+            .get_frame(false)
+            .images
+            .map(|(_, _, places)| places)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.3)
+            .collect();
+        assert_eq!(
+            main_after.len(),
+            1,
+            "only main-screen image should remain after CSI 3 J + alt exit: {main_after:?}"
         );
 
-        // ClientMessage::ClearScrollback path (session.clear_scrollback) must also clear
-        // scrollback images, cached payloads, and wrap metadata.
-        session.process_pty_output(img_seq.as_bytes()).expect("image 2");
-        session.process_pty_output(b"a\r\nb\r\nc\r\nd\r\ne\r\n").expect("scroll 2");
-        assert_eq!(session.image_events().len(), 1);
-        session.clear_scrollback();
-        let images_after_rpc = session
+        // Kitty image transmitted+placed in scrollback, cleared by CSI 3 J, then re-placed via a=p.
+        let kitty_t = format!("\x1b_Ga=T,f=100,i=42,q=2;{PNG_1X1_B64}\x1b\\\r\n1\r\n2\r\n3\r\n4\r\n5\r\n");
+        session.process_pty_output(kitty_t.as_bytes()).expect("kitty transmit");
+        session.process_pty_output(b"\x1b[3J").expect("csi 3 j kitty");
+        let main_after_kitty_clear: Vec<_> = session
             .get_frame(false)
             .images
             .map(|(_, _, places)| places)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.3)
+            .collect();
         assert!(
-            images_after_rpc.is_empty(),
-            "ClearScrollback RPC must drop scrollback images immediately: {images_after_rpc:?}"
+            main_after_kitty_clear.is_empty(),
+            "cleared kitty scrollback placement must be dropped: {main_after_kitty_clear:?}"
+        );
+        session.process_pty_output(b"\x1b_Ga=p,i=42,q=2;\x1b\\").expect("kitty re-place");
+        let kitty_re: Vec<_> = session
+            .get_frame(false)
+            .images
+            .map(|(_, _, places)| places)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.3)
+            .collect();
+        assert_eq!(kitty_re.len(), 1, "kitty image data must survive prune for a=p re-place");
+        assert!(
+            session.image_events().len() >= 2,
+            "late client must get both kitty transmit data and re-placed display"
+        );
+
+        // Finalized/exited session ClearScrollback preserves history.end, drops scrollback
+        // images (while keeping main-screen ones), and refreshes get_frame().images.
+        session.process_pty_output(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n").expect("scroll kitty");
+        session.process_pty_output(main_img.as_bytes()).expect("final main image");
+        let end_before_exit = session.history.lock().end;
+        assert!(end_before_exit > 1000);
+        session.release_finished_resources();
+        session.clear_scrollback();
+        let (first_after, end_after) = {
+            let h = session.history.lock();
+            (h.first(), h.end)
+        };
+        assert_eq!(end_after, end_before_exit, "exited ClearScrollback must preserve history.end");
+        assert_eq!(first_after, end_before_exit, "exited ClearScrollback must empty history");
+        let final_main_images: Vec<_> = session
+            .get_frame(false)
+            .images
+            .map(|(_, _, places)| places)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.3)
+            .collect();
+        assert_eq!(
+            final_main_images.len(),
+            1,
+            "exited ClearScrollback must refresh frame.images (drop scrollback, keep main): {final_main_images:?}"
         );
         assert!(
-            session.image_events().is_empty(),
-            "ClearScrollback RPC must prune ImageStore"
+            final_main_images[0].1 >= end_before_exit,
+            "remaining image on exited session must be on main screen: {final_main_images:?}"
         );
     }
 

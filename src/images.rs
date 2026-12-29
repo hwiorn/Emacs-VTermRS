@@ -332,6 +332,9 @@ impl ShownImages {
             .retain(|&((_, line, _, alt), _)| alt || line >= first_line);
         self.areas
             .retain(|&(number, _)| self.images.iter().any(|&((n, _, _, _), _)| n == number));
+        let images = &self.images;
+        self.given_ids
+            .retain(|&id| images.iter().any(|(_, key)| key.is_some_and(|key| key.0 == id)));
     }
 
     /// The images currently on screen or still inside history (from FIRST_LINE onward).

@@ -1293,9 +1293,14 @@ mod tests {
             "CSI 3 J must forget scrollback links: {links:?}"
         );
         assert!(
-            term.prompts().iter().all(|&(line, _)| line >= scrolled),
-            "CSI 3 J must forget scrollback prompts (scrolled={scrolled}): {:?}",
-            term.prompts()
+            links.iter().any(|(_, s, _)| s.uri == "http://new" && s.text == "NEW"),
+            "CSI 3 J must keep main-screen links: {links:?}"
+        );
+        let _ = term.line_origin();
+        let prompts = term.prompts();
+        assert!(
+            !prompts.is_empty() && prompts.iter().all(|&(line, _)| line >= scrolled),
+            "CSI 3 J must forget scrollback prompts while keeping main-screen prompt (scrolled={scrolled}): {prompts:?}"
         );
 
         // 2. Direct Term::clear_scrollback() (<clear_scrollback>) also forgets them.
@@ -1315,6 +1320,7 @@ mod tests {
             !links2.iter().any(|(_, s, _)| s.uri == "http://old2"),
             "Term::clear_scrollback must forget scrollback links: {links2:?}"
         );
+        let _ = term2.line_origin();
         assert!(
             term2.prompts().iter().all(|&(line, _)| line >= scrolled2),
             "Term::clear_scrollback must forget scrollback prompts (scrolled={scrolled2}): {:?}",

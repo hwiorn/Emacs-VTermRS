@@ -2252,7 +2252,9 @@ impl OscInterceptor {
                 b'X' | b'@' | b'P' => ScreenMark::RowTailChanged,
                 b'K' => ScreenMark::RowErased,
                 b'J' if param == 0 => ScreenMark::ScreenTailErased,
-                b'J' | b'L' | b'M' | b'S' | b'T' | b'r' => ScreenMark::RowsMoved,
+                b'J' if matches!(param, 1 | 2) => ScreenMark::RowsMoved,
+                b'J' => return,
+                b'L' | b'M' | b'S' | b'T' | b'r' => ScreenMark::RowsMoved,
                 _ => return,
             };
             self.mark_for_links(mark);
