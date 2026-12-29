@@ -629,6 +629,98 @@ fn reflow_group(
     result
 }
 
+#[cfg(test)]
+mod reflow_tests {
+    use super::*;
+
+    fn span(uri: &str, line: i64, col: u16, text: &str) -> LinkSpan {
+        LinkSpan {
+            uri: uri.to_string(),
+            line,
+            col,
+            end_col: col + text.chars().count() as u16,
+            text: text.to_string(),
+            settled: false,
+        }
+    }
+
+    fn move_of(old_first: i64, old_rows: i64, new_first: i64, new_rows: i64) -> TextMove {
+        TextMove {
+            old_first,
+            old_rows,
+            new_first,
+            new_rows,
+        }
+    }
+
+    #[test]
+    fn a_span_follows_the_text_it_is_on() {
+        let mut links = Links::default();
+        links.spans.push(span("u:1", 0, 4, "abcdefghij"));
+        // The text of the line took one row of 20 columns, now it takes two of 10.
+        links.reflow(&[move_of(0, 1, 0, 2)], 20, 10);
+        assert_eq!(links.spans.len(), 2);
+        assert_eq!(links.spans[0].text, "abcdef");
+        assert_eq!((links.spans[0].line, links.spans[0].col), (0, 4));
+        assert_eq!(links.spans[1].text, "ghij");
+        assert_eq!((links.spans[1].line, links.spans[1].col), (1, 0));
+        // And a wider window joins the parts again.
+        links.reflow(&[move_of(0, 2, 0, 1)], 10, 20);
+        assert_eq!(links.spans.len(), 1);
+        assert_eq!(links.spans[0].text, "abcdefghij");
+        assert_eq!((links.spans[0].line, links.spans[0].col), (0, 4));
+        assert_eq!(links.spans[0].end_col, 14);
+    }
+
+    #[test]
+    fn two_links_of_one_line_keep_their_own_text() {
+        let mut links = Links::default();
+        links.spans.push(span("u:1", 0, 0, "abcd"));
+        links.spans.push(span("u:2", 0, 4, "efgh"));
+        links.reflow(&[move_of(0, 1, 0, 1)], 20, 20);
+        assert_eq!(links.spans.len(), 2);
+        assert_eq!(links.spans[0].uri, "u:1");
+        assert_eq!(links.spans[0].text, "abcd");
+        assert_eq!(links.spans[1].uri, "u:2");
+        assert_eq!(links.spans[1].text, "efgh");
+    }
+
+    #[test]
+    fn a_wide_character_that_does_not_fit_goes_to_the_next_row() {
+        // The text "ab가cd" in a row of four columns: "ab" and the wide character
+        // fill the first row, and "cd" goes to the next one.
+        let mut links = Links::default();
+        links.spans.push(span("u:1", 0, 2, "가cd"));
+        links.reflow(&[move_of(0, 1, 0, 2)], 20, 4);
+        assert_eq!(links.spans.len(), 2);
+        assert_eq!(links.spans[0].text, "가");
+        assert_eq!((links.spans[0].line, links.spans[0].col), (0, 2));
+        assert_eq!(links.spans[0].end_col, 4);
+        assert_eq!(links.spans[1].text, "cd");
+        assert_eq!((links.spans[1].line, links.spans[1].col), (1, 0));
+        // A row of three columns does not fit the wide character, so it goes to
+        // the next row, and the text behind it follows it there.
+        let mut links = Links::default();
+        links.spans.push(span("u:1", 0, 2, "가cd"));
+        links.reflow(&[move_of(0, 1, 0, 3)], 20, 3);
+        assert_eq!(links.spans.len(), 2);
+        assert_eq!(links.spans[0].text, "가c");
+        assert_eq!((links.spans[0].line, links.spans[0].col), (1, 0));
+        assert_eq!(links.spans[1].text, "d");
+        assert_eq!((links.spans[1].line, links.spans[1].col), (2, 0));
+    }
+
+    #[test]
+    fn a_span_below_the_text_of_the_layout_stays_where_it_is() {
+        let mut links = Links::default();
+        links.spans.push(span("u:1", 5, 3, "text"));
+        links.reflow(&[move_of(0, 2, 0, 3)], 20, 10);
+        assert_eq!(links.spans.len(), 1);
+        assert_eq!((links.spans[0].line, links.spans[0].col), (5, 3));
+        assert_eq!(links.spans[0].text, "text");
+    }
+}
+
 #[cfg(all(test, feature = "backend-alacritty"))]
 mod uri_table_tests {
     use super::*;
