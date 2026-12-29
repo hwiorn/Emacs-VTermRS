@@ -1015,9 +1015,6 @@ Each value is a tagged cons cell: `(data . BYTES)' or `(file . PATH)'.")
   "Session ID when connected to vtermrs server.
 Format: \"vtermrs-<uuid>\".")
 
-(defvar vtermrs--session-list nil
-  "Cached list of available sessions from vtermrs server.")
-
 (defvar-local vtermrs--server-process nil
   "Network process connected to vtermrs server for Server mode.")
 
@@ -1191,15 +1188,6 @@ Returns non-nil if successful."
            (when (> excess 0)
              (vtermrs--trim-old-lines (min n excess)))))
         (_ nil)))))
-
-(defun vtermrs--sb-total-lines ()
-  (count-lines (point-min) (point-max)))
-
-(defun vtermrs--sb-window-range ()
-  (let ((win (get-buffer-window (current-buffer))))
-    (when win
-      (cons (line-number-at-pos (window-start win))
-            (line-number-at-pos (window-end win nil))))))
 
 (defun vtermrs--load-scrollback-chunk (n)
   "Load previous N lines from Rust scrollback into buffer start."
@@ -3279,13 +3267,6 @@ Otherwise store them in the current buffer and return LOCAL-PORT."
   (setq vtermrs--tramp-tunnel-process nil)
   (setq vtermrs--tramp-tunnel-port nil))
 
-(defun vtermrs--tramp-tunnel-socket-path ()
-  "Get the local socket path for the SSH tunnel.
-On Windows this is localhost:port."
-  (if (integerp vtermrs--tramp-tunnel-port)
-      (format "127.0.0.1:%d" vtermrs--tramp-tunnel-port)
-    vtermrs--tramp-tunnel-port))
-
 (defun vtermrs--tramp-server-send-message (message)
   "Send MESSAGE to remote vtermrs server via SSH tunnel.
 Returns parsed JSON response or nil on error."
@@ -3729,22 +3710,6 @@ ROWS and COLS are the terminal dimensions."
          (cols . ,cols)))
     (error
      (message "vtermrs: Failed to create session: %s" (error-message-string err))
-     nil)))
-
-(defun vtermrs--attach-to-session (session-id)
-  "Attach to existing session SESSION-ID."
-  (condition-case err
-      (let ((response (vtermrs--session-server-send-message
-                       (append
-                        `((type . "Attach")
-                          (session_id . ,session-id)
-                          (force . :json-false))
-                        (vtermrs--server-theme-color-alist)))))
-        (if (equal (cdr (assoc 'type response)) "Attached")
-            response
-          (error "Server returned error: %s" (cdr (assoc 'message response)))))
-    (error
-     (message "vtermrs: Failed to attach to session: %s" (error-message-string err))
      nil)))
 
 (defun vtermrs--detach-session (session-id)
