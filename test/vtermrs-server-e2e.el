@@ -153,6 +153,35 @@
                                shown)))))
           (message "[PASS] 5. Server mode shows links and images")
 
+          ;; 5c. The links stay on their text when the session gets another size
+          (vtermrs-send-string
+           (concat "clear; printf '\\033]8;;http://e2e\\033\\\\abcdefghijklmnop\\033]8;;\\033\\\\\\n'\n"))
+          (let ((deadline (+ (float-time) 5.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (save-excursion
+                (goto-char (vtermrs--server-screen-top))
+                (when (search-forward "abcdefghij" nil t)
+                  (setq found (equal (get-text-property (match-beginning 0) 'vtermrs-hyperlink)
+                                     "http://e2e")))))
+            (unless found
+              (error "Link: want it on its text! Buffer:\n%s" (buffer-string))))
+          ;; A narrower session wraps the text; the link follows it.
+          (vtermrs--server-send-resize 30 12)
+          (let ((deadline (+ (float-time) 5.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (save-excursion
+                (goto-char (vtermrs--server-screen-top))
+                (when (search-forward "abcdefghij" nil t)
+                  (setq found (equal (get-text-property (match-beginning 0) 'vtermrs-hyperlink)
+                                     "http://e2e")))))
+            (unless found
+              (error "Link after a resize: want it on its text! Buffer:\n%s" (buffer-string))))
+          (vtermrs--server-send-resize 30 100)
+          (accept-process-output proc 0.2)
+          (message "[PASS] 5c. Server mode keeps the links on their text after a resize")
+
           ;; Programs that ask for a color get that of the theme, also of a new one
           (cl-letf (((symbol-function 'vtermrs--server-theme-color-alist)
                      (lambda ()
