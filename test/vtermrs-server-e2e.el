@@ -381,12 +381,85 @@
                                direct-colours)
                     (error "Scrollback colours: want %S, got %S! Buffer:\n%s"
                            direct-colours server-colours
-                           (with-current-buffer buf (buffer-string)))))
+                           (with-current-buffer buf (buffer-string))))
+                  ;; The buffer of the server is shown again.
+                  (switch-to-buffer buf))
               (when direct
                 (with-current-buffer direct
                   (when (process-live-p vtermrs--process) (delete-process vtermrs--process))
                   (kill-buffer direct)))))
           (message "[PASS] 5e. Server mode shows the colours of the scrollback like the direct mode")
+
+          ;; 5f. The styles of the text are the same as in the direct mode
+          (let* ((direct (vtermrs-direct))
+                 (command (concat "printf '\\033[1;3;4:3;9;53;38;2;10;200;30mSTYLE\\033[0m\\n'\n"))
+                 (parts-of
+                  (lambda (face)
+                    ;; The parts of a face: the keys with their values.
+                    (let (parts)
+                      (let ((tail face))
+                        (while tail
+                          (let ((key (car tail))
+                                (value (cadr tail)))
+                            (cond
+                             ((and (memq key '(:foreground :background)) (stringp value))
+                              (push (cons key (upcase value)) parts))
+                             ((eq key :underline)
+                              (if (and (consp value) (plist-get value :style))
+                                  (push (cons :underline-style (plist-get value :style)) parts)
+                                (push (cons :underline t) parts))
+                              (when (and (consp value) (plist-get value :color))
+                                (push (cons :underline-color (upcase (plist-get value :color)))
+                                      parts)))
+                             ((memq key '(:weight :slant :strike-through :overline))
+                              (push (cons key value) parts)))
+                            (setq tail (cddr tail)))))
+                      (sort parts (lambda (a b) (string< (format "%S" a) (format "%S" b)))))))
+                 (face-of
+                  (lambda (buffer word)
+                    (with-current-buffer buffer
+                      (save-excursion
+                        (goto-char (point-min))
+                        (let (face)
+                          (while (and (null face) (search-forward word nil t))
+                            (let ((found (get-text-property (match-beginning 0) 'face)))
+                              (when (and (consp found)
+                                         (or (plist-get found :foreground)
+                                             (plist-get found :background)))
+                                (setq face found))))
+                          face)))))
+                 (direct-parts nil)
+                 (server-parts nil))
+            (unwind-protect
+                (progn
+                  ;; The server mode, while its buffer is shown.
+                  (with-current-buffer buf
+                    (vtermrs-send-string command)
+                    (let ((deadline (+ (float-time) 8.0)))
+                      (while (and (null server-parts) (< (float-time) deadline))
+                        (accept-process-output proc 0.05)
+                        (let ((face (funcall face-of buf "STYLE")))
+                          (when face
+                            (setq server-parts (funcall parts-of face)))))))
+                  ;; The direct mode.
+                  (setq direct (vtermrs-direct))
+                  (with-current-buffer direct
+                    (vtermrs-send-string command)
+                    (let ((deadline (+ (float-time) 8.0)))
+                      (while (and (null direct-parts) (< (float-time) deadline))
+                        (accept-process-output nil 0.05)
+                        (let ((face (funcall face-of direct "STYLE")))
+                          (when face
+                            (setq direct-parts (funcall parts-of face)))))))
+                  (unless (and (equal direct-parts server-parts) direct-parts)
+                    (error "Styles: want %S, got %S!" direct-parts server-parts))
+                  ;; The buffer of the server is shown again.
+                  (switch-to-buffer buf))
+              (when direct
+                (with-current-buffer direct
+                  (when (process-live-p vtermrs--process) (delete-process vtermrs--process))
+                  (kill-buffer direct)))))
+          (message "[PASS] 5f. Server mode shows the styles like the direct mode")
 
           (delete-process proc)))
       (let ((kill-buffer-query-functions nil))
