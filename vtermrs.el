@@ -3350,21 +3350,25 @@ Returns parsed JSON response or nil on error."
   "List tmux sessions.
 Returns a list of plists with session information."
   (when (vtermrs--tmux-running-p)
-    (let* ((output (vtermrs--tmux "list-sessions" "-F" "#{session_id}|#{session_attached}|#{session_created}|#{session_last_attached}|#{session_name}"))
+    (let* ((output (vtermrs--tmux "list-sessions" "-F" "#{session_id}|#{session_attached}|#{session_created}|#{session_last_attached}|#{session_name}\t#{session_path}"))
            (lines (split-string (or output "") "\n" t)))
       (delq
        nil
        (mapcar
         (lambda (line)
-          ;; The name is the last one, as it can have a "|" in it.
-          (when (string-match "\\`\\([^|]*\\)|\\([^|]*\\)|\\([^|]*\\)|\\([^|]*\\)|\\(.*\\)\\'" line)
+          ;; The name is the one before the tab, as it can have a "|" in it, and
+          ;; the directory behind it can have one too.
+          (when (string-match "\\`\\([^|]*\\)|\\([^|]*\\)|\\([^|]*\\)|\\([^|]*\\)|\\([^\t]*\\)\t\\(.*\\)\\'" line)
             (let ((name (match-string 5 line))
                   (created (match-string 3 line))
-                  (last-attached (match-string 4 line)))
+                  (last-attached (match-string 4 line))
+                  (cwd (match-string 6 line)))
               (list :id name
                     :tmux-id (match-string 1 line)
                     :shell "tmux"
-                    :cwd ""
+                    :cwd (if (string-empty-p cwd)
+                            ""
+                          (file-name-as-directory cwd))
                     :title name
                     :alive t
                     :attached-clients (string-to-number (match-string 2 line))

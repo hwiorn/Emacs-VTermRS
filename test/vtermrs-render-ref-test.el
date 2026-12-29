@@ -14693,6 +14693,16 @@ Each input is a string to write or a new size (ROWS . COLS)."
        (call-process "tmux" nil nil nil "kill-server")
        (delete-directory dir t))))
 
+(ert-deftest vtermrs-ref-tmux-sessions-show-their-directory ()
+  "The list of the tmux sessions tells in which directory they are."
+  (skip-unless (executable-find "tmux"))
+  (vtermrs-ref--with-tmux
+    (let ((session (cl-find "keep" (vtermrs--tmux-list-sessions)
+                            :key (lambda (s) (plist-get s :id)) :test #'equal)))
+      (should session)
+      (should (equal (plist-get session :cwd)
+                     (file-name-as-directory default-directory))))))
+
 (ert-deftest vtermrs-ref-tmux-ended-session-is-no-window ()
   "The name of a session that has ended does not stand for a window of another one."
   (skip-unless (executable-find "tmux"))
