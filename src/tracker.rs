@@ -174,17 +174,17 @@ impl<B: AsBackend> Feeder<'_, B> {
     /// Process DATA: intercept its sequences and feed the rest, which is returned,
     /// to the backend.
     pub fn write(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let (filtered, marks, osc_cleared) = {
+        let (filtered, marks) = {
             let mut interceptor = self.interceptor.lock();
             let region = interceptor.scroll_region();
             let filtered = interceptor.process(data);
             let marks = interceptor.take_screen_marks();
-            let cleared = interceptor.take_clear_scrollback_seen();
+            let _ = interceptor.take_clear_scrollback_seen();
             let insert_mode = interceptor.take_insert_mode_used();
             drop(interceptor);
             self.tracker.links.lock().set_insert_mode(insert_mode);
             self.tracker.images.lock().region = region;
-            (filtered, marks, cleared)
+            (filtered, marks)
         };
         // The start of a character waits for its other bytes, unless something else
         // follows it.
@@ -206,6 +206,10 @@ impl<B: AsBackend> Feeder<'_, B> {
             self.feed_text(&text[start..offset + held])?;
             start = offset + held;
             crate::backend::apply_screen_mark(&mut *self.write_lock(), &mark)?;
+            if mark == ScreenMark::ClearScrollback {
+                self.tracker.forget_before(self.sender.scrolled_lines());
+                continue;
+            }
             if matches!(mark, ScreenMark::PromptStart | ScreenMark::PromptEnd) {
                 self.track_prompt(mark == ScreenMark::PromptStart);
                 continue;
@@ -219,10 +223,6 @@ impl<B: AsBackend> Feeder<'_, B> {
         let scrolled = self.sender.scrolled_lines();
         if self.tracker.links.lock().idle(scrolled) {
             self.interceptor.lock().stop_tracking_links();
-        }
-        if osc_cleared {
-            self.write_lock().clear_scrollback();
-            self.tracker.forget_before(self.sender.scrolled_lines());
         }
         Ok(filtered)
     }
@@ -503,7 +503,8 @@ impl<B: AsBackend> Feeder<'_, B> {
             | ScreenMark::ScreenSwitching
             | ScreenMark::ScreenSwitched
             | ScreenMark::CursorRestored
-            | ScreenMark::MarginsChanged(_) => {}
+            | ScreenMark::MarginsChanged(_)
+            | ScreenMark::ClearScrollback => {}
         }
     }
 

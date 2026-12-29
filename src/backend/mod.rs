@@ -405,6 +405,10 @@ pub fn apply_screen_mark(
             backend.screen_switched();
             Ok(())
         }
+        crate::osc_interceptor::ScreenMark::ClearScrollback => {
+            backend.clear_scrollback();
+            Ok(())
+        }
         crate::osc_interceptor::ScreenMark::MoveScreenToScrollback { region } => {
             if backend.is_alt_screen() {
                 // The alternate screen has no scrollback; only the erase applies.

@@ -937,6 +937,8 @@ pub enum ScreenMark {
     ScreenTailErased,
     /// Rows were erased or moved in some other way.
     RowsMoved,
+    /// CSI 3 J or OSC 1337;ClearScrollback: scrollback was cleared here.
+    ClearScrollback,
 }
 
 pub struct OscInterceptor {
@@ -2207,6 +2209,13 @@ impl OscInterceptor {
         self.passthrough.push(b'[');
         self.passthrough.extend_from_slice(&self.csi_raw);
         self.passthrough.push(final_byte);
+        if final_byte == b'J'
+            && self.csi_intermediate.is_empty()
+            && self.csi_params.first() == Some(&3)
+        {
+            self.screen_marks
+                .push((self.passthrough.len(), ScreenMark::ClearScrollback));
+        }
         if row_shift.is_some() {
             self.screen_marks
                 .push((self.passthrough.len(), ScreenMark::RowsShifted));
@@ -3978,6 +3987,8 @@ impl OscInterceptor {
 
         if payload == "ClearScrollback" {
             self.clear_scrollback_seen = true;
+            self.screen_marks
+                .push((self.passthrough.len(), ScreenMark::ClearScrollback));
             if let Some(ref sender) = self.event_sender {
                 sender.send(TermEvent::ScrollbackClear);
                 return true;

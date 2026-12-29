@@ -915,4 +915,84 @@ mod tests {
             after_clear_text
         );
     }
+
+    #[cfg(feature = "backend-wezterm")]
+    fn sync_scrollback_from_events<B: BackendExt + Send + Sync + 'static>(term: &Term<B>) -> String {
+        for ev in term.drain_events() {
+            match ev {
+                crate::event::TermEvent::ScrollbackPush(line) => {
+                    term.push_scrollback(line);
+                }
+                crate::event::TermEvent::ScrollbackPushBatch(lines) => {
+                    for line in lines {
+                        term.push_scrollback(line);
+                    }
+                }
+                crate::event::TermEvent::ScrollbackClear => {
+                    term.scrollback.write().clear();
+                }
+                _ => {}
+            }
+        }
+        term.renderer
+            .lock()
+            .sync_scrollback_window(term.scrollback_len() as i64, 0, 0, 4);
+        term.get_scrollback_lines_batch(0, term.scrollback_len())
+            .into_iter()
+            .map(|line| line.cells.into_iter().map(|c| c.chars[0]).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[cfg(feature = "backend-wezterm")]
+    #[test]
+    fn test_split_osc_1337_clear_scrollback_preserves_new_lines_and_links() {
+        use crate::backend::wezterm::WeztermBackend;
+        let backend = WeztermBackend::new(4, 40).expect("backend");
+        let term = Term::with_scrollback(backend, 4, 40, 100).expect("term");
+        term.write_input(
+            b"\x1b]8;;https://old.example\x07oldlink\x1b]8;;\x07\r\nold2\r\nold3\r\nold4\r\nold5\r\n\x1b]1337;ClearScrollback",
+        )
+        .expect("write first chunk");
+        let _ = sync_scrollback_from_events(&term);
+        term.write_input(
+            b"\x07new1\r\n\x1b]8;;https://new.example\x07newlink\x1b]8;;\x07\r\nnew2\r\nnew3\r\nnew4\r\nnew5\r\n",
+        )
+        .expect("write second chunk");
+
+        let sb_text = sync_scrollback_from_events(&term);
+        assert!(!sb_text.contains("old2"), "old scrollback must be cleared: {sb_text:?}");
+        assert!(sb_text.contains("new1"), "post-clear scrollback must be preserved: {sb_text:?}");
+
+        let (_, links) = term.visible_links(true).unwrap_or((0, Vec::new()));
+        let uris: Vec<&str> = links.iter().map(|(_, l, _)| l.uri.as_str()).collect();
+        assert!(!uris.contains(&"https://old.example"), "old link must be forgotten: {uris:?}");
+        assert!(uris.contains(&"https://new.example"), "new link must be preserved: {uris:?}");
+    }
+
+    #[cfg(feature = "backend-wezterm")]
+    #[test]
+    fn test_split_csi_3j_forgets_old_links_and_preserves_new_links() {
+        use crate::backend::wezterm::WeztermBackend;
+        let backend = WeztermBackend::new(4, 40).expect("backend");
+        let term = Term::with_scrollback(backend, 4, 40, 100).expect("term");
+        term.write_input(
+            b"\x1b]8;;https://old.example\x07oldlink\x1b]8;;\x07\r\nold2\r\nold3\r\nold4\r\nold5\r\n\x1b[",
+        )
+        .expect("write first chunk");
+        let _ = sync_scrollback_from_events(&term);
+        term.write_input(
+            b"3Jnew1\r\n\x1b]8;;https://new.example\x07newlink\x1b]8;;\x07\r\nnew2\r\nnew3\r\nnew4\r\nnew5\r\n",
+        )
+        .expect("write second chunk");
+
+        let sb_text = sync_scrollback_from_events(&term);
+        assert!(!sb_text.contains("old2"), "old scrollback must be cleared: {sb_text:?}");
+        assert!(sb_text.contains("new1"), "post-clear scrollback must be preserved: {sb_text:?}");
+
+        let (_, links) = term.visible_links(true).unwrap_or((0, Vec::new()));
+        let uris: Vec<&str> = links.iter().map(|(_, l, _)| l.uri.as_str()).collect();
+        assert!(!uris.contains(&"https://old.example"), "old link must be forgotten: {uris:?}");
+        assert!(uris.contains(&"https://new.example"), "new link must be preserved: {uris:?}");
+    }
 }
