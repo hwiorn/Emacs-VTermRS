@@ -1,6 +1,6 @@
 //! Where the commands of a terminal start, from the marks of its shell (OSC 133).
 
-use crate::images::TextMove;
+use crate::images::{Layout, TextMove};
 
 /// More prompts than any scrollback has.
 const MAX_PROMPTS: usize = 20_000;
@@ -77,9 +77,9 @@ impl Prompts {
         }
     }
 
-    /// Follow text that was wrapped again for NEW_COLS columns instead of OLD_COLS.
-    pub fn reflow(&mut self, moves: &[TextMove], old_cols: i64, new_cols: i64) {
-        let new_cols = new_cols.max(1);
+    /// Follow text that was wrapped again from layout OLD to layout NEW.
+    pub fn reflow(&mut self, old: &Layout, new: &Layout, moves: &[TextMove]) {
+        let new_cols = new.cols.max(1);
         for (line, col) in &mut self.places {
             let after = moves.partition_point(|text| text.old_first <= *line);
             let Some(text) = after.checked_sub(1).map(|i| moves[i]) else {
@@ -91,10 +91,14 @@ impl Prompts {
                 *line = text.new_first + text.new_rows + (row - text.old_rows);
                 continue;
             }
-            let offset = row * old_cols + i64::from(*col).min(old_cols);
-            let new_row = (offset / new_cols).min(text.new_rows - 1);
-            *line = text.new_first + new_row;
-            *col = (offset - new_row * new_cols).min(new_cols) as u16;
+            let offset = old.logical_offset(
+                text.old_first,
+                *line,
+                i64::from(*col).min(old.cols.max(old.row_width(*line))),
+            );
+            let (new_line, new_col) = new.pos_at_offset(text.new_first, text.new_rows, offset);
+            *line = new_line;
+            *col = new_col.min(new_cols) as u16;
         }
     }
 
@@ -123,13 +127,25 @@ mod tests {
         assert_eq!(prompts.between(0..99), [(0, 12), (3, 12), (6, 2)]);
         // Half the width: the lines at 0 and 2 take two rows, and so do two prompts.
         let text = |old_first, old_rows, new_first, new_rows| TextMove { old_first, old_rows, new_first, new_rows };
+        let layout_from = |spec: &[i64], cols: i64| -> Layout {
+            let mut rows = Vec::new();
+            for &count in spec {
+                for i in 0..count {
+                    rows.push(crate::images::WrappedRow::plain(i + 1 < count, cols as u16));
+                }
+            }
+            let last_line = rows.len() as i64 - 1;
+            Layout { rows, last_line, cols }
+        };
+        let old_layout = layout_from(&[1, 1, 1, 1, 1, 2], 20);
+        let new_layout = layout_from(&[2, 1, 2, 2, 1, 3], 10);
         let moves =
             [text(0, 1, 0, 2), text(1, 1, 2, 1), text(2, 1, 3, 2), text(3, 1, 5, 2), text(4, 1, 7, 1), text(5, 2, 8, 3)];
-        prompts.reflow(&moves, 20, 10);
+        prompts.reflow(&old_layout, &new_layout, &moves);
         assert_eq!(prompts.between(0..99), [(1, 2), (6, 2), (10, 2)]);
         // And back: a prompt in the last row of a wrapped line.
         let back = moves.map(|m| text(m.new_first, m.new_rows, m.old_first, m.old_rows));
-        prompts.reflow(&back, 10, 20);
+        prompts.reflow(&new_layout, &old_layout, &back);
         assert_eq!(prompts.between(0..99), [(0, 12), (3, 12), (6, 2)]);
         prompts.forget_before(3);
         assert_eq!(prompts.between(0..99), [(3, 12), (6, 2)]);
@@ -145,5 +161,34 @@ mod tests {
         prompts.erase_from(0);
         assert!(prompts.is_empty());
         assert!(prompts.between(9..3).is_empty());
+    }
+
+    #[test]
+    fn prompts_follow_wide_char_wrap_padding() {
+        use crate::images::WrappedRow;
+        let mut prompts = Prompts::default();
+        // Prompt ends at col 9 on a 20-col line "1234567가$ " (no padding at width 20).
+        prompts.start(0, 0);
+        prompts.end(0, 9);
+        let wide = Layout {
+            rows: vec![WrappedRow::plain(false, 20)],
+            last_line: 0,
+            cols: 20,
+        };
+        // At width 8: row 0 has "1234567" + trailing spacer, row 1 starts with wide '가'.
+        let narrow = Layout {
+            rows: vec![
+                WrappedRow { wrapped: true, starts_wide: false, cols: 8, trailing_spacer: true },
+                WrappedRow { wrapped: false, starts_wide: true, cols: 8, trailing_spacer: false },
+            ],
+            last_line: 1,
+            cols: 8,
+        };
+        let to_narrow = wide.text_moves(&narrow, 0);
+        prompts.reflow(&wide, &narrow, &to_narrow);
+        assert_eq!(prompts.between(0..10), [(1, 2)]);
+        let to_wide = narrow.text_moves(&wide, 0);
+        prompts.reflow(&narrow, &wide, &to_wide);
+        assert_eq!(prompts.between(0..10), [(0, 9)]);
     }
 }

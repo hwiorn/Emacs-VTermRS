@@ -180,6 +180,53 @@
               (error "Link after a resize: want it on its text! Buffer:\n%s" (buffer-string))))
           (vtermrs--server-send-resize 30 100)
           (accept-process-output proc 0.2)
+          ;; Links after wide characters and links split at spaces also survive
+          ;; resizes in server mode.
+          (vtermrs-send-string
+           (concat "clear; printf '1234567가\\033]8;;http://wide\\033\\\\WLINK\\033]8;;\\033\\\\\\n"
+                   "\\033]8;;http://sp\\033\\\\hello world\\033]8;;\\033\\\\\\n'\n"))
+          (let ((deadline (+ (float-time) 5.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (save-excursion
+                (goto-char (vtermrs--server-screen-top))
+                (when (and (search-forward "WLINK" nil t)
+                           (equal (get-text-property (match-beginning 0) 'vtermrs-hyperlink)
+                                  "http://wide"))
+                  (setq found t))))
+            (unless found
+              (error "Wide link before resize not found! Buffer:\n%s" (buffer-string))))
+          (vtermrs--server-send-resize 30 8)
+          (let ((deadline (+ (float-time) 5.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (save-excursion
+                (goto-char (point-min))
+                (when (and (search-forward "WLINK" nil t)
+                           (equal (get-text-property (match-beginning 0) 'vtermrs-hyperlink)
+                                  "http://wide"))
+                  (setq found t))))
+            (unless found
+              (error "Wide link after resize to 8 not found! Buffer:\n%s" (buffer-string))))
+          (vtermrs--server-send-resize 30 6)
+          (let ((deadline (+ (float-time) 5.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (save-excursion
+                (goto-char (point-min))
+                (let ((h nil) (w nil))
+                  (when (search-forward "hello" nil t)
+                    (setq h (equal (get-text-property (match-beginning 0) 'vtermrs-hyperlink)
+                                   "http://sp")))
+                  (goto-char (point-min))
+                  (when (search-forward "world" nil t)
+                    (setq w (equal (get-text-property (match-beginning 0) 'vtermrs-hyperlink)
+                                   "http://sp")))
+                  (when (and h w) (setq found t)))))
+            (unless found
+              (error "Spaced link after resize to 6 not found! Buffer:\n%s" (buffer-string))))
+          (vtermrs--server-send-resize 30 100)
+          (accept-process-output proc 0.2)
           (message "[PASS] 5c. Server mode keeps the links on their text after a resize")
 
 

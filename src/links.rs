@@ -6,7 +6,7 @@
 //! followed. A missing link is harmless; a wrong URL is not.
 
 use crate::backend::{CursorPos, VtBackend, MAX_LINK};
-use crate::images::TextMove;
+use crate::images::{Layout, TextMove};
 use std::collections::HashMap;
 use std::sync::Arc;
 use unicode_normalization::char::canonical_combining_class;
@@ -286,37 +286,48 @@ impl Links {
         self.spans.clear();
     }
 
-    /// Whether there are no spans.
+    /// Whether there are no spans or open links.
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.is_empty() && self.open.is_none()
     }
 
-    /// Follow text that was wrapped again for NEW_COLS columns instead of OLD_COLS.
+    /// Follow text that was wrapped again from layout OLD to layout NEW.
     ///
     /// A span that is on more than one row now is split, so that every span is
     /// on one row. Spans of one line of text that fit on one row again are
     /// joined.
-    pub fn reflow(&mut self, moves: &[TextMove], old_cols: i64, new_cols: i64) {
+    pub fn reflow(&mut self, old: &Layout, new: &Layout, moves: &[TextMove]) {
+        if let Some(open) = &mut self.open {
+            if let Some(text) = move_index_line(open.line, moves).and_then(|i| moves.get(i)) {
+                let row = open.line - text.old_first;
+                if row < text.old_rows {
+                    let offset = old.logical_offset(text.old_first, open.line, i64::from(open.col));
+                    let (new_line, new_col) = new.pos_at_offset(text.new_first, text.new_rows, offset);
+                    open.line = new_line;
+                    open.col = new_col.min(new.cols.max(1) - 1) as u16;
+                    open.last_cell_was_empty = false;
+                    open.uncertain = false;
+                }
+            }
+        }
         if self.spans.is_empty() {
             return;
         }
-        let old_cols = old_cols.max(1);
-        let new_cols = new_cols.max(1);
         let mut result: Vec<LinkSpan> = Vec::with_capacity(self.spans.len());
         // The spans of one line of text keep their order, so that they can be
         // joined again.
         let mut group: Vec<LinkSpan> = Vec::new();
         let mut group_index: Option<usize> = None;
         for span in std::mem::take(&mut self.spans) {
-            let index = move_index(&span, moves);
+            let index = move_index_line(span.line, moves);
             if group_index != index {
-                result.extend(reflow_group(&group, moves, old_cols, new_cols));
+                result.extend(reflow_group(&group, old, new, moves));
                 group.clear();
                 group_index = index;
             }
             group.push(span);
         }
-        result.extend(reflow_group(&group, moves, old_cols, new_cols));
+        result.extend(reflow_group(&group, old, new, moves));
         self.spans = result;
         self.reflowed = true;
     }
@@ -556,9 +567,9 @@ fn width(c: char) -> u16 {
     u16::try_from(UnicodeWidthChar::width(c).unwrap_or(0)).unwrap_or(0)
 }
 
-/// The move of the line of text that SPAN is on.
-fn move_index(span: &LinkSpan, moves: &[TextMove]) -> Option<usize> {
-    let after = moves.partition_point(|text| text.old_first <= span.line);
+/// The move of the line of text that LINE is on.
+fn move_index_line(line: i64, moves: &[TextMove]) -> Option<usize> {
+    let after = moves.partition_point(|text| text.old_first <= line);
     after.checked_sub(1)
 }
 
@@ -567,20 +578,22 @@ fn move_index(span: &LinkSpan, moves: &[TextMove]) -> Option<usize> {
 /// GROUP holds the spans of one line of text, in order.
 fn reflow_group(
     group: &[LinkSpan],
+    old: &Layout,
+    new: &Layout,
     moves: &[TextMove],
-    old_cols: i64,
-    new_cols: i64,
 ) -> Vec<LinkSpan> {
-    let Some(index) = group.first().and_then(|span| move_index(span, moves)) else {
+    let Some(index) = group.first().and_then(|span| move_index_line(span.line, moves)) else {
         // The text is not in the layout: it did not move.
         return group.to_vec();
     };
     let Some(text) = moves.get(index) else {
         return group.to_vec();
     };
+    let new_cols = new.cols.max(1);
     let mut result: Vec<LinkSpan> = Vec::with_capacity(group.len());
-    // The columns that a wide character left empty in the row before.
-    let mut empty = 0;
+    // Extra columns skipped if a wide character does not fit and `new` lacks
+    // explicit trailing-spacer metadata (e.g. uniform layouts in unit tests).
+    let mut extra_skip = 0i64;
     for span in group {
         let row = span.line - text.old_first;
         if row >= text.old_rows {
@@ -588,21 +601,30 @@ fn reflow_group(
             result.push(span.clone());
             continue;
         }
-        let mut col = i64::from(span.col);
+        let mut offset = old.logical_offset(text.old_first, span.line, i64::from(span.col));
+        let mut placed_any = false;
         for c in span.text.chars() {
             let w = i64::from(width(c));
-            let mut offset = row * old_cols + col + empty;
-            let mut new_row = (offset / new_cols).min(text.new_rows - 1);
-            let mut new_col = (offset - new_row * new_cols).min(new_cols - 1);
-            if new_col + w > new_cols {
-                // A wide character that does not fit goes to the next row.
-                let skip = new_cols - new_col;
-                empty += skip;
-                offset += skip;
-                new_row = (offset / new_cols).min(text.new_rows - 1);
-                new_col = (offset - new_row * new_cols).min(new_cols - 1);
+            if w == 0 && placed_any {
+                if let Some(last) = result.last_mut() {
+                    last.text.push(c);
+                    continue;
+                }
             }
-            let line = text.new_first + new_row;
+            let (mut line, mut new_col) =
+                new.pos_at_offset(text.new_first, text.new_rows, offset + extra_skip);
+            let row_w = new.row_width(line);
+            if w > 1
+                && new_col + w > new_cols
+                && line + 1 < text.new_first + text.new_rows
+                && row_w == new_cols
+            {
+                let skip = new_cols - new_col;
+                extra_skip += skip;
+                (line, new_col) =
+                    new.pos_at_offset(text.new_first, text.new_rows, offset + extra_skip);
+            }
+            let new_col = new_col.min(new_cols - 1);
             let end_col = (new_col + w).min(new_cols);
             match result.last_mut() {
                 Some(last)
@@ -623,15 +645,28 @@ fn reflow_group(
                     settled: false,
                 }),
             }
-            col += w;
+            placed_any = true;
+            offset += w;
         }
     }
+    // Rendered rows in Emacs trim trailing spaces, so a split span ending in
+    // spaces would fail to match the buffer line.
+    result.retain_mut(|span| {
+        let trimmed = span.text.trim_end_matches(' ');
+        if trimmed.len() != span.text.len() {
+            let dropped = (span.text.len() - trimmed.len()) as u16;
+            span.text.truncate(trimmed.len());
+            span.end_col = span.end_col.saturating_sub(dropped);
+        }
+        !span.text.is_empty()
+    });
     result
 }
 
 #[cfg(test)]
 mod reflow_tests {
     use super::*;
+    use crate::images::WrappedRow;
 
     fn span(uri: &str, line: i64, col: u16, text: &str) -> LinkSpan {
         LinkSpan {
@@ -653,19 +688,31 @@ mod reflow_tests {
         }
     }
 
+    fn uniform_layout(rows: usize, cols: i64) -> Layout {
+        let mut list = vec![WrappedRow::plain(true, cols as u16); rows];
+        if let Some(last) = list.last_mut() {
+            last.wrapped = false;
+        }
+        Layout {
+            rows: list,
+            last_line: rows as i64 - 1,
+            cols,
+        }
+    }
+
     #[test]
     fn a_span_follows_the_text_it_is_on() {
         let mut links = Links::default();
         links.spans.push(span("u:1", 0, 4, "abcdefghij"));
         // The text of the line took one row of 20 columns, now it takes two of 10.
-        links.reflow(&[move_of(0, 1, 0, 2)], 20, 10);
+        links.reflow(&uniform_layout(1, 20), &uniform_layout(2, 10), &[move_of(0, 1, 0, 2)]);
         assert_eq!(links.spans.len(), 2);
         assert_eq!(links.spans[0].text, "abcdef");
         assert_eq!((links.spans[0].line, links.spans[0].col), (0, 4));
         assert_eq!(links.spans[1].text, "ghij");
         assert_eq!((links.spans[1].line, links.spans[1].col), (1, 0));
         // And a wider window joins the parts again.
-        links.reflow(&[move_of(0, 2, 0, 1)], 10, 20);
+        links.reflow(&uniform_layout(2, 10), &uniform_layout(1, 20), &[move_of(0, 2, 0, 1)]);
         assert_eq!(links.spans.len(), 1);
         assert_eq!(links.spans[0].text, "abcdefghij");
         assert_eq!((links.spans[0].line, links.spans[0].col), (0, 4));
@@ -677,7 +724,7 @@ mod reflow_tests {
         let mut links = Links::default();
         links.spans.push(span("u:1", 0, 0, "abcd"));
         links.spans.push(span("u:2", 0, 4, "efgh"));
-        links.reflow(&[move_of(0, 1, 0, 1)], 20, 20);
+        links.reflow(&uniform_layout(1, 20), &uniform_layout(1, 20), &[move_of(0, 1, 0, 1)]);
         assert_eq!(links.spans.len(), 2);
         assert_eq!(links.spans[0].uri, "u:1");
         assert_eq!(links.spans[0].text, "abcd");
@@ -691,7 +738,7 @@ mod reflow_tests {
         // fill the first row, and "cd" goes to the next one.
         let mut links = Links::default();
         links.spans.push(span("u:1", 0, 2, "가cd"));
-        links.reflow(&[move_of(0, 1, 0, 2)], 20, 4);
+        links.reflow(&uniform_layout(1, 20), &uniform_layout(2, 4), &[move_of(0, 1, 0, 2)]);
         assert_eq!(links.spans.len(), 2);
         assert_eq!(links.spans[0].text, "가");
         assert_eq!((links.spans[0].line, links.spans[0].col), (0, 2));
@@ -702,7 +749,7 @@ mod reflow_tests {
         // the next row, and the text behind it follows it there.
         let mut links = Links::default();
         links.spans.push(span("u:1", 0, 2, "가cd"));
-        links.reflow(&[move_of(0, 1, 0, 3)], 20, 3);
+        links.reflow(&uniform_layout(1, 20), &uniform_layout(3, 3), &[move_of(0, 1, 0, 3)]);
         assert_eq!(links.spans.len(), 2);
         assert_eq!(links.spans[0].text, "가c");
         assert_eq!((links.spans[0].line, links.spans[0].col), (1, 0));
@@ -714,10 +761,68 @@ mod reflow_tests {
     fn a_span_below_the_text_of_the_layout_stays_where_it_is() {
         let mut links = Links::default();
         links.spans.push(span("u:1", 5, 3, "text"));
-        links.reflow(&[move_of(0, 2, 0, 3)], 20, 10);
+        links.reflow(&uniform_layout(2, 20), &uniform_layout(3, 10), &[move_of(0, 2, 0, 3)]);
         assert_eq!(links.spans.len(), 1);
         assert_eq!((links.spans[0].line, links.spans[0].col), (5, 3));
         assert_eq!(links.spans[0].text, "text");
+    }
+
+    #[test]
+    fn reflow_tracks_wide_char_padding_and_trims_trailing_spaces() {
+        // Narrowing "1234567가LINK" (20 -> 8): row 0 leaves a trailing spacer before '가'.
+        let mut links = Links::default();
+        links.spans.push(span("u:1", 0, 9, "LINK"));
+        let wide = Layout {
+            rows: vec![WrappedRow::plain(false, 20)],
+            last_line: 0,
+            cols: 20,
+        };
+        let narrow = Layout {
+            rows: vec![
+                WrappedRow { wrapped: true, starts_wide: false, cols: 8, trailing_spacer: true },
+                WrappedRow { wrapped: false, starts_wide: true, cols: 8, trailing_spacer: false },
+            ],
+            last_line: 1,
+            cols: 8,
+        };
+        let to_narrow = wide.text_moves(&narrow, 0);
+        links.reflow(&wide, &narrow, &to_narrow);
+        assert_eq!(links.spans.len(), 1);
+        assert_eq!((links.spans[0].line, links.spans[0].col, links.spans[0].end_col), (1, 2, 6));
+        assert_eq!(links.spans[0].text, "LINK");
+
+        // Widening back (8 -> 20): trailing spacer on row 0 must not shift LINK to col 10.
+        let to_wide = narrow.text_moves(&wide, 0);
+        links.reflow(&narrow, &wide, &to_wide);
+        assert_eq!(links.spans.len(), 1);
+        assert_eq!((links.spans[0].line, links.spans[0].col, links.spans[0].end_col), (0, 9, 13));
+        assert_eq!(links.spans[0].text, "LINK");
+
+        // Splitting a link right after a space trims the trailing space on row 0.
+        let mut spaced = Links::default();
+        spaced.spans.push(span("u:sp", 0, 0, "hello world"));
+        spaced.reflow(&uniform_layout(1, 20), &uniform_layout(2, 6), &[move_of(0, 1, 0, 2)]);
+        assert_eq!(spaced.spans.len(), 2);
+        assert_eq!((spaced.spans[0].line, spaced.spans[0].col, spaced.spans[0].end_col), (0, 0, 5));
+        assert_eq!(spaced.spans[0].text, "hello");
+        assert_eq!((spaced.spans[1].line, spaced.spans[1].col, spaced.spans[1].end_col), (1, 0, 5));
+        assert_eq!(spaced.spans[1].text, "world");
+
+        // A combining mark stays attached to its base character at a row end.
+        let mut comb = Links::default();
+        comb.spans.push(LinkSpan {
+            uri: "u:c".to_string(),
+            line: 0,
+            col: 0,
+            end_col: 4,
+            text: "abce\u{0301}d".to_string(),
+            settled: false,
+        });
+        comb.reflow(&uniform_layout(1, 20), &uniform_layout(2, 4), &[move_of(0, 1, 0, 2)]);
+        assert_eq!(comb.spans.len(), 2);
+        assert_eq!(comb.spans[0].text, "abce\u{0301}");
+        assert_eq!(comb.spans[1].text, "d");
+        assert_eq!((comb.spans[1].line, comb.spans[1].col), (1, 0));
     }
 }
 

@@ -1297,6 +1297,38 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (feed "")
         (should (equal (vtermrs-ref--links) '(("abcdefghij" . "http://a"))))))))
 
+(ert-deftest vtermrs-ref-osc8-links-follow-wide-chars-and-spaces-on-resize ()
+  "Ref test: OSC 8 links stay clickable across resizes with wide chars and spaces."
+  (dolist (backend vtermrs-ref--backends)
+    (let ((vtermrs-backend backend))
+      (vtermrs-ref--with-link-term 6 'normal
+        (feed (concat "1234567가" (vtermrs-ref--osc8 "http://a" "LINK") "\r\n"
+                      (vtermrs-ref--osc8 "http://ko" "링크입니다") "\r\n"
+                      (vtermrs-ref--osc8 "http://sp" "hello world") "\r\n"))
+        (should (equal (vtermrs-ref--links)
+                       '(("LINK" . "http://a")
+                         ("링크입니다" . "http://ko")
+                         ("hello world" . "http://sp"))))
+        ;; Width 8 wraps '가' before LINK, leaving col 7 free.
+        (vtermrs--set-size vtermrs--term 6 8)
+        (feed "")
+        (should (equal (assoc "LINK" (vtermrs-ref--links)) '("LINK" . "http://a")))
+        ;; Width 7 wraps the Korean link with a trailing padding cell; widening back
+        ;; must keep the whole Korean link clickable.
+        (vtermrs--set-size vtermrs--term 6 7)
+        (feed "")
+        (vtermrs--set-size vtermrs--term 6 20)
+        (feed "")
+        (should (equal (assoc "링크입니다" (vtermrs-ref--links))
+                       '("링크입니다" . "http://ko")))
+        ;; Width 6 splits "hello world" right after the space; "hello" must stay
+        ;; clickable even though rendered rows trim trailing spaces.
+        (vtermrs--set-size vtermrs--term 6 6)
+        (feed "")
+        (let ((links (vtermrs-ref--links)))
+          (should (equal (assoc "hello" links) '("hello" . "http://sp")))
+          (should (equal (assoc "world" links) '("world" . "http://sp"))))))))
+
 ;;; 62. OSC 2 Window Title (UTF-8 Korean) Does Not Leak Into Screen Buffer
 (ert-deftest vtermrs-ref-osc2-title-no-leak ()
   "Ref test: OSC 2 title with Korean UTF-8 does not leak characters into the rendered screen."

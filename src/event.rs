@@ -238,7 +238,7 @@ pub struct EventChannel {
     least_scrolled: Arc<std::sync::atomic::AtomicI64>,
     /// More scrolled lines do not wait to be drained.
     scrollback_limit: Arc<std::sync::atomic::AtomicUsize>,
-    wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
+    wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<crate::images::WrappedRow>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
     scrollback_ring:
@@ -494,7 +494,7 @@ pub struct EventSender {
     least_scrolled: Arc<std::sync::atomic::AtomicI64>,
     /// More scrolled lines do not wait to be drained.
     scrollback_limit: Arc<std::sync::atomic::AtomicUsize>,
-    wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<bool>>>,
+    wrapped_lines: Arc<parking_lot::Mutex<std::collections::VecDeque<crate::images::WrappedRow>>>,
     resync_needed: Arc<AtomicBool>,
     scrollback_clear_dropped: Arc<AtomicBool>,
     scrollback_ring:
@@ -519,23 +519,28 @@ impl EventSender {
         self.least_scrolled.load(Ordering::Acquire)
     }
 
-    /// Whether each of the last lines that left the screen went on in the next
-    /// line, oldest first.
-    pub fn wrapped_lines(&self) -> Vec<bool> {
+    /// Wrap and column metadata for each of the last lines that left the screen,
+    /// oldest first.
+    pub fn wrapped_lines(&self) -> Vec<crate::images::WrappedRow> {
         self.wrapped_lines.lock().iter().copied().collect()
     }
 
     fn log_wrapped_lines(&self, event: &TermEvent) {
         let mut wrapped = self.wrapped_lines.lock();
         match event {
-            TermEvent::ScrollbackPushBatch(lines) => {
-                wrapped.extend(lines.iter().map(|line| line.wrapped))
-            }
-            TermEvent::ScrollbackPush(line) => wrapped.push_back(line.wrapped),
+            TermEvent::ScrollbackPushBatch(lines) => wrapped.extend(
+                lines
+                    .iter()
+                    .map(|line| crate::images::WrappedRow::from_cells(&line.cells, line.wrapped)),
+            ),
+            TermEvent::ScrollbackPush(line) => wrapped.push_back(
+                crate::images::WrappedRow::from_cells(&line.cells, line.wrapped),
+            ),
             TermEvent::ScrollbackPop(count) => {
                 let left = wrapped.len().saturating_sub(*count);
                 wrapped.truncate(left);
             }
+            TermEvent::ScrollbackClear => wrapped.clear(),
             _ => {}
         }
         let excess = wrapped.len().saturating_sub(MAX_WRAPPED_LINES);
@@ -632,6 +637,7 @@ impl EventSender {
                 }
             }
             TermEvent::ScrollbackClear => {
+                self.wrapped_lines.lock().clear();
                 self.scrollback_ring.lock().clear();
             }
             _ => {}

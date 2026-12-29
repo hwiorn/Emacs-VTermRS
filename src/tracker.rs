@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::backend::VtBackend;
 use crate::event::{EventSender, ImagePlace, TermEvent};
 use crate::image_update::ImageStore;
-use crate::images::{ImageLog, ImageOp, Layout, ShownImages};
+use crate::images::{ImageLog, ImageOp, Layout, ShownImages, WrappedRow};
 use crate::links::Links;
 use crate::prompts::Prompts;
 use crate::osc_interceptor::{OscInterceptor, RowShift, ScreenMark};
@@ -220,10 +220,10 @@ impl<B: AsBackend> Feeder<'_, B> {
         }
         let sender = &self.sender;
         let rows = backend.get_rows();
-        let mut wrapped = sender.wrapped_lines();
-        wrapped.extend((0..rows).map(|row| backend.is_row_wrapped(row)));
+        let mut rows_layout = sender.wrapped_lines();
+        rows_layout.extend((0..rows).map(|row| WrappedRow::from_screen(&*backend, row, cols)));
         Some(Layout {
-            wrapped,
+            rows: rows_layout,
             last_line: sender.scrolled_lines() + rows as i64 - 1,
             cols: cols.into(),
         })
@@ -233,8 +233,8 @@ impl<B: AsBackend> Feeder<'_, B> {
     fn log_reflow(&self, old: &Layout, cols: u16) {
         if let Some(new) = self.layout(cols) {
             let moves = old.text_moves(&new, self.sender.least_scrolled_lines());
-            self.tracker.prompts.lock().reflow(&moves, old.cols, new.cols);
-            self.tracker.links.lock().reflow(&moves, old.cols, new.cols);
+            self.tracker.prompts.lock().reflow(old, &new, &moves);
+            self.tracker.links.lock().reflow(old, &new, &moves);
             if self.interceptor.lock().tracks_images() {
                 let moves = old.row_moves(&new, &moves);
                 if !moves.is_empty() {

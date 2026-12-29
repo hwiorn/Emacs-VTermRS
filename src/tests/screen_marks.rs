@@ -563,6 +563,213 @@ mod tests {
         assert!(!links.iter().any(|link| link.4 == b), "{links:?}");
     }
 
+    /// Links stay on their exact text across resizes with wide characters,
+    /// spaces at wrap boundaries, and after clearing scrollback.
+    fn run_links_follow_wide_text_and_spaces<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 6, 20, 100).unwrap();
+        let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+        let sync = |term: &mut Term<B>, scrolled: &mut i64, history: &mut Vec<crate::scrollback::ScrollbackLine>| {
+            let mut held = term.renderer.lock().screen_start_line() - 1;
+            let mut change = 0i64;
+            for event in term.drain_render_events() {
+                match event {
+                    TermEvent::ScrollbackPush(line) => {
+                        history.push(line);
+                        change += 1;
+                    }
+                    TermEvent::ScrollbackPushBatch(lines) => {
+                        change += lines.len() as i64;
+                        history.extend(lines);
+                    }
+                    TermEvent::ScrollbackPop(count) => {
+                        let left = history.len().saturating_sub(count);
+                        history.truncate(left);
+                        change -= count as i64;
+                    }
+                    TermEvent::ScrollbackClear => {
+                        history.clear();
+                        change -= held + change;
+                    }
+                    _ => {}
+                }
+            }
+            *scrolled += change;
+            held = (held + change).max(0);
+            term.renderer.lock().sync_scrollback_window(held, 0, 0, 6);
+        };
+        let row_text_at = |term: &Term<B>, history: &[crate::scrollback::ScrollbackLine], rel_row: i64, col: u16| -> String {
+            let cells = if rel_row < 0 {
+                let idx = history.len() as i64 + rel_row;
+                if idx < 0 || idx as usize >= history.len() {
+                    return String::new();
+                }
+                history[idx as usize].cells.clone()
+            } else {
+                term.backend.read().get_screen_line(rel_row as u16)
+            };
+            if cells.get(col as usize).is_some_and(|cell| cell.width == 0) {
+                return "<wide-continuation>".to_string();
+            }
+            let text: String = cells
+                .iter()
+                .skip(col as usize)
+                .flat_map(|cell| {
+                    if cell.width == 0 {
+                        &[][..]
+                    } else if cell.char_count == 0 {
+                        &[' '][..]
+                    } else {
+                        &cell.chars[..(cell.char_count as usize).min(cell.chars.len())]
+                    }
+                })
+                .filter(|&&c| c != '\0')
+                .collect();
+            text.trim_end().to_string()
+        };
+        let check_links = |term: &Term<B>,
+                           history: &[crate::scrollback::ScrollbackLine],
+                           expected: &[(&str, &str)],
+                           label: &str| {
+            let (start, spans) = term.visible_links(true).unwrap_or_default();
+            let mut sorted: Vec<_> = spans
+                .into_iter()
+                .map(|(line, s, _)| (line - start, s.col, s.end_col, s.text, s.uri))
+                .collect();
+            sorted.sort();
+            for &(row, col, _end, ref text, ref uri) in &sorted {
+                assert!(
+                    !text.ends_with(' '),
+                    "{label}: trailing space in span {text:?} for {uri} at ({row},{col})"
+                );
+                let actual = row_text_at(term, history, row, col);
+                assert!(
+                    actual.starts_with(text.as_str()),
+                    "{label}: span {text:?} for {uri} at ({row},{col}) does not match row text {actual:?} (all spans: {sorted:?})"
+                );
+            }
+            for &(uri, want_chars) in expected {
+                let got: String = sorted
+                    .iter()
+                    .filter(|s| s.4 == uri)
+                    .map(|s| s.3.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                let got_nospace: String = got.chars().filter(|c| *c != ' ').collect();
+                let want_nospace: String = want_chars.chars().filter(|c| *c != ' ').collect();
+                assert_eq!(
+                    got_nospace, want_nospace,
+                    "{label}: link {uri} text mismatch (spans: {sorted:?})"
+                );
+            }
+        };
+
+        let mut scrolled = 0;
+        let mut history = Vec::new();
+        // 1. Wide character BEFORE a link on narrowing and widening.
+        let input = format!("1234567\u{ac00}{}\r\n", link("http://a", "LINK"));
+        // 2. Pure Korean link narrowed to odd widths and widened back.
+        let ko = "\u{b9c1}\u{d06c}\u{c785}\u{b2c8}\u{b2e4}";
+        let input2 = format!("{}\r\n", link("http://ko", ko));
+        // 3. Link containing a space that falls on a wrap boundary.
+        let input3 = format!("{}\r\n$ ", link("http://sp", "hello world"));
+        term.write_input(format!("{input}{input2}{input3}").as_bytes()).unwrap();
+        sync(&mut term, &mut scrolled, &mut history);
+        let expected = [
+            ("http://a", "LINK"),
+            ("http://ko", ko),
+            ("http://sp", "hello world"),
+        ];
+        check_links(&term, &history, &expected, "initial 20");
+        for cols in [8, 20, 7, 20, 6, 16, 5, 11, 20] {
+            term.resize(6, cols).unwrap();
+            sync(&mut term, &mut scrolled, &mut history);
+            check_links(&term, &history, &expected, &format!("cols={cols}"));
+        }
+
+        // Push the links into scrollback, then resize again (exercises
+        // EventSender::wrapped_lines / WrappedRow::from_cells on history lines).
+        term.write_input(b"p1\r\np2\r\np3\r\np4\r\np5\r\np6\r\n").unwrap();
+        sync(&mut term, &mut scrolled, &mut history);
+        assert!(scrolled > 0, "expected links to scroll into scrollback");
+        for cols in [8, 7, 6, 20] {
+            term.resize(6, cols).unwrap();
+            sync(&mut term, &mut scrolled, &mut history);
+            check_links(&term, &history, &expected, &format!("scrollback cols={cols}"));
+        }
+
+        // Starting narrow at width 8 (where wezterm places wide char in col 7
+        // while other backends wrap it), then widening to 20.
+        term.resize(6, 8).unwrap();
+        sync(&mut term, &mut scrolled, &mut history);
+        let narrow_input = format!("1234567\u{ac00}{}\r\n$ ", link("http://w", "WIDE"));
+        term.write_input(narrow_input.as_bytes()).unwrap();
+        sync(&mut term, &mut scrolled, &mut history);
+        let expected_with_narrow = [
+            ("http://a", "LINK"),
+            ("http://ko", ko),
+            ("http://sp", "hello world"),
+            ("http://w", "WIDE"),
+        ];
+        check_links(&term, &history, &expected_with_narrow, "written at cols=8");
+        term.resize(6, 20).unwrap();
+        sync(&mut term, &mut scrolled, &mut history);
+        check_links(&term, &history, &expected_with_narrow, "widened 8->20");
+    }
+
+    /// Clearing scrollback after a wrapped row scrolled off must not corrupt
+    /// subsequent link reflows on resize.
+    fn run_scrollback_clear_resets_layout<B: BackendExt + Send + Sync + 'static>(backend: B) {
+        let mut term = Term::with_scrollback(backend, 4, 10, 100).unwrap();
+        let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+        // Push a wrapped row ("0123456789" -> "ABCDEF") so that the wrapped row
+        // lands as the very last line in scrollback right before CSI 3 J.
+        term.write_input(b"1\r\n2\r\n3\r\n0123456789ABCDEF\r\n\r\n\r\n").unwrap();
+        let _ = term.drain_render_events();
+        // Clear scrollback (CSI 3 J) + screen (CSI 2 J) + home cursor.
+        term.write_input(b"\x1b[3J\x1b[2J\x1b[H").unwrap();
+        let _ = term.drain_render_events();
+        term.renderer.lock().sync_scrollback_window(0, 0, 0, 4);
+        // Write a link on the new row 0 and resize.
+        let input = format!("ab{}\r\n$ ", link("http://cl", "AFTER"));
+        term.write_input(input.as_bytes()).unwrap();
+        let _ = term.drain_render_events();
+        for cols in [6, 20, 10] {
+            term.resize(4, cols).unwrap();
+            let _ = term.drain_render_events();
+            let (start, spans) = term.visible_links(true).unwrap_or_default();
+            let mut found: Vec<_> = spans
+                .into_iter()
+                .filter(|(_, s, _)| s.uri == "http://cl")
+                .map(|(line, s, _)| (line - start, s.col, s.text))
+                .collect();
+            found.sort();
+            let joined: String = found.iter().map(|s| s.2.as_str()).collect();
+            assert_eq!(joined, "AFTER", "cols={cols}: {found:?}");
+            for &(row, col, ref text) in &found {
+                assert!(row >= 0, "cols={cols}: negative row {found:?}");
+                let line = term.backend.read().get_screen_line(row as u16);
+                let actual: String = line
+                    .iter()
+                    .skip(col as usize)
+                    .flat_map(|c| {
+                        if c.width == 0 {
+                            &[][..]
+                        } else if c.char_count == 0 {
+                            &[' '][..]
+                        } else {
+                            &c.chars[..(c.char_count as usize).min(c.chars.len())]
+                        }
+                    })
+                    .filter(|&&c| c != '\0')
+                    .collect();
+                assert!(
+                    actual.starts_with(text.as_str()),
+                    "cols={cols}: link {text:?} at ({row},{col}) mismatches screen {actual:?}"
+                );
+            }
+        }
+    }
+
     fn run_links_on_the_alternate_screen<B: BackendExt + Send + Sync + 'static>(backend: B) {
         let mut term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
         let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
@@ -693,6 +900,14 @@ mod tests {
                 #[test]
                 fn links_survive_sizes() {
                     run_links_survive_sizes(new());
+                }
+                #[test]
+                fn links_follow_wide_text_and_spaces() {
+                    run_links_follow_wide_text_and_spaces(new());
+                }
+                #[test]
+                fn scrollback_clear_resets_layout() {
+                    run_scrollback_clear_resets_layout(new());
                 }
                 #[test]
                 fn superscript_wraps() {

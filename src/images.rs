@@ -3,6 +3,7 @@
 //! Emacs draws images as overlays, which redraws delete. It places them again
 //! by the lines logged here, counted like those of `links`.
 
+use crate::backend::{Cell, VtBackend};
 use crate::osc_interceptor::KittyKey;
 use crate::event::ImagePlace;
 use crate::osc_interceptor::{RowShift, ScrollRegion};
@@ -50,10 +51,84 @@ pub struct TextMove {
     pub new_rows: i64,
 }
 
+/// How one row of text wraps and how many logical columns it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrappedRow {
+    /// Whether this row goes on in the next one.
+    pub wrapped: bool,
+    /// Whether the first cell of this row is a wide character (width > 1).
+    pub starts_wide: bool,
+    /// Number of logical columns in this row (including extra width when a wide
+    /// character occupies the last column), or 0 to fall back to `Layout.cols`.
+    pub cols: u16,
+    /// Whether the last cell is an unwritten cell left free before a wide
+    /// character that wrapped to the next row.
+    pub trailing_spacer: bool,
+}
+
+impl WrappedRow {
+    pub fn plain(wrapped: bool, cols: u16) -> Self {
+        Self {
+            wrapped,
+            starts_wide: false,
+            cols,
+            trailing_spacer: false,
+        }
+    }
+
+    pub fn from_cells(cells: &[Cell], wrapped: bool) -> Self {
+        let starts_wide = cells.first().is_some_and(|c| c.width > 1);
+        let last = cells.last();
+        let cols = match last {
+            Some(c) if c.width > 1 => (cells.len().saturating_sub(1) + usize::from(c.width)) as u16,
+            _ => cells.len() as u16,
+        };
+        let trailing_spacer = last.is_some_and(|c| c.width == 1 && c.char_count == 0);
+        Self {
+            wrapped,
+            starts_wide,
+            cols,
+            trailing_spacer,
+        }
+    }
+
+    pub fn from_screen(backend: &dyn VtBackend, row: u16, cols: u16) -> Self {
+        let wrapped = backend.is_row_wrapped(row);
+        let starts_wide = cols > 0 && backend.get_screen_cell(row, 0).width > 1;
+        let (row_cols, trailing_spacer) = if wrapped && cols > 0 {
+            let last = backend.get_screen_cell(row, cols - 1);
+            let row_cols = if last.width > 1 {
+                cols - 1 + u16::from(last.width)
+            } else {
+                cols
+            };
+            (row_cols, last.width == 1 && last.char_count == 0)
+        } else {
+            (cols, false)
+        };
+        Self {
+            wrapped,
+            starts_wide,
+            cols: row_cols,
+            trailing_spacer,
+        }
+    }
+
+    /// Logical columns of this wrapped row before NEXT.
+    pub fn logical_width(&self, next: Option<&WrappedRow>, fallback_cols: i64) -> i64 {
+        let base = if self.cols > 0 { i64::from(self.cols) } else { fallback_cols };
+        if self.trailing_spacer && next.is_some_and(|n| n.starts_wide) {
+            (base - 1).max(1)
+        } else {
+            base.max(1)
+        }
+    }
+}
+
 /// The rows of the main screen and its history.
 pub struct Layout {
-    /// Whether each row goes on in the next one.
-    pub wrapped: Vec<bool>,
+    /// Wrap and column metadata for each row.
+    pub rows: Vec<WrappedRow>,
     /// The line of the last row.
     pub last_line: i64,
     pub cols: i64,
@@ -61,16 +136,52 @@ pub struct Layout {
 
 impl Layout {
     fn first_line(&self) -> i64 {
-        self.last_line + 1 - self.wrapped.len() as i64
+        self.last_line + 1 - self.rows.len() as i64
+    }
+
+    /// Logical column width of LINE when it wraps into the following row.
+    pub fn row_width(&self, line: i64) -> i64 {
+        let fallback = self.cols.max(1);
+        let Ok(idx) = usize::try_from(line - self.first_line()) else {
+            return fallback;
+        };
+        let Some(row) = self.rows.get(idx) else {
+            return fallback;
+        };
+        row.logical_width(self.rows.get(idx + 1), fallback)
+    }
+
+    /// Logical column offset of (LINE, COL) from the start of the logical line
+    /// beginning at TEXT_FIRST.
+    pub fn logical_offset(&self, text_first: i64, line: i64, col: i64) -> i64 {
+        let mut offset = 0i64;
+        for l in text_first..line {
+            offset += self.row_width(l);
+        }
+        offset + col
+    }
+
+    /// Map a logical column OFFSET within the logical line TEXT_FIRST..TEXT_FIRST+TEXT_ROWS
+    /// back to (line, col).
+    pub fn pos_at_offset(&self, text_first: i64, text_rows: i64, offset: i64) -> (i64, i64) {
+        let mut rem = offset.max(0);
+        for r in 0..text_rows.saturating_sub(1) {
+            let w = self.row_width(text_first + r);
+            if rem < w {
+                return (text_first + r, rem);
+            }
+            rem -= w;
+        }
+        (text_first + text_rows.saturating_sub(1), rem)
     }
 
     /// The first line and the number of rows of each line of text, beginning with
     /// the row at START.
     fn text_lines(&self, start: i64) -> impl Iterator<Item = (i64, i64)> + '_ {
         let mut line = start.max(self.first_line());
-        let skipped = ((line - self.first_line()) as usize).min(self.wrapped.len());
-        self.wrapped[skipped..]
-            .split_inclusive(|wrapped| !wrapped)
+        let skipped = ((line - self.first_line()) as usize).min(self.rows.len());
+        self.rows[skipped..]
+            .split_inclusive(|row| !row.wrapped)
             .map(move |rows| {
                 let first = line;
                 line += rows.len() as i64;
@@ -100,8 +211,9 @@ impl Layout {
         let mut moves: Vec<(i64, i64)> = Vec::new();
         for &TextMove { old_first, old_rows, new_first, new_rows } in text_moves {
             for row in 0..old_rows {
-                let new_row = (row * self.cols / new.cols.max(1)).min(new_rows - 1);
-                let by = new_first + new_row - (old_first + row);
+                let offset = self.logical_offset(old_first, old_first + row, 0);
+                let (new_line, _) = new.pos_at_offset(new_first, new_rows, offset);
+                let by = new_line - (old_first + row);
                 if moves.last().map_or(by != 0, |&(_, last)| last != by) {
                     moves.push((old_first + row, by));
                 }
