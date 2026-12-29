@@ -202,9 +202,6 @@ impl ImageLog {
     }
 }
 
-/// How far above the screen images are remembered. A wider screen can show them
-/// again.
-const REMEMBERED_LINES: i64 = 1000;
 const MAX_SHOWN: usize = 256;
 
 /// The cells that a Kitty image covers, and which of several images is above.
@@ -329,11 +326,17 @@ impl ShownImages {
         }
     }
 
-    /// The images that the screen, whose first line is SCROLLED, shows or can show
-    /// again.
-    pub fn places(&mut self, scrolled: i64) -> Vec<ImagePlace> {
+    /// Drop main-screen images older than FIRST_LINE (the oldest line still kept in history).
+    pub fn forget_before(&mut self, first_line: i64) {
         self.images
-            .retain(|&((_, line, _, alt), _)| alt || line >= scrolled - REMEMBERED_LINES);
+            .retain(|&((_, line, _, alt), _)| alt || line >= first_line);
+        self.areas
+            .retain(|&(number, _)| self.images.iter().any(|&((n, _, _, _), _)| n == number));
+    }
+
+    /// The images currently on screen or still inside history (from FIRST_LINE onward).
+    pub fn places(&mut self, first_line: i64) -> Vec<ImagePlace> {
+        self.forget_before(first_line);
         self.images.iter().map(|&(place, _)| place).collect()
     }
 }

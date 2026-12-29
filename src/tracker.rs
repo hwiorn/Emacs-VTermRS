@@ -62,15 +62,30 @@ impl Tracker {
     }
 
     /// Updates that show the images of `screen_images` to a client without any.
-    pub fn all_image_updates(&self, scrolled: i64) -> Vec<TermEvent> {
-        let places = self.shown.lock().places(scrolled);
-        let updates = self.store.lock().updates(&places);
+    pub fn all_image_updates(&self, first_line: i64) -> Vec<TermEvent> {
+        let mut shown = self.shown.lock();
+        let places = shown.places(first_line);
+        let mut store = self.store.lock();
+        store.prune(&shown);
+        let updates = store.updates(&places);
         updates.into_iter().map(|update| TermEvent::ImageUpdate(Box::new(update))).collect()
     }
 
-    /// The images on the screen, whose first line is SCROLLED, or not far above.
-    pub fn screen_images(&self, scrolled: i64) -> Vec<ImagePlace> {
-        self.shown.lock().places(scrolled)
+    /// The images on the screen or in scrollback from FIRST_LINE onward.
+    pub fn screen_images(&self, first_line: i64) -> Vec<ImagePlace> {
+        let mut shown = self.shown.lock();
+        let places = shown.places(first_line);
+        self.store.lock().prune(&shown);
+        places
+    }
+
+    /// Drop tracked scrollback links, prompts, and images older than FIRST_LINE.
+    pub fn forget_before(&self, first_line: i64) {
+        self.links.lock().forget_before(first_line);
+        self.prompts.lock().forget_before(first_line);
+        let mut shown = self.shown.lock();
+        shown.forget_before(first_line);
+        self.store.lock().prune(&shown);
     }
 
     /// The same as `links_between` for the alternate screen, which BACKEND shows.
@@ -207,6 +222,7 @@ impl<B: AsBackend> Feeder<'_, B> {
         }
         if osc_cleared {
             self.write_lock().clear_scrollback();
+            self.tracker.forget_before(self.sender.scrolled_lines());
         }
         Ok(filtered)
     }

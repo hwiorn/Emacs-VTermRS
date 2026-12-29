@@ -15682,5 +15682,33 @@ esac
               (pass 0.002) (setq vtermrs--last-output-time now) (fire))
             (should (< (- now start) 0.03))))))))
 
+(ert-deftest vtermrs-ref-direct-settled-scrollback-image-survives-width-resize ()
+  "Settled scrollback image overlays stay on their line after a width resize rebuild."
+  (let ((png-b64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+    (dolist (backend vtermrs-ref--backends)
+      (dolist (method '(normal row-diff char-diff))
+        (let ((vtermrs-backend backend))
+          (vtermrs-ref--with-link-term 4 method
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                      ((symbol-function 'image-type-available-p) (lambda (&rest _) t))
+                      ((symbol-function 'create-image) (lambda (&rest _) '(image :type png))))
+              (feed (format "first\r\nIMG\e]1337;File=inline=1:%s\a\r\na\r\nb\r\nc\r\nd\r\ne\r\n" png-b64))
+              (should (= (length vtermrs--images) 1))
+              (let ((ov (caar vtermrs--images)))
+                ;; Image scrolled into scrollback and settled on line 2 ("IMG") end.
+                (should (nth 4 (car vtermrs--images)))
+                (goto-char (point-min))
+                (forward-line 1)
+                (should (looking-at-p "IMG"))
+                (should (= (overlay-start ov) (line-end-position)))
+                ;; Width resize where no line wraps (`moves` is empty) still rewrites scrollback.
+                (vtermrs--set-size vtermrs--term 4 25)
+                (feed "")
+                (should (= (length vtermrs--images) 1))
+                (goto-char (point-min))
+                (forward-line 1)
+                (should (looking-at-p "IMG"))
+                (should (= (overlay-start ov) (line-end-position)))))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

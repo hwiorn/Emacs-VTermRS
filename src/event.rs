@@ -601,6 +601,11 @@ impl EventSender {
         self.wrapped_lines.lock().iter().copied().collect()
     }
 
+    /// Drop remembered scrollback wrap metadata (e.g. after clearing scrollback).
+    pub fn clear_wrapped_lines(&self) {
+        self.wrapped_lines.lock().clear();
+    }
+
     fn log_wrapped_lines(&self, event: &TermEvent) {
         let mut wrapped = self.wrapped_lines.lock();
         match event {

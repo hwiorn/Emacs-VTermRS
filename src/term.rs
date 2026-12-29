@@ -561,6 +561,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     pub fn clear_scrollback(&self) {
         self.backend.write().clear_scrollback();
         self.scrollback.write().clear();
+        let sender = self.event_channel.sender();
+        sender.clear_wrapped_lines();
+        self.tracker.forget_before(sender.scrolled_lines());
     }
 
     pub fn pop_scrollback(&self) -> Option<ScrollbackLine> {

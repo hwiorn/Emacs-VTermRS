@@ -218,6 +218,12 @@ impl ImageStore {
         }
     }
 
+    /// Drop stored shown-image payloads that are no longer tracked in STILL_SHOWN.
+    pub(crate) fn prune(&mut self, still_shown: &ShownImages) {
+        self.shown
+            .retain(|update| update.place().is_some_and(|place| still_shown.has(place.0)));
+    }
+
     /// What a client needs to show the images at PLACES.
     pub(crate) fn updates(&self, places: &[ImagePlace]) -> Vec<ImageUpdate> {
         let data = self.kitty.iter().map(|(_, update)| update.clone());

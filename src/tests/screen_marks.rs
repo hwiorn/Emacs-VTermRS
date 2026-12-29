@@ -784,6 +784,20 @@ mod tests {
         let got = collect(&t);
         let joined: String = got.iter().filter(|(_, u)| u == "http://open").map(|(s, _)| s.as_str()).collect();
         assert_eq!(joined, "LINK", "case 4: {got:?}");
+
+        // Case 5: open link suspended right after a trailing space before resize must
+        // merge back into one spaced span ("hello world"), not two disjoint spans.
+        let mut t = Term::with_scrollback(new_backend(4, 20), 4, 20, 100).unwrap();
+        t.write_input(b"\x1b]8;;http://sp\x1b\\hello ").unwrap();
+        t.resize(4, 25).unwrap();
+        t.write_input(b"world\x1b]8;;\x1b\\").unwrap();
+        let (_, spans) = t.visible_links(true).unwrap_or_default();
+        let got: Vec<_> = spans
+            .into_iter()
+            .filter(|(_, s, _)| s.uri == "http://sp")
+            .map(|(_, s, _)| (s.col, s.text))
+            .collect();
+        assert_eq!(got, [(0, "hello world".to_string())], "case 5 trailing space merge: {got:?}");
     }
 
     fn apply_scrollback_events<B: BackendExt + Send + Sync + 'static>(term: &Term<B>) {
@@ -1255,6 +1269,56 @@ mod tests {
         assert_eq!(
             still_wrapped, 0,
             "widening back to 80 cols must rejoin all 51-char lines, found {still_wrapped} still wrapped out of {after_len}"
+        );
+    }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    #[test]
+    fn direct_clear_scrollback_forgets_old_links_and_prompts() {
+        // 1. PTY CSI 3 J forgets scrollback links and prompts while keeping main-screen ones.
+        let backend = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap();
+        let term = Term::with_scrollback(backend, 4, 20, 100).unwrap();
+        term.write_input(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]8;;http://old\x1b\\OLD\x1b]8;;\x1b\\\r\n2\r\n3\r\n4\r\n5\r\n\x1b]133;A\x07$ \x1b]133;B\x07\x1b]8;;http://new\x1b\\NEW\x1b]8;;\x1b\\",
+        )
+        .unwrap();
+        apply_scrollback_events(&term);
+        let scrolled = term.event_channel.sender().scrolled_lines();
+        assert!(scrolled > 0);
+        term.write_input(b"\x1b[3J").unwrap();
+        apply_scrollback_events(&term);
+        let (_, links) = term.visible_links(true).unwrap_or_default();
+        assert!(
+            !links.iter().any(|(_, s, _)| s.uri == "http://old"),
+            "CSI 3 J must forget scrollback links: {links:?}"
+        );
+        assert!(
+            term.prompts().iter().all(|&(line, _)| line >= scrolled),
+            "CSI 3 J must forget scrollback prompts (scrolled={scrolled}): {:?}",
+            term.prompts()
+        );
+
+        // 2. Direct Term::clear_scrollback() (<clear_scrollback>) also forgets them.
+        let backend2 = crate::backend::libvtermrs::LibvtermrsBackend::new(4, 20).unwrap();
+        let term2 = Term::with_scrollback(backend2, 4, 20, 100).unwrap();
+        term2
+            .write_input(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]8;;http://old2\x1b\\OLD2\x1b]8;;\x1b\\\r\n2\r\n3\r\n4\r\n5\r\n",
+            )
+            .unwrap();
+        apply_scrollback_events(&term2);
+        let scrolled2 = term2.event_channel.sender().scrolled_lines();
+        assert!(scrolled2 > 0);
+        term2.clear_scrollback();
+        let (_, links2) = term2.visible_links(true).unwrap_or_default();
+        assert!(
+            !links2.iter().any(|(_, s, _)| s.uri == "http://old2"),
+            "Term::clear_scrollback must forget scrollback links: {links2:?}"
+        );
+        assert!(
+            term2.prompts().iter().all(|&(line, _)| line >= scrolled2),
+            "Term::clear_scrollback must forget scrollback prompts (scrolled={scrolled2}): {:?}",
+            term2.prompts()
         );
     }
 

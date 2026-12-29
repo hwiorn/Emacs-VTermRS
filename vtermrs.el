@@ -5397,7 +5397,7 @@ Hide them all while the alternate screen is shown."
 
 (defun vtermrs--server-sync-images ()
   "Put each image where the last frame says, and delete those that are gone."
-  (dolist (image vtermrs--images)
+  (dolist (image (copy-sequence vtermrs--images))
     (let ((ov (car image)))
       (pcase (assq (overlay-get ov 'vtermrs-server-image) vtermrs--server-image-places)
         (`(,_ ,line ,col ,alt)
@@ -6460,7 +6460,7 @@ ALT means that LINE belongs to the alternate screen."
   ;; Images whose event was lost are not shown.
   (while vtermrs--image-ops
     (vtermrs--next-image-anchor))
-  (dolist (image vtermrs--images)
+  (dolist (image (copy-sequence vtermrs--images))
     (pcase-let* ((`(,ov ,line ,_ ,alt ,settled) image)
                  (`(,origin ,last-line ,screen-start ,alt-shown) vtermrs--image-screen)
                  (buffer-line (if alt (1+ line) (+ origin line))))

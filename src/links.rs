@@ -448,15 +448,14 @@ impl Links {
                 .flat_map(|cell| &cell.chars[..(cell.char_count as usize).min(cell.chars.len())])
                 .filter(|&&c| c != '\0')
                 .collect();
-            let text = text.trim_end();
-            if !text.is_empty() {
+            if !text.trim_end().is_empty() {
                 let merged = self.spans.last_mut().is_some_and(|last| {
                     let contiguous = last.uri == link.uri
                         && last.line == line
                         && last.end_col == from
                         && last.col + last.text.chars().map(width).sum::<u16>() == last.end_col;
                     if contiguous {
-                        last.text.push_str(text);
+                        last.text.push_str(&text);
                         last.end_col = to;
                         last.settled = false;
                     }
@@ -468,7 +467,7 @@ impl Links {
                         line,
                         col: from,
                         end_col: to,
-                        text: text.to_string(),
+                        text,
                         settled: false,
                     });
                 }

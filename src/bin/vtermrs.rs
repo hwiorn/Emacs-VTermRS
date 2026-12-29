@@ -2240,10 +2240,12 @@ impl Session {
         let events = self.tracker.image_updates(events);
         if !events.is_empty() {
             if let Some(ref channel) = self.event_channel {
-                let mut history = self.history.lock();
-                history.record(&events, channel.sender().scrolled_lines());
-                self.tracker.links.lock().forget_before(history.first());
-                self.tracker.prompts.lock().forget_before(history.first());
+                let first_line = {
+                    let mut history = self.history.lock();
+                    history.record(&events, channel.sender().scrolled_lines());
+                    history.first()
+                };
+                self.tracker.forget_before(first_line);
             }
             for ev in &events {
                 match ev {
@@ -2835,6 +2837,8 @@ impl Session {
         }
 
         let cursor_visible = self.interceptor.lock().cursor_visible();
+        let history_range = self.history_range(alt_screen);
+        let history_first = history_range.2;
 
         FrameData {
             rows: changed_rows,
@@ -2859,8 +2863,8 @@ impl Session {
                 .interceptor
                 .lock()
                 .tracks_images()
-                .then(|| (scrolled, alt_screen, self.tracker.screen_images(scrolled))),
-            history: Some(self.history_range(alt_screen)),
+                .then(|| (scrolled, alt_screen, self.tracker.screen_images(history_first))),
+            history: Some(history_range),
             prompts: if alt_screen {
                 Vec::new()
             } else {
@@ -2905,9 +2909,33 @@ impl Session {
 
     /// Events that show the images of the screen to a client that attaches.
     fn image_events(&self) -> Vec<TermEvent> {
-        let channel = self.event_channel.as_ref();
-        let scrolled = channel.map_or(0, |channel| channel.sender().scrolled_lines());
-        self.tracker.all_image_updates(scrolled)
+        let first_line = self.history.lock().first();
+        self.tracker.all_image_updates(first_line)
+    }
+
+    /// Clear scrollback on the backend, server history, wrap metadata, and tracker.
+    fn clear_scrollback(&self) {
+        if let Some(ref backend) = self.backend {
+            backend.write().clear_scrollback();
+        }
+        let scrolled = self
+            .event_channel
+            .as_ref()
+            .map(|channel| {
+                let sender = channel.sender();
+                sender.clear_wrapped_lines();
+                sender.scrolled_lines()
+            })
+            .unwrap_or(0);
+        {
+            let mut history = self.history.lock();
+            history.lines.clear();
+            history.end = scrolled;
+        }
+        self.tracker.forget_before(scrolled);
+        // Preserve current visible screen replay & row hashes; append CSI 3 J
+        // to raw replay buffer so raw reattach clears scrollback without wiping screen.
+        self.push_raw_replay(b"\x1b[3J");
     }
 
     fn drain_raw_events(&self) -> Vec<TermEvent> {
@@ -5087,13 +5115,7 @@ impl Server {
                 let cleared = {
                     let sessions = self.sessions.read();
                     if let Some(session) = sessions.get(&lookup_id) {
-                        if let Some(ref backend) = session.backend {
-                            backend.write().clear_scrollback();
-                        }
-                        session.history.lock().lines.clear();
-                        // Preserve current visible screen replay & row hashes; append CSI 3 J
-                        // to raw replay buffer so raw reattach clears scrollback without wiping screen.
-                        session.push_raw_replay(b"\x1b[3J");
+                        session.clear_scrollback();
                         true
                     } else {
                         false
@@ -8526,6 +8548,88 @@ mod tests {
             "found {} history rows wider than 40 cols after resize (sample: {:?})",
             overwide.len(),
             &overwide[..overwide.len().min(5)]
+        );
+    }
+
+    #[cfg(all(unix, feature = "backend-libvtermrs"))]
+    #[test]
+    fn server_scrollback_images_follow_history_and_clear_on_csi3j() {
+        let (session, _pty_reader, _wake_rx) = Session::new(
+            "history-images-parity".to_string(),
+            None,
+            "/bin/sh".to_string(),
+            vec![],
+            "/tmp".to_string(),
+            HashMap::new(),
+            4,
+            20,
+            BackendType::Libvtermrs,
+            Some("exit 0".to_string()),
+            None,
+        )
+        .expect("spawn session");
+        // Valid 1x1 PNG inline image (iTerm2 OSC 1337).
+        const PNG_1X1_B64: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let img_seq = format!("IMG\x1b]1337;File=inline=1:{PNG_1X1_B64}\x07\r\n");
+        session.process_pty_output(img_seq.as_bytes()).expect("image");
+        // Scroll 1,200 lines (> old hardcoded 1,000 limit, well within 10,000 History limit).
+        let mut lines = String::new();
+        for i in 0..1200 {
+            lines.push_str(&format!("line-{i}\r\n"));
+        }
+        session.process_pty_output(lines.as_bytes()).expect("scroll");
+
+        let images_before = session
+            .get_frame(false)
+            .images
+            .map(|(_, _, places)| places)
+            .unwrap_or_default();
+        assert_eq!(
+            images_before.len(),
+            1,
+            "scrollback image within 10,000-line history must not be dropped at 1,000 lines: {images_before:?}"
+        );
+        assert_eq!(
+            session.image_events().len(),
+            1,
+            "reattaching client must still receive scrollback image within history"
+        );
+
+        // CSI 3 J clears scrollback; scrollback image and cached bytes must be dropped immediately.
+        session.process_pty_output(b"\x1b[3J").expect("csi 3 j");
+        let images_after = session
+            .get_frame(false)
+            .images
+            .map(|(_, _, places)| places)
+            .unwrap_or_default();
+        assert!(
+            images_after.is_empty(),
+            "CSI 3 J must drop cleared scrollback images immediately: {images_after:?}"
+        );
+        assert!(
+            session.image_events().is_empty(),
+            "CSI 3 J must prune ImageStore so late clients do not receive cleared scrollback images"
+        );
+
+        // ClientMessage::ClearScrollback path (session.clear_scrollback) must also clear
+        // scrollback images, cached payloads, and wrap metadata.
+        session.process_pty_output(img_seq.as_bytes()).expect("image 2");
+        session.process_pty_output(b"a\r\nb\r\nc\r\nd\r\ne\r\n").expect("scroll 2");
+        assert_eq!(session.image_events().len(), 1);
+        session.clear_scrollback();
+        let images_after_rpc = session
+            .get_frame(false)
+            .images
+            .map(|(_, _, places)| places)
+            .unwrap_or_default();
+        assert!(
+            images_after_rpc.is_empty(),
+            "ClearScrollback RPC must drop scrollback images immediately: {images_after_rpc:?}"
+        );
+        assert!(
+            session.image_events().is_empty(),
+            "ClearScrollback RPC must prune ImageStore"
         );
     }
 
