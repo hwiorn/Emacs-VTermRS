@@ -8453,57 +8453,59 @@ Normalizes empty-string reset payloads (from OSC 104/110/111/112) to nil,
 allocates `vtermrs--custom-palette' buffer-locally, and cleanly replaces or
 removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
   (let* ((color (and (stringp color) (not (string-empty-p color)) color))
-         (new-default (not (equal color (pcase target
-                                          ('foreground vtermrs--foreground-color)
-                                          ('background vtermrs--background-color)
-                                          (_ color))))))
-    (pcase target
-      ('palette
-       (when (and (integerp index) (>= index 0) (< index 256))
-         (unless (vectorp vtermrs--custom-palette)
-           (setq vtermrs--custom-palette (make-vector 256 nil)))
-         (aset vtermrs--custom-palette index color)
-         (when (and vtermrs--term (fboundp 'vtermrs--reset-render-cache))
-           (vtermrs--reset-render-cache vtermrs--term)
-           (vtermrs--schedule-render))))
-      ('foreground
-       (setq vtermrs--foreground-color color)
-       (when vtermrs--fg-remap-cookie
-         (face-remap-remove-relative vtermrs--fg-remap-cookie)
-         (setq vtermrs--fg-remap-cookie nil))
-       (when color
-         (setq vtermrs--fg-remap-cookie
-               (face-remap-add-relative 'default :foreground color))))
-      ('background
-       (setq vtermrs--background-color color)
-       (when vtermrs--bg-remap-cookie
-         (face-remap-remove-relative vtermrs--bg-remap-cookie)
-         (setq vtermrs--bg-remap-cookie nil))
-       (when color
-         (setq vtermrs--bg-remap-cookie
-               (face-remap-add-relative 'default :background color))))
-      ('cursor
-       (setq vtermrs--cursor-color color)
-       (if color
-           (progn
-             (unless vtermrs--saved-cursor-color
-               (setq vtermrs--saved-cursor-color
-                     (frame-parameter nil 'cursor-color)))
-             (set-cursor-color color))
-         (when (stringp vtermrs--saved-cursor-color)
-           (set-cursor-color vtermrs--saved-cursor-color)
-           (setq vtermrs--saved-cursor-color nil))))
-      ('mouse-fg (setq vtermrs--mouse-fg-color color))
-      ('mouse-bg (setq vtermrs--mouse-bg-color color))
-      ('selection-bg (setq vtermrs--selection-bg-color color))
-      ('selection-fg (setq vtermrs--selection-fg-color color))
-      ((or 'bold 'underline 'blink 'reverse-video 'italic)
-       (setq vtermrs--special-colors
+         (redraw
+          (pcase target
+            ('palette
+             (when (and (integerp index) (>= index 0) (< index 256))
+               (unless (vectorp vtermrs--custom-palette)
+                 (setq vtermrs--custom-palette (make-vector 256 nil)))
+               (unless (equal color (aref vtermrs--custom-palette index))
+                 (aset vtermrs--custom-palette index color)
+                 t)))
+            ('foreground
+             (unless (equal color vtermrs--foreground-color)
+               (setq vtermrs--foreground-color color)
+               (when vtermrs--fg-remap-cookie
+                 (face-remap-remove-relative vtermrs--fg-remap-cookie)
+                 (setq vtermrs--fg-remap-cookie nil))
+               (when color
+                 (setq vtermrs--fg-remap-cookie
+                       (face-remap-add-relative 'default :foreground color)))
+               t))
+            ('background
+             (unless (equal color vtermrs--background-color)
+               (setq vtermrs--background-color color)
+               (when vtermrs--bg-remap-cookie
+                 (face-remap-remove-relative vtermrs--bg-remap-cookie)
+                 (setq vtermrs--bg-remap-cookie nil))
+               (when color
+                 (setq vtermrs--bg-remap-cookie
+                       (face-remap-add-relative 'default :background color)))
+               t))
+            ('cursor
+             (setq vtermrs--cursor-color color)
              (if color
-                 (cons (cons target color) (assq-delete-all target vtermrs--special-colors))
-               (assq-delete-all target vtermrs--special-colors)))))
-    ;; Faint and hidden text on the screen has a color made of these two.
-    (when new-default
+                 (progn
+                   (unless vtermrs--saved-cursor-color
+                     (setq vtermrs--saved-cursor-color
+                           (frame-parameter nil 'cursor-color)))
+                   (set-cursor-color color))
+               (when (stringp vtermrs--saved-cursor-color)
+                 (set-cursor-color vtermrs--saved-cursor-color)
+                 (setq vtermrs--saved-cursor-color nil)))
+             nil)
+            ('mouse-fg (setq vtermrs--mouse-fg-color color) nil)
+            ('mouse-bg (setq vtermrs--mouse-bg-color color) nil)
+            ('selection-bg (setq vtermrs--selection-bg-color color) nil)
+            ('selection-fg (setq vtermrs--selection-fg-color color) nil)
+            ((or 'bold 'underline 'blink 'reverse-video 'italic)
+             (setq vtermrs--special-colors
+                   (if color
+                       (cons (cons target color) (assq-delete-all target vtermrs--special-colors))
+                     (assq-delete-all target vtermrs--special-colors)))
+             nil))))
+    ;; Palette entries, faint text, and hidden text depend on these colors.
+    (when redraw
       (if vtermrs--term
           (vtermrs--draw-colors-again)
         (vtermrs--draw-colors-soon)))))

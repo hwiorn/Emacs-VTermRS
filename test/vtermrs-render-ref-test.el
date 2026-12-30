@@ -15178,6 +15178,41 @@ esac
     (vtermrs--server-reset-history)
     (should-not vtermrs--server-history-recolored)))
 
+(ert-deftest vtermrs-ref-server-palette-change-recolors-history ()
+  "Palette changes in server mode recolor cached history and skip no-ops."
+  (with-temp-buffer
+    (setq-local vtermrs--server-mode t)
+    (setq-local vtermrs--server-history (list 5 10))
+    (setq-local vtermrs--server-row-cache (make-hash-table :test 'eql))
+    (puthash 0 "cached" vtermrs--server-row-cache)
+    (vtermrs--handle-color-changed 'foreground nil "#112233")
+    (when vtermrs--colors-timer
+      (cancel-timer vtermrs--colors-timer)
+      (setq vtermrs--colors-timer nil))
+    (let ((fg-cookie vtermrs--fg-remap-cookie)
+          (asked 0)
+          (settle (lambda ()
+                    (let ((end (+ (float-time) 5)))
+                      (while (and vtermrs--colors-timer (< (float-time) end))
+                        (sleep-for 0.02))))))
+      (cl-letf (((symbol-function 'vtermrs--server-request-resync)
+                 (lambda () (setq asked (1+ asked)))))
+        ;; Same foreground color must not recreate face-remap cookie or resync.
+        (vtermrs--handle-color-changed 'foreground nil "#112233")
+        (should (eq vtermrs--fg-remap-cookie fg-cookie))
+        (should-not vtermrs--colors-timer)
+        ;; New palette color must schedule resync and recolor history.
+        (vtermrs--handle-color-changed 'palette 1 "#ff0000")
+        (should vtermrs--colors-timer)
+        (funcall settle)
+        (should (= asked 1))
+        (should (= 0 (hash-table-count vtermrs--server-row-cache)))
+        (should (eql vtermrs--server-history-recolored 5))
+        ;; Same palette color again must be a no-op.
+        (vtermrs--handle-color-changed 'palette 1 "#ff0000")
+        (should-not vtermrs--colors-timer)
+        (should (= asked 1))))))
+
 (ert-deftest vtermrs-ref-server-new-colors-keep-the-reader ()
   "Who reads the scrollback stays on the line, also if new lines come meanwhile."
   (vtermrs-ref--with-server-history
