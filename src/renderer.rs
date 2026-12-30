@@ -1395,7 +1395,13 @@ impl BatchRenderer {
             )?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
-            self.render_line_from_cells(env, row_cells, cols)?;
+            self.insert_rows_block_at(
+                env,
+                std::slice::from_ref(row_cells),
+                cols,
+                line_start,
+                false,
+            )?;
         }
 
         Ok(())
@@ -1416,12 +1422,10 @@ impl BatchRenderer {
         env.call("remove-overlays", [nil, nil, img_sym, t_sym])?;
         env.call("erase-buffer", [])?;
 
-        let all_rows = backend.get_screen_rows_batch(0, rows as u16);
-        for (row_idx, row_cells) in all_rows.iter().enumerate() {
-            self.render_line_from_cells(env, row_cells, cols)?;
-            if row_idx < rows as usize - 1 {
-                env.call("insert", ["\n".into_lisp(env)?])?;
-            }
+        if rows > 0 {
+            let all_rows = backend.get_screen_rows_batch(0, rows as u16);
+            let start_pos: i64 = env.call("point", [])?.into_rust()?;
+            self.insert_rows_block_at(env, &all_rows, cols, start_pos, false)?;
         }
 
         Ok(())
@@ -1655,141 +1659,53 @@ impl BatchRenderer {
             }
 
             let rows = backend.get_screen_rows_batch(row as u16, (row + 1) as u16);
-            let (text, spans) = Self::build_rows_block_text_and_spans(&rows, cols, false);
-            env.call("insert", [text.as_str().into_lisp(env)?])?;
-
-            // Fetch point-max AFTER insert so newly typed text on the last line is never clipped.
-            let new_point_max: i64 = env.call("point-max", [])?.into_rust()?;
-            let row_start = line_start as usize;
-            for (start, end, fg, bg, attrs, ul_style, ul_color) in spans {
-                let face =
-                    self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
-                if face.is_not_nil() {
-                    let start_pos = ((row_start + start) as i64).min(new_point_max);
-                    let end_pos = ((row_start + end) as i64).min(new_point_max);
-
-                    if start_pos >= end_pos {
-                        continue;
-                    }
-
-                    env.call(
-                        "put-text-property",
-                        [
-                            start_pos.into_lisp(env)?,
-                            end_pos.into_lisp(env)?,
-                            env.intern("face")?,
-                            face,
-                        ],
-                    )?;
-                }
-            }
+            self.insert_rows_block_at(env, &rows, cols, line_start, true)?;
         }
 
         Ok(())
     }
 
-    fn render_row_text_property(
+    fn insert_rows_block_at(
         &self,
-        backend: &dyn VtBackend,
-        row: i32,
+        env: &Env,
+        rows: &[Vec<Cell>],
         cols: u16,
-    ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
-        let rows = backend.get_rows_batch(row, row + 1);
-        if let Some(row_cells) = rows.into_iter().next() {
-            self.render_cells_text_property(&row_cells, cols)
-        } else {
-            (String::new(), Vec::new())
+        start_pos: i64,
+        clamp_to_point_max: bool,
+    ) -> Result<()> {
+        let (text, spans) = Self::build_rows_block_text_and_spans(rows, cols, false);
+        if !text.is_empty() {
+            env.call("insert", [text.as_str().into_lisp(env)?])?;
         }
-    }
 
-    fn render_cells_text_property(
-        &self,
-        row_cells: &[Cell],
-        cols: u16,
-    ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
-        use unicode_width::UnicodeWidthChar;
-
-        let mut text = String::with_capacity(cols as usize);
-        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
-
-        let mut col = 0usize;
-        let mut pos = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut first_cell = true;
-
-        let mut skip_next = false;
-        while col < row_cells.len() && col < cols as usize {
-            let cell = &row_cells[col];
-
-            // Skip continuation cells: width=0 only (preserve NFD Hangul jamo)
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-            if !is_jamo && cell.width == 0 {
-                skip_next = false;
-                col += 1;
+        let max_pos = if clamp_to_point_max {
+            // Fetch point-max AFTER insert so newly typed text on the last line is never clipped.
+            env.call("point-max", [])?.into_rust::<i64>()?
+        } else {
+            start_pos + text.chars().count() as i64
+        };
+        let face_sym = env.intern("face")?;
+        for (start, end, fg, bg, attrs, ul_style, ul_color) in spans {
+            let prop_start = (start_pos + start as i64).min(max_pos);
+            let prop_end = (start_pos + end as i64).min(max_pos);
+            if prop_end <= prop_start {
                 continue;
             }
-
-            // If previous was wide char, check if this is a continuation cell
-            if skip_next {
-                skip_next = false;
-                // Only skip if this looks like a true continuation cell (char_count=0 or null char)
-                if cell.char_count == 0 || (cell.char_count == 1 && cell.chars[0] == '\0') {
-                    col += 1;
-                    continue;
-                }
-                // Otherwise, it's a real character (including space) - don't skip
+            let face =
+                self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
+            if face.is_not_nil() {
+                env.call(
+                    "put-text-property",
+                    [
+                        prop_start.into_lisp(env)?,
+                        prop_end.into_lisp(env)?,
+                        face_sym,
+                        face,
+                    ],
+                )?;
             }
-
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
-            {
-                if pos > span_start {
-                    spans.push((
-                        span_start,
-                        pos,
-                        last_fg.clone(),
-                        last_bg.clone(),
-                        last_attrs,
-                    ));
-                }
-                span_start = pos;
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                text.push(' ');
-                pos += 1;
-            } else {
-                for i in 0..cell.char_count as usize {
-                    let ch = if cell.chars[i] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[i]
-                    };
-                    text.push(ch);
-                    pos += 1;
-                    if i == 0 && ch.width().unwrap_or(1) > 1 {
-                        skip_next = true;
-                    }
-                }
-            }
-
-            col += 1;
         }
-
-        if pos > span_start {
-            spans.push((span_start, pos, last_fg, last_bg, last_attrs));
-        }
-
-        let (normalized_text, normalized_spans) = normalize_text_with_spans(&text, spans);
-
-        (normalized_text, normalized_spans)
+        Ok(())
     }
 
     fn delete_overlays_in_region(&self, env: &Env, start_row: i32, end_row: i32) -> Result<()> {
@@ -1816,33 +1732,12 @@ impl BatchRenderer {
         end_row: i32,
         cols: u16,
     ) -> Result<()> {
-        let height = backend.get_rows() as i32;
-        for row in start_row..end_row {
-            self.render_line(env, backend, row, cols)?;
-            if row < height - 1 {
-                env.call("insert", ["\n".into_lisp(env)?])?;
-            }
+        if end_row <= start_row || start_row < 0 {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn refresh_lines_with_newlines(
-        &self,
-        env: &Env,
-        backend: &dyn VtBackend,
-        start_row: i32,
-        end_row: i32,
-        cols: u16,
-        newline_count: i64,
-    ) -> Result<()> {
-        let _num_rows = end_row - start_row;
-        for (i, row) in (start_row..end_row).enumerate() {
-            self.render_line(env, backend, row, cols)?;
-            if (i as i64) < newline_count {
-                env.call("insert", ["\n".into_lisp(env)?])?;
-            }
-        }
-        Ok(())
+        let rows = backend.get_screen_rows_batch(start_row as u16, end_row as u16);
+        let start_pos: i64 = env.call("point", [])?.into_rust()?;
+        self.insert_rows_block_at(env, &rows, cols, start_pos, false)
     }
 
     /// If the renderer thinks the buffer is initialized, but the Emacs buffer
@@ -2014,104 +1909,6 @@ impl BatchRenderer {
         }
 
         Ok(())
-    }
-
-    fn render_line(&self, env: &Env, backend: &dyn VtBackend, row: i32, cols: u16) -> Result<()> {
-        let rows = backend.get_rows_batch(row, row + 1);
-        let row_cells = match rows.into_iter().next() {
-            Some(cells) => cells,
-            None => return Ok(()),
-        };
-
-        self.render_line_from_cells(env, &row_cells, cols)
-    }
-
-    fn render_line_from_cells(&self, env: &Env, row_cells: &[Cell], cols: u16) -> Result<()> {
-        if row_cells.is_empty() {
-            return Ok(());
-        }
-
-        let bounded: Vec<Cell> = row_cells.iter().take(cols as usize).cloned().collect();
-        let (text, spans) = Self::build_rows_block_text_and_spans(&[bounded], cols, false);
-        let max_chars = text.chars().count();
-
-        let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        if !text.is_empty() {
-            env.call("insert", [text.as_str().into_lisp(env)?])?;
-        }
-
-        // Apply text properties (ghostel-style: 1 FFI call/span, zero overlay overhead)
-        let face_sym = env.intern("face")?;
-        for (span_start, span_end, fg, bg, attrs, ul_style, ul_color) in spans {
-            let clamped_start = span_start.min(max_chars);
-            let clamped_end = span_end.min(max_chars);
-            if clamped_end <= clamped_start {
-                continue;
-            }
-            let face =
-                self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
-            if face.is_not_nil() {
-                let prop_start = start_pos + clamped_start as i64;
-                let prop_end = start_pos + clamped_end as i64;
-                env.call(
-                    "put-text-property",
-                    [
-                        prop_start.into_lisp(env)?,
-                        prop_end.into_lisp(env)?,
-                        face_sym,
-                        face,
-                    ],
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn create_overlay(
-        &self,
-        env: &Env,
-        start: i64,
-        end: i64,
-        cell: &crate::backend::Cell,
-    ) -> Result<()> {
-        let face = self.build_face_with_underline(
-            env,
-            &cell.fg,
-            &cell.bg,
-            &cell.attrs,
-            &cell.underline_style,
-            &cell.underline_color,
-        )?;
-        if face.is_not_nil() {
-            let overlay = env.call("make-overlay", [start.into_lisp(env)?, end.into_lisp(env)?])?;
-            env.call("overlay-put", [overlay, env.intern("face")?, face])?;
-            env.call(
-                "overlay-put",
-                [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
-            )?;
-        }
-        Ok(())
-    }
-
-    fn is_eol(&self, backend: &dyn VtBackend, row: i32, start_col: u16, cols: u16) -> bool {
-        let mut col = start_col;
-        while col < cols {
-            let cell = backend.get_cell(row, col);
-            if cell.char() != '\0' {
-                return false;
-            }
-            col += cell.width.max(1) as u16;
-        }
-        true
-    }
-
-    fn compare_cells(&self, a: &crate::backend::Cell, b: &crate::backend::Cell) -> bool {
-        a.fg == b.fg
-            && a.bg == b.bg
-            && a.attrs == b.attrs
-            && a.underline_style == b.underline_style
-            && a.underline_color == b.underline_color
     }
 
     fn build_face<'a>(
@@ -5475,5 +5272,49 @@ mod empty_cell_tests {
             });
             assert!(has_post, "alacritty post-RIS primary lines must not be wiped by deferred alt-screen clear");
         }
+    }
+
+    #[test]
+    fn test_batch_rows_block_matches_row_by_row() {
+        let mut wide = Cell::unwritten();
+        wide.chars[0] = '한';
+        wide.char_count = 1;
+        wide.width = 2;
+        wide.fg = Color::Indexed(1);
+        let cont = Cell::unwritten();
+        let mut bce = Cell::unwritten();
+        bce.bg = Color::Rgb(10, 20, 30);
+        let mut ul = Cell::unwritten();
+        ul.chars[0] = 'u';
+        ul.char_count = 1;
+        ul.underline_style = UnderlineStyle::Curly;
+        ul.underline_color = Some(Color::Indexed(3));
+
+        let rows = vec![
+            vec![wide, cont, bce],
+            vec![ul, Cell::unwritten(), Cell::unwritten()],
+        ];
+        let (batch_text, batch_spans) =
+            BatchRenderer::build_rows_block_text_and_spans(&rows, 3, false);
+
+        let mut row_text = String::new();
+        let mut row_spans = Vec::new();
+        for (idx, row) in rows.iter().enumerate() {
+            let offset = row_text.chars().count();
+            let (t, spans) = BatchRenderer::build_rows_block_text_and_spans(
+                std::slice::from_ref(row),
+                3,
+                false,
+            );
+            row_text.push_str(&t);
+            for (s, e, fg, bg, attrs, uls, ulc) in spans {
+                row_spans.push((offset + s, offset + e, fg, bg, attrs, uls, ulc));
+            }
+            if idx + 1 < rows.len() {
+                row_text.push('\n');
+            }
+        }
+        assert_eq!(batch_text, row_text);
+        assert_eq!(batch_spans, row_spans);
     }
 }
