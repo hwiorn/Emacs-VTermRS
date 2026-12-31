@@ -4808,6 +4808,16 @@ impl OscInterceptor {
             if let Some(mut saved_meta) = self.kitty_image_meta.remove(&id) {
                 saved_meta.more_data = false;
                 saved_meta.quiet = saved_meta.quiet.max(image.quiet);
+                saved_meta.placeholder |= image.placeholder;
+                if saved_meta.base_frame.is_none() {
+                    saved_meta.base_frame = image.base_frame;
+                }
+                if saved_meta.frame_number.is_none() {
+                    saved_meta.frame_number = image.frame_number;
+                }
+                if saved_meta.placement_id.is_none() {
+                    saved_meta.placement_id = image.placement_id;
+                }
                 image = saved_meta;
             }
             self.kitty_image_chunk_times.remove(&id);
@@ -8661,5 +8671,157 @@ mod tests {
         assert!(!interceptor.kitty_image_chunks.contains_key(&(77, 0)));
         assert!(!interceptor.kitty_image_meta.contains_key(&(77, 0)));
         assert!(interceptor.kitty_image_chunks.contains_key(&(78, 0)));
+    }
+
+    #[test]
+    fn test_kitty_virtual_placeholder_chunked_flag_on_final_chunk() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // Chunk 1 omits U=1/c/r; final chunk (m=0) supplies U=1,c=16,r=8.
+        let _ = interceptor.process(b"\x1b_Ga=T,f=100,i=42,m=1;YWJj\x1b\\");
+        assert!(interceptor.screen_marks.is_empty());
+        let _ = interceptor.process(b"\x1b_Gm=0,U=1,c=16,r=8;ZGVm\x1b\\");
+        assert!(
+            interceptor
+                .screen_marks
+                .iter()
+                .all(|(_, m)| !matches!(m, ScreenMark::ImagePlaced)),
+            "U=1 virtual placement must not emit ScreenMark::ImagePlaced: {:?}",
+            interceptor.screen_marks
+        );
+        let mut got = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let TermEvent::KittyImage(img) = ev {
+                got = Some(img);
+            }
+        }
+        let img = got.expect("Expected KittyImage event");
+        assert!(img.placeholder, "placeholder flag from final chunk must be preserved");
+        assert_eq!(img.display_cells(), (16, 8));
+        assert_eq!(img.action, KittyImageAction::TransmitAndDisplay);
+        assert_eq!(img.image_id, Some(42));
+        assert_eq!(img.data, b"abcdef");
+    }
+
+    #[test]
+    fn test_kitty_virtual_placeholder_examples() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // 1. Direct a=T with U=1, c=16, r=8, f=100, q=2
+        let _ = interceptor.process(b"\x1b_Ga=T,U=1,f=100,i=7,c=16,r=8,q=2;YWJj\x1b\\");
+        // 2. Separate a=t then a=p with U=1 and placement id p=1
+        let _ = interceptor.process(b"\x1b_Ga=t,f=24,s=1,v=1,i=8,q=2;AAAA\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=p,U=1,i=8,p=1,c=10,r=5,q=2\x1b\\");
+        // 3. Direct a=T with U=1, f=32 (RGBA)
+        let _ = interceptor.process(b"\x1b_Ga=T,U=1,f=32,s=1,v=1,i=9,c=2,r=2,q=2;AAAAAA==\x1b\\");
+        // 4. Animation transmit / control / compose parsing
+        let _ = interceptor.process(b"\x1b_Ga=f,i=7,r=2,z=100,f=24,s=1,v=1;AAAA\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=a,i=7,s=3,v=0,c=2\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=c,i=7,r=2,c=1,w=1,h=1,X=0,Y=0,x=0,y=0,C=1\x1b\\");
+        assert!(
+            interceptor
+                .screen_marks
+                .iter()
+                .all(|(_, m)| !matches!(m, ScreenMark::ImagePlaced)),
+            "virtual/transmit/animation actions must not place inline overlays"
+        );
+        let mut events = Vec::new();
+        while let Ok(TermEvent::KittyImage(img)) = rx.try_recv() {
+            events.push(img);
+        }
+        assert_eq!(events.len(), 7);
+        assert!(events[0].placeholder);
+        assert_eq!(events[0].display_cells(), (16, 8));
+        assert_eq!(events[1].action, KittyImageAction::Transmit);
+        assert!(events[2].placeholder);
+        assert_eq!(events[2].action, KittyImageAction::Display);
+        assert_eq!(events[2].placement_id, Some(1));
+        assert_eq!(events[2].display_cells(), (10, 5));
+        assert!(events[3].placeholder);
+        assert_eq!(events[3].format, KittyImageFormat::Rgba);
+        assert_eq!(events[4].action, KittyImageAction::TransmitAnimation);
+        assert_eq!(events[4].frame_number, Some(2));
+        assert_eq!(events[4].frame_gap, Some(100));
+        assert_eq!(events[5].action, KittyImageAction::AnimationControl);
+        assert_eq!(events[5].anim_state, Some(3));
+        assert_eq!(events[5].dst_frame, Some(2));
+        assert_eq!(events[6].action, KittyImageAction::Compose);
+        assert_eq!(events[6].compose_mode, Some(1));
+    }
+
+    #[test]
+    fn test_sixel_upstream_examples() {
+        // Raster attributes + color registers + repeat count + CR ($) + LF (-)
+        let cases = [
+            // 100x12 red box with VT340 raster attributes
+            b"\x1bP0;1;0q\"1;1;100;12#1;2;100;0;0!100~-!100~\x1b\\".as_slice(),
+            // Multi-color overprint using $ (CR) and - (LF)
+            b"\x1bPq\"1;1;4;6#1;2;100;0;0#2;2;0;100;0#1~~$#2??~~\x1b\\".as_slice(),
+            // Opaque background mode (P2=0)
+            b"\x1bP0;0;0q#0;2;10;20;30#1;2;100;50;0#1????~~~~\x1b\\".as_slice(),
+        ];
+        for seq in cases {
+            let (mut interceptor, rx) = make_interceptor_with_sender();
+            let out = interceptor.process(seq);
+            assert!(out.is_empty(), "Sixel sequence should be consumed");
+            let mut got = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let TermEvent::SixelImage(img) = ev {
+                    got = Some(img);
+                }
+            }
+            let img = got.expect("Expected SixelImage event");
+            assert!(img.width > 0 && img.height > 0);
+            assert!(img.data.len() >= (img.width * img.height * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn test_extended_protocols_upstream_examples() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // OSC 99 Kitty notification (title + body chunks with urgency=2)
+        let _ = interceptor.process(b"\x1b]99;i=n1:p=title:d=0:u=2;Build Done\x1b\\");
+        let _ = interceptor.process(b"\x1b]99;i=n1:p=body:d=1;All checks green\x1b\\");
+        // OSC 21 Kitty color set
+        let _ = interceptor.process(b"\x1b]21;foreground=#ffffff;background=#000000;cursor=#ff0000\x1b\\");
+        // Kitty keyboard protocol push/set/query/pop
+        let _ = interceptor.process(b"\x1b[>31u\x1b[=1;1u\x1b[?u\x1b[<1u");
+        // OSC 133 shell integration sequence
+        let _ = interceptor.process(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+        // OSC 8 hyperlink with id param
+        let _ = interceptor.process(b"\x1b]8;id=doc1;https://sw.kovidgoyal.net/kitty/\x1b\\");
+
+        let mut has_notif = false;
+        let mut has_kbd_query = false;
+        let mut has_osc133_done = false;
+        let has_osc8 = interceptor.screen_marks.iter().any(|(_, m)| {
+            matches!(
+                m,
+                ScreenMark::HyperlinkStart(link)
+                    if link.uri == "https://sw.kovidgoyal.net/kitty/"
+                        && link.id.as_deref() == Some("doc1")
+            )
+        });
+        let mut color_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TermEvent::Notification(n)
+                    if n.title.as_deref() == Some("Build Done")
+                        && n.body == "All checks green"
+                        && n.urgency == NotificationUrgency::Critical =>
+                {
+                    has_notif = true;
+                }
+                TermEvent::ColorChanged { .. } => color_count += 1,
+                TermEvent::KittyKeyboardQuery(_) => has_kbd_query = true,
+                TermEvent::ShellIntegration(ShellIntegrationMark::CommandFinished { exit_code: Some(0) }) => {
+                    has_osc133_done = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(has_notif, "Expected OSC 99 chunked notification");
+        assert!(color_count >= 3, "Expected OSC 21 foreground/background/cursor changes, got {color_count}");
+        assert!(has_kbd_query, "Expected Kitty keyboard query");
+        assert!(has_osc133_done, "Expected OSC 133;D;0");
+        assert!(has_osc8, "Expected OSC 8 hyperlink");
     }
 }

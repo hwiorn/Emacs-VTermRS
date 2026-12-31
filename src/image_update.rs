@@ -278,10 +278,11 @@ pub(crate) fn image_updates(
                         }
                         _ => {}
                     }
-                    matches!(
-                        img.action,
-                        KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
-                    )
+                    (!img.placeholder
+                        && matches!(
+                            img.action,
+                            KittyImageAction::Display | KittyImageAction::TransmitAndDisplay
+                        ))
                     .then_some((key, img.given_id))
                 }
                 _ => None,
@@ -329,7 +330,9 @@ fn kitty_area(img: &KittyImage, sizes: &mut Vec<(u32, (u32, u32))>) -> Option<Ki
     } else {
         sizes.iter().find(|(other, _)| Some(*other) == id).map(|&(_, pixels)| pixels)
     };
-    if !matches!(img.action, KittyImageAction::Display | KittyImageAction::TransmitAndDisplay) {
+    if img.placeholder
+        || !matches!(img.action, KittyImageAction::Display | KittyImageAction::TransmitAndDisplay)
+    {
         return None;
     }
     let [x, y, w, h] = img.source_area().unwrap_or_default();
@@ -402,5 +405,99 @@ pub(crate) fn dimension(dimension: Option<&ImageDimension>) -> String {
         Some(ImageDimension::Percent(n)) => format!("{n}%"),
         Some(ImageDimension::Auto) => "auto".into(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osc_interceptor::{
+        KittyCompression, KittyImageAction, KittyImageFormat, KittyTransmission,
+    };
+
+    fn virtual_kitty_event(action: KittyImageAction, id: u32) -> TermEvent {
+        TermEvent::KittyImage(KittyImage {
+            action,
+            image_id: Some(id),
+            image_number: None,
+            placement_id: Some(1),
+            format: KittyImageFormat::Png,
+            transmission: KittyTransmission::Direct,
+            compression: KittyCompression::None,
+            width: None,
+            height: None,
+            x_offset: None,
+            y_offset: None,
+            data: b"abc".to_vec(),
+            more_data: false,
+            source: Some(ImageSource::Inline(b"abc".to_vec())),
+            shm_size: None,
+            shm_offset: None,
+            frame_number: Some(8),
+            base_frame: Some(16),
+            frame_gap: None,
+            background_color: None,
+            compose_mode: None,
+            anim_state: None,
+            loop_count: None,
+            src_frame: None,
+            dst_frame: None,
+            compose_width: None,
+            compose_height: None,
+            src_x: None,
+            src_y: None,
+            dst_x: None,
+            dst_y: None,
+            free_data: true,
+            placeholder: true,
+            quiet: 2,
+            given_id: false,
+        })
+    }
+
+    #[test]
+    fn image_updates_virtual_placement_does_not_steal_place_op() {
+        let mut shown = ShownImages::default();
+        let mut store = ImageStore::default();
+        let real_display = TermEvent::KittyImage(KittyImage {
+            placeholder: false,
+            ..match virtual_kitty_event(KittyImageAction::Display, 7) {
+                TermEvent::KittyImage(img) => img,
+                _ => unreachable!(),
+            }
+        });
+        let events = vec![
+            virtual_kitty_event(KittyImageAction::TransmitAndDisplay, 42),
+            real_display,
+        ];
+        let ops = vec![ImageOp::Place {
+            line: 5,
+            col: 2,
+            alt: false,
+        }];
+        let out = image_updates(events, ops, &mut shown, &mut store);
+        assert_eq!(out.len(), 2);
+        match &out[0] {
+            TermEvent::ImageUpdate(u) => match u.as_ref() {
+                ImageUpdate::KittyImage { action, place, .. } => {
+                    assert_eq!(action, "TransmitVirtual");
+                    assert_eq!(*place, None, "TransmitVirtual must not steal ImageOp::Place");
+                }
+                other => panic!("unexpected update: {other:?}"),
+            },
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &out[1] {
+            TermEvent::ImageUpdate(u) => match u.as_ref() {
+                ImageUpdate::KittyImage { action, place, .. } => {
+                    assert_eq!(action, "Display");
+                    assert!(place.is_some(), "real Display must receive ImageOp::Place");
+                }
+                other => panic!("unexpected update: {other:?}"),
+            },
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(store.shown.len(), 1, "virtual placement must not enter store.shown");
+        assert_eq!(store.placeholders.len(), 1, "virtual placement must enter store.placeholders");
     }
 }

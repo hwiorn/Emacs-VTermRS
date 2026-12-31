@@ -15745,5 +15745,124 @@ esac
                 (should (looking-at-p "IMG"))
                 (should (= (overlay-start ov) (line-end-position)))))))))))
 
+(ert-deftest vtermrs-ref-kitty-u1-16x8-placeholder-grid ()
+  "A 16x8 U=1 virtual placement replaces all 128 placeholders and 24 marks with slices."
+  (let* ((row-marks [#x305 #x30D #x30E #x310 #x312 #x33D #x33E #x33F])
+         (col0-mark #x305)
+         (high-mark #x305)
+         (grid (mapconcat
+                (lambda (r)
+                  (concat (string #x10EEEE (aref row-marks r) col0-mark high-mark)
+                          (make-string 15 #x10EEEE)))
+                (number-sequence 0 7)
+                "\r\n")))
+    (dolist (vtermrs-backend vtermrs-ref--backends)
+      (with-temp-buffer
+        (vtermrs-mode)
+        (setq vtermrs--term (vtermrs--new 12 40 100 nil nil nil nil nil)
+              vtermrs--last-size '(12 . 40))
+        (cl-letf* (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                   ((symbol-function 'default-font-width) (lambda () 10))
+                   ((symbol-function 'default-font-height) (lambda () 20))
+                   ((symbol-function 'vtermrs--create-sized-image)
+                    (lambda (data file width height &rest _)
+                      (list 'image :type 'png :data (or data file) :size (list width height))))
+                   (feed (lambda (text)
+                           (vtermrs--write-input vtermrs--term text)
+                           (setq vtermrs--render-pending t)
+                           (vtermrs--do-render))))
+          ;; Chunked upload where U=1,c=16,r=8 arrive on the final chunk (m=0).
+          (funcall feed "\e[H\e[2J\e_Ga=T,f=100,i=42,q=2,m=1;YWJj\e\\\e_Gm=0,U=1,c=16,r=8;ZGVm\e\\")
+          (should-not vtermrs--images)
+          (should-not (cl-remove-if-not (lambda (ov) (overlay-get ov 'vtermrs-image))
+                                        (overlays-in (point-min) (point-max))))
+          (funcall feed (format "\e[38;5;42m%s\e[0m" grid))
+          (dotimes (r 8)
+            (save-excursion
+              (goto-char (point-min))
+              (forward-line r)
+              (let ((pos (text-property-not-all (point) (line-end-position)
+                                                'vtermrs-placeholder nil)))
+                (should pos)
+                (should (equal (get-text-property pos 'vtermrs-placeholder) 42))
+                (should (equal (car (get-text-property pos 'display))
+                               (list 'slice 0 (* r 20) 160 20))))))
+          (should-not (string-match-p "\U0010EEEE"
+                                      (filter-buffer-substring (point-min) (point-max)))))))))
+
+(ert-deftest vtermrs-ref-kitty-u1-anonymous-id-ignored ()
+  "Virtual image actions with nil or 0 id do not clear existing virtual images or error."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (let ((vtermrs--virtual-images nil))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) nil)))
+        (vtermrs--set-virtual-image 42 4 2)
+        (vtermrs--handle-kitty-image "TransmitVirtual" "Png" "inline" "YWJj" 0 0 0 4 2)
+        (vtermrs--handle-kitty-image "Virtual" "Png" "inline" "" 0 0 nil 4 2)
+        (should (equal (alist-get 42 vtermrs--virtual-images) '(4 . 2)))
+        (should (equal (vtermrs--placeholder-ids)
+                       (let ((vtermrs--virtual-images '((42 . (4 . 2)))))
+                         (vtermrs--placeholder-ids))))))))
+
+(ert-deftest vtermrs-ref-kitty-u1-nested-face-plist ()
+  "Placeholder foreground color is extracted even when face is a list of plists."
+  (with-temp-buffer
+    (let ((cell (propertize (string #x10EEEE #x305 #x305)
+                            'face '((:foreground "#00002a") (:weight bold)))))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                ((symbol-function 'default-font-width) (lambda () 10))
+                ((symbol-function 'default-font-height) (lambda () 20))
+                ((symbol-function 'vtermrs--create-sized-image)
+                 (lambda (&rest _) '(image :type png))))
+        (puthash 42 '(data . "x") (vtermrs--ensure-kitty-images))
+        (insert cell)
+        (vtermrs--set-virtual-image 42 1 1)
+        (should (equal (get-text-property (point-min) 'vtermrs-placeholder) 42))
+        (should (equal (car (get-text-property (point-min) 'display))
+                       '(slice 0 0 10 20)))))))
+
+(ert-deftest vtermrs-ref-ext-sixel-raster-and-colors ()
+  "Sixel with VT340 raster attributes, color registers, and repeats yields valid PPM."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil))
+      (let ((inhibit-read-only t))
+        (vtermrs--write-input
+         vtermrs--term
+         "\eP0;1;0q\"1;1;100;12#1;2;100;0;0!100~-!100~\e\\"))
+      (let* ((events (vtermrs--poll-events vtermrs--term))
+             (sixel (cl-find-if (lambda (ev) (eq (car-safe ev) 'sixel-image)) events)))
+        (should sixel)
+        (let ((w (nth 1 sixel))
+              (h (nth 2 sixel))
+              (b64 (nth 4 sixel)))
+          (should (= w 100))
+          (should (= h 12))
+          (should (string-prefix-p (format "P6\n%d %d\n255\n" w h)
+                                   (base64-decode-string b64))))))))
+
+(ert-deftest vtermrs-ref-ext-kitty-keyboard-and-protocols ()
+  "Kitty keyboard, OSC 99 notification, and OSC 21 colors emit expected events."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil))
+      (let ((inhibit-read-only t))
+        (vtermrs--write-input
+         vtermrs--term
+         (concat "\e[>31u\e[?u\e[<1u"
+                 "\e]99;i=n1:p=title:d=0:u=2;Hello\e\\"
+                 "\e]99;i=n1:p=body:d=1;World\e\\"
+                 "\e]21;foreground=#123456;background=#654321\e\\")))
+      (let ((events (vtermrs--poll-events vtermrs--term)))
+        (should (assq 'kitty-keyboard-query events))
+        (should (cl-some (lambda (e)
+                           (and (eq (car e) 'notification)
+                                (equal (nth 1 e) "Hello")
+                                (equal (nth 2 e) "World")))
+                         events))
+        (should (>= (cl-count-if (lambda (e) (eq (car e) 'color-changed)) events) 2))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

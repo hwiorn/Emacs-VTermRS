@@ -7822,11 +7822,19 @@ do not wipe the image."
            when (< low 256)
            collect (cons (downcase (or (vtermrs--indexed-color-to-hex low) "")) id)))
 
+(defun vtermrs--face-foreground (face)
+  "Return the `:foreground' color string from FACE, including nested face lists."
+  (cond
+   ((not (consp face)) nil)
+   ((keywordp (car face)) (ignore-errors (plist-get face :foreground)))
+   (t (cl-loop for item in face
+               thereis (vtermrs--face-foreground item)))))
+
 (defun vtermrs--next-placeholder-cell (last)
   "Return the cell (COLOR ROW COLUMN HIGH) at point, and move behind it.
 LAST is the cell before it in the row, or nil, which supplies what is left out."
   (let* ((face (get-char-property (point) 'face))
-         (color (and (consp face) (ignore-errors (plist-get face :foreground))))
+         (color (vtermrs--face-foreground face))
          (last (and last (equal color (car last)) last))
          (marks nil))
     (forward-char 1)
@@ -9167,13 +9175,16 @@ GIVEN-ID is `vtermrs--kitty-id-given', and Z the z-index, 0 or nil if unset."
                    (vtermrs--register-owned-temp-image file-path)
                    (setq retained t))
                  (vtermrs--kitty-store-entry table (or id 0) (cons 'file file-path)))))
-             (let ((size (alist-get id vtermrs--virtual-images)))
-               (cond ((equal action "TransmitVirtual")
+             (let ((size (and (integerp id) (> id 0)
+                              (alist-get id vtermrs--virtual-images))))
+               (cond ((and (equal action "TransmitVirtual")
+                           (integerp id) (> id 0))
                       (vtermrs--set-virtual-image id (or columns 0) (or rows 0)))
                      (size
                       (vtermrs--set-virtual-image id (car size) (cdr size))))))
             ("Virtual"
-             (vtermrs--set-virtual-image id (or columns 0) (or rows 0)))
+             (when (and (integerp id) (> id 0))
+               (vtermrs--set-virtual-image id (or columns 0) (or rows 0))))
             ("TransmitAndDisplay"
              (when (and (or data file-path)
                         (if is-temp
