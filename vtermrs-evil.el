@@ -1,7 +1,7 @@
 ;;; vtermrs-evil.el --- Evil bindings for vtermrs -*- lexical-binding: t; no-byte-compile: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.1.75
+;; Version: 0.1.76
 ;; Keywords: terminals
 
 ;;; Commentary:
