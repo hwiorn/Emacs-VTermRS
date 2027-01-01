@@ -150,12 +150,13 @@ impl ImageStore {
     fn keep(&mut self, update: &ImageUpdate, still_shown: &ShownImages) {
         self.shown
             .retain(|update| update.place().is_some_and(|place| still_shown.has(place.0)));
-        if let ImageUpdate::KittyImage { action, id, .. } = update {
-            if action == "Delete" || action == "DeletePlacements" {
+        if let ImageUpdate::KittyImage { action, id, placement, .. } = update {
+            if action == "Delete" || (action == "DeletePlacements" && *placement == 0) {
                 self.placeholders.retain(|(other, _)| *id != 0 && other != id);
             }
             if action == "Delete" {
                 self.kitty.retain(|(other, _)| *id != 0 && other != id);
+                self.sizes.retain(|(other, _)| *id != 0 && other != id);
                 return;
             }
         }
@@ -179,7 +180,7 @@ impl ImageStore {
                 *action = if virtual_place { "Virtual" } else { "Display" }.into();
                 source_data.clear();
             }
-            if virtual_place {
+            if virtual_place && *id != 0 {
                 let id = *id;
                 self.placeholders.retain(|(other, _)| *other != id);
                 self.placeholders.push((id, show.clone()));
@@ -499,5 +500,77 @@ mod tests {
         }
         assert_eq!(store.shown.len(), 1, "virtual placement must not enter store.shown");
         assert_eq!(store.placeholders.len(), 1, "virtual placement must enter store.placeholders");
+    }
+
+    #[test]
+    fn image_store_prunes_sizes_and_guards_anonymous_placeholders() {
+        let mut shown = ShownImages::default();
+        let mut store = ImageStore::default();
+        // Anonymous id=0 virtual placement must not be stored in placeholders.
+        let _ = image_updates(
+            vec![virtual_kitty_event(KittyImageAction::TransmitAndDisplay, 0)],
+            vec![],
+            &mut shown,
+            &mut store,
+        );
+        assert!(store.placeholders.is_empty());
+
+        // Real virtual placement with id=42 and pixel dimensions.
+        let mut with_dims = match virtual_kitty_event(KittyImageAction::TransmitAndDisplay, 42) {
+            TermEvent::KittyImage(img) => img,
+            _ => unreachable!(),
+        };
+        with_dims.width = Some(16);
+        with_dims.height = Some(8);
+        let _ = image_updates(
+            vec![TermEvent::KittyImage(with_dims)],
+            vec![],
+            &mut shown,
+            &mut store,
+        );
+        assert_eq!(store.sizes, vec![(42, (16, 8))]);
+        assert_eq!(store.placeholders.len(), 1);
+
+        // DeletePlacements for a single numbered placement (p=1) keeps the virtual entry.
+        let del_one = ImageUpdate::KittyImage {
+            place: None,
+            action: "DeletePlacements".into(),
+            format: "Png".into(),
+            source_type: "inline".into(),
+            source_data: String::new(),
+            width: 0,
+            height: 0,
+            id: 42,
+            columns: 0,
+            rows: 0,
+            placement: 1,
+            source_area: None,
+            given_id: false,
+            z: 0,
+        };
+        store.keep(&del_one, &shown);
+        assert_eq!(store.placeholders.len(), 1);
+
+        // Delete for id=42 clears placeholders, kitty data, and cached sizes.
+        let del_all = ImageUpdate::KittyImage {
+            place: None,
+            action: "Delete".into(),
+            format: "Png".into(),
+            source_type: "inline".into(),
+            source_data: String::new(),
+            width: 0,
+            height: 0,
+            id: 42,
+            columns: 0,
+            rows: 0,
+            placement: 0,
+            source_area: None,
+            given_id: false,
+            z: 0,
+        };
+        store.keep(&del_all, &shown);
+        assert!(store.placeholders.is_empty());
+        assert!(!store.kitty.iter().any(|(other, _)| *other == 42));
+        assert!(store.sizes.is_empty());
     }
 }

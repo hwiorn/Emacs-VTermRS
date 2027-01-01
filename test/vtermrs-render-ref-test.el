@@ -15787,6 +15787,9 @@ esac
                 (should (equal (get-text-property pos 'vtermrs-placeholder) 42))
                 (should (equal (car (get-text-property pos 'display))
                                (list 'slice 0 (* r 20) 160 20))))))
+          (let ((raw (buffer-substring-no-properties (point-min) (point-max))))
+            (should (= (cl-count #x10EEEE raw) 128))
+            (should (= (cl-count-if (lambda (ch) (gethash ch vtermrs--placeholder-marks)) raw) 24)))
           (should-not (string-match-p "\U0010EEEE"
                                       (filter-buffer-substring (point-min) (point-max)))))))))
 
@@ -15834,13 +15837,18 @@ esac
       (let* ((events (vtermrs--poll-events vtermrs--term))
              (sixel (cl-find-if (lambda (ev) (eq (car-safe ev) 'sixel-image)) events)))
         (should sixel)
-        (let ((w (nth 1 sixel))
-              (h (nth 2 sixel))
-              (b64 (nth 4 sixel)))
+        (let* ((w (nth 1 sixel))
+               (h (nth 2 sixel))
+               (b64 (nth 4 sixel))
+               (ppm (base64-decode-string b64))
+               (hdr (format "P6\n%d %d\n255\n" w h)))
           (should (= w 100))
           (should (= h 12))
-          (should (string-prefix-p (format "P6\n%d %d\n255\n" w h)
-                                   (base64-decode-string b64))))))))
+          (should (string-prefix-p hdr ppm))
+          ;; First pixel should be pure red (255, 0, 0).
+          (let ((off (length hdr)))
+            (should (equal (list (aref ppm off) (aref ppm (1+ off)) (aref ppm (+ off 2)))
+                           '(255 0 0)))))))))
 
 (ert-deftest vtermrs-ref-ext-kitty-keyboard-and-protocols ()
   "Kitty keyboard, OSC 99 notification, and OSC 21 colors emit expected events."
@@ -15856,7 +15864,9 @@ esac
                  "\e]99;i=n1:p=body:d=1;World\e\\"
                  "\e]21;foreground=#123456;background=#654321\e\\")))
       (let ((events (vtermrs--poll-events vtermrs--term)))
-        (should (assq 'kitty-keyboard-query events))
+        (let ((kbd (assq 'kitty-keyboard-query events)))
+          (should kbd)
+          (should (= (nth 1 kbd) 31)))
         (should (cl-some (lambda (e)
                            (and (eq (car e) 'notification)
                                 (equal (nth 1 e) "Hello")
@@ -15894,14 +15904,17 @@ esac
         (should-not (alist-get id vtermrs--virtual-images))))))
 
 (ert-deftest vtermrs-ref-kitty-u1-improper-face-list ()
-  "vtermrs--face-foreground handles dotted and improper cons cells without error."
+  "vtermrs--face-foreground handles dotted, improper, and unspecified face specs safely."
   (should (equal (vtermrs--face-foreground '(foreground-color . "#00002a")) "#00002a"))
   (should (equal (vtermrs--face-foreground '((:foreground "#00002a") . bold)) "#00002a"))
+  (should (equal (vtermrs--face-foreground '(:foreground "#123456" . bold)) "#123456"))
+  (should (equal (vtermrs--face-foreground '((:foreground unspecified) (:foreground "#abcdef")))
+                 "#abcdef"))
   (should-not (vtermrs--face-foreground '(bold . italic)))
   (should-not (vtermrs--face-foreground 'default)))
 
 (ert-deftest vtermrs-ref-ext-sixel-hls-and-abort ()
-  "Sixel HLS registers emit valid PPM and CAN-aborted DCS emits no image."
+  "Sixel HLS registers emit valid PPM pixels and CAN-aborted DCS emits no image."
   (dolist (vtermrs-backend vtermrs-ref--backends)
     (with-temp-buffer
       (vtermrs-mode)
@@ -15914,7 +15927,16 @@ esac
              (sixel (cl-find-if (lambda (ev) (eq (car-safe ev) 'sixel-image)) events)))
         (should sixel)
         (should (= (nth 1 sixel) 8))
-        (should (= (nth 2 sixel) 6)))
+        (should (= (nth 2 sixel) 6))
+        (let* ((ppm (base64-decode-string (nth 4 sixel)))
+               (off (length "P6\n8 6\n255\n"))
+               (rgb (lambda (x)
+                      (let ((i (+ off (* x 3))))
+                        (list (aref ppm i) (aref ppm (1+ i)) (aref ppm (+ i 2)))))))
+          ;; Second half (x=4..7) uses RGB register #2 (0, 255, 0).
+          (should (equal (funcall rgb 4) '(0 255 0)))
+          ;; First half (x=0..3) uses HLS register #1 (H=0, L=50, S=100 -> non-black).
+          (should (> (apply #'+ (funcall rgb 0)) 0))))
       (let ((inhibit-read-only t))
         (vtermrs--write-input vtermrs--term "\ePq#1;2;100;0;0!10~\x18ok"))
       (let ((events (vtermrs--poll-events vtermrs--term)))
@@ -15942,7 +15964,14 @@ esac
                                 (equal (nth 2 e) "Body")))
                          events))
         (should (assq 'clipboard-set events))
+        (should (cl-some (lambda (e)
+                           (and (eq (car e) 'shell-integration)
+                                (eq (nth 1 e) 'command-finished)
+                                (equal (nth 2 e) 127)))
+                         events))
         (should (assq 'color-changed events))
+        (should (assq 'bracketed-paste-changed events))
+        (should (assq 'focus-events-changed events))
         (should (assq 'color-scheme-query events))))))
 
 (provide 'vtermrs-render-ref-test)

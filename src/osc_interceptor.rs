@@ -8877,6 +8877,7 @@ mod tests {
 
         let mut replies = Vec::new();
         let mut saw_zlib_virtual = false;
+        let mut numbered_deletes = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 TermEvent::TerminalReply(r) => replies.push(r),
@@ -8887,6 +8888,9 @@ mod tests {
                 {
                     saw_zlib_virtual = true;
                 }
+                TermEvent::KittyImage(img) if img.action == KittyImageAction::Delete => {
+                    numbered_deletes.push((img.image_id.unwrap_or(0), img.free_data));
+                }
                 _ => {}
             }
         }
@@ -8895,6 +8899,9 @@ mod tests {
         assert!(replies.iter().any(|r| r.contains("i=12") && r.contains("EINVAL")), "replies: {replies:?}");
         assert!(!replies.iter().any(|r| r.contains("i=13")), "q=2 must suppress error: {replies:?}");
         assert!(saw_zlib_virtual, "Expected zlib-compressed U=1 Kitty image");
+        assert_eq!(numbered_deletes.len(), 2, "Expected d=n and d=N delete events: {numbered_deletes:?}");
+        assert!(!numbered_deletes[0].1, "d=n must keep image data (free_data=false)");
+        assert!(numbered_deletes[1].1, "d=N must free image data (free_data=true)");
     }
 
     #[test]
@@ -8972,6 +8979,12 @@ mod tests {
         let mut has_clip_query = false;
         let mut has_osc133_127 = false;
         let mut has_color_change = false;
+        let mut has_kitty_color_query = false;
+        let mut has_badge = false;
+        let mut has_user_var = false;
+        let mut has_attention = false;
+        let mut has_bracketed_paste = false;
+        let mut has_focus_events = false;
         let mut has_theme_query = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
@@ -8986,6 +8999,16 @@ mod tests {
                     has_osc133_127 = true;
                 }
                 TermEvent::ColorChanged { .. } => has_color_change = true,
+                TermEvent::KittyColorQuery(items) if items.iter().any(|(k, _)| k == "foreground=") => {
+                    has_kitty_color_query = true;
+                }
+                TermEvent::BadgeChanged(b) if b == "Hello" => has_badge = true,
+                TermEvent::UserVarChanged { name, value } if name == "foo" && value == "bar" => {
+                    has_user_var = true;
+                }
+                TermEvent::AttentionRequest(true) => has_attention = true,
+                TermEvent::BracketedPasteChanged(true) => has_bracketed_paste = true,
+                TermEvent::FocusEventsChanged(true) => has_focus_events = true,
                 TermEvent::ColorSchemeQuery => has_theme_query = true,
                 _ => {}
             }
@@ -8995,6 +9018,12 @@ mod tests {
         assert!(has_clip_query, "Expected OSC 52 ClipboardQuery");
         assert!(has_osc133_127, "Expected OSC 133;D;127");
         assert!(has_color_change, "Expected OSC 21 ColorChanged");
+        assert!(has_kitty_color_query, "Expected OSC 21 KittyColorQuery");
+        assert!(has_badge, "Expected OSC 1337 BadgeChanged");
+        assert!(has_user_var, "Expected OSC 1337 UserVarChanged");
+        assert!(has_attention, "Expected OSC 1337 AttentionRequest");
+        assert!(has_bracketed_paste, "Expected CSI ?2004h BracketedPasteChanged");
+        assert!(has_focus_events, "Expected CSI ?1004h FocusEventsChanged");
         assert!(has_theme_query, "Expected CSI ?996n ColorSchemeQuery");
     }
 }
