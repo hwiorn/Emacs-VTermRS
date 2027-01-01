@@ -7823,12 +7823,19 @@ do not wipe the image."
            collect (cons (downcase (or (vtermrs--indexed-color-to-hex low) "")) id)))
 
 (defun vtermrs--face-foreground (face)
-  "Return the `:foreground' color string from FACE, including nested face lists."
+  "Return the `:foreground' color string from FACE, including nested/dotted lists."
   (cond
    ((not (consp face)) nil)
+   ((eq (car face) 'foreground-color)
+    (and (stringp (cdr face)) (cdr face)))
    ((keywordp (car face)) (ignore-errors (plist-get face :foreground)))
-   (t (cl-loop for item in face
-               thereis (vtermrs--face-foreground item)))))
+   (t
+    (let ((tail face)
+          (result nil))
+      (while (and (not result) (consp tail))
+        (setq result (vtermrs--face-foreground (car tail))
+              tail (cdr tail)))
+      result))))
 
 (defun vtermrs--next-placeholder-cell (last)
   "Return the cell (COLOR ROW COLUMN HIGH) at point, and move behind it.

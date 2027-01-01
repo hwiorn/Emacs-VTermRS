@@ -4431,6 +4431,20 @@ impl OscInterceptor {
         }
     }
 
+    fn merge_kitty_chunk_meta(saved: &mut KittyImage, chunk: &KittyImage) {
+        saved.quiet = saved.quiet.max(chunk.quiet);
+        saved.placeholder |= chunk.placeholder;
+        if saved.base_frame.is_none() {
+            saved.base_frame = chunk.base_frame;
+        }
+        if saved.frame_number.is_none() {
+            saved.frame_number = chunk.frame_number;
+        }
+        if saved.placement_id.is_none() {
+            saved.placement_id = chunk.placement_id;
+        }
+    }
+
     fn handle_kitty_graphics_apc(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.apc_payload[1..]) {
             Ok(s) => s,
@@ -4782,9 +4796,11 @@ impl OscInterceptor {
             self.active_kitty_chunk_id = Some(id);
             self.kitty_image_chunk_times.insert(id, now);
             // Preserve first-chunk metadata (action, format, width, height, placement)
-            // because Kitty continuation chunks (m=1/m=0) omit header keys.
+            // because Kitty continuation chunks (m=1/m=0) omit header keys, while also
+            // merging late U=1/c/r/p/quiet metadata sent on intermediate chunks.
             self.kitty_image_meta
                 .entry(id)
+                .and_modify(|saved| Self::merge_kitty_chunk_meta(saved, &image))
                 .or_insert_with(|| image.clone());
             let builder = self
                 .kitty_image_chunks
@@ -4807,17 +4823,7 @@ impl OscInterceptor {
             // Restore saved first-chunk metadata when completing a chunked transfer (m=0).
             if let Some(mut saved_meta) = self.kitty_image_meta.remove(&id) {
                 saved_meta.more_data = false;
-                saved_meta.quiet = saved_meta.quiet.max(image.quiet);
-                saved_meta.placeholder |= image.placeholder;
-                if saved_meta.base_frame.is_none() {
-                    saved_meta.base_frame = image.base_frame;
-                }
-                if saved_meta.frame_number.is_none() {
-                    saved_meta.frame_number = image.frame_number;
-                }
-                if saved_meta.placement_id.is_none() {
-                    saved_meta.placement_id = image.placement_id;
-                }
+                Self::merge_kitty_chunk_meta(&mut saved_meta, &image);
                 image = saved_meta;
             }
             self.kitty_image_chunk_times.remove(&id);
@@ -8823,5 +8829,172 @@ mod tests {
         assert!(has_kbd_query, "Expected Kitty keyboard query");
         assert!(has_osc133_done, "Expected OSC 133;D;0");
         assert!(has_osc8, "Expected OSC 8 hyperlink");
+    }
+
+    #[test]
+    fn test_kitty_virtual_placeholder_three_chunk_intermediate_meta() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // 3-chunk transfer: chunk 1 starts transmit, chunk 2 (m=1) supplies U=1,c=16,r=8,p=3, chunk 3 (m=0) finishes.
+        let _ = interceptor.process(b"\x1b_Ga=T,f=100,i=55,m=1;YWJj\x1b\\");
+        let _ = interceptor.process(b"\x1b_Gm=1,U=1,c=16,r=8,p=3;ZGVm\x1b\\");
+        let _ = interceptor.process(b"\x1b_Gm=0;Z2hp\x1b\\");
+        assert!(
+            interceptor
+                .screen_marks
+                .iter()
+                .all(|(_, m)| !matches!(m, ScreenMark::ImagePlaced)),
+            "3-chunk U=1 virtual placement must not emit ScreenMark::ImagePlaced: {:?}",
+            interceptor.screen_marks
+        );
+        let mut got = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let TermEvent::KittyImage(img) = ev {
+                got = Some(img);
+            }
+        }
+        let img = got.expect("Expected KittyImage event");
+        assert!(img.placeholder, "U=1 from intermediate chunk must be preserved");
+        assert_eq!(img.display_cells(), (16, 8));
+        assert_eq!(img.placement_id, Some(3));
+        assert_eq!(img.data, b"abcdefghi");
+    }
+
+    #[test]
+    fn test_kitty_graphics_upstream_matrix() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // 1. Direct query (a=q) emits OK reply when q=0, suppressed when q=1
+        let _ = interceptor.process(b"\x1b_Ga=q,i=10,f=24,s=1,v=1;AAAA\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=q,i=11,f=24,s=1,v=1,q=1;AAAA\x1b\\");
+        // 2. Invalid base64: q=0 emits EINVAL, q=2 suppresses
+        let _ = interceptor.process(b"\x1b_Ga=t,i=12,f=24,s=1,v=1;!!!\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=t,i=13,f=24,s=1,v=1,q=2;!!!\x1b\\");
+        // 3. Numbered upload (I=99) and delete by number (d=n / d=N)
+        let _ = interceptor.process(b"\x1b_Ga=t,I=99,f=24,s=1,v=1,q=2;AAAA\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=d,d=n,I=99,q=2\x1b\\");
+        let _ = interceptor.process(b"\x1b_Ga=d,d=N,I=99,q=2\x1b\\");
+        // 4. Zlib compressed virtual placement (o=z, U=1)
+        let _ = interceptor.process(b"\x1b_Ga=T,U=1,f=100,o=z,i=14,c=4,r=2,q=2;eJxLSgIA\x1b\\");
+
+        let mut replies = Vec::new();
+        let mut saw_zlib_virtual = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TermEvent::TerminalReply(r) => replies.push(r),
+                TermEvent::KittyImage(img)
+                    if img.image_id == Some(14)
+                        && img.placeholder
+                        && img.compression == KittyCompression::Zlib =>
+                {
+                    saw_zlib_virtual = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(replies.iter().any(|r| r.contains("i=10") && r.contains("OK")), "replies: {replies:?}");
+        assert!(!replies.iter().any(|r| r.contains("i=11")), "q=1 must suppress OK: {replies:?}");
+        assert!(replies.iter().any(|r| r.contains("i=12") && r.contains("EINVAL")), "replies: {replies:?}");
+        assert!(!replies.iter().any(|r| r.contains("i=13")), "q=2 must suppress error: {replies:?}");
+        assert!(saw_zlib_virtual, "Expected zlib-compressed U=1 Kitty image");
+    }
+
+    #[test]
+    fn test_sixel_upstream_matrix() {
+        let cases = [
+            // HLS color register (#1;1;H;L;S) + RGB register (#2;2;R;G;B)
+            b"\x1bP0;1;0q\"1;1;8;6#1;1;0;50;100#1!4~#2;2;0;100;0#2!4~\x1b\\".as_slice(),
+            // Color register overwrite across bands
+            b"\x1bPq\"1;1;6;12#1;2;100;0;0#1!6~-#1;2;0;0;100#1!6~\x1b\\".as_slice(),
+            // Zero/omitted raster attributes and !0 repeat
+            b"\x1bPq\"1;1;0;0#1;2;50;50;100!0~#1~~~~\x1b\\".as_slice(),
+        ];
+        for seq in cases {
+            let (mut interceptor, rx) = make_interceptor_with_sender();
+            let out = interceptor.process(seq);
+            assert!(out.is_empty(), "Sixel sequence should be consumed");
+            let mut got = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let TermEvent::SixelImage(img) = ev {
+                    got = Some(img);
+                }
+            }
+            let img = got.expect("Expected SixelImage event");
+            assert!(img.width > 0 && img.height > 0);
+            assert!(img.data.len() >= (img.width * img.height * 4) as usize);
+        }
+
+        // CAN abort must not panic or emit a truncated SixelImage
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let _ = interceptor.process(b"\x1bPq#1;2;100;0;0!10~\x18after");
+        let mut saw_sixel = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TermEvent::SixelImage(_)) {
+                saw_sixel = true;
+            }
+        }
+        assert!(!saw_sixel, "Aborted Sixel DCS must not emit SixelImage");
+    }
+
+    #[test]
+    fn test_kitty_keyboard_protocol_upstream_matrix() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // Set=1, OR=2 -> 3, Clear=3 -> 0, Query, Pop underflow safety
+        let _ = interceptor.process(b"\x1b[=1;1u\x1b[=2;2u\x1b[?u\x1b[=3;3u\x1b[?u\x1b[<99u\x1b[?u");
+        let mut flags = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let TermEvent::KittyKeyboardQuery(f) = ev {
+                flags.push(f);
+            }
+        }
+        assert_eq!(flags, vec![3, 0, 0]);
+    }
+
+    #[test]
+    fn test_osc_extended_upstream_matrix() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // OSC 99 base64 encoded title & body (e=1)
+        let _ = interceptor.process(b"\x1b]99;i=b1:p=title:e=1:d=0:u=1;VGl0bGU=\x1b\\");
+        let _ = interceptor.process(b"\x1b]99;i=b1:p=body:e=1:d=1;Qm9keQ==\x1b\\");
+        // OSC 52 set / query / clear across c, p, cp
+        let _ = interceptor.process(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;p;?\x07\x1b]52;cp;\x07");
+        // OSC 133 A/B/C/D;127 with aid/k
+        let _ = interceptor.process(b"\x1b]133;A;aid=42;k=i\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;127\x07");
+        // OSC 21 query & X11 color name
+        let _ = interceptor.process(b"\x1b]21;foreground=?;background=dodgerblue\x1b\\");
+        // OSC 1337 iTerm2 image + badge + user var + attention
+        let _ = interceptor.process(b"\x1b]1337;SetBadgeFormat=SGVsbG8=\x07");
+        let _ = interceptor.process(b"\x1b]1337;SetUserVar=foo=YmFy\x07");
+        let _ = interceptor.process(b"\x1b]1337;RequestAttention=yes\x07");
+        // DEC private modes: 2026 sync, 2004 paste, 1004 focus, 2031 theme, 996 n query
+        let _ = interceptor.process(b"\x1b[?2026h\x1b[?2026l\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?996n");
+
+        let mut has_b64_notif = false;
+        let mut has_clip_set = false;
+        let mut has_clip_query = false;
+        let mut has_osc133_127 = false;
+        let mut has_color_change = false;
+        let mut has_theme_query = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TermEvent::Notification(n)
+                    if n.title.as_deref() == Some("Title") && n.body == "Body" =>
+                {
+                    has_b64_notif = true;
+                }
+                TermEvent::ClipboardSet { .. } => has_clip_set = true,
+                TermEvent::ClipboardQuery { .. } => has_clip_query = true,
+                TermEvent::ShellIntegration(ShellIntegrationMark::CommandFinished { exit_code: Some(127) }) => {
+                    has_osc133_127 = true;
+                }
+                TermEvent::ColorChanged { .. } => has_color_change = true,
+                TermEvent::ColorSchemeQuery => has_theme_query = true,
+                _ => {}
+            }
+        }
+        assert!(has_b64_notif, "Expected OSC 99 base64 notification");
+        assert!(has_clip_set, "Expected OSC 52 ClipboardSet");
+        assert!(has_clip_query, "Expected OSC 52 ClipboardQuery");
+        assert!(has_osc133_127, "Expected OSC 133;D;127");
+        assert!(has_color_change, "Expected OSC 21 ColorChanged");
+        assert!(has_theme_query, "Expected CSI ?996n ColorSchemeQuery");
     }
 }

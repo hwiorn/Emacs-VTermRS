@@ -15823,7 +15823,7 @@ esac
 
 (ert-deftest vtermrs-ref-ext-sixel-raster-and-colors ()
   "Sixel with VT340 raster attributes, color registers, and repeats yields valid PPM."
-  (let ((vtermrs-backend 'libvtermrs))
+  (dolist (vtermrs-backend vtermrs-ref--backends)
     (with-temp-buffer
       (vtermrs-mode)
       (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil))
@@ -15844,7 +15844,7 @@ esac
 
 (ert-deftest vtermrs-ref-ext-kitty-keyboard-and-protocols ()
   "Kitty keyboard, OSC 99 notification, and OSC 21 colors emit expected events."
-  (let ((vtermrs-backend 'libvtermrs))
+  (dolist (vtermrs-backend vtermrs-ref--backends)
     (with-temp-buffer
       (vtermrs-mode)
       (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil))
@@ -15863,6 +15863,87 @@ esac
                                 (equal (nth 2 e) "World")))
                          events))
         (should (>= (cl-count-if (lambda (e) (eq (car e) 'color-changed)) events) 2))))))
+
+(ert-deftest vtermrs-ref-kitty-u1-three-chunk-and-24bit-high-byte ()
+  "3-chunk transfer with U=1 on chunk 2 and >24-bit id high mark render without overlays."
+  (dolist (vtermrs-backend vtermrs-ref--backends)
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 20 100 nil nil nil nil nil)
+            vtermrs--last-size '(6 . 20))
+      (cl-letf* (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                 ((symbol-function 'default-font-width) (lambda () 10))
+                 ((symbol-function 'default-font-height) (lambda () 20))
+                 ((symbol-function 'vtermrs--create-sized-image)
+                  (lambda (data file width height &rest _)
+                    (list 'image :type 'png :data (or data file) :size (list width height))))
+                 (feed (lambda (text)
+                         (vtermrs--write-input vtermrs--term text)
+                         (setq vtermrs--render-pending t)
+                         (vtermrs--do-render)))
+                 ;; id = #x0100002a -> low=#x00002a (0,0,42), high=1 (#x30D)
+                 (id #x0100002a))
+        (funcall feed (format "\e[H\e[2J\e_Ga=T,f=100,i=%d,q=2,m=1;YWJj\e\\\e_Gm=1,U=1,c=2,r=1;ZGVm\e\\\e_Gm=0;Z2hp\e\\" id))
+        (should-not vtermrs--images)
+        (should (equal (alist-get id vtermrs--virtual-images) '(2 . 1)))
+        (funcall feed (format "\e[38;2;0;0;42m%c%c%c%c%c\e[0m" #x10EEEE #x305 #x305 #x30D #x10EEEE))
+        (let ((pos (text-property-not-all (point-min) (point-max) 'vtermrs-placeholder nil)))
+          (should pos)
+          (should (equal (get-text-property pos 'vtermrs-placeholder) id)))
+        (funcall feed (format "\e_Ga=d,d=i,i=%d,q=2\e\\" id))
+        (should-not (alist-get id vtermrs--virtual-images))))))
+
+(ert-deftest vtermrs-ref-kitty-u1-improper-face-list ()
+  "vtermrs--face-foreground handles dotted and improper cons cells without error."
+  (should (equal (vtermrs--face-foreground '(foreground-color . "#00002a")) "#00002a"))
+  (should (equal (vtermrs--face-foreground '((:foreground "#00002a") . bold)) "#00002a"))
+  (should-not (vtermrs--face-foreground '(bold . italic)))
+  (should-not (vtermrs--face-foreground 'default)))
+
+(ert-deftest vtermrs-ref-ext-sixel-hls-and-abort ()
+  "Sixel HLS registers emit valid PPM and CAN-aborted DCS emits no image."
+  (dolist (vtermrs-backend vtermrs-ref--backends)
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil))
+      (let ((inhibit-read-only t))
+        (vtermrs--write-input
+         vtermrs--term
+         "\eP0;1;0q\"1;1;8;6#1;1;0;50;100#1!4~#2;2;0;100;0#2!4~\e\\"))
+      (let* ((events (vtermrs--poll-events vtermrs--term))
+             (sixel (cl-find-if (lambda (ev) (eq (car-safe ev) 'sixel-image)) events)))
+        (should sixel)
+        (should (= (nth 1 sixel) 8))
+        (should (= (nth 2 sixel) 6)))
+      (let ((inhibit-read-only t))
+        (vtermrs--write-input vtermrs--term "\ePq#1;2;100;0;0!10~\x18ok"))
+      (let ((events (vtermrs--poll-events vtermrs--term)))
+        (should-not (cl-find-if (lambda (ev) (eq (car-safe ev) 'sixel-image)) events))))))
+
+(ert-deftest vtermrs-ref-ext-osc99-base64-and-dec-modes ()
+  "OSC 99 base64 notifications, OSC 52, OSC 133, OSC 21, and DEC modes work across backends."
+  (dolist (vtermrs-backend vtermrs-ref--backends)
+    (with-temp-buffer
+      (vtermrs-mode)
+      (setq vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil))
+      (let ((inhibit-read-only t))
+        (vtermrs--write-input
+         vtermrs--term
+         (concat "\e]99;i=b1:p=title:e=1:d=0:u=1;VGl0bGU=\e\\"
+                 "\e]99;i=b1:p=body:e=1:d=1;Qm9keQ==\e\\"
+                 "\e]52;c;aGVsbG8=\x07"
+                 "\e]133;D;127\x07"
+                 "\e]21;foreground=#abcdef\e\\"
+                 "\e[?2004h\e[?1004h\e[?2031h\e[?996n")))
+      (let ((events (vtermrs--poll-events vtermrs--term)))
+        (should (cl-some (lambda (e)
+                           (and (eq (car e) 'notification)
+                                (equal (nth 1 e) "Title")
+                                (equal (nth 2 e) "Body")))
+                         events))
+        (should (assq 'clipboard-set events))
+        (should (assq 'color-changed events))
+        (should (assq 'color-scheme-query events))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
